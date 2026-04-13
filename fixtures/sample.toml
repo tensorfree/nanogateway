@@ -1,0 +1,5 @@
+[providers.openai]
+model_denylist = ["gpt-6"]
+
+[providers.custom_provider]
+hostname = "api.example.com"
