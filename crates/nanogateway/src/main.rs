@@ -3,6 +3,7 @@ mod proxy;
 
 use clap::Parser;
 use pingora_core::server::Server;
+use std::collections::HashSet;
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
 
@@ -13,15 +14,15 @@ fn main() -> ExitCode {
 
     let args = cli::Args::parse();
 
-    let config = match args.config {
+    let (config, user_specified_providers) = match args.config {
         Some(path) => match nanogateway_config::Config::from_file(&path) {
-            Ok(c) => c,
+            Ok(loaded) => (loaded.config, loaded.user_specified_providers),
             Err(e) => {
                 tracing::error!("{e}");
                 return ExitCode::FAILURE;
             }
         },
-        None => nanogateway_config::Config::default(),
+        None => (nanogateway_config::Config::default(), HashSet::new()),
     };
 
     let mut server = match Server::new(None) {
@@ -33,7 +34,15 @@ fn main() -> ExitCode {
     };
     server.bootstrap();
 
-    let gateway = proxy::NanoGatewayProxy::new(config);
+    let gateway = match proxy::NanoGatewayProxy::new(config, &user_specified_providers) {
+        Ok(g) => g,
+        Err(errors) => {
+            for e in &errors {
+                tracing::error!("{e}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
     let mut proxy_service = pingora_proxy::http_proxy_service(&server.configuration, gateway);
 
     let bind_address = args.bind_address.to_string();

@@ -1,10 +1,12 @@
+mod credential;
 mod deep_merge;
 mod literal_or_regex;
 
+pub use credential::{Credential, CredentialError, CredentialSource, ResolvedCredential};
 pub use literal_or_regex::LiteralOrRegex;
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const DEFAULT_CONFIG_TOML: &str = include_str!("../builtin/defaults.toml");
 
@@ -38,6 +40,8 @@ impl Default for Config {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
+    #[serde(default)]
+    pub credential: Credential,
     pub hostname: String,
     #[serde(default = "default_allowlist")]
     pub model_allowlist: Vec<LiteralOrRegex>,
@@ -63,12 +67,29 @@ fn default_use_tls() -> bool {
     true
 }
 
+/// The result of loading a config file, including metadata about which providers
+/// the user explicitly mentioned (vs. inherited from defaults).
+#[derive(Debug)]
+pub struct LoadedConfig {
+    pub config: Config,
+    /// Provider names that appeared in the user's config file.
+    /// Providers only from builtin defaults are NOT in this set.
+    pub user_specified_providers: HashSet<String>,
+}
+
 impl Config {
-    pub fn from_file(path: &std::path::Path) -> Result<Self, ConfigError> {
+    pub fn from_file(path: &std::path::Path) -> Result<LoadedConfig, ConfigError> {
         let contents = std::fs::read_to_string(path)
             .map_err(|e| ConfigError::ReadFile(path.to_path_buf(), e))?;
         let override_val: toml::Value =
             toml::from_str(&contents).map_err(|e| ConfigError::ParseToml(path.to_path_buf(), e))?;
+
+        // Track which providers the user explicitly mentioned (they will require credentials)
+        let user_specified_providers: HashSet<String> = override_val
+            .get("providers")
+            .and_then(|v| v.as_table())
+            .map(|t| t.keys().cloned().collect())
+            .unwrap_or_default();
 
         let mut base = default_config_value();
         deep_merge::deep_merge(&mut base, override_val);
@@ -76,7 +97,10 @@ impl Config {
         let config: Config = base
             .try_into()
             .map_err(|e| ConfigError::ParseToml(path.to_path_buf(), e))?;
-        Ok(config)
+        Ok(LoadedConfig {
+            config,
+            user_specified_providers,
+        })
     }
 }
 
@@ -119,7 +143,7 @@ mod tests {
         tmp.write_all(file_toml.as_bytes())
             .expect("write temp file");
 
-        let config = Config::from_file(tmp.path()).expect("parse config");
+        let config = Config::from_file(tmp.path()).expect("parse config").config;
 
         // OpenAI: hostname and allowlist kept from defaults, denylist overridden
         let openai = &config.providers["openai"];
@@ -161,6 +185,37 @@ mod tests {
         assert_eq!(config.providers.len(), 3);
     }
 
+    #[test]
+    fn test_user_specified_providers_tracked() {
+        let tmp = write_temp_config(
+            r#"
+            [providers.openai]
+            model_denylist = ["gpt-6"]
+
+            [providers.custom]
+            hostname = "api.example.com"
+            "#,
+        );
+
+        let loaded = Config::from_file(tmp.path()).expect("parse config");
+        // User mentioned openai and custom
+        assert!(loaded.user_specified_providers.contains("openai"));
+        assert!(loaded.user_specified_providers.contains("custom"));
+        // Builtin providers not mentioned by user are absent
+        assert_eq!(loaded.user_specified_providers.len(), 2);
+    }
+
+    #[test]
+    fn test_user_specified_providers_empty_config() {
+        // Empty config — no user-specified providers
+        let tmp = write_temp_config("");
+
+        let loaded = Config::from_file(tmp.path()).expect("parse config");
+        assert!(loaded.user_specified_providers.is_empty());
+        // But builtin providers are still present
+        assert!(loaded.config.providers.contains_key("openai"));
+    }
+
     fn write_temp_config(content: &str) -> tempfile::NamedTempFile {
         let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
         tmp.write_all(content.as_bytes()).expect("write temp file");
@@ -177,7 +232,7 @@ mod tests {
             "#,
         );
 
-        let config = Config::from_file(tmp.path()).expect("parse config");
+        let config = Config::from_file(tmp.path()).expect("parse config").config;
         let openai = &config.providers["openai"];
         assert_eq!(
             openai.model_allowlist,
@@ -190,6 +245,44 @@ mod tests {
             openai.model_denylist,
             vec![LiteralOrRegex::Regex(".*-preview$".into())]
         );
+    }
+
+    #[test]
+    fn test_config_from_file_good_with_credential() {
+        let tmp = write_temp_config(
+            r#"
+            [providers.openai]
+            credential = { type = "bearer", source = "env::MY_API_KEY" }
+
+            [providers.nocred]
+            hostname = "api.example.com"
+            credential = { type = "none" }
+            "#,
+        );
+
+        let config = Config::from_file(tmp.path()).expect("parse config").config;
+
+        // OpenAI: bearer credential set
+        let openai = &config.providers["openai"];
+        match &openai.credential {
+            Credential::Bearer { source } => {
+                assert_eq!(*source, CredentialSource::Env("MY_API_KEY".into()));
+            }
+            other => panic!("expected Bearer, got {other:?}"),
+        }
+
+        // nocred: explicit none
+        assert!(matches!(
+            config.providers["nocred"].credential,
+            Credential::None
+        ));
+
+        // Default config: OpenAI has bearer credential from defaults.toml
+        let default_config = Config::default();
+        assert!(matches!(
+            default_config.providers["openai"].credential,
+            Credential::Bearer { .. }
+        ));
     }
 
     #[test]

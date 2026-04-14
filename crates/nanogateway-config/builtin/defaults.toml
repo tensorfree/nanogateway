@@ -1,2 +1,3 @@
 [providers.openai]
 hostname = "api.openai.com"
+credential = { type = "bearer", source = "env::OPENAI_API_KEY" }

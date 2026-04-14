@@ -8,6 +8,7 @@ use std::process::{Child, Command, Stdio};
 
 use axum::Json;
 use axum::extract::Query;
+use axum::http::HeaderMap;
 use axum::routing::get;
 use socket2::{Domain, Socket, Type};
 
@@ -56,13 +57,22 @@ impl Drop for GatewayProcess {
 
 /// Starts the gateway on a random port and waits for it to be ready.
 /// Uses `SO_REUSEPORT` to avoid any TOCTOU race on port allocation.
-fn start_gateway(config: Option<&std::path::Path>) -> GatewayProcess {
+fn start_gateway(config: Option<&std::path::Path>, env_vars: Vec<(&str, &str)>) -> GatewayProcess {
     let (bound_socket, port) = bind_reuseport();
 
     let mut cmd = nanogateway_bin();
+    // Start with a clean environment to avoid tests depending on developer env.
+    cmd.env_clear();
+    // PATH is needed for DNS resolution and other OS-level operations.
+    if let Ok(path) = std::env::var("PATH") {
+        cmd.env("PATH", path);
+    }
     cmd.args(["--bind-address", &format!("127.0.0.1:{port}")]);
     if let Some(path) = config {
         cmd.args(["--config", path.to_str().expect("valid path")]);
+    }
+    for (key, value) in env_vars {
+        cmd.env(key, value);
     }
     cmd.stderr(Stdio::piped());
 
@@ -105,6 +115,16 @@ fn start_mock_upstream() -> u16 {
         .route(
             "/health",
             get(|| async { Json(serde_json::json!({ "status": "ok" })) }),
+        )
+        .route(
+            "/headers",
+            get(|headers: HeaderMap| async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                Json(serde_json::json!({ "authorization": auth }))
+            }),
         )
         // Catch-all: echoes query params from any path (e.g. "/?key=val")
         .fallback(echo_handler);
@@ -152,7 +172,7 @@ fn write_mock_provider_config(mock_port: u16) -> tempfile::NamedTempFile {
 
 #[tokio::test]
 async fn test_unknown_provider_returns_404() {
-    let gw = start_gateway(None);
+    let gw = start_gateway(None, vec![]);
 
     let resp = reqwest::Client::new()
         .get(gw.url("/unknown_provider/v1/chat/completions"))
@@ -167,7 +187,7 @@ async fn test_unknown_provider_returns_404() {
 
 #[tokio::test]
 async fn test_empty_path_returns_400() {
-    let gw = start_gateway(None);
+    let gw = start_gateway(None, vec![]);
 
     let resp = reqwest::Client::new()
         .get(gw.url("/"))
@@ -180,12 +200,12 @@ async fn test_empty_path_returns_400() {
 
 #[tokio::test]
 async fn test_valid_provider_forwards_request() {
-    let gw = start_gateway(None);
+    // Explicitly pass `OPENAI_API_KEY` since the child env is clean.
+    let api_key = std::env::var("OPENAI_API_KEY").expect("`OPENAI_API_KEY` must be set");
+    let gw = start_gateway(None, vec![("OPENAI_API_KEY", &api_key)]);
 
-    let api_key = std::env::var("OPENAI_API_KEY").expect("OPENAI_API_KEY must be set");
     let resp = reqwest::Client::new()
         .get(gw.url("/openai/v1/models"))
-        .header("Authorization", format!("Bearer {api_key}"))
         .send()
         .await
         .expect("request failed");
@@ -198,7 +218,7 @@ async fn test_custom_provider_from_config() {
     let mock_port = start_mock_upstream();
     let tmp = write_mock_provider_config(mock_port);
 
-    let gw = start_gateway(Some(tmp.path()));
+    let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = reqwest::Client::new()
         .get(gw.url("/mock/health"))
@@ -216,7 +236,7 @@ async fn test_query_string_preserved() {
     let mock_port = start_mock_upstream();
     let tmp = write_mock_provider_config(mock_port);
 
-    let gw = start_gateway(Some(tmp.path()));
+    let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = reqwest::Client::new()
         .get(gw.url("/mock/echo?foo=bar&baz=123"))
@@ -235,7 +255,7 @@ async fn test_query_string_on_bare_provider_path() {
     let mock_port = start_mock_upstream();
     let tmp = write_mock_provider_config(mock_port);
 
-    let gw = start_gateway(Some(tmp.path()));
+    let gw = start_gateway(Some(tmp.path()), vec![]);
 
     // "/mock?foo=bar" — no subpath, just provider + query string
     let resp = reqwest::Client::new()
@@ -247,4 +267,159 @@ async fn test_query_string_on_bare_provider_path() {
     assert_eq!(resp.status(), 200);
     let body: serde_json::Value = resp.json().await.expect("parse json");
     assert_eq!(body["args"]["foo"], "bar");
+}
+
+#[tokio::test]
+async fn test_credential_bearer_injected() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            credential = {{ type = "bearer", source = "env::NANOGATEWAY_TEST_SECRET" }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(
+        Some(tmp.path()),
+        vec![("NANOGATEWAY_TEST_SECRET", "test-token-12345")],
+    );
+
+    let resp = reqwest::Client::new()
+        .get(gw.url("/mock/headers"))
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(body["authorization"], "Bearer test-token-12345");
+}
+
+#[tokio::test]
+async fn test_credential_none_no_auth_header() {
+    let mock_port = start_mock_upstream();
+    let tmp = write_mock_provider_config(mock_port);
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    // mock provider has no credential — Authorization header should not be injected
+    let resp = reqwest::Client::new()
+        .get(gw.url("/mock/headers"))
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(body["authorization"], "");
+}
+
+/// Builtin provider with missing credential env var is silently removed.
+/// The gateway starts fine, but the provider is not available.
+#[tokio::test]
+async fn test_builtin_provider_skipped_when_credential_missing() {
+    // Start gateway with no `OPENAI_API_KEY` — the builtin `openai` provider should be skipped.
+    let mock_port = start_mock_upstream();
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    // Env is clean by default (`OPENAI_API_KEY` is not set), so builtin `openai` is skipped.
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    // Mock provider should still work
+    let resp = reqwest::Client::new()
+        .get(gw.url("/mock/health"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    // OpenAI should be gone — returns 404
+    let resp = reqwest::Client::new()
+        .get(gw.url("/openai/v1/models"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 404);
+}
+
+/// User-specified provider with missing credential env var is a hard error.
+/// The gateway should fail to start.
+#[tokio::test]
+async fn test_user_provider_fails_when_credential_missing() {
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        br#"
+        [providers.my_provider]
+        hostname = "api.example.com"
+        credential = { type = "bearer", source = "env::NONEXISTENT_SECRET_12345" }
+        "#,
+    )
+    .expect("write temp file");
+
+    // Gateway should fail to start because user-specified provider has missing credential.
+    let mut cmd = nanogateway_bin();
+    cmd.env_clear();
+    let output = cmd
+        .args([
+            "--config",
+            tmp.path().to_str().expect("valid path"),
+            "--bind-address",
+            "127.0.0.1:0",
+        ])
+        .output()
+        .expect("failed to run binary");
+    assert!(
+        !output.status.success(),
+        "expected gateway to fail with missing credential, but it succeeded"
+    );
+}
+
+/// User overrides a builtin provider — missing credential becomes a hard error.
+#[tokio::test]
+async fn test_user_override_of_builtin_fails_when_credential_missing() {
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        br#"
+        [providers.openai]
+        model_denylist = ["gpt-6"]
+        "#,
+    )
+    .expect("write temp file");
+
+    // User touched `openai`, so its credential (`env::OPENAI_API_KEY` from defaults) is mandatory.
+    // Start without `OPENAI_API_KEY` — should fail.
+    let mut cmd = nanogateway_bin();
+    cmd.env_clear();
+    let output = cmd
+        .args([
+            "--config",
+            tmp.path().to_str().expect("valid path"),
+            "--bind-address",
+            "127.0.0.1:0",
+        ])
+        .output()
+        .expect("failed to run binary");
+    assert!(
+        !output.status.success(),
+        "expected gateway to fail when user overrides builtin with missing credential"
+    );
 }

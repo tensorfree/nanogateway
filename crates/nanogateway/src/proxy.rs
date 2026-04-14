@@ -1,35 +1,75 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use nanogateway_config::Config;
+use nanogateway_config::{Config, CredentialError, ResolvedCredential};
 use pingora_core::Result;
 use pingora_core::upstreams::peer::HttpPeer;
 use pingora_http::RequestHeader;
 use pingora_proxy::{ProxyHttp, Session};
+use secrecy::ExposeSecret;
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub struct NanoGatewayProxy {
     config: Arc<Config>,
+    /// Credentials resolved at startup, keyed by provider name.
+    resolved_credentials: HashMap<String, ResolvedCredential>,
 }
 
 impl NanoGatewayProxy {
-    pub fn new(config: Config) -> Self {
-        Self {
-            config: Arc::new(config),
+    /// Creates a new proxy, resolving all provider credentials eagerly.
+    ///
+    /// Providers not in `user_specified_providers` are considered optional:
+    /// if their credential fails to resolve (e.g. env var not set), they are
+    /// silently removed. User-specified providers always fail hard.
+    pub fn new(
+        mut config: Config,
+        user_specified_providers: &HashSet<String>,
+    ) -> Result<Self, Vec<CredentialError>> {
+        let mut errors = Vec::new();
+        let mut resolved_credentials = HashMap::new();
+        let mut providers_to_remove = Vec::new();
+
+        for (name, provider) in &config.providers {
+            match provider.credential.resolve() {
+                Ok(resolved) => {
+                    resolved_credentials.insert(name.clone(), resolved);
+                }
+                Err(e) => {
+                    if user_specified_providers.contains(name) {
+                        // User explicitly configured this provider — hard error.
+                        errors.push(e);
+                    } else {
+                        // Builtin default provider — silently skip.
+                        tracing::info!("skipping builtin provider `{name}`: {}", e);
+                        providers_to_remove.push(name.clone());
+                    }
+                }
+            }
         }
+
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+
+        for name in &providers_to_remove {
+            config.providers.remove(name);
+        }
+
+        Ok(Self {
+            config: Arc::new(config),
+            resolved_credentials,
+        })
     }
 }
 
-/// Per-request context: stores the resolved provider hostname and the stripped path.
-/// All fields are overwritten in `request_filter` before use.
+/// Per-request context populated in `request_filter`, consumed by later hooks.
 #[derive(Default)]
 pub struct RequestContext {
-    provider_hostname: String,
-    use_tls: bool,
+    provider_name: String,
     downstream_path: String,
 }
 
-/// Extracts the provider name from the first path segment.
-/// e.g. "/openai/v1/chat/completions" → ("openai", "/v1/chat/completions")
 fn parse_provider_from_path(path: &str) -> Option<(&str, &str)> {
     let trimmed = path.strip_prefix('/')?;
     let (provider, rest) = match trimmed.find('/') {
@@ -67,16 +107,15 @@ impl ProxyHttp for NanoGatewayProxy {
             return Ok(true);
         };
 
-        let Some(provider_config) = self.config.providers.get(provider_name) else {
+        if !self.config.providers.contains_key(provider_name) {
             let body = format!("unknown provider: {provider_name}\n");
             let _ = session
                 .respond_error_with_body(404, Bytes::from(body))
                 .await;
             return Ok(true);
-        };
+        }
 
-        ctx.provider_hostname = provider_config.hostname.clone();
-        ctx.use_tls = provider_config.use_tls;
+        ctx.provider_name = provider_name.to_owned();
         ctx.downstream_path = match uri.query() {
             Some(querystring) => format!("{path_without_provider}?{querystring}"),
             None => path_without_provider.to_owned(),
@@ -93,26 +132,27 @@ impl ProxyHttp for NanoGatewayProxy {
         _session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
-        let addr = if ctx.provider_hostname.contains(':') {
-            ctx.provider_hostname.clone()
-        } else if ctx.use_tls {
-            format!("{}:443", ctx.provider_hostname)
-        } else {
-            format!("{}:80", ctx.provider_hostname)
+        // Safe: request_filter already validated the provider exists.
+        let provider = &self.config.providers[&ctx.provider_name];
+
+        let (host, port) = match provider.hostname.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (provider.hostname.as_str(), None),
         };
 
-        let sni = if ctx.use_tls {
-            // SNI should be the hostname without the port
-            ctx.provider_hostname
-                .split(':')
-                .next()
-                .unwrap_or(&ctx.provider_hostname)
-                .to_owned()
+        let addr = match port {
+            Some(p) => format!("{host}:{p}"),
+            None if provider.use_tls => format!("{host}:443"),
+            None => format!("{host}:80"),
+        };
+
+        let sni = if provider.use_tls {
+            host.to_owned()
         } else {
             String::new()
         };
 
-        let peer = Box::new(HttpPeer::new(addr, ctx.use_tls, sni));
+        let peer = Box::new(HttpPeer::new(addr, provider.use_tls, sni));
         Ok(peer)
     }
 
@@ -133,15 +173,35 @@ impl ProxyHttp for NanoGatewayProxy {
         })?;
         upstream_request.set_uri(uri);
 
+        // Safe: request_filter already validated the provider exists.
+        let provider = &self.config.providers[&ctx.provider_name];
+
         // Set the Host header to the upstream hostname
         upstream_request
-            .insert_header("Host", &ctx.provider_hostname)
+            .insert_header("Host", &provider.hostname)
             .map_err(|e| {
                 pingora_core::Error::explain(
                     pingora_core::ErrorType::HTTPStatus(400),
                     format!("bad header: {e}"),
                 )
             })?;
+
+        // Inject the resolved credential as an Authorization header, overriding any existing one.
+        if let Some(ResolvedCredential::Bearer(secret)) =
+            self.resolved_credentials.get(&ctx.provider_name)
+        {
+            upstream_request
+                .insert_header(
+                    "Authorization",
+                    format!("Bearer {}", secret.expose_secret()),
+                )
+                .map_err(|e| {
+                    pingora_core::Error::explain(
+                        pingora_core::ErrorType::HTTPStatus(400),
+                        format!("bad header: {e}"),
+                    )
+                })?;
+        }
 
         Ok(())
     }
