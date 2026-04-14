@@ -47,6 +47,8 @@ pub struct ProviderConfig {
     pub route_allowlist: Vec<LiteralOrRegex>,
     #[serde(default)]
     pub route_denylist: Vec<LiteralOrRegex>,
+    #[serde(default = "default_use_tls")]
+    pub use_tls: bool,
     #[serde(default = "default_allowlist")]
     pub workspace_allowlist: Vec<LiteralOrRegex>,
     #[serde(default)]
@@ -55,6 +57,10 @@ pub struct ProviderConfig {
 
 fn default_allowlist() -> Vec<LiteralOrRegex> {
     vec![LiteralOrRegex::Regex(".*".to_owned())]
+}
+
+fn default_use_tls() -> bool {
+    true
 }
 
 impl Config {

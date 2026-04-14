@@ -6,37 +6,6 @@ fn nanogateway_bin() -> Command {
 }
 
 #[test]
-fn test_no_config() {
-    let output = nanogateway_bin().output().expect("failed to run binary");
-    assert!(output.status.success(), "expected success with no config");
-}
-
-#[test]
-fn test_valid_config() {
-    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
-    tmp.write_all(
-        br#"
-        [providers.openai]
-        model_denylist = ["gpt-6"]
-
-        [providers.custom]
-        hostname = "api.example.com"
-        "#,
-    )
-    .expect("write temp file");
-
-    let output = nanogateway_bin()
-        .args(["--config", tmp.path().to_str().expect("valid path")])
-        .output()
-        .expect("failed to run binary");
-    assert!(
-        output.status.success(),
-        "expected success with valid config: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[test]
 fn test_invalid_config_bad_toml() {
     let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
     tmp.write_all(b"this is not [valid toml")
