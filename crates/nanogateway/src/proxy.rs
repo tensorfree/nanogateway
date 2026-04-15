@@ -186,15 +186,21 @@ impl ProxyHttp for NanoGatewayProxy {
                 )
             })?;
 
-        // Inject the resolved credential as an Authorization header, overriding any existing one.
-        if let Some(ResolvedCredential::Bearer(secret)) =
-            self.resolved_credentials.get(&ctx.provider_name)
-        {
-            upstream_request
-                .insert_header(
-                    "Authorization",
+        // Inject the resolved credential as an HTTP header, overriding any existing one.
+        let credential_header: Option<(String, String)> =
+            match self.resolved_credentials.get(&ctx.provider_name) {
+                Some(ResolvedCredential::Bearer(secret)) => Some((
+                    "Authorization".to_owned(),
                     format!("Bearer {}", secret.expose_secret()),
-                )
+                )),
+                Some(ResolvedCredential::Header { value, header }) => {
+                    Some((header.clone(), value.expose_secret().to_string()))
+                }
+                Some(ResolvedCredential::None) | None => None,
+            };
+        if let Some((header_name, header_value)) = credential_header {
+            upstream_request
+                .insert_header(header_name, header_value)
                 .map_err(|e| {
                     pingora_core::Error::explain(
                         pingora_core::ErrorType::HTTPStatus(400),

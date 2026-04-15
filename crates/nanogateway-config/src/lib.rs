@@ -160,7 +160,7 @@ mod tests {
             ]
         );
 
-        // Anthropic: new provider, hostname set, allowlist set, denylist defaults to empty
+        // Anthropic: builtin provider overridden by user, allowlist set, denylist defaults to empty
         let anthropic = &config.providers["anthropic"];
         assert_eq!(anthropic.hostname, "api.anthropic.com");
         assert_eq!(
@@ -181,7 +181,7 @@ mod tests {
             vec![LiteralOrRegex::Literal("my-model-deprecated".into())]
         );
 
-        // Total provider count: 3 (openai default + 2 new)
+        // Total provider count: 3 (openai + anthropic merged with builtin + custom)
         assert_eq!(config.providers.len(), 3);
     }
 
@@ -214,6 +214,7 @@ mod tests {
         assert!(loaded.user_specified_providers.is_empty());
         // But builtin providers are still present
         assert!(loaded.config.providers.contains_key("openai"));
+        assert!(loaded.config.providers.contains_key("anthropic"));
     }
 
     fn write_temp_config(content: &str) -> tempfile::NamedTempFile {
@@ -257,6 +258,10 @@ mod tests {
             [providers.nocred]
             hostname = "api.example.com"
             credential = { type = "none" }
+
+            [providers.custom_header]
+            hostname = "api.example.com"
+            credential = { type = "header", source = "env::CUSTOM_KEY", header = "X-Custom-Key" }
             "#,
         );
 
@@ -277,12 +282,30 @@ mod tests {
             Credential::None
         ));
 
+        // custom_header: header credential
+        match &config.providers["custom_header"].credential {
+            Credential::Header { source, header } => {
+                assert_eq!(*source, CredentialSource::Env("CUSTOM_KEY".into()));
+                assert_eq!(header, "X-Custom-Key");
+            }
+            other => panic!("expected Header, got {other:?}"),
+        }
+
         // Default config: OpenAI has bearer credential from defaults.toml
         let default_config = Config::default();
         assert!(matches!(
             default_config.providers["openai"].credential,
             Credential::Bearer { .. }
         ));
+
+        // Default config: Anthropic has header credential from defaults.toml
+        match &default_config.providers["anthropic"].credential {
+            Credential::Header { source, header } => {
+                assert_eq!(*source, CredentialSource::Env("ANTHROPIC_API_KEY".into()));
+                assert_eq!(header, "X-API-Key");
+            }
+            other => panic!("expected Header for anthropic, got {other:?}"),
+        }
     }
 
     #[test]

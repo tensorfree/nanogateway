@@ -123,7 +123,11 @@ fn start_mock_upstream() -> u16 {
                     .get("authorization")
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("");
-                Json(serde_json::json!({ "authorization": auth }))
+                let x_api_key = headers
+                    .get("x-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                Json(serde_json::json!({ "authorization": auth, "x-api-key": x_api_key }))
             }),
         )
         // Catch-all: echoes query params from any path (e.g. "/?key=val")
@@ -304,6 +308,40 @@ async fn test_credential_bearer_injected() {
 }
 
 #[tokio::test]
+async fn test_credential_header_injected() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            credential = {{ type = "header", source = "env::NANOGATEWAY_TEST_SECRET", header = "X-API-Key" }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(
+        Some(tmp.path()),
+        vec![("NANOGATEWAY_TEST_SECRET", "test-header-token-99")],
+    );
+
+    let resp = reqwest::Client::new()
+        .get(gw.url("/mock/headers"))
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(body["x-api-key"], "test-header-token-99");
+}
+
+#[tokio::test]
 async fn test_credential_none_no_auth_header() {
     let mock_port = start_mock_upstream();
     let tmp = write_mock_provider_config(mock_port);
@@ -390,6 +428,42 @@ async fn test_user_provider_fails_when_credential_missing() {
     assert!(
         !output.status.success(),
         "expected gateway to fail with missing credential, but it succeeded"
+    );
+}
+
+/// Invalid header name in credential config is a hard error at startup.
+#[tokio::test]
+async fn test_invalid_credential_header_name_fails_startup() {
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        br#"
+        [providers.my_provider]
+        hostname = "api.example.com"
+        credential = { type = "header", source = "env::NANOGATEWAY_TEST_SECRET", header = "X API Key" }
+        "#,
+    )
+    .expect("write temp file");
+
+    let mut cmd = nanogateway_bin();
+    cmd.env_clear();
+    cmd.env("NANOGATEWAY_TEST_SECRET", "some-secret");
+    let output = cmd
+        .args([
+            "--config",
+            tmp.path().to_str().expect("valid path"),
+            "--bind-address",
+            "127.0.0.1:0",
+        ])
+        .output()
+        .expect("failed to run binary");
+    assert!(
+        !output.status.success(),
+        "expected gateway to fail with invalid header name, but it succeeded"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("invalid HTTP header name"),
+        "expected error about invalid header name, got: {stderr}"
     );
 }
 

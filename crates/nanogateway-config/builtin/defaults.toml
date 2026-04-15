@@ -1,3 +1,7 @@
 [providers.openai]
 hostname = "api.openai.com"
 credential = { type = "bearer", source = "env::OPENAI_API_KEY" }
+
+[providers.anthropic]
+hostname = "api.anthropic.com"
+credential = { type = "header", source = "env::ANTHROPIC_API_KEY", header = "X-API-Key" }

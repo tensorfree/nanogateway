@@ -1,3 +1,4 @@
+use http::header::HeaderName;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -11,6 +12,10 @@ pub enum Credential {
     Bearer {
         source: CredentialSource,
     },
+    Header {
+        source: CredentialSource,
+        header: String,
+    },
 }
 
 /// A credential resolved at startup. The secret value has been loaded from its source.
@@ -18,6 +23,7 @@ pub enum Credential {
 pub enum ResolvedCredential {
     None,
     Bearer(SecretString),
+    Header { value: SecretString, header: String },
 }
 
 impl Credential {
@@ -27,15 +33,33 @@ impl Credential {
         match self {
             Credential::None => Ok(ResolvedCredential::None),
             Credential::Bearer { source } => {
-                let token = match source {
-                    CredentialSource::Env(var_name) => {
-                        std::env::var(var_name).map_err(|_| CredentialError::EnvVarNotFound {
-                            var_name: var_name.clone(),
-                        })?
-                    }
-                };
+                let token = resolve_source(source)?;
                 Ok(ResolvedCredential::Bearer(SecretString::from(token)))
             }
+            Credential::Header { source, header } => {
+                // Validate the header name at startup so invalid names fail fast
+                // rather than causing runtime errors on every request.
+                let header_name = HeaderName::try_from(header.as_str()).map_err(|_| {
+                    CredentialError::InvalidHeaderName {
+                        header: header.clone(),
+                    }
+                })?;
+                let value = resolve_source(source)?;
+                Ok(ResolvedCredential::Header {
+                    value: SecretString::from(value),
+                    header: header_name.to_string(),
+                })
+            }
+        }
+    }
+}
+
+fn resolve_source(source: &CredentialSource) -> Result<String, CredentialError> {
+    match source {
+        CredentialSource::Env(var_name) => {
+            std::env::var(var_name).map_err(|_| CredentialError::EnvVarNotFound {
+                var_name: var_name.clone(),
+            })
         }
     }
 }
@@ -44,6 +68,8 @@ impl Credential {
 pub enum CredentialError {
     #[error("environment variable `{var_name}` not found")]
     EnvVarNotFound { var_name: String },
+    #[error("invalid HTTP header name: `{header}`")]
+    InvalidHeaderName { header: String },
 }
 
 /// Where a credential value is loaded from.
@@ -165,6 +191,41 @@ mod tests {
             }
             _ => panic!("expected Bearer"),
         }
+    }
+
+    #[test]
+    fn test_deserialize_credential_header() {
+        let toml_str = r#"
+            type = "header"
+            source = "env::ANTHROPIC_API_KEY"
+            header = "X-API-Key"
+        "#;
+        let cred: Credential = toml::from_str(toml_str).expect("deserialize");
+        match cred {
+            Credential::Header { source, header } => {
+                assert_eq!(source, CredentialSource::Env("ANTHROPIC_API_KEY".into()));
+                assert_eq!(header, "X-API-Key");
+            }
+            _ => panic!("expected Header"),
+        }
+    }
+
+    #[test]
+    fn test_deserialize_credential_header_missing_header() {
+        let toml_str = r#"
+            type = "header"
+            source = "env::ANTHROPIC_API_KEY"
+        "#;
+        assert!(toml::from_str::<Credential>(toml_str).is_err());
+    }
+
+    #[test]
+    fn test_deserialize_credential_header_missing_source() {
+        let toml_str = r#"
+            type = "header"
+            header = "X-API-Key"
+        "#;
+        assert!(toml::from_str::<Credential>(toml_str).is_err());
     }
 
     #[test]
