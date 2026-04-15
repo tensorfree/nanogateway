@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use nanogateway_config::{Config, CredentialError, ResolvedCredential, is_route_allowed};
+use nanogateway_config::{Config, CredentialError, ProviderConfig, ResolvedCredential, is_allowed};
 use pingora_core::Result;
 use pingora_core::upstreams::peer::HttpPeer;
 use pingora_http::RequestHeader;
@@ -13,7 +13,71 @@ use std::sync::Arc;
 pub struct NanoGatewayProxy {
     config: Arc<Config>,
     /// Credentials resolved at startup, keyed by provider name.
-    resolved_credentials: HashMap<String, ResolvedCredential>,
+    resolved_credentials: HashMap<String, ResolvedProviderCredentials>,
+}
+
+struct ResolvedProviderCredentials {
+    default: ResolvedCredential,
+    special_routes: Vec<Option<ResolvedCredential>>,
+}
+
+impl ResolvedProviderCredentials {
+    fn for_request(&self, matched_special_route_index: Option<usize>) -> &ResolvedCredential {
+        matched_special_route_index
+            .and_then(|idx| self.special_routes.get(idx))
+            .and_then(|credential| credential.as_ref())
+            .unwrap_or(&self.default)
+    }
+}
+
+fn resolve_provider_credentials(
+    provider: &ProviderConfig,
+) -> std::result::Result<ResolvedProviderCredentials, Vec<CredentialError>> {
+    let mut errors = Vec::new();
+    let mut default = None;
+
+    match provider.credential.resolve() {
+        Ok(resolved) => default = Some(resolved),
+        Err(err) => errors.push(err),
+    }
+
+    let mut special_routes = Vec::with_capacity(provider.special_routes.len());
+    for special_route in &provider.special_routes {
+        match special_route.credential() {
+            Some(credential) => match credential.resolve() {
+                Ok(resolved) => special_routes.push(Some(resolved)),
+                Err(err) => {
+                    errors.push(err);
+                    special_routes.push(None);
+                }
+            },
+            None => special_routes.push(None),
+        }
+    }
+
+    if errors.is_empty()
+        && let Some(default) = default
+    {
+        return Ok(ResolvedProviderCredentials {
+            default,
+            special_routes,
+        });
+    }
+
+    Err(errors)
+}
+
+fn credential_header(credential: &ResolvedCredential) -> Option<(String, String)> {
+    match credential {
+        ResolvedCredential::Bearer(secret) => Some((
+            "Authorization".to_owned(),
+            format!("Bearer {}", secret.expose_secret()),
+        )),
+        ResolvedCredential::Header { value, header } => {
+            Some((header.clone(), value.expose_secret().to_string()))
+        }
+        ResolvedCredential::None => None,
+    }
 }
 
 impl NanoGatewayProxy {
@@ -31,17 +95,19 @@ impl NanoGatewayProxy {
         let mut providers_to_remove = Vec::new();
 
         for (name, provider) in &config.providers {
-            match provider.credential.resolve() {
+            match resolve_provider_credentials(provider) {
                 Ok(resolved) => {
                     resolved_credentials.insert(name.clone(), resolved);
                 }
-                Err(e) => {
+                Err(provider_errors) => {
                     if user_specified_providers.contains(name) {
                         // User explicitly configured this provider — hard error.
-                        errors.push(e);
+                        errors.extend(provider_errors);
                     } else {
                         // Builtin default provider — silently skip.
-                        tracing::info!("skipping builtin provider `{name}`: {}", e);
+                        for error in provider_errors {
+                            tracing::info!("skipping builtin provider `{name}`: {}", error);
+                        }
                         providers_to_remove.push(name.clone());
                     }
                 }
@@ -69,7 +135,7 @@ enum BodyInspection {
     #[default]
     None,
     /// Buffer the body and extract the `model` field for allowlist/denylist checking.
-    ExtractModel { buffer: Vec<u8> },
+    CheckModel { buffer: Vec<u8> },
 }
 
 /// Per-request context populated in `request_filter`, consumed by later hooks.
@@ -77,6 +143,7 @@ pub struct RequestContext {
     provider_name: String,
     downstream_path: String,
     body_inspection: BodyInspection,
+    matched_special_route_index: Option<usize>,
 }
 
 impl Default for RequestContext {
@@ -85,19 +152,9 @@ impl Default for RequestContext {
             provider_name: String::new(),
             downstream_path: String::new(),
             body_inspection: BodyInspection::None,
+            matched_special_route_index: None,
         }
     }
-}
-
-/// Extracts the model name from a Google API path.
-/// e.g. `/v1beta/models/gemini-2.5-flash:generateContent` → `"gemini-2.5-flash"`
-fn extract_model_from_google_path(path: &str) -> Option<&str> {
-    let after_models = path.split("/models/").nth(1)?;
-    let model = after_models.split(':').next()?;
-    if model.is_empty() {
-        return None;
-    }
-    Some(model)
 }
 
 fn parse_provider_from_path(path: &str) -> Option<(&str, &str)> {
@@ -146,7 +203,7 @@ impl ProxyHttp for NanoGatewayProxy {
         };
 
         // Check route allowlist/denylist (path without the provider prefix, no query string).
-        if !is_route_allowed(
+        if !is_allowed(
             path_without_provider,
             provider.route_allowlist.as_deref(),
             provider.route_denylist.as_deref(),
@@ -160,51 +217,58 @@ impl ProxyHttp for NanoGatewayProxy {
             return Ok(true);
         }
 
-        // Check model allowlist/denylist if configured.
-        if provider.model_allowlist.is_some() || provider.model_denylist.is_some() {
-            // Google routes: model is in the URL path. Check immediately, no body buffering.
-            let url_model_routes = [
-                &provider
-                    .special_routes
-                    .google_v1beta_models_generate_content,
-                &provider
-                    .special_routes
-                    .google_v1beta_models_stream_generate_content,
-            ];
-            for pattern in &url_model_routes {
-                if let Some(pat) = pattern
-                    && pat.matches(path_without_provider)
-                    && let Some(model) = extract_model_from_google_path(path_without_provider)
-                    && !is_route_allowed(
-                        model,
-                        provider.model_allowlist.as_deref(),
-                        provider.model_denylist.as_deref(),
-                    )
-                {
-                    let _ = session
-                        .respond_error_with_body(
-                            403,
-                            Bytes::from(format!("model not allowed: {model}\n")),
-                        )
-                        .await;
-                    return Ok(true);
+        ctx.matched_special_route_index = provider
+            .special_routes
+            .iter()
+            .position(|special_route| special_route.route().matches(path_without_provider));
+
+        // Check model allowlist/denylist if configured and this is a matched special route.
+        if (provider.model_allowlist.is_some() || provider.model_denylist.is_some())
+            && let Some(idx) = ctx.matched_special_route_index
+        {
+            let special_route = &provider.special_routes[idx];
+
+            // URL-based model extraction (e.g. Google: model is in the path).
+            if special_route.must_check_model_in_url() {
+                match special_route.check_model_in_url(path_without_provider) {
+                    Some(model)
+                        if !is_allowed(
+                            model,
+                            provider.model_allowlist.as_deref(),
+                            provider.model_denylist.as_deref(),
+                        ) =>
+                    {
+                        let _ = session
+                            .respond_error_with_body(
+                                403,
+                                Bytes::from(format!("model not allowed: {model}\n")),
+                            )
+                            .await;
+                        return Ok(true);
+                    }
+                    None => {
+                        // Route should extract model from URL but regex has no capture group;
+                        // deny the request since we can't enforce the model policy.
+                        let _ = session
+                            .respond_error_with_body(
+                                403,
+                                Bytes::from(
+                                    "model not allowed: unable to extract model from URL\n",
+                                ),
+                            )
+                            .await;
+                        return Ok(true);
+                    }
+                    Some(_) => {} // Model is allowed, continue.
                 }
             }
 
-            // OpenAI/Anthropic routes: model is in the JSON body. Buffer for inspection.
+            // Body-based model extraction (e.g. OpenAI/Anthropic: model is in JSON body).
             // Note: Pingora connects to the upstream and sends request headers before
             // `request_body_filter` runs, so a denied model still opens a connection
             // and leaks headers. No inference is triggered since the body is withheld.
-            let body_model_routes = [
-                &provider.special_routes.openai_v1_chat_completions,
-                &provider.special_routes.openai_v1_responses,
-                &provider.special_routes.anthropic_v1_messages,
-            ];
-            if body_model_routes.iter().any(|p| {
-                p.as_ref()
-                    .is_some_and(|pat| pat.matches(path_without_provider))
-            }) {
-                ctx.body_inspection = BodyInspection::ExtractModel { buffer: Vec::new() };
+            if special_route.must_check_model_in_body() {
+                ctx.body_inspection = BodyInspection::CheckModel { buffer: Vec::new() };
             }
         }
 
@@ -229,7 +293,7 @@ impl ProxyHttp for NanoGatewayProxy {
     where
         Self::CTX: Send + Sync,
     {
-        let BodyInspection::ExtractModel { buffer } = &mut ctx.body_inspection else {
+        let BodyInspection::CheckModel { buffer } = &mut ctx.body_inspection else {
             return Ok(());
         };
 
@@ -272,7 +336,7 @@ impl ProxyHttp for NanoGatewayProxy {
 
         // Check model against allowlist/denylist.
         let provider = &self.config.providers[&ctx.provider_name];
-        if !is_route_allowed(
+        if !is_allowed(
             model,
             provider.model_allowlist.as_deref(),
             provider.model_denylist.as_deref(),
@@ -355,17 +419,12 @@ impl ProxyHttp for NanoGatewayProxy {
             })?;
 
         // Inject the resolved credential as an HTTP header, overriding any existing one.
-        let credential_header: Option<(String, String)> =
-            match self.resolved_credentials.get(&ctx.provider_name) {
-                Some(ResolvedCredential::Bearer(secret)) => Some((
-                    "Authorization".to_owned(),
-                    format!("Bearer {}", secret.expose_secret()),
-                )),
-                Some(ResolvedCredential::Header { value, header }) => {
-                    Some((header.clone(), value.expose_secret().to_string()))
-                }
-                Some(ResolvedCredential::None) | None => None,
-            };
+        let credential_header =
+            self.resolved_credentials
+                .get(&ctx.provider_name)
+                .and_then(|credentials| {
+                    credential_header(credentials.for_request(ctx.matched_special_route_index))
+                });
         if let Some((header_name, header_value)) = credential_header {
             upstream_request
                 .insert_header(header_name, header_value)
@@ -407,40 +466,5 @@ mod tests {
     #[test]
     fn test_parse_provider_from_path_no_slash() {
         assert!(parse_provider_from_path("").is_none());
-    }
-
-    #[test]
-    fn test_extract_model_from_google_path_generate_content() {
-        assert_eq!(
-            extract_model_from_google_path("/v1beta/models/gemini-2.5-flash:generateContent"),
-            Some("gemini-2.5-flash")
-        );
-    }
-
-    #[test]
-    fn test_extract_model_from_google_path_stream() {
-        assert_eq!(
-            extract_model_from_google_path("/v1beta/models/gemini-2.5-pro:streamGenerateContent"),
-            Some("gemini-2.5-pro")
-        );
-    }
-
-    #[test]
-    fn test_extract_model_from_google_path_no_models() {
-        assert!(extract_model_from_google_path("/v1beta/other/path").is_none());
-    }
-
-    #[test]
-    fn test_extract_model_from_google_path_empty_model() {
-        assert!(extract_model_from_google_path("/v1beta/models/:generateContent").is_none());
-    }
-
-    #[test]
-    fn test_extract_model_from_google_path_no_colon() {
-        // Model without a colon-separated action — still extracts the model
-        assert_eq!(
-            extract_model_from_google_path("/v1beta/models/gemini-2.5-flash"),
-            Some("gemini-2.5-flash")
-        );
     }
 }

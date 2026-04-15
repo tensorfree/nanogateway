@@ -4,5 +4,6 @@
 mod credentials;
 mod helpers;
 mod models;
+mod providers;
 mod proxy;
 mod routes;

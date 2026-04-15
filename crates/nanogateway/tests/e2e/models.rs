@@ -10,7 +10,7 @@ async fn test_chat_completions_model_allowed_by_default() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes.openai_v1_chat_completions = "/v1/chat/completions"
+        special_routes = [{{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }}]
         "#
     ));
     let gw = start_gateway(Some(tmp.path()), vec![]);
@@ -33,7 +33,7 @@ async fn test_chat_completions_model_denied_by_denylist() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes.openai_v1_chat_completions = "/v1/chat/completions"
+        special_routes = [{{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }}]
         model_denylist = ["gpt-6"]
         "#
     ));
@@ -59,7 +59,7 @@ async fn test_chat_completions_model_allowed_when_not_in_denylist() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes.openai_v1_chat_completions = "/v1/chat/completions"
+        special_routes = [{{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }}]
         model_denylist = ["gpt-6"]
         "#
     ));
@@ -83,7 +83,7 @@ async fn test_chat_completions_model_restricted_by_allowlist() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes.openai_v1_chat_completions = "/v1/chat/completions"
+        special_routes = [{{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }}]
         model_allowlist = ["gpt-4o", "gpt-4o-mini"]
         "#
     ));
@@ -116,7 +116,7 @@ async fn test_chat_completions_model_regex_denylist() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes.openai_v1_chat_completions = "/v1/chat/completions"
+        special_routes = [{{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }}]
         model_denylist = ["regex::.*-preview$"]
         "#
     ));
@@ -149,7 +149,7 @@ async fn test_chat_completions_missing_model() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes.openai_v1_chat_completions = "/v1/chat/completions"
+        special_routes = [{{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }}]
         model_denylist = ["gpt-6"]
         "#
     ));
@@ -173,7 +173,7 @@ async fn test_chat_completions_invalid_json() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes.openai_v1_chat_completions = "/v1/chat/completions"
+        special_routes = [{{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }}]
         model_denylist = ["gpt-6"]
         "#
     ));
@@ -197,7 +197,7 @@ async fn test_chat_completions_skipped_for_non_special_route() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes.openai_v1_chat_completions = "/v1/chat/completions"
+        special_routes = [{{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }}]
         model_allowlist = ["gpt-4o"]
         "#
     ));
@@ -220,7 +220,7 @@ async fn test_chat_completions_denylist_overrides_allowlist() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes.openai_v1_chat_completions = "/v1/chat/completions"
+        special_routes = [{{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }}]
         model_allowlist = ["gpt-4o", "gpt-6"]
         model_denylist = ["gpt-6"]
         "#
@@ -254,7 +254,7 @@ async fn test_chat_completions_regex_allowlist() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes.openai_v1_chat_completions = "/v1/chat/completions"
+        special_routes = [{{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }}]
         model_allowlist = ["regex::^gpt-4"]
         "#
     ));
@@ -287,7 +287,7 @@ async fn test_chat_completions_empty_allowlist_denies_all() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes.openai_v1_chat_completions = "/v1/chat/completions"
+        special_routes = [{{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }}]
         model_allowlist = []
         "#
     ));
@@ -313,7 +313,7 @@ async fn test_responses_model_denylist() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes.openai_v1_responses = "/v1/responses"
+        special_routes = [{{ type = "openai_v1_responses", route = "/v1/responses" }}]
         model_denylist = ["gpt-6"]
         "#
     ));
@@ -348,7 +348,7 @@ async fn test_messages_model_denylist() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes.anthropic_v1_messages = "/v1/messages"
+        special_routes = [{{ type = "anthropic_v1_messages", route = "/v1/messages" }}]
         model_denylist = ["claude-opus-4-6"]
         "#
     ));
@@ -383,7 +383,7 @@ async fn test_google_generate_content_model_denied() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes.google_v1beta_models_generate_content = "regex::/v1beta/models/[^/]+:generateContent"
+        special_routes = [{{ type = "google_v1beta_models_generate_content", route = "regex::/v1beta/models/([^/:]+):generateContent" }}]
         model_denylist = ["gemini-2.5-flash"]
         "#
     ));
@@ -416,7 +416,7 @@ async fn test_google_generate_content_model_allowlist() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes.google_v1beta_models_generate_content = "regex::/v1beta/models/[^/]+:generateContent"
+        special_routes = [{{ type = "google_v1beta_models_generate_content", route = "regex::/v1beta/models/([^/:]+):generateContent" }}]
         model_allowlist = ["gemini-2.5-pro"]
         "#
     ));
@@ -451,7 +451,7 @@ async fn test_google_stream_generate_content_model_denied() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes.google_v1beta_models_stream_generate_content = "regex::/v1beta/models/[^/]+:streamGenerateContent"
+        special_routes = [{{ type = "google_v1beta_models_stream_generate_content", route = "regex::/v1beta/models/([^/:]+):streamGenerateContent" }}]
         model_denylist = ["gemini-2.5-flash"]
         "#
     ));
@@ -485,7 +485,7 @@ async fn test_google_no_body_buffering_needed() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes.google_v1beta_models_generate_content = "regex::/v1beta/models/[^/]+:generateContent"
+        special_routes = [{{ type = "google_v1beta_models_generate_content", route = "regex::/v1beta/models/([^/:]+):generateContent" }}]
         model_denylist = ["gemini-2.5-flash"]
         "#
     ));

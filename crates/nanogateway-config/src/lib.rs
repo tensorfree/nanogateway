@@ -3,7 +3,7 @@ mod deep_merge;
 mod literal_or_regex;
 
 pub use credential::{Credential, CredentialError, CredentialSource, ResolvedCredential};
-pub use literal_or_regex::{LiteralOrRegex, is_route_allowed};
+pub use literal_or_regex::{LiteralOrRegex, is_allowed};
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -61,7 +61,7 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub route_denylist: Option<Vec<LiteralOrRegex>>,
     #[serde(default)]
-    pub special_routes: SpecialRoutes,
+    pub special_routes: Vec<SpecialRoute>,
     #[serde(default = "default_use_tls")]
     pub use_tls: bool,
     #[serde(default)]
@@ -70,26 +70,97 @@ pub struct ProviderConfig {
     pub workspace_denylist: Option<Vec<LiteralOrRegex>>,
 }
 
-/// Special route patterns that trigger additional request inspection.
-/// When a request matches one of these patterns, the model is extracted and checked
-/// against `model_allowlist`/`model_denylist`.
+/// A special route that triggers model extraction and allowlist/denylist checking.
 ///
-/// For most APIs, the model is in the JSON body. For Google's API, the model is in the URL path.
-#[derive(Debug, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SpecialRoutes {
-    /// Anthropic Messages API (e.g. `/v1/messages`). Model extracted from JSON body.
-    pub anthropic_v1_messages: Option<LiteralOrRegex>,
-    /// Google generateContent API (e.g. `/v1beta/models/{model}:generateContent`).
-    /// Model extracted from the URL path between `/models/` and `:generateContent`.
-    pub google_v1beta_models_generate_content: Option<LiteralOrRegex>,
-    /// Google streamGenerateContent API (e.g. `/v1beta/models/{model}:streamGenerateContent`).
-    /// Model extracted from the URL path between `/models/` and `:streamGenerateContent`.
-    pub google_v1beta_models_stream_generate_content: Option<LiteralOrRegex>,
-    /// OpenAI Chat Completions API (e.g. `/v1/chat/completions`). Model extracted from JSON body.
-    pub openai_v1_chat_completions: Option<LiteralOrRegex>,
-    /// OpenAI Responses API (e.g. `/v1/responses`). Model extracted from JSON body.
-    pub openai_v1_responses: Option<LiteralOrRegex>,
+/// The `type` determines how the model is extracted:
+/// - Body-based types (`anthropic_v1_messages`, `openai_v1_chat_completions`, `openai_v1_responses`):
+///   model is extracted from the `"model"` field in the JSON request body.
+/// - URL-based types (`google_v1beta_models_generate_content`, `google_v1beta_models_stream_generate_content`):
+///   model is extracted from the URL path between `/models/` and `:`.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SpecialRoute {
+    AnthropicV1Messages {
+        route: LiteralOrRegex,
+        #[serde(default)]
+        credential: Option<Credential>,
+    },
+    GoogleV1betaModelsGenerateContent {
+        route: LiteralOrRegex,
+        #[serde(default)]
+        credential: Option<Credential>,
+    },
+    GoogleV1betaModelsStreamGenerateContent {
+        route: LiteralOrRegex,
+        #[serde(default)]
+        credential: Option<Credential>,
+    },
+    OpenaiV1ChatCompletions {
+        route: LiteralOrRegex,
+        #[serde(default)]
+        credential: Option<Credential>,
+    },
+    OpenaiV1Responses {
+        route: LiteralOrRegex,
+        #[serde(default)]
+        credential: Option<Credential>,
+    },
+}
+
+impl SpecialRoute {
+    /// Returns the route pattern for this special route.
+    pub fn route(&self) -> &LiteralOrRegex {
+        match self {
+            SpecialRoute::AnthropicV1Messages { route, .. }
+            | SpecialRoute::GoogleV1betaModelsGenerateContent { route, .. }
+            | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { route, .. }
+            | SpecialRoute::OpenaiV1ChatCompletions { route, .. }
+            | SpecialRoute::OpenaiV1Responses { route, .. } => route,
+        }
+    }
+
+    /// Returns the credential override for this special route, if configured.
+    pub fn credential(&self) -> Option<&Credential> {
+        match self {
+            SpecialRoute::AnthropicV1Messages { credential, .. }
+            | SpecialRoute::GoogleV1betaModelsGenerateContent { credential, .. }
+            | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { credential, .. }
+            | SpecialRoute::OpenaiV1ChatCompletions { credential, .. }
+            | SpecialRoute::OpenaiV1Responses { credential, .. } => credential.as_ref(),
+        }
+    }
+
+    /// Tries to extract the model from the URL path using the route's regex capture group.
+    /// Returns `Some(model)` if extracted, `None` if this route type doesn't use URL extraction
+    /// or the capture failed.
+    pub fn check_model_in_url<'a>(&self, path: &'a str) -> Option<&'a str> {
+        match self {
+            SpecialRoute::GoogleV1betaModelsGenerateContent { route, .. }
+            | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { route, .. } => {
+                route.capture(path)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this route type extracts the model from the URL path.
+    pub fn must_check_model_in_url(&self) -> bool {
+        matches!(
+            self,
+            SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
+                | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. }
+        )
+    }
+
+    /// Returns `true` if this route type extracts the model from the JSON request body.
+    pub fn must_check_model_in_body(&self) -> bool {
+        matches!(
+            self,
+            SpecialRoute::AnthropicV1Messages { .. }
+                | SpecialRoute::OpenaiV1ChatCompletions { .. }
+                | SpecialRoute::OpenaiV1Responses { .. }
+        )
+    }
 }
 
 fn default_use_tls() -> bool {
@@ -286,6 +357,10 @@ mod tests {
             r#"
             [providers.openai]
             credential = { type = "bearer", source = "env::MY_API_KEY" }
+            special_routes = [
+              { type = "openai_v1_responses", route = "/v1/responses", credential = { type = "none" } },
+              { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
+            ]
 
             [providers.nocred]
             hostname = "api.example.com"
@@ -307,6 +382,11 @@ mod tests {
             }
             other => panic!("expected Bearer, got {other:?}"),
         }
+        assert!(matches!(
+            openai.special_routes[0].credential(),
+            Some(Credential::None)
+        ));
+        assert!(openai.special_routes[1].credential().is_none());
 
         // nocred: explicit none
         assert!(matches!(
@@ -337,6 +417,30 @@ mod tests {
                 assert_eq!(header, "X-API-Key");
             }
             other => panic!("expected Header for anthropic, got {other:?}"),
+        }
+
+        // Default config: Google AI Studio uses header auth by default, but the
+        // OpenAI-compatible route overrides to Bearer auth.
+        let google = &default_config.providers["google_ai_studio"];
+        match &google.credential {
+            Credential::Header { source, header } => {
+                assert_eq!(*source, CredentialSource::Env("GEMINI_API_KEY".into()));
+                assert_eq!(header, "x-goog-api-key");
+            }
+            other => panic!("expected Header for google_ai_studio, got {other:?}"),
+        }
+        let openai_compat_route = google
+            .special_routes
+            .iter()
+            .find(|route| route.route().matches("/v1beta/openai/chat/completions"))
+            .expect("google openai-compatible route should exist");
+        match openai_compat_route.credential() {
+            Some(Credential::Bearer { source }) => {
+                assert_eq!(*source, CredentialSource::Env("GEMINI_API_KEY".into()));
+            }
+            other => {
+                panic!("expected Bearer override for google openai-compatible route, got {other:?}")
+            }
         }
     }
 
@@ -421,5 +525,65 @@ mod tests {
             "#,
         );
         assert!(Config::from_file(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn test_must_check_model_in_url() {
+        let route = LiteralOrRegex::Literal("/v1beta/models/gemini-2.0-flash:generateContent".into());
+        let google = SpecialRoute::GoogleV1betaModelsGenerateContent {
+            route: route.clone(),
+            credential: None,
+        };
+        let google_stream = SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
+            route,
+            credential: None,
+        };
+        let openai = SpecialRoute::OpenaiV1ChatCompletions {
+            route: LiteralOrRegex::Literal("/v1/chat/completions".into()),
+            credential: None,
+        };
+        let anthropic = SpecialRoute::AnthropicV1Messages {
+            route: LiteralOrRegex::Literal("/v1/messages".into()),
+            credential: None,
+        };
+
+        assert!(google.must_check_model_in_url());
+        assert!(google_stream.must_check_model_in_url());
+        assert!(!openai.must_check_model_in_url());
+        assert!(!anthropic.must_check_model_in_url());
+    }
+
+    #[test]
+    fn test_check_model_in_url_no_capture_group() {
+        // Regex without a capture group — matches but cannot extract the model.
+        let route =
+            LiteralOrRegex::parse("regex::/v1beta/models/[^/]+:generateContent").unwrap();
+        let special = SpecialRoute::GoogleV1betaModelsGenerateContent {
+            route,
+            credential: None,
+        };
+
+        let path = "/v1beta/models/gemini-2.0-flash:generateContent";
+        assert!(special.must_check_model_in_url());
+        assert!(special.route().matches(path));
+        // capture returns None because there is no capture group
+        assert!(special.check_model_in_url(path).is_none());
+    }
+
+    #[test]
+    fn test_check_model_in_url_with_capture_group() {
+        let route =
+            LiteralOrRegex::parse("regex::/v1beta/models/([^/:]+):generateContent").unwrap();
+        let special = SpecialRoute::GoogleV1betaModelsGenerateContent {
+            route,
+            credential: None,
+        };
+
+        let path = "/v1beta/models/gemini-2.0-flash:generateContent";
+        assert!(special.must_check_model_in_url());
+        assert_eq!(
+            special.check_model_in_url(path),
+            Some("gemini-2.0-flash")
+        );
     }
 }

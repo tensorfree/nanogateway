@@ -90,6 +90,89 @@ async fn test_credential_none_no_auth_header() {
     assert_eq!(body["authorization"], "");
 }
 
+#[tokio::test]
+async fn test_special_route_credential_overrides_top_level() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            credential = {{ type = "header", source = "env::NANOGATEWAY_TOP_LEVEL_SECRET", header = "X-API-Key" }}
+            special_routes = [
+                {{ type = "openai_v1_chat_completions", route = "/headers", credential = {{ type = "bearer", source = "env::NANOGATEWAY_ROUTE_SECRET" }} }}
+            ]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(
+        Some(tmp.path()),
+        vec![
+            ("NANOGATEWAY_TOP_LEVEL_SECRET", "top-level-token"),
+            ("NANOGATEWAY_ROUTE_SECRET", "route-token"),
+        ],
+    );
+
+    let resp = reqwest::Client::new()
+        .post(gw.url("/mock/headers"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"model": "gpt-4o"}"#)
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(body["authorization"], "Bearer route-token");
+    assert_eq!(body["x-api-key"], "");
+}
+
+#[tokio::test]
+async fn test_special_route_without_credential_uses_top_level() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            credential = {{ type = "header", source = "env::NANOGATEWAY_TOP_LEVEL_SECRET", header = "X-API-Key" }}
+            special_routes = [
+                {{ type = "openai_v1_chat_completions", route = "/headers" }}
+            ]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(
+        Some(tmp.path()),
+        vec![("NANOGATEWAY_TOP_LEVEL_SECRET", "top-level-token")],
+    );
+
+    let resp = reqwest::Client::new()
+        .post(gw.url("/mock/headers"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"model": "gpt-4o"}"#)
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(body["authorization"], "");
+    assert_eq!(body["x-api-key"], "top-level-token");
+}
+
 /// Builtin provider with missing credential env var is silently removed.
 #[tokio::test]
 async fn test_builtin_provider_skipped_when_credential_missing() {

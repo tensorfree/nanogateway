@@ -9,6 +9,19 @@ use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use socket2::{Domain, Socket, Type};
 
+fn header_json(headers: &HeaderMap) -> serde_json::Value {
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let x_api_key = headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    serde_json::json!({ "authorization": auth, "x-api-key": x_api_key })
+}
+
 /// Returns a `Command` for the nanogateway binary with a clean environment.
 /// Only `PATH` (for DNS resolution) and `RUST_LOG` (for tracing output) are preserved.
 pub fn nanogateway_bin() -> Command {
@@ -120,17 +133,8 @@ pub fn start_mock_upstream() -> u16 {
         )
         .route(
             "/headers",
-            get(|headers: HeaderMap| async move {
-                let auth = headers
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                let x_api_key = headers
-                    .get("x-api-key")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("");
-                Json(serde_json::json!({ "authorization": auth, "x-api-key": x_api_key }))
-            }),
+            get(|headers: HeaderMap| async move { Json(header_json(&headers)) })
+                .post(|headers: HeaderMap| async move { Json(header_json(&headers)) }),
         )
         .route(
             "/v1/chat/completions",

@@ -49,13 +49,26 @@ impl LiteralOrRegex {
             LiteralOrRegex::Regex(compiled_regex) => compiled_regex.regex.is_match(value),
         }
     }
+
+    /// If this is a regex with a capture group and it matches `value`, returns the
+    /// first capture group. Returns `None` for literals or regexes without captures.
+    pub fn capture<'a>(&self, value: &'a str) -> Option<&'a str> {
+        match self {
+            LiteralOrRegex::Literal(_) => None,
+            LiteralOrRegex::Regex(compiled_regex) => compiled_regex
+                .regex
+                .captures(value)?
+                .get(1)
+                .map(|m| m.as_str()),
+        }
+    }
 }
 
 /// Returns `true` if `value` is permitted by the given allowlist and denylist.
 ///
 /// - `None` allowlist = allow all. `Some([])` allowlist = deny all.
 /// - `None` denylist = deny nothing. The denylist takes precedence over the allowlist.
-pub fn is_route_allowed(
+pub fn is_allowed(
     value: &str,
     allowlist: Option<&[LiteralOrRegex]>,
     denylist: Option<&[LiteralOrRegex]>,
@@ -271,75 +284,88 @@ mod tests {
         assert!(toml::from_str::<Wrapper>(toml_str).is_err());
     }
 
-    // --- is_route_allowed ---
+    // --- is_allowed ---
 
     #[test]
-    fn test_is_route_allowed_none_allows_all() {
-        assert!(is_route_allowed("/v1/chat/completions", None, None));
+    fn test_is_allowed_none_allows_all() {
+        assert!(is_allowed("/v1/chat/completions", None, None));
     }
 
     #[test]
-    fn test_is_route_allowed_explicit_allowlist() {
+    fn test_is_allowed_explicit_allowlist() {
         let allowlist = vec![LiteralOrRegex::match_all()];
-        assert!(is_route_allowed(
-            "/v1/chat/completions",
-            Some(&allowlist),
-            None
-        ));
+        assert!(is_allowed("/v1/chat/completions", Some(&allowlist), None));
     }
 
     #[test]
-    fn test_is_route_allowed_empty_allowlist_denies() {
-        assert!(!is_route_allowed("/v1/chat/completions", Some(&[]), None));
+    fn test_is_allowed_empty_allowlist_denies() {
+        assert!(!is_allowed("/v1/chat/completions", Some(&[]), None));
     }
 
     #[test]
-    fn test_is_route_allowed_denylist_overrides_allowlist() {
+    fn test_is_allowed_denylist_overrides_allowlist() {
         let allowlist = vec![LiteralOrRegex::match_all()];
         let denylist = vec![LiteralOrRegex::Literal("/v1/chat/completions".into())];
-        assert!(!is_route_allowed(
+        assert!(!is_allowed(
             "/v1/chat/completions",
             Some(&allowlist),
             Some(&denylist)
         ));
-        assert!(is_route_allowed(
-            "/v1/models",
-            Some(&allowlist),
-            Some(&denylist)
-        ));
+        assert!(is_allowed("/v1/models", Some(&allowlist), Some(&denylist)));
     }
 
     #[test]
-    fn test_is_route_allowed_denylist_only() {
+    fn test_is_allowed_denylist_only() {
         let denylist = vec![LiteralOrRegex::Literal("/v1/admin".into())];
         // `None` allowlist = allow all, but denylist blocks specific routes.
-        assert!(!is_route_allowed("/v1/admin", None, Some(&denylist)));
-        assert!(is_route_allowed("/v1/models", None, Some(&denylist)));
+        assert!(!is_allowed("/v1/admin", None, Some(&denylist)));
+        assert!(is_allowed("/v1/models", None, Some(&denylist)));
     }
 
     #[test]
-    fn test_is_route_allowed_literal_allowlist() {
+    fn test_is_allowed_literal_allowlist() {
         let allowlist = vec![
             LiteralOrRegex::Literal("/v1/chat/completions".into()),
             LiteralOrRegex::Literal("/v1/models".into()),
         ];
-        assert!(is_route_allowed(
-            "/v1/chat/completions",
-            Some(&allowlist),
-            None
-        ));
-        assert!(is_route_allowed("/v1/models", Some(&allowlist), None));
-        assert!(!is_route_allowed("/v1/embeddings", Some(&allowlist), None));
+        assert!(is_allowed("/v1/chat/completions", Some(&allowlist), None));
+        assert!(is_allowed("/v1/models", Some(&allowlist), None));
+        assert!(!is_allowed("/v1/embeddings", Some(&allowlist), None));
+    }
+
+    // --- capture ---
+
+    #[test]
+    fn test_capture_with_group() {
+        let pat = LiteralOrRegex::regex("/v1beta/models/([^/:]+):generateContent").expect("valid");
+        assert_eq!(
+            pat.capture("/v1beta/models/gemini-2.5-flash:generateContent"),
+            Some("gemini-2.5-flash")
+        );
     }
 
     #[test]
-    fn test_is_route_allowed_regex_denylist() {
+    fn test_capture_no_match() {
+        let pat = LiteralOrRegex::regex("/v1beta/models/([^/:]+):generateContent").expect("valid");
+        assert_eq!(pat.capture("/v1/chat/completions"), None);
+    }
+
+    #[test]
+    fn test_capture_no_group() {
+        let pat = LiteralOrRegex::regex("/v1/chat/completions").expect("valid");
+        assert_eq!(pat.capture("/v1/chat/completions"), None);
+    }
+
+    #[test]
+    fn test_capture_literal_returns_none() {
+        let pat = LiteralOrRegex::Literal("/v1/chat/completions".into());
+        assert_eq!(pat.capture("/v1/chat/completions"), None);
+    }
+
+    #[test]
+    fn test_is_allowed_regex_denylist() {
         let denylist = vec![LiteralOrRegex::regex("/v1/admin.*").expect("valid regex")];
-        assert!(is_route_allowed(
-            "/v1/chat/completions",
-            None,
-            Some(&denylist)
-        ));
-        assert!(!is_route_allowed("/v1/admin/users", None, Some(&denylist)));
+        assert!(is_allowed("/v1/chat/completions", None, Some(&denylist)));
+        assert!(!is_allowed("/v1/admin/users", None, Some(&denylist)));
     }
 }
