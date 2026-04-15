@@ -63,11 +63,41 @@ impl NanoGatewayProxy {
     }
 }
 
-/// Per-request context populated in `request_filter`, consumed by later hooks.
+/// Indicates whether the request body needs special inspection.
 #[derive(Default)]
+enum BodyInspection {
+    #[default]
+    None,
+    /// Buffer the body and extract the `model` field for allowlist/denylist checking.
+    ExtractModel { buffer: Vec<u8> },
+}
+
+/// Per-request context populated in `request_filter`, consumed by later hooks.
 pub struct RequestContext {
     provider_name: String,
     downstream_path: String,
+    body_inspection: BodyInspection,
+}
+
+impl Default for RequestContext {
+    fn default() -> Self {
+        Self {
+            provider_name: String::new(),
+            downstream_path: String::new(),
+            body_inspection: BodyInspection::None,
+        }
+    }
+}
+
+/// Extracts the model name from a Google API path.
+/// e.g. `/v1beta/models/gemini-2.5-flash:generateContent` → `"gemini-2.5-flash"`
+fn extract_model_from_google_path(path: &str) -> Option<&str> {
+    let after_models = path.split("/models/").nth(1)?;
+    let model = after_models.split(':').next()?;
+    if model.is_empty() {
+        return None;
+    }
+    Some(model)
 }
 
 fn parse_provider_from_path(path: &str) -> Option<(&str, &str)> {
@@ -118,8 +148,8 @@ impl ProxyHttp for NanoGatewayProxy {
         // Check route allowlist/denylist (path without the provider prefix, no query string).
         if !is_route_allowed(
             path_without_provider,
-            &provider.route_allowlist,
-            &provider.route_denylist,
+            provider.route_allowlist.as_deref(),
+            provider.route_denylist.as_deref(),
         ) {
             let _ = session
                 .respond_error_with_body(
@@ -130,6 +160,54 @@ impl ProxyHttp for NanoGatewayProxy {
             return Ok(true);
         }
 
+        // Check model allowlist/denylist if configured.
+        if provider.model_allowlist.is_some() || provider.model_denylist.is_some() {
+            // Google routes: model is in the URL path. Check immediately, no body buffering.
+            let url_model_routes = [
+                &provider
+                    .special_routes
+                    .google_v1beta_models_generate_content,
+                &provider
+                    .special_routes
+                    .google_v1beta_models_stream_generate_content,
+            ];
+            for pattern in &url_model_routes {
+                if let Some(pat) = pattern
+                    && pat.matches(path_without_provider)
+                    && let Some(model) = extract_model_from_google_path(path_without_provider)
+                    && !is_route_allowed(
+                        model,
+                        provider.model_allowlist.as_deref(),
+                        provider.model_denylist.as_deref(),
+                    )
+                {
+                    let _ = session
+                        .respond_error_with_body(
+                            403,
+                            Bytes::from(format!("model not allowed: {model}\n")),
+                        )
+                        .await;
+                    return Ok(true);
+                }
+            }
+
+            // OpenAI/Anthropic routes: model is in the JSON body. Buffer for inspection.
+            // Note: Pingora connects to the upstream and sends request headers before
+            // `request_body_filter` runs, so a denied model still opens a connection
+            // and leaks headers. No inference is triggered since the body is withheld.
+            let body_model_routes = [
+                &provider.special_routes.openai_v1_chat_completions,
+                &provider.special_routes.openai_v1_responses,
+                &provider.special_routes.anthropic_v1_messages,
+            ];
+            if body_model_routes.iter().any(|p| {
+                p.as_ref()
+                    .is_some_and(|pat| pat.matches(path_without_provider))
+            }) {
+                ctx.body_inspection = BodyInspection::ExtractModel { buffer: Vec::new() };
+            }
+        }
+
         ctx.provider_name = provider_name.to_owned();
         ctx.downstream_path = match uri.query() {
             Some(querystring) => format!("{path_without_provider}?{querystring}"),
@@ -137,6 +215,81 @@ impl ProxyHttp for NanoGatewayProxy {
         };
 
         Ok(false)
+    }
+
+    /// Buffers and inspects the request body for special routes (e.g. extracting `model`
+    /// from OpenAI-style chat completion requests for allowlist/denylist checking).
+    async fn request_body_filter(
+        &self,
+        session: &mut Session,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut Self::CTX,
+    ) -> Result<()>
+    where
+        Self::CTX: Send + Sync,
+    {
+        let BodyInspection::ExtractModel { buffer } = &mut ctx.body_inspection else {
+            return Ok(());
+        };
+
+        // Take the chunk to prevent Pingora from forwarding it upstream before
+        // the model check completes. We'll restore the full body after the check passes.
+        if let Some(data) = body.take() {
+            buffer.extend_from_slice(&data);
+        }
+
+        if !end_of_stream {
+            return Ok(());
+        }
+
+        // Parse the buffered body as JSON and extract the `model` field.
+        let parsed: serde_json::Value = match serde_json::from_slice(buffer) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = session
+                    .respond_error_with_body(400, Bytes::from_static(b"invalid JSON body\n"))
+                    .await;
+                return pingora_core::Error::e_explain(
+                    pingora_core::ErrorType::HTTPStatus(400),
+                    "invalid JSON body",
+                );
+            }
+        };
+
+        let Some(model) = parsed.get("model").and_then(|v| v.as_str()) else {
+            let _ = session
+                .respond_error_with_body(
+                    400,
+                    Bytes::from_static(b"missing `model` field in request body\n"),
+                )
+                .await;
+            return pingora_core::Error::e_explain(
+                pingora_core::ErrorType::HTTPStatus(400),
+                "missing `model` field in request body",
+            );
+        };
+
+        // Check model against allowlist/denylist.
+        let provider = &self.config.providers[&ctx.provider_name];
+        if !is_route_allowed(
+            model,
+            provider.model_allowlist.as_deref(),
+            provider.model_denylist.as_deref(),
+        ) {
+            let _ = session
+                .respond_error_with_body(403, Bytes::from(format!("model not allowed: {model}\n")))
+                .await;
+            return pingora_core::Error::e_explain(
+                pingora_core::ErrorType::HTTPStatus(403),
+                format!("model not allowed: {model}"),
+            );
+        }
+
+        // Model check passed — restore the full buffered body for upstream forwarding.
+        *body = Some(Bytes::from(std::mem::take(buffer)));
+
+        Ok(())
     }
 
     /// Returns the upstream peer to connect to, based on the provider resolved in `request_filter`.
@@ -254,5 +407,40 @@ mod tests {
     #[test]
     fn test_parse_provider_from_path_no_slash() {
         assert!(parse_provider_from_path("").is_none());
+    }
+
+    #[test]
+    fn test_extract_model_from_google_path_generate_content() {
+        assert_eq!(
+            extract_model_from_google_path("/v1beta/models/gemini-2.5-flash:generateContent"),
+            Some("gemini-2.5-flash")
+        );
+    }
+
+    #[test]
+    fn test_extract_model_from_google_path_stream() {
+        assert_eq!(
+            extract_model_from_google_path("/v1beta/models/gemini-2.5-pro:streamGenerateContent"),
+            Some("gemini-2.5-pro")
+        );
+    }
+
+    #[test]
+    fn test_extract_model_from_google_path_no_models() {
+        assert!(extract_model_from_google_path("/v1beta/other/path").is_none());
+    }
+
+    #[test]
+    fn test_extract_model_from_google_path_empty_model() {
+        assert!(extract_model_from_google_path("/v1beta/models/:generateContent").is_none());
+    }
+
+    #[test]
+    fn test_extract_model_from_google_path_no_colon() {
+        // Model without a colon-separated action — still extracts the model
+        assert_eq!(
+            extract_model_from_google_path("/v1beta/models/gemini-2.5-flash"),
+            Some("gemini-2.5-flash")
+        );
     }
 }

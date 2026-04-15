@@ -41,30 +41,55 @@ impl Default for Config {
     }
 }
 
+/// Configuration for a single upstream provider.
+///
+/// Allowlists and denylists default to `None` (no restriction).
+/// `Some([])` allowlist explicitly denies all. `Some([])` denylist denies nothing.
+/// The denylist takes precedence over the allowlist.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     #[serde(default)]
     pub credential: Credential,
     pub hostname: String,
-    #[serde(default = "default_allowlist")]
-    pub model_allowlist: Vec<LiteralOrRegex>,
     #[serde(default)]
-    pub model_denylist: Vec<LiteralOrRegex>,
-    #[serde(default = "default_allowlist")]
-    pub route_allowlist: Vec<LiteralOrRegex>,
+    pub model_allowlist: Option<Vec<LiteralOrRegex>>,
     #[serde(default)]
-    pub route_denylist: Vec<LiteralOrRegex>,
+    pub model_denylist: Option<Vec<LiteralOrRegex>>,
+    #[serde(default)]
+    pub route_allowlist: Option<Vec<LiteralOrRegex>>,
+    #[serde(default)]
+    pub route_denylist: Option<Vec<LiteralOrRegex>>,
+    #[serde(default)]
+    pub special_routes: SpecialRoutes,
     #[serde(default = "default_use_tls")]
     pub use_tls: bool,
-    #[serde(default = "default_allowlist")]
-    pub workspace_allowlist: Vec<LiteralOrRegex>,
     #[serde(default)]
-    pub workspace_denylist: Vec<LiteralOrRegex>,
+    pub workspace_allowlist: Option<Vec<LiteralOrRegex>>,
+    #[serde(default)]
+    pub workspace_denylist: Option<Vec<LiteralOrRegex>>,
 }
 
-fn default_allowlist() -> Vec<LiteralOrRegex> {
-    vec![LiteralOrRegex::match_all()]
+/// Special route patterns that trigger additional request inspection.
+/// When a request matches one of these patterns, the model is extracted and checked
+/// against `model_allowlist`/`model_denylist`.
+///
+/// For most APIs, the model is in the JSON body. For Google's API, the model is in the URL path.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecialRoutes {
+    /// Anthropic Messages API (e.g. `/v1/messages`). Model extracted from JSON body.
+    pub anthropic_v1_messages: Option<LiteralOrRegex>,
+    /// Google generateContent API (e.g. `/v1beta/models/{model}:generateContent`).
+    /// Model extracted from the URL path between `/models/` and `:generateContent`.
+    pub google_v1beta_models_generate_content: Option<LiteralOrRegex>,
+    /// Google streamGenerateContent API (e.g. `/v1beta/models/{model}:streamGenerateContent`).
+    /// Model extracted from the URL path between `/models/` and `:streamGenerateContent`.
+    pub google_v1beta_models_stream_generate_content: Option<LiteralOrRegex>,
+    /// OpenAI Chat Completions API (e.g. `/v1/chat/completions`). Model extracted from JSON body.
+    pub openai_v1_chat_completions: Option<LiteralOrRegex>,
+    /// OpenAI Responses API (e.g. `/v1/responses`). Model extracted from JSON body.
+    pub openai_v1_responses: Option<LiteralOrRegex>,
 }
 
 fn default_use_tls() -> bool {
@@ -149,41 +174,44 @@ mod tests {
 
         let config = Config::from_file(tmp.path()).expect("parse config").config;
 
-        // OpenAI: hostname and allowlist kept from defaults, denylist overridden
+        // OpenAI: hostname kept from defaults, denylist overridden, allowlist not set
         let openai = &config.providers["openai"];
         assert_eq!(openai.hostname, "api.openai.com");
-        assert_eq!(openai.model_allowlist, vec![LiteralOrRegex::match_all()]);
+        assert!(openai.model_allowlist.is_none());
         assert_eq!(
-            openai.model_denylist,
-            vec![
-                LiteralOrRegex::Literal("gpt-6".into()),
-                LiteralOrRegex::Literal("gpt-5-preview".into())
-            ]
+            openai.model_denylist.as_deref(),
+            Some(
+                vec![
+                    LiteralOrRegex::Literal("gpt-6".into()),
+                    LiteralOrRegex::Literal("gpt-5-preview".into())
+                ]
+                .as_slice()
+            )
         );
 
-        // Anthropic: builtin provider overridden by user, allowlist set, denylist defaults to empty
+        // Anthropic: builtin provider overridden by user, allowlist set, denylist not set
         let anthropic = &config.providers["anthropic"];
         assert_eq!(anthropic.hostname, "api.anthropic.com");
         assert_eq!(
-            anthropic.model_allowlist,
-            vec![LiteralOrRegex::Literal("claude-sonnet-4-20250514".into())]
+            anthropic.model_allowlist.as_deref(),
+            Some(vec![LiteralOrRegex::Literal("claude-sonnet-4-20250514".into())].as_slice())
         );
-        assert!(anthropic.model_denylist.is_empty());
+        assert!(anthropic.model_denylist.is_none());
 
         // Custom: new provider, all fields explicitly set
         let custom = &config.providers["custom"];
         assert_eq!(custom.hostname, "localhost:3000");
         assert_eq!(
-            custom.model_allowlist,
-            vec![LiteralOrRegex::Literal("my-model".into())]
+            custom.model_allowlist.as_deref(),
+            Some(vec![LiteralOrRegex::Literal("my-model".into())].as_slice())
         );
         assert_eq!(
-            custom.model_denylist,
-            vec![LiteralOrRegex::Literal("my-model-deprecated".into())]
+            custom.model_denylist.as_deref(),
+            Some(vec![LiteralOrRegex::Literal("my-model-deprecated".into())].as_slice())
         );
 
         // Total provider count: 3 (openai + anthropic merged with builtin + custom)
-        assert_eq!(config.providers.len(), 3);
+        assert_eq!(config.providers.len(), 4);
     }
 
     #[test]
@@ -237,15 +265,18 @@ mod tests {
         let config = Config::from_file(tmp.path()).expect("parse config").config;
         let openai = &config.providers["openai"];
         assert_eq!(
-            openai.model_allowlist,
-            vec![
-                LiteralOrRegex::regex("^gpt-4.*").expect("valid regex"),
-                LiteralOrRegex::Literal("gpt-3.5-turbo".into()),
-            ]
+            openai.model_allowlist.as_deref(),
+            Some(
+                vec![
+                    LiteralOrRegex::regex("^gpt-4.*").expect("valid regex"),
+                    LiteralOrRegex::Literal("gpt-3.5-turbo".into()),
+                ]
+                .as_slice()
+            )
         );
         assert_eq!(
-            openai.model_denylist,
-            vec![LiteralOrRegex::regex(".*-preview$").expect("valid regex")]
+            openai.model_denylist.as_deref(),
+            Some(vec![LiteralOrRegex::regex(".*-preview$").expect("valid regex")].as_slice())
         );
     }
 

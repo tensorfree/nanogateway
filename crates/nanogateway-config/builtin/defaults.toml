@@ -1,7 +1,19 @@
 [providers.openai]
 hostname = "api.openai.com"
 credential = { type = "bearer", source = "env::OPENAI_API_KEY" }
+special_routes.openai_v1_chat_completions = "/v1/chat/completions"  # https://developers.openai.com/api/reference/resources/chat
+special_routes.openai_v1_responses = "/v1/responses"  # https://developers.openai.com/api/reference/resources/responses/methods/create
 
 [providers.anthropic]
 hostname = "api.anthropic.com"
 credential = { type = "header", source = "env::ANTHROPIC_API_KEY", header = "X-API-Key" }
+special_routes.anthropic_v1_messages = "/v1/messages"  # https://platform.claude.com/docs/en/api/messages/create
+special_routes.openai_v1_chat_completions = "/v1/chat/completions"  # https://platform.claude.com/docs/en/api/openai-sdk
+
+[providers.google_ai_studio]
+hostname = "generativelanguage.googleapis.com"
+credential = { type = "header", source = "env::GEMINI_API_KEY", header = "x-goog-api-key" }
+special_routes.google_v1beta_models_generate_content = "regex::/v1beta/models/[^/]+:generateContent"  # https://ai.google.dev/api/generate-content#v1beta.models.generateContent
+special_routes.google_v1beta_models_stream_generate_content = "regex::/v1beta/models/[^/]+:streamGenerateContent"  # https://ai.google.dev/api/generate-content#method:-models.streamgeneratecontent
+# TODO: the OpenAI-compatible routes use Bearer auth...
+# special_routes.openai_v1_chat_completions = "/v1beta/openai/chat/completions"  # https://ai.google.dev/gemini-api/docs/openai

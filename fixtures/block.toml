@@ -1,0 +1,8 @@
+[providers.openai]
+model_denylist = ["regex::.*"]
+
+[providers.anthropic]
+model_denylist = ["regex::.*"]
+
+[providers.google_ai_studio]
+model_denylist = ["regex::.*"]
