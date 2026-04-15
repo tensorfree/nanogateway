@@ -1529,6 +1529,7 @@ name = "nanogateway-config"
 version = "0.0.0"
 dependencies = [
  "http",
+ "regex",
  "secrecy",
  "serde",
  "tempfile",

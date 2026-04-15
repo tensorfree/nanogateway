@@ -3,7 +3,7 @@ mod deep_merge;
 mod literal_or_regex;
 
 pub use credential::{Credential, CredentialError, CredentialSource, ResolvedCredential};
-pub use literal_or_regex::LiteralOrRegex;
+pub use literal_or_regex::{LiteralOrRegex, is_route_allowed};
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -17,15 +17,19 @@ pub struct Config {
     pub providers: HashMap<String, ProviderConfig>,
 }
 
-// SAFETY: `DEFAULT_CONFIG_TOML` is a static string embedded at compile time; validated by `test_builtin_defaults_valid`.
-#[expect(clippy::expect_used)]
+#[expect(
+    clippy::expect_used,
+    reason = "`DEFAULT_CONFIG_TOML` is a static string embedded at compile time; validated by `test_builtin_defaults_valid`."
+)]
 fn default_config() -> Config {
     toml::from_str(DEFAULT_CONFIG_TOML)
         .expect("Please open a bug report on GitHub: builtin `defaults.toml` is invalid")
 }
 
-// SAFETY: `DEFAULT_CONFIG_TOML` is a static string embedded at compile time; validated by `test_builtin_defaults_valid`.
-#[expect(clippy::expect_used)]
+#[expect(
+    clippy::expect_used,
+    reason = "`DEFAULT_CONFIG_TOML` is a static string embedded at compile time; validated by `test_builtin_defaults_valid`."
+)]
 fn default_config_value() -> toml::Value {
     toml::from_str(DEFAULT_CONFIG_TOML)
         .expect("Please open a bug report on GitHub: builtin `defaults.toml` is invalid")
@@ -60,7 +64,7 @@ pub struct ProviderConfig {
 }
 
 fn default_allowlist() -> Vec<LiteralOrRegex> {
-    vec![LiteralOrRegex::Regex(".*".to_owned())]
+    vec![LiteralOrRegex::match_all()]
 }
 
 fn default_use_tls() -> bool {
@@ -148,10 +152,7 @@ mod tests {
         // OpenAI: hostname and allowlist kept from defaults, denylist overridden
         let openai = &config.providers["openai"];
         assert_eq!(openai.hostname, "api.openai.com");
-        assert_eq!(
-            openai.model_allowlist,
-            vec![LiteralOrRegex::Regex(".*".into())]
-        );
+        assert_eq!(openai.model_allowlist, vec![LiteralOrRegex::match_all()]);
         assert_eq!(
             openai.model_denylist,
             vec![
@@ -238,13 +239,13 @@ mod tests {
         assert_eq!(
             openai.model_allowlist,
             vec![
-                LiteralOrRegex::Regex("^gpt-4.*".into()),
+                LiteralOrRegex::regex("^gpt-4.*").expect("valid regex"),
                 LiteralOrRegex::Literal("gpt-3.5-turbo".into()),
             ]
         );
         assert_eq!(
             openai.model_denylist,
-            vec![LiteralOrRegex::Regex(".*-preview$".into())]
+            vec![LiteralOrRegex::regex(".*-preview$").expect("valid regex")]
         );
     }
 
@@ -346,6 +347,17 @@ mod tests {
             r#"
             [providers.openai]
             model_allowlist = "not-an-array"
+            "#,
+        );
+        assert!(Config::from_file(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn test_config_from_file_bad_invalid_regex_allowlist() {
+        let tmp = write_temp_config(
+            r#"
+            [providers.openai]
+            route_allowlist = ["regex::[invalid"]
             "#,
         );
         assert!(Config::from_file(tmp.path()).is_err());

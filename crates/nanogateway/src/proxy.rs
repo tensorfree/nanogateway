@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use nanogateway_config::{Config, CredentialError, ResolvedCredential};
+use nanogateway_config::{Config, CredentialError, ResolvedCredential, is_route_allowed};
 use pingora_core::Result;
 use pingora_core::upstreams::peer::HttpPeer;
 use pingora_http::RequestHeader;
@@ -107,10 +107,25 @@ impl ProxyHttp for NanoGatewayProxy {
             return Ok(true);
         };
 
-        if !self.config.providers.contains_key(provider_name) {
+        let Some(provider) = self.config.providers.get(provider_name) else {
             let body = format!("unknown provider: {provider_name}\n");
             let _ = session
                 .respond_error_with_body(404, Bytes::from(body))
+                .await;
+            return Ok(true);
+        };
+
+        // Check route allowlist/denylist (path without the provider prefix, no query string).
+        if !is_route_allowed(
+            path_without_provider,
+            &provider.route_allowlist,
+            &provider.route_denylist,
+        ) {
+            let _ = session
+                .respond_error_with_body(
+                    403,
+                    Bytes::from(format!("route not allowed: {path_without_provider}\n")),
+                )
                 .await;
             return Ok(true);
         }

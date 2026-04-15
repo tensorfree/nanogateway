@@ -12,8 +12,16 @@ use axum::http::HeaderMap;
 use axum::routing::get;
 use socket2::{Domain, Socket, Type};
 
+/// Returns a `Command` for the nanogateway binary with a clean environment.
+/// Only `PATH` (for DNS resolution) and `RUST_LOG` (for tracing output) are preserved.
 fn nanogateway_bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_nanogateway"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nanogateway"));
+    cmd.env_clear();
+    if let Ok(path) = std::env::var("PATH") {
+        cmd.env("PATH", path);
+    }
+    cmd.env("RUST_LOG", "error");
+    cmd
 }
 
 /// Binds a socket with `SO_REUSEPORT` to port 0 and returns the bound socket and actual port.
@@ -61,12 +69,6 @@ fn start_gateway(config: Option<&std::path::Path>, env_vars: Vec<(&str, &str)>) 
     let (bound_socket, port) = bind_reuseport();
 
     let mut cmd = nanogateway_bin();
-    // Start with a clean environment to avoid tests depending on developer env.
-    cmd.env_clear();
-    // PATH is needed for DNS resolution and other OS-level operations.
-    if let Ok(path) = std::env::var("PATH") {
-        cmd.env("PATH", path);
-    }
     cmd.args(["--bind-address", &format!("127.0.0.1:{port}")]);
     if let Some(path) = config {
         cmd.args(["--config", path.to_str().expect("valid path")]);
@@ -414,9 +416,7 @@ async fn test_user_provider_fails_when_credential_missing() {
     .expect("write temp file");
 
     // Gateway should fail to start because user-specified provider has missing credential.
-    let mut cmd = nanogateway_bin();
-    cmd.env_clear();
-    let output = cmd
+    let output = nanogateway_bin()
         .args([
             "--config",
             tmp.path().to_str().expect("valid path"),
@@ -445,7 +445,6 @@ async fn test_invalid_credential_header_name_fails_startup() {
     .expect("write temp file");
 
     let mut cmd = nanogateway_bin();
-    cmd.env_clear();
     cmd.env("NANOGATEWAY_TEST_SECRET", "some-secret");
     let output = cmd
         .args([
@@ -460,10 +459,10 @@ async fn test_invalid_credential_header_name_fails_startup() {
         !output.status.success(),
         "expected gateway to fail with invalid header name, but it succeeded"
     );
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stderr.contains("invalid HTTP header name"),
-        "expected error about invalid header name, got: {stderr}"
+        stdout.contains("invalid HTTP header name"),
+        "expected error about invalid header name, got: {stdout}"
     );
 }
 
@@ -481,9 +480,7 @@ async fn test_user_override_of_builtin_fails_when_credential_missing() {
 
     // User touched `openai`, so its credential (`env::OPENAI_API_KEY` from defaults) is mandatory.
     // Start without `OPENAI_API_KEY` — should fail.
-    let mut cmd = nanogateway_bin();
-    cmd.env_clear();
-    let output = cmd
+    let output = nanogateway_bin()
         .args([
             "--config",
             tmp.path().to_str().expect("valid path"),
@@ -496,4 +493,176 @@ async fn test_user_override_of_builtin_fails_when_credential_missing() {
         !output.status.success(),
         "expected gateway to fail when user overrides builtin with missing credential"
     );
+}
+
+#[tokio::test]
+async fn test_route_allowlist_permits_matching_route() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            route_allowlist = ["/health", "/echo"]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    // Allowed route
+    let resp = reqwest::Client::new()
+        .get(gw.url("/mock/health"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn test_route_allowlist_blocks_non_matching_route() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            route_allowlist = ["/health"]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    // Not in allowlist — blocked
+    let resp = reqwest::Client::new()
+        .get(gw.url("/mock/echo"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 403);
+}
+
+#[tokio::test]
+async fn test_route_denylist_blocks_matching_route() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            route_denylist = ["/echo"]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    // Denied route
+    let resp = reqwest::Client::new()
+        .get(gw.url("/mock/echo"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 403);
+
+    // Not denied — allowed
+    let resp = reqwest::Client::new()
+        .get(gw.url("/mock/health"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn test_route_regex_allowlist() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            route_allowlist = ["regex::/v1/.*"]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    // Doesn't match `/v1/.*`
+    let resp = reqwest::Client::new()
+        .get(gw.url("/mock/health"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 403);
+
+    // Matches `/v1/.*`
+    let resp = reqwest::Client::new()
+        .get(gw.url("/mock/v1/anything"))
+        .send()
+        .await
+        .expect("request failed");
+    // Falls through to the mock's catch-all, returns 200
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn test_route_allowlist_ignores_query_string() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            route_allowlist = ["/echo"]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    // `/echo` is allowed — query string should not affect the route check.
+    let resp = reqwest::Client::new()
+        .get(gw.url("/mock/echo?foo=bar"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(body["args"]["foo"], "bar");
+
+    // `/health` is not in the allowlist — blocked even without query string.
+    let resp = reqwest::Client::new()
+        .get(gw.url("/mock/health?foo=bar"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 403);
 }

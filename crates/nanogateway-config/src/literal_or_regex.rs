@@ -1,33 +1,76 @@
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// A string that is either a literal or a regex.
 ///
 /// - `"foo"` → `LiteralOrRegex::Literal("foo")`
-/// - `"regex::^gpt-.*"` → `LiteralOrRegex::Regex("^gpt-.*")`
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// - `"regex::^gpt-.*"` → `LiteralOrRegex::Regex("^gpt-.*")` (precompiled)
+#[derive(Debug, Clone)]
 pub enum LiteralOrRegex {
     Literal(String),
-    Regex(String),
+    Regex(CompiledRegex),
 }
 
 const REGEX_PREFIX: &str = "regex::";
 
+#[derive(Debug, Clone)]
+pub struct CompiledRegex {
+    pattern: String,
+    regex: Regex,
+}
+
 impl LiteralOrRegex {
-    pub fn parse(s: &str) -> Self {
+    pub fn parse(s: &str) -> Result<Self, regex::Error> {
         if let Some(re) = s.strip_prefix(REGEX_PREFIX) {
-            LiteralOrRegex::Regex(re.to_owned())
+            Self::regex(re)
         } else {
-            LiteralOrRegex::Literal(s.to_owned())
+            Ok(LiteralOrRegex::Literal(s.to_owned()))
         }
     }
+
+    pub fn regex(pattern: impl Into<String>) -> Result<Self, regex::Error> {
+        let pattern = pattern.into();
+        let regex = Regex::new(&pattern)?;
+        Ok(LiteralOrRegex::Regex(CompiledRegex { pattern, regex }))
+    }
+
+    #[expect(clippy::expect_used, reason = "hardcoded catch-all regex is valid")]
+    pub fn match_all() -> Self {
+        Self::regex(".*").expect("internal regex pattern should always compile")
+    }
+
+    /// Returns `true` if `value` matches this pattern.
+    /// Literals require an exact match. Regexes use `is_match` (substring match by default;
+    /// use `^` and `$` anchors for full match).
+    pub fn matches(&self, value: &str) -> bool {
+        match self {
+            LiteralOrRegex::Literal(s) => s == value,
+            LiteralOrRegex::Regex(compiled_regex) => compiled_regex.regex.is_match(value),
+        }
+    }
+}
+
+/// Returns `true` if `value` is permitted by the given allowlist and denylist.
+///
+/// The value must match at least one allowlist pattern AND not match any denylist pattern.
+pub fn is_route_allowed(
+    value: &str,
+    allowlist: &[LiteralOrRegex],
+    denylist: &[LiteralOrRegex],
+) -> bool {
+    let allowed = allowlist.iter().any(|p| p.matches(value));
+    let denied = denylist.iter().any(|p| p.matches(value));
+    allowed && !denied
 }
 
 impl fmt::Display for LiteralOrRegex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LiteralOrRegex::Literal(s) => f.write_str(s),
-            LiteralOrRegex::Regex(r) => write!(f, "{REGEX_PREFIX}{r}"),
+            LiteralOrRegex::Regex(compiled_regex) => {
+                write!(f, "{REGEX_PREFIX}{}", compiled_regex.pattern)
+            }
         }
     }
 }
@@ -38,7 +81,7 @@ impl<'de> Deserialize<'de> for LiteralOrRegex {
         D: serde::Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
-        Ok(LiteralOrRegex::parse(&s))
+        LiteralOrRegex::parse(&s).map_err(serde::de::Error::custom)
     }
 }
 
@@ -51,6 +94,20 @@ impl Serialize for LiteralOrRegex {
     }
 }
 
+impl PartialEq for LiteralOrRegex {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (LiteralOrRegex::Literal(left), LiteralOrRegex::Literal(right)) => left == right,
+            (LiteralOrRegex::Regex(left), LiteralOrRegex::Regex(right)) => {
+                left.pattern == right.pattern
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for LiteralOrRegex {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,7 +115,7 @@ mod tests {
     #[test]
     fn test_parse_literal() {
         assert_eq!(
-            LiteralOrRegex::parse("gpt-4o"),
+            LiteralOrRegex::parse("gpt-4o").expect("valid literal"),
             LiteralOrRegex::Literal("gpt-4o".into())
         );
     }
@@ -66,7 +123,7 @@ mod tests {
     #[test]
     fn test_parse_wildcard_literal() {
         assert_eq!(
-            LiteralOrRegex::parse("*"),
+            LiteralOrRegex::parse("*").expect("valid literal"),
             LiteralOrRegex::Literal("*".into())
         );
     }
@@ -74,16 +131,16 @@ mod tests {
     #[test]
     fn test_parse_regex() {
         assert_eq!(
-            LiteralOrRegex::parse("regex::^gpt-.*"),
-            LiteralOrRegex::Regex("^gpt-.*".into())
+            LiteralOrRegex::parse("regex::^gpt-.*").expect("valid regex"),
+            LiteralOrRegex::regex("^gpt-.*").expect("valid regex")
         );
     }
 
     #[test]
     fn test_parse_regex_empty() {
         assert_eq!(
-            LiteralOrRegex::parse("regex::"),
-            LiteralOrRegex::Regex(String::new())
+            LiteralOrRegex::parse("regex::").expect("valid regex"),
+            LiteralOrRegex::regex("").expect("valid regex")
         );
     }
 
@@ -91,7 +148,7 @@ mod tests {
     fn test_parse_literal_with_prefix_substring() {
         // "regex:" (single colon) is not the prefix — treated as literal
         assert_eq!(
-            LiteralOrRegex::parse("regex:foo"),
+            LiteralOrRegex::parse("regex:foo").expect("valid literal"),
             LiteralOrRegex::Literal("regex:foo".into())
         );
     }
@@ -107,7 +164,9 @@ mod tests {
     #[test]
     fn test_display_regex() {
         assert_eq!(
-            LiteralOrRegex::Regex("^gpt-.*".into()).to_string(),
+            LiteralOrRegex::regex("^gpt-.*")
+                .expect("valid regex")
+                .to_string(),
             "regex::^gpt-.*"
         );
     }
@@ -130,7 +189,7 @@ mod tests {
     #[test]
     fn test_serde_roundtrip_regex() {
         let w = Wrapper {
-            pattern: LiteralOrRegex::Regex("^gpt-.*".into()),
+            pattern: LiteralOrRegex::regex("^gpt-.*").expect("valid regex"),
         };
         let serialized = toml::to_string(&w).expect("serialize");
         let deserialized: Wrapper = toml::from_str(&serialized).expect("deserialize");
@@ -141,6 +200,126 @@ mod tests {
     fn test_deserialize_from_toml_string() {
         let toml_str = r#"pattern = "regex::^claude-.*""#;
         let w: Wrapper = toml::from_str(toml_str).expect("deserialize");
-        assert_eq!(w.pattern, LiteralOrRegex::Regex("^claude-.*".into()));
+        assert_eq!(
+            w.pattern,
+            LiteralOrRegex::regex("^claude-.*").expect("valid regex")
+        );
+    }
+
+    // --- matches ---
+
+    #[test]
+    fn test_matches_literal_exact() {
+        assert!(
+            LiteralOrRegex::Literal("/v1/chat/completions".into()).matches("/v1/chat/completions")
+        );
+    }
+
+    #[test]
+    fn test_matches_literal_no_partial() {
+        assert!(!LiteralOrRegex::Literal("/v1/chat".into()).matches("/v1/chat/completions"));
+    }
+
+    #[test]
+    fn test_matches_regex_full() {
+        assert!(
+            LiteralOrRegex::regex(".*")
+                .expect("valid regex")
+                .matches("/v1/chat/completions")
+        );
+    }
+
+    #[test]
+    fn test_matches_regex_substring() {
+        // Unanchored regex matches substrings.
+        assert!(
+            LiteralOrRegex::regex("chat")
+                .expect("valid regex")
+                .matches("/v1/chat/completions")
+        );
+        // User can anchor explicitly for full match.
+        assert!(
+            !LiteralOrRegex::regex("^chat$")
+                .expect("valid regex")
+                .matches("/v1/chat/completions")
+        );
+    }
+
+    #[test]
+    fn test_matches_regex_pattern() {
+        assert!(
+            LiteralOrRegex::regex("/v1/.*")
+                .expect("valid regex")
+                .matches("/v1/chat/completions")
+        );
+        assert!(
+            !LiteralOrRegex::regex("/v1/.*")
+                .expect("valid regex")
+                .matches("/v2/chat/completions")
+        );
+    }
+
+    #[test]
+    fn test_parse_regex_invalid_fails() {
+        assert!(LiteralOrRegex::parse("regex::[invalid").is_err());
+    }
+
+    #[test]
+    fn test_deserialize_invalid_regex_fails() {
+        let toml_str = r#"pattern = "regex::[invalid""#;
+        assert!(toml::from_str::<Wrapper>(toml_str).is_err());
+    }
+
+    // --- is_route_allowed ---
+
+    #[test]
+    fn test_is_route_allowed_default_allowlist() {
+        let allowlist = vec![LiteralOrRegex::match_all()];
+        let denylist = vec![];
+        assert!(is_route_allowed(
+            "/v1/chat/completions",
+            &allowlist,
+            &denylist
+        ));
+    }
+
+    #[test]
+    fn test_is_route_allowed_empty_allowlist_denies() {
+        assert!(!is_route_allowed("/v1/chat/completions", &[], &[]));
+    }
+
+    #[test]
+    fn test_is_route_allowed_denylist_overrides_allowlist() {
+        let allowlist = vec![LiteralOrRegex::match_all()];
+        let denylist = vec![LiteralOrRegex::Literal("/v1/chat/completions".into())];
+        assert!(!is_route_allowed(
+            "/v1/chat/completions",
+            &allowlist,
+            &denylist
+        ));
+        assert!(is_route_allowed("/v1/models", &allowlist, &denylist));
+    }
+
+    #[test]
+    fn test_is_route_allowed_literal_allowlist() {
+        let allowlist = vec![
+            LiteralOrRegex::Literal("/v1/chat/completions".into()),
+            LiteralOrRegex::Literal("/v1/models".into()),
+        ];
+        assert!(is_route_allowed("/v1/chat/completions", &allowlist, &[]));
+        assert!(is_route_allowed("/v1/models", &allowlist, &[]));
+        assert!(!is_route_allowed("/v1/embeddings", &allowlist, &[]));
+    }
+
+    #[test]
+    fn test_is_route_allowed_regex_denylist() {
+        let allowlist = vec![LiteralOrRegex::match_all()];
+        let denylist = vec![LiteralOrRegex::regex("/v1/admin.*").expect("valid regex")];
+        assert!(is_route_allowed(
+            "/v1/chat/completions",
+            &allowlist,
+            &denylist
+        ));
+        assert!(!is_route_allowed("/v1/admin/users", &allowlist, &denylist));
     }
 }
