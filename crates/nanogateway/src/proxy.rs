@@ -1,28 +1,36 @@
-use async_trait::async_trait;
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use bytes::Bytes;
-use nanogateway_config::{Config, CredentialError, ProviderConfig, ResolvedCredential, is_allowed};
-use pingora_core::Result;
-use pingora_core::upstreams::peer::HttpPeer;
-use pingora_http::RequestHeader;
-use pingora_proxy::{ProxyHttp, Session};
+use nanogateway_aws::{ResolvedAwsCredential, sign_request};
+use nanogateway_config::{
+    Config, Credential, CredentialError, ProviderConfig, ResolvedCredential, is_allowed,
+};
 use secrecy::ExposeSecret;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-pub struct NanoGatewayProxy {
-    config: Arc<Config>,
-    /// Credentials resolved at startup, keyed by provider name.
-    resolved_credentials: HashMap<String, ResolvedProviderCredentials>,
+pub struct AppState {
+    pub config: Config,
+    pub resolved_credentials: HashMap<String, ResolvedProviderCredentials>,
+    pub http_client: reqwest::Client,
 }
 
-struct ResolvedProviderCredentials {
-    default: ResolvedCredential,
-    special_routes: Vec<Option<ResolvedCredential>>,
+/// A credential that has been resolved at startup, either a simple header-based
+/// credential or an AWS SigV4 credential.
+pub enum ProviderCredential {
+    Simple(ResolvedCredential),
+    Aws(ResolvedAwsCredential),
+}
+
+pub struct ResolvedProviderCredentials {
+    default: ProviderCredential,
+    special_routes: Vec<Option<ProviderCredential>>,
 }
 
 impl ResolvedProviderCredentials {
-    fn for_request(&self, matched_special_route_index: Option<usize>) -> &ResolvedCredential {
+    fn for_request(&self, matched_special_route_index: Option<usize>) -> &ProviderCredential {
         matched_special_route_index
             .and_then(|idx| self.special_routes.get(idx))
             .and_then(|credential| credential.as_ref())
@@ -30,24 +38,39 @@ impl ResolvedProviderCredentials {
     }
 }
 
-fn resolve_provider_credentials(
+async fn resolve_credential(
+    credential: &Credential,
+) -> Result<ProviderCredential, Vec<CredentialError>> {
+    if credential.is_aws() {
+        credential.validate().map_err(|e| vec![e])?;
+        let resolved = nanogateway_aws::resolve_aws_credential(credential).await?;
+        Ok(ProviderCredential::Aws(resolved))
+    } else {
+        credential
+            .resolve()
+            .map(ProviderCredential::Simple)
+            .map_err(|e| vec![e])
+    }
+}
+
+async fn resolve_provider_credentials(
     provider: &ProviderConfig,
-) -> std::result::Result<ResolvedProviderCredentials, Vec<CredentialError>> {
+) -> Result<ResolvedProviderCredentials, Vec<CredentialError>> {
     let mut errors = Vec::new();
     let mut default = None;
 
-    match provider.credential.resolve() {
+    match resolve_credential(&provider.credential).await {
         Ok(resolved) => default = Some(resolved),
-        Err(err) => errors.push(err),
+        Err(errs) => errors.extend(errs),
     }
 
     let mut special_routes = Vec::with_capacity(provider.special_routes.len());
     for special_route in &provider.special_routes {
         match special_route.credential() {
-            Some(credential) => match credential.resolve() {
+            Some(credential) => match resolve_credential(credential).await {
                 Ok(resolved) => special_routes.push(Some(resolved)),
-                Err(err) => {
-                    errors.push(err);
+                Err(errs) => {
+                    errors.extend(errs);
                     special_routes.push(None);
                 }
             },
@@ -80,13 +103,9 @@ fn credential_header(credential: &ResolvedCredential) -> Option<(String, String)
     }
 }
 
-impl NanoGatewayProxy {
-    /// Creates a new proxy, resolving all provider credentials eagerly.
-    ///
-    /// Providers not in `user_specified_providers` are considered optional:
-    /// if their credential fails to resolve (e.g. env var not set), they are
-    /// silently removed. User-specified providers always fail hard.
-    pub fn new(
+impl AppState {
+    /// Creates a new app state, resolving all provider credentials eagerly.
+    pub async fn new(
         mut config: Config,
         user_specified_providers: &HashSet<String>,
     ) -> Result<Self, Vec<CredentialError>> {
@@ -95,16 +114,14 @@ impl NanoGatewayProxy {
         let mut providers_to_remove = Vec::new();
 
         for (name, provider) in &config.providers {
-            match resolve_provider_credentials(provider) {
+            match resolve_provider_credentials(provider).await {
                 Ok(resolved) => {
                     resolved_credentials.insert(name.clone(), resolved);
                 }
                 Err(provider_errors) => {
                     if user_specified_providers.contains(name) {
-                        // User explicitly configured this provider — hard error.
                         errors.extend(provider_errors);
                     } else {
-                        // Builtin default provider — silently skip.
                         for error in provider_errors {
                             tracing::info!("skipping builtin provider `{name}`: {}", error);
                         }
@@ -123,37 +140,13 @@ impl NanoGatewayProxy {
         }
 
         Ok(Self {
-            config: Arc::new(config),
+            config,
             resolved_credentials,
+            http_client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|e| vec![CredentialError::Other(e.to_string())])?,
         })
-    }
-}
-
-/// Indicates whether the request body needs special inspection.
-#[derive(Default)]
-enum BodyInspection {
-    #[default]
-    None,
-    /// Buffer the body and extract the `model` field for allowlist/denylist checking.
-    CheckModel { buffer: Vec<u8> },
-}
-
-/// Per-request context populated in `request_filter`, consumed by later hooks.
-pub struct RequestContext {
-    provider_name: String,
-    downstream_path: String,
-    body_inspection: BodyInspection,
-    matched_special_route_index: Option<usize>,
-}
-
-impl Default for RequestContext {
-    fn default() -> Self {
-        Self {
-            provider_name: String::new(),
-            downstream_path: String::new(),
-            body_inspection: BodyInspection::None,
-            matched_special_route_index: None,
-        }
     }
 }
 
@@ -169,275 +162,291 @@ fn parse_provider_from_path(path: &str) -> Option<(&str, &str)> {
     Some((provider, rest))
 }
 
-#[async_trait]
-impl ProxyHttp for NanoGatewayProxy {
-    type CTX = RequestContext;
+/// The single Axum handler for all requests. Proxies to the upstream provider
+/// identified by the first path segment.
+pub async fn proxy_handler(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<axum::response::Response, StatusCode> {
+    // Parse provider from path.
+    let Some((provider_name, path_without_provider)) = parse_provider_from_path(uri.path()) else {
+        return Ok(error_response(
+            StatusCode::BAD_REQUEST,
+            "missing provider name in path\n",
+        ));
+    };
 
-    fn new_ctx(&self) -> Self::CTX {
-        RequestContext::default()
+    let Some(provider) = state.config.providers.get(provider_name) else {
+        return Ok(error_response(
+            StatusCode::NOT_FOUND,
+            &format!("unknown provider: {provider_name}\n"),
+        ));
+    };
+
+    // Check route allowlist/denylist.
+    if !is_allowed(
+        path_without_provider,
+        provider.route_allowlist.as_deref(),
+        provider.route_denylist.as_deref(),
+    ) {
+        return Ok(error_response(
+            StatusCode::FORBIDDEN,
+            &format!("route not allowed: {path_without_provider}\n"),
+        ));
     }
 
-    /// Runs before proxying. Parses the provider name from the first path segment,
-    /// looks it up in the config, and populates the request context.
-    /// Returns an error response (400/404) early if the path is invalid or the provider is unknown.
-    async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
-        let uri = &session.req_header().uri;
+    // Match special routes.
+    let matched_special_route_index = provider
+        .special_routes
+        .iter()
+        .position(|sr| sr.route().matches(path_without_provider));
 
-        let Some((provider_name, path_without_provider)) = parse_provider_from_path(uri.path())
-        else {
-            let _ = session
-                .respond_error_with_body(
-                    400,
-                    Bytes::from_static(b"missing provider name in path\n"),
-                )
-                .await;
-            return Ok(true);
-        };
-
-        let Some(provider) = self.config.providers.get(provider_name) else {
-            let body = format!("unknown provider: {provider_name}\n");
-            let _ = session
-                .respond_error_with_body(404, Bytes::from(body))
-                .await;
-            return Ok(true);
-        };
-
-        // Check route allowlist/denylist (path without the provider prefix, no query string).
-        if !is_allowed(
-            path_without_provider,
-            provider.route_allowlist.as_deref(),
-            provider.route_denylist.as_deref(),
-        ) {
-            let _ = session
-                .respond_error_with_body(
-                    403,
-                    Bytes::from(format!("route not allowed: {path_without_provider}\n")),
-                )
-                .await;
-            return Ok(true);
-        }
-
-        ctx.matched_special_route_index = provider
-            .special_routes
-            .iter()
-            .position(|special_route| special_route.route().matches(path_without_provider));
-
-        // Check model allowlist/denylist if configured and this is a matched special route.
-        if (provider.model_allowlist.is_some() || provider.model_denylist.is_some())
-            && let Some(idx) = ctx.matched_special_route_index
-        {
-            let special_route = &provider.special_routes[idx];
-
-            // URL-based model extraction (e.g. Google: model is in the path).
-            if special_route.must_check_model_in_url() {
-                match special_route.check_model_in_url(path_without_provider) {
-                    Some(model)
-                        if !is_allowed(
-                            model,
-                            provider.model_allowlist.as_deref(),
-                            provider.model_denylist.as_deref(),
-                        ) =>
-                    {
-                        let _ = session
-                            .respond_error_with_body(
-                                403,
-                                Bytes::from(format!("model not allowed: {model}\n")),
-                            )
-                            .await;
-                        return Ok(true);
-                    }
-                    None => {
-                        // Route should extract model from URL but regex has no capture group;
-                        // deny the request since we can't enforce the model policy.
-                        let _ = session
-                            .respond_error_with_body(
-                                403,
-                                Bytes::from(
-                                    "model not allowed: unable to extract model from URL\n",
-                                ),
-                            )
-                            .await;
-                        return Ok(true);
-                    }
-                    Some(_) => {} // Model is allowed, continue.
-                }
-            }
-
-            // Body-based model extraction (e.g. OpenAI/Anthropic: model is in JSON body).
-            // Note: Pingora connects to the upstream and sends request headers before
-            // `request_body_filter` runs, so a denied model still opens a connection
-            // and leaks headers. No inference is triggered since the body is withheld.
-            if special_route.must_check_model_in_body() {
-                ctx.body_inspection = BodyInspection::CheckModel { buffer: Vec::new() };
-            }
-        }
-
-        ctx.provider_name = provider_name.to_owned();
-        ctx.downstream_path = match uri.query() {
-            Some(querystring) => format!("{path_without_provider}?{querystring}"),
-            None => path_without_provider.to_owned(),
-        };
-
-        Ok(false)
-    }
-
-    /// Buffers and inspects the request body for special routes (e.g. extracting `model`
-    /// from OpenAI-style chat completion requests for allowlist/denylist checking).
-    async fn request_body_filter(
-        &self,
-        session: &mut Session,
-        body: &mut Option<Bytes>,
-        end_of_stream: bool,
-        ctx: &mut Self::CTX,
-    ) -> Result<()>
-    where
-        Self::CTX: Send + Sync,
+    // Check model allowlist/denylist.
+    if (provider.model_allowlist.is_some() || provider.model_denylist.is_some())
+        && let Some(idx) = matched_special_route_index
     {
-        let BodyInspection::CheckModel { buffer } = &mut ctx.body_inspection else {
-            return Ok(());
-        };
+        let special_route = &provider.special_routes[idx];
 
-        // Take the chunk to prevent Pingora from forwarding it upstream before
-        // the model check completes. We'll restore the full body after the check passes.
-        if let Some(data) = body.take() {
-            buffer.extend_from_slice(&data);
+        // URL-based model extraction.
+        if special_route.must_check_model_in_url() {
+            match special_route.check_model_in_url(path_without_provider) {
+                Some(model)
+                    if !is_allowed(
+                        model,
+                        provider.model_allowlist.as_deref(),
+                        provider.model_denylist.as_deref(),
+                    ) =>
+                {
+                    return Ok(error_response(
+                        StatusCode::FORBIDDEN,
+                        &format!("model not allowed: {model}\n"),
+                    ));
+                }
+                None => {
+                    return Ok(error_response(
+                        StatusCode::FORBIDDEN,
+                        "model not allowed: unable to extract model from URL\n",
+                    ));
+                }
+                Some(_) => {}
+            }
         }
 
-        if !end_of_stream {
-            return Ok(());
-        }
+        // Body-based model extraction.
+        if special_route.must_check_model_in_body() {
+            let parsed: serde_json::Value = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(_) => {
+                    return Ok(error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid JSON body\n",
+                    ));
+                }
+            };
 
-        // Parse the buffered body as JSON and extract the `model` field.
-        let parsed: serde_json::Value = match serde_json::from_slice(buffer) {
-            Ok(v) => v,
-            Err(_) => {
-                let _ = session
-                    .respond_error_with_body(400, Bytes::from_static(b"invalid JSON body\n"))
-                    .await;
-                return pingora_core::Error::e_explain(
-                    pingora_core::ErrorType::HTTPStatus(400),
-                    "invalid JSON body",
+            let Some(model) = parsed.get("model").and_then(|v| v.as_str()) else {
+                return Ok(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "missing `model` field in request body\n",
+                ));
+            };
+
+            if !is_allowed(
+                model,
+                provider.model_allowlist.as_deref(),
+                provider.model_denylist.as_deref(),
+            ) {
+                return Ok(error_response(
+                    StatusCode::FORBIDDEN,
+                    &format!("model not allowed: {model}\n"),
+                ));
+            }
+        }
+    }
+
+    // Resolve the credential for this request (may be a special-route override).
+    let credential = state
+        .resolved_credentials
+        .get(provider_name)
+        .map(|creds| creds.for_request(matched_special_route_index));
+
+    // For AWS credentials, derive the full hostname from the credential's
+    // service_subdomain and region. This must happen per-request because
+    // special routes can override the credential (and thus region).
+    let hostname = match credential {
+        Some(ProviderCredential::Aws(aws_cred)) => format!(
+            "{}.{}.{}",
+            aws_cred.service_subdomain(),
+            aws_cred.region(),
+            provider.hostname,
+        ),
+        _ => provider.hostname.clone(),
+    };
+
+    // Build upstream URL.
+    let downstream_path = match uri.query() {
+        Some(qs) => format!("{path_without_provider}?{qs}"),
+        None => path_without_provider.to_owned(),
+    };
+    let scheme = if provider.use_tls { "https" } else { "http" };
+    let upstream_url = format!("{scheme}://{hostname}{downstream_path}");
+
+    // Build upstream headers: start with downstream headers (filtered), then override
+    // with credential headers. Using a HeaderMap ensures insert() replaces, not appends.
+    let mut upstream_headers = filter_proxy_headers(&headers);
+    upstream_headers.insert(
+        "host",
+        hostname
+            .parse()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    );
+
+    // Inject credential (insert overrides any matching downstream header).
+    match credential {
+        Some(ProviderCredential::Simple(resolved)) => {
+            if let Some((header_name, header_value)) = credential_header(resolved) {
+                upstream_headers.insert(
+                    reqwest::header::HeaderName::from_bytes(header_name.as_bytes())
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                    header_value
+                        .parse()
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
                 );
             }
-        };
-
-        let Some(model) = parsed.get("model").and_then(|v| v.as_str()) else {
-            let _ = session
-                .respond_error_with_body(
-                    400,
-                    Bytes::from_static(b"missing `model` field in request body\n"),
-                )
-                .await;
-            return pingora_core::Error::e_explain(
-                pingora_core::ErrorType::HTTPStatus(400),
-                "missing `model` field in request body",
-            );
-        };
-
-        // Check model against allowlist/denylist.
-        let provider = &self.config.providers[&ctx.provider_name];
-        if !is_allowed(
-            model,
-            provider.model_allowlist.as_deref(),
-            provider.model_denylist.as_deref(),
-        ) {
-            let _ = session
-                .respond_error_with_body(403, Bytes::from(format!("model not allowed: {model}\n")))
-                .await;
-            return pingora_core::Error::e_explain(
-                pingora_core::ErrorType::HTTPStatus(403),
-                format!("model not allowed: {model}"),
-            );
         }
+        Some(ProviderCredential::Aws(aws_credential)) => {
+            let content_type = headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_owned();
 
-        // Model check passed — restore the full buffered body for upstream forwarding.
-        *body = Some(Bytes::from(std::mem::take(buffer)));
+            // Ensure the content-type used for signing is also on the upstream request.
+            // If the client omitted it, the fallback must be inserted so the
+            // signature and the actual request agree.
+            if !upstream_headers.contains_key("content-type") {
+                upstream_headers.insert(
+                    reqwest::header::CONTENT_TYPE,
+                    content_type
+                        .parse()
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                );
+            }
 
-        Ok(())
-    }
+            let signing_headers: Vec<(String, String)> = vec![
+                ("host".to_owned(), hostname.clone()),
+                ("content-type".to_owned(), content_type),
+            ];
 
-    /// Returns the upstream peer to connect to, based on the provider resolved in `request_filter`.
-    /// If the hostname includes a port (e.g. "localhost:3000"), it is used as-is.
-    /// Otherwise, defaults to 443 for TLS or 80 for plain HTTP.
-    async fn upstream_peer(
-        &self,
-        _session: &mut Session,
-        ctx: &mut Self::CTX,
-    ) -> Result<Box<HttpPeer>> {
-        // Safe: request_filter already validated the provider exists.
-        let provider = &self.config.providers[&ctx.provider_name];
-
-        let (host, port) = match provider.hostname.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (provider.hostname.as_str(), None),
-        };
-
-        let addr = match port {
-            Some(p) => format!("{host}:{p}"),
-            None if provider.use_tls => format!("{host}:443"),
-            None => format!("{host}:80"),
-        };
-
-        let sni = if provider.use_tls {
-            host.to_owned()
-        } else {
-            String::new()
-        };
-
-        let peer = Box::new(HttpPeer::new(addr, provider.use_tls, sni));
-        Ok(peer)
-    }
-
-    /// Modifies the request before it's sent upstream: strips the provider prefix from
-    /// the path and sets the Host header to the upstream hostname.
-    async fn upstream_request_filter(
-        &self,
-        _session: &mut Session,
-        upstream_request: &mut RequestHeader,
-        ctx: &mut Self::CTX,
-    ) -> Result<()> {
-        // Strip the provider prefix from the path
-        let uri: http::Uri = ctx.downstream_path.parse().map_err(|e| {
-            pingora_core::Error::explain(
-                pingora_core::ErrorType::HTTPStatus(400),
-                format!("bad URI: {e}"),
+            let signed = sign_request(
+                aws_credential,
+                method.as_str(),
+                &downstream_path,
+                &signing_headers,
+                &body,
             )
-        })?;
-        upstream_request.set_uri(uri);
-
-        // Safe: request_filter already validated the provider exists.
-        let provider = &self.config.providers[&ctx.provider_name];
-
-        // Set the Host header to the upstream hostname
-        upstream_request
-            .insert_header("Host", &provider.hostname)
+            .await
             .map_err(|e| {
-                pingora_core::Error::explain(
-                    pingora_core::ErrorType::HTTPStatus(400),
-                    format!("bad header: {e}"),
-                )
+                tracing::error!("AWS signing failed: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
             })?;
 
-        // Inject the resolved credential as an HTTP header, overriding any existing one.
-        let credential_header =
-            self.resolved_credentials
-                .get(&ctx.provider_name)
-                .and_then(|credentials| {
-                    credential_header(credentials.for_request(ctx.matched_special_route_index))
-                });
-        if let Some((header_name, header_value)) = credential_header {
-            upstream_request
-                .insert_header(header_name, header_value)
-                .map_err(|e| {
-                    pingora_core::Error::explain(
-                        pingora_core::ErrorType::HTTPStatus(400),
-                        format!("bad header: {e}"),
-                    )
-                })?;
+            for (header_name, header_value) in &signed.headers {
+                upstream_headers.insert(
+                    reqwest::header::HeaderName::from_bytes(header_name.as_bytes())
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                    header_value
+                        .parse()
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                );
+            }
         }
-
-        Ok(())
+        None => {}
     }
+
+    let upstream_req = state
+        .http_client
+        .request(method, &upstream_url)
+        .headers(upstream_headers);
+
+    let upstream_resp = upstream_req.body(body).send().await.map_err(|e| {
+        tracing::error!("upstream request failed: {e}");
+        StatusCode::BAD_GATEWAY
+    })?;
+
+    let status = upstream_resp.status();
+    let resp_headers = upstream_resp.headers().clone();
+
+    // Stream the response body through instead of buffering it.
+    // This is critical for streaming endpoints (SSE, event-stream) where
+    // the client needs to see tokens as they arrive.
+    let resp_body = upstream_resp.bytes_stream();
+
+    let filtered_resp_headers = filter_proxy_headers(&resp_headers);
+    let mut response = axum::response::Response::builder().status(status);
+    for (name, value) in &filtered_resp_headers {
+        response = response.header(name, value);
+    }
+    response
+        .body(Body::from_stream(resp_body))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// Headers that a proxy must not forward (RFC 7230 §6.1 hop-by-hop headers,
+/// plus `host` and `content-length` which the proxy sets itself).
+const PROXY_SKIP_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    // RFC 7230 §6.1 hop-by-hop headers
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// Filters headers for proxying: removes hop-by-hop headers (RFC 7230 §6.1),
+/// `host`, `content-length`, and any headers listed in the `Connection` header.
+fn filter_proxy_headers(headers: &HeaderMap) -> reqwest::header::HeaderMap {
+    // The `Connection` header may list additional per-connection headers to strip.
+    let connection_headers: Vec<String> = headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+
+    let mut filtered = reqwest::header::HeaderMap::new();
+    for (name, value) in headers {
+        let name_str = name.as_str();
+        if !PROXY_SKIP_HEADERS.contains(&name_str)
+            && !connection_headers.iter().any(|h| h == name_str)
+            && let Ok(n) = reqwest::header::HeaderName::from_bytes(name_str.as_bytes())
+        {
+            filtered.append(n, value.clone());
+        }
+    }
+    filtered
+}
+
+fn error_response(status: StatusCode, message: &str) -> axum::response::Response {
+    axum::response::Response::builder()
+        .status(status)
+        .body(Body::from(message.to_owned()))
+        .unwrap_or_else(|_| {
+            // This can only fail if the status code itself is invalid,
+            // which can't happen since we just used it above.
+            let mut resp = axum::response::Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            resp
+        })
 }
 
 #[cfg(test)]
@@ -461,6 +470,113 @@ mod tests {
     #[test]
     fn test_parse_provider_from_path_empty() {
         assert!(parse_provider_from_path("/").is_none());
+    }
+
+    fn header_map(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (k, v) in pairs {
+            map.append(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).expect("valid header name"),
+                v.parse().expect("valid header value"),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_keeps_normal_headers() {
+        let headers = header_map(&[
+            ("content-type", "application/json"),
+            ("accept", "*/*"),
+            ("x-custom", "value"),
+        ]);
+        let filtered = filter_proxy_headers(&headers);
+        assert_eq!(filtered.get("content-type").unwrap(), "application/json");
+        assert_eq!(filtered.get("accept").unwrap(), "*/*");
+        assert_eq!(filtered.get("x-custom").unwrap(), "value");
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_strips_hop_by_hop() {
+        let headers = header_map(&[
+            ("content-type", "application/json"),
+            ("connection", "keep-alive"),
+            ("keep-alive", "timeout=5"),
+            ("transfer-encoding", "chunked"),
+            ("te", "trailers"),
+            ("trailer", "Expires"),
+            ("upgrade", "websocket"),
+            ("proxy-authenticate", "Basic"),
+            ("proxy-authorization", "Basic abc"),
+        ]);
+        let filtered = filter_proxy_headers(&headers);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered.get("content-type").unwrap(), "application/json");
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_strips_host_and_content_length() {
+        let headers = header_map(&[
+            ("host", "example.com"),
+            ("content-length", "42"),
+            ("accept", "*/*"),
+        ]);
+        let filtered = filter_proxy_headers(&headers);
+        assert!(filtered.get("host").is_none());
+        assert!(filtered.get("content-length").is_none());
+        assert_eq!(filtered.get("accept").unwrap(), "*/*");
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_strips_connection_listed_headers() {
+        let headers = header_map(&[
+            ("connection", "close, x-custom-hop"),
+            ("x-custom-hop", "secret"),
+            ("x-other", "keep"),
+        ]);
+        let filtered = filter_proxy_headers(&headers);
+        assert!(filtered.get("connection").is_none());
+        assert!(filtered.get("x-custom-hop").is_none());
+        assert_eq!(filtered.get("x-other").unwrap(), "keep");
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_preserves_multi_valued_headers() {
+        let headers = header_map(&[
+            ("set-cookie", "a=1"),
+            ("set-cookie", "b=2"),
+            ("set-cookie", "c=3"),
+            ("x-single", "only-one"),
+        ]);
+        let filtered = filter_proxy_headers(&headers);
+        let cookies: Vec<&str> = filtered
+            .get_all("set-cookie")
+            .iter()
+            .map(|v| v.to_str().expect("valid"))
+            .collect();
+        assert_eq!(cookies, vec!["a=1", "b=2", "c=3"]);
+        assert_eq!(filtered.get("x-single").unwrap(), "only-one");
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_strips_multiple_connection_headers() {
+        let headers = header_map(&[
+            ("connection", "close"),
+            ("connection", "x-custom-hop"),
+            ("x-custom-hop", "secret"),
+            ("x-other", "keep"),
+        ]);
+        let filtered = filter_proxy_headers(&headers);
+        assert!(filtered.get("connection").is_none());
+        assert!(filtered.get("x-custom-hop").is_none());
+        assert_eq!(filtered.get("x-other").unwrap(), "keep");
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_empty() {
+        let headers = HeaderMap::new();
+        let filtered = filter_proxy_headers(&headers);
+        assert!(filtered.is_empty());
     }
 
     #[test]

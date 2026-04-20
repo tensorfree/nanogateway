@@ -9,6 +9,25 @@ use std::fmt;
 pub enum Credential {
     #[default]
     None,
+    Aws {
+        #[serde(default)]
+        access_key_id: Option<CredentialSource>,
+        #[serde(default)]
+        secret_access_key: Option<CredentialSource>,
+        #[serde(default)]
+        session_token: Option<CredentialSource>,
+        /// AWS region source. Supports:
+        /// - `"env::AWS_REGION"` — read from env var (default)
+        /// - `"sdk"` — auto-detect from `~/.aws/config`, IMDS, etc.
+        /// - `"us-east-1"` — use literal region
+        #[serde(default = "default_aws_region")]
+        region: LiteralOrCredentialSource,
+        /// The SigV4 signing service name (e.g. `bedrock`).
+        service_name: String,
+        /// The hostname subdomain prefix (e.g. `bedrock-runtime`).
+        /// Used for hostname derivation: `{service_subdomain}.{region}.{hostname}`.
+        service_subdomain: String,
+    },
     Bearer {
         source: CredentialSource,
     },
@@ -27,11 +46,59 @@ pub enum ResolvedCredential {
 }
 
 impl Credential {
+    /// Returns `true` if this is an `Aws` credential.
+    pub fn is_aws(&self) -> bool {
+        matches!(self, Credential::Aws { .. })
+    }
+
+    /// Validates the credential configuration.
+    ///
+    /// For AWS credentials, checks that access_key_id and secret_access_key
+    /// are either both present or both absent, and that session_token is not
+    /// specified without the key pair.
+    pub fn validate(&self) -> Result<(), CredentialError> {
+        if let Credential::Aws {
+            access_key_id,
+            secret_access_key,
+            session_token,
+            ..
+        } = self
+        {
+            match (access_key_id, secret_access_key) {
+                (Some(_), None) => {
+                    return Err(CredentialError::AwsPartialKeys(
+                        "`access_key_id` requires `secret_access_key`".to_owned(),
+                    ));
+                }
+                (None, Some(_)) => {
+                    return Err(CredentialError::AwsPartialKeys(
+                        "`secret_access_key` requires `access_key_id`".to_owned(),
+                    ));
+                }
+                (None, None) if session_token.is_some() => {
+                    return Err(CredentialError::AwsPartialKeys(
+                        "`session_token` requires `access_key_id` and `secret_access_key`"
+                            .to_owned(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Resolves the credential by loading the secret from its source.
     /// Should be called once at startup.
+    ///
+    /// AWS credentials cannot be resolved with this method (they require async).
+    /// Use `nanogateway_aws::resolve_aws_credential` instead.
     pub fn resolve(&self) -> Result<ResolvedCredential, CredentialError> {
         match self {
             Credential::None => Ok(ResolvedCredential::None),
+            Credential::Aws { .. } => Err(CredentialError::AwsResolve(
+                "AWS credentials must be resolved via `nanogateway_aws::resolve_aws_credential`"
+                    .to_owned(),
+            )),
             Credential::Bearer { source } => {
                 let token = resolve_source(source)?;
                 Ok(ResolvedCredential::Bearer(SecretString::from(token)))
@@ -70,11 +137,17 @@ pub enum CredentialError {
     EnvVarNotFound { var_name: String },
     #[error("invalid HTTP header name: `{header}`")]
     InvalidHeaderName { header: String },
+    #[error("invalid AWS credential configuration: {0}")]
+    AwsPartialKeys(String),
+    #[error("AWS credential resolution error: {0}")]
+    AwsResolve(String),
+    #[error("{0}")]
+    Other(String),
 }
 
 /// Where a credential value is loaded from.
 ///
-/// Uses a `prefix::value` string format, following the TensorZero convention:
+/// Uses a `prefix::value` string format:
 /// - `"env::MY_API_KEY"` → read from the `MY_API_KEY` environment variable
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialSource {
@@ -121,6 +194,59 @@ impl Serialize for CredentialSource {
     {
         serializer.serialize_str(&self.to_string())
     }
+}
+
+/// A value that is either a literal string or an env-var reference.
+///
+/// - `"env::AWS_REGION"` → read from the `AWS_REGION` environment variable
+/// - `"us-east-1"` → literal value
+/// - `"sdk"` → literal (interpreted by the consumer)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiteralOrCredentialSource {
+    Literal(String),
+    Env(String),
+}
+
+impl LiteralOrCredentialSource {
+    fn parse(s: &str) -> Self {
+        if let Some(var_name) = s.strip_prefix(ENV_PREFIX) {
+            LiteralOrCredentialSource::Env(var_name.to_owned())
+        } else {
+            LiteralOrCredentialSource::Literal(s.to_owned())
+        }
+    }
+}
+
+impl fmt::Display for LiteralOrCredentialSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LiteralOrCredentialSource::Literal(val) => write!(f, "{val}"),
+            LiteralOrCredentialSource::Env(var) => write!(f, "{ENV_PREFIX}{var}"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LiteralOrCredentialSource {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        Ok(LiteralOrCredentialSource::parse(&s))
+    }
+}
+
+impl Serialize for LiteralOrCredentialSource {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+fn default_aws_region() -> LiteralOrCredentialSource {
+    LiteralOrCredentialSource::Env("AWS_REGION".to_owned())
 }
 
 #[cfg(test)]
@@ -243,5 +369,165 @@ mod tests {
     #[test]
     fn test_credential_default_is_none() {
         assert!(matches!(Credential::default(), Credential::None));
+    }
+
+    #[test]
+    fn test_deserialize_credential_aws_env() {
+        let toml_str = r#"
+            type = "aws"
+            access_key_id = "env::AWS_ACCESS_KEY_ID"
+            secret_access_key = "env::AWS_SECRET_ACCESS_KEY"
+            region = "env::AWS_REGION"
+            service_name = "bedrock"
+            service_subdomain = "bedrock-runtime"
+        "#;
+        let cred: Credential = toml::from_str(toml_str).expect("deserialize");
+        match &cred {
+            Credential::Aws {
+                access_key_id,
+                secret_access_key,
+                session_token,
+                region,
+                service_name,
+                ..
+            } => {
+                assert_eq!(
+                    *access_key_id,
+                    Some(CredentialSource::Env("AWS_ACCESS_KEY_ID".into()))
+                );
+                assert_eq!(
+                    *secret_access_key,
+                    Some(CredentialSource::Env("AWS_SECRET_ACCESS_KEY".into()))
+                );
+                assert!(session_token.is_none());
+                assert_eq!(*region, LiteralOrCredentialSource::Env("AWS_REGION".into()));
+                assert_eq!(service_name, "bedrock");
+            }
+            other => panic!("expected Aws, got {other:?}"),
+        }
+        cred.validate().expect("validation should pass");
+    }
+
+    #[test]
+    fn test_deserialize_credential_aws_env_with_session_token() {
+        let toml_str = r#"
+            type = "aws"
+            access_key_id = "env::AWS_ACCESS_KEY_ID"
+            secret_access_key = "env::AWS_SECRET_ACCESS_KEY"
+            session_token = "env::AWS_SESSION_TOKEN"
+            service_name = "bedrock"
+            service_subdomain = "bedrock-runtime"
+        "#;
+        let cred: Credential = toml::from_str(toml_str).expect("deserialize");
+        match &cred {
+            Credential::Aws {
+                session_token,
+                region,
+                ..
+            } => {
+                assert_eq!(
+                    *session_token,
+                    Some(CredentialSource::Env("AWS_SESSION_TOKEN".into()))
+                );
+                // No region set — defaults to env::AWS_REGION.
+                assert_eq!(*region, LiteralOrCredentialSource::Env("AWS_REGION".into()));
+            }
+            other => panic!("expected Aws, got {other:?}"),
+        }
+        cred.validate().expect("validation should pass");
+    }
+
+    #[test]
+    fn test_deserialize_credential_aws_sdk() {
+        let toml_str = r#"
+            type = "aws"
+            service_name = "bedrock"
+            service_subdomain = "bedrock-runtime"
+        "#;
+        let cred: Credential = toml::from_str(toml_str).expect("deserialize");
+        match &cred {
+            Credential::Aws {
+                access_key_id,
+                secret_access_key,
+                session_token,
+                service_name,
+                ..
+            } => {
+                assert!(access_key_id.is_none());
+                assert!(secret_access_key.is_none());
+                assert!(session_token.is_none());
+                assert_eq!(service_name, "bedrock");
+            }
+            other => panic!("expected Aws, got {other:?}"),
+        }
+        cred.validate().expect("validation should pass");
+    }
+
+    #[test]
+    fn test_credential_aws_validate_partial_access_key_only() {
+        let toml_str = r#"
+            type = "aws"
+            access_key_id = "env::AWS_ACCESS_KEY_ID"
+            service_name = "bedrock"
+            service_subdomain = "bedrock-runtime"
+        "#;
+        let cred: Credential = toml::from_str(toml_str).expect("deserialize");
+        let err = cred.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("secret_access_key"),
+            "expected error about secret_access_key, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_credential_aws_validate_partial_secret_key_only() {
+        let toml_str = r#"
+            type = "aws"
+            secret_access_key = "env::AWS_SECRET_ACCESS_KEY"
+            service_name = "bedrock"
+            service_subdomain = "bedrock-runtime"
+        "#;
+        let cred: Credential = toml::from_str(toml_str).expect("deserialize");
+        let err = cred.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("access_key_id"),
+            "expected error about access_key_id, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_credential_aws_validate_session_token_without_keys() {
+        let toml_str = r#"
+            type = "aws"
+            session_token = "env::AWS_SESSION_TOKEN"
+            service_name = "bedrock"
+            service_subdomain = "bedrock-runtime"
+        "#;
+        let cred: Credential = toml::from_str(toml_str).expect("deserialize");
+        let err = cred.validate().unwrap_err();
+        assert!(
+            err.to_string().contains("session_token"),
+            "expected error about session_token, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_credential_aws_missing_service() {
+        let toml_str = r#"
+            type = "aws"
+        "#;
+        assert!(toml::from_str::<Credential>(toml_str).is_err());
+    }
+
+    #[test]
+    fn test_credential_aws_is_aws() {
+        let toml_str = r#"
+            type = "aws"
+            service_name = "bedrock"
+            service_subdomain = "bedrock-runtime"
+        "#;
+        let cred: Credential = toml::from_str(toml_str).expect("deserialize");
+        assert!(cred.is_aws());
+        assert!(!Credential::None.is_aws());
     }
 }

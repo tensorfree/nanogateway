@@ -1,4 +1,5 @@
 use super::helpers::{start_gateway, start_mock_upstream, write_mock_provider_config};
+use futures_util::StreamExt;
 
 #[tokio::test]
 async fn test_unknown_provider_returns_404() {
@@ -95,4 +96,52 @@ async fn test_query_string_on_bare_provider_path() {
     assert_eq!(resp.status(), 200);
     let body: serde_json::Value = resp.json().await.expect("parse json");
     assert_eq!(body["args"]["foo"], "bar");
+}
+
+/// Verify the proxy streams responses instead of buffering them.
+/// The mock sends 3 chunks with 500ms delays (~1s total).
+/// If the proxy buffers, the first chunk arrives after ~1s.
+/// If the proxy streams, the first chunk arrives almost immediately.
+#[tokio::test]
+async fn test_response_is_streamed_not_buffered() {
+    let mock_port = start_mock_upstream();
+    let tmp = write_mock_provider_config(mock_port);
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = reqwest::Client::new()
+        .get(gw.url("/mock/slow-stream"))
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 200);
+
+    let start = std::time::Instant::now();
+    let mut stream = resp.bytes_stream();
+    let first_chunk = stream
+        .next()
+        .await
+        .expect("expected a chunk")
+        .expect("chunk error");
+    let first_chunk_time = start.elapsed();
+
+    // Drain the rest.
+    while let Some(chunk) = stream.next().await {
+        let _ = chunk.expect("chunk error");
+    }
+    let total_time = start.elapsed();
+
+    assert!(!first_chunk.is_empty(), "first chunk should not be empty");
+    // If streaming: first chunk arrives in <200ms. If buffered: ~1s.
+    assert!(
+        first_chunk_time.as_millis() < 500,
+        "first chunk took {}ms — proxy may be buffering instead of streaming",
+        first_chunk_time.as_millis()
+    );
+    // Total time should be ~1s (3 chunks * 500ms delay).
+    assert!(
+        total_time.as_millis() >= 800,
+        "total time was {}ms — mock should take ~1s",
+        total_time.as_millis()
+    );
 }

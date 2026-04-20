@@ -1,13 +1,18 @@
 mod cli;
 mod proxy;
 
+use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::routing::any;
 use clap::Parser;
-use pingora_core::server::Server;
 use std::collections::HashSet;
 use std::process::ExitCode;
+use std::sync::Arc;
+use tower_http::decompression::RequestDecompressionLayer;
 use tracing_subscriber::EnvFilter;
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -27,17 +32,8 @@ fn main() -> ExitCode {
         None => (nanogateway_config::Config::default(), HashSet::new()),
     };
 
-    let mut server = match Server::new(None) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!("failed to create server: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    server.bootstrap();
-
-    let gateway = match proxy::NanoGatewayProxy::new(config, &user_specified_providers) {
-        Ok(g) => g,
+    let state = match proxy::AppState::new(config, &user_specified_providers).await {
+        Ok(s) => Arc::new(s),
         Err(errors) => {
             for e in &errors {
                 tracing::error!("{e}");
@@ -45,24 +41,36 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut proxy_service = pingora_proxy::http_proxy_service(&server.configuration, gateway);
+
+    let app = Router::new()
+        .route("/", any(proxy::proxy_handler))
+        .route("/{*path}", any(proxy::proxy_handler))
+        .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
+        // Accept encoded requests and transparently decompress them.
+        // Supported encodings: gzip, br, zstd.
+        .layer(RequestDecompressionLayer::new())
+        .with_state(state);
 
     let bind_address = args.bind_address.to_string();
+    let listener = match tokio::net::TcpListener::bind(&bind_address).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!("failed to bind to {bind_address}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
-    #[cfg(not(feature = "e2e_tests"))]
-    proxy_service.add_tcp(&bind_address);
-    // In e2e tests, we enable `SO_REUSEPORT` so that the test harness can hold a socket
-    // on the same port to avoid a TOCTOU race when discovering a free port.
-    // See `tests/proxy.rs` for details.
-    #[cfg(feature = "e2e_tests")]
-    {
-        let mut sock_opt = pingora_core::listeners::TcpSocketOptions::default();
-        sock_opt.so_reuseport = Some(true);
-        proxy_service.add_tcp_with_settings(&bind_address, sock_opt);
+    // Log the actual bound address (port may differ from requested if port 0 was used).
+    let local_addr = listener.local_addr();
+    match &local_addr {
+        Ok(addr) => tracing::info!("listening on {addr}"),
+        Err(_) => tracing::info!("listening on {bind_address}"),
     }
 
-    server.add_service(proxy_service);
+    if let Err(e) = axum::serve(listener, app).await {
+        tracing::error!("server error: {e}");
+        return ExitCode::FAILURE;
+    }
 
-    tracing::info!("listening on {bind_address}");
-    server.run_forever();
+    ExitCode::SUCCESS
 }

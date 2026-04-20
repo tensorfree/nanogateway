@@ -2,7 +2,9 @@ mod credential;
 mod deep_merge;
 mod literal_or_regex;
 
-pub use credential::{Credential, CredentialError, CredentialSource, ResolvedCredential};
+pub use credential::{
+    Credential, CredentialError, CredentialSource, LiteralOrCredentialSource, ResolvedCredential,
+};
 pub use literal_or_regex::{LiteralOrRegex, is_allowed};
 
 use serde::{Deserialize, Serialize};
@@ -85,6 +87,26 @@ pub enum SpecialRoute {
         #[serde(default)]
         credential: Option<Credential>,
     },
+    AwsBedrockInvokeModel {
+        route: LiteralOrRegex,
+        #[serde(default)]
+        credential: Option<Credential>,
+    },
+    AwsBedrockConverse {
+        route: LiteralOrRegex,
+        #[serde(default)]
+        credential: Option<Credential>,
+    },
+    AwsBedrockConverseStream {
+        route: LiteralOrRegex,
+        #[serde(default)]
+        credential: Option<Credential>,
+    },
+    AwsBedrockInvokeModelWithResponseStream {
+        route: LiteralOrRegex,
+        #[serde(default)]
+        credential: Option<Credential>,
+    },
     GoogleV1betaModelsGenerateContent {
         route: LiteralOrRegex,
         #[serde(default)]
@@ -112,6 +134,10 @@ impl SpecialRoute {
     pub fn route(&self) -> &LiteralOrRegex {
         match self {
             SpecialRoute::AnthropicV1Messages { route, .. }
+            | SpecialRoute::AwsBedrockConverse { route, .. }
+            | SpecialRoute::AwsBedrockConverseStream { route, .. }
+            | SpecialRoute::AwsBedrockInvokeModel { route, .. }
+            | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { route, .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { route, .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { route, .. }
             | SpecialRoute::OpenaiV1ChatCompletions { route, .. }
@@ -123,6 +149,10 @@ impl SpecialRoute {
     pub fn credential(&self) -> Option<&Credential> {
         match self {
             SpecialRoute::AnthropicV1Messages { credential, .. }
+            | SpecialRoute::AwsBedrockConverse { credential, .. }
+            | SpecialRoute::AwsBedrockConverseStream { credential, .. }
+            | SpecialRoute::AwsBedrockInvokeModel { credential, .. }
+            | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { credential, .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { credential, .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { credential, .. }
             | SpecialRoute::OpenaiV1ChatCompletions { credential, .. }
@@ -135,31 +165,52 @@ impl SpecialRoute {
     /// or the capture failed.
     pub fn check_model_in_url<'a>(&self, path: &'a str) -> Option<&'a str> {
         match self {
-            SpecialRoute::GoogleV1betaModelsGenerateContent { route, .. }
+            // URL-based model extraction (model is in the path).
+            SpecialRoute::AwsBedrockConverse { route, .. }
+            | SpecialRoute::AwsBedrockConverseStream { route, .. }
+            | SpecialRoute::AwsBedrockInvokeModel { route, .. }
+            | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { route, .. }
+            | SpecialRoute::GoogleV1betaModelsGenerateContent { route, .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { route, .. } => {
                 route.capture(path)
             }
-            _ => None,
+            // Body-based model extraction — no URL extraction.
+            SpecialRoute::AnthropicV1Messages { .. }
+            | SpecialRoute::OpenaiV1ChatCompletions { .. }
+            | SpecialRoute::OpenaiV1Responses { .. } => None,
         }
     }
 
     /// Returns `true` if this route type extracts the model from the URL path.
     pub fn must_check_model_in_url(&self) -> bool {
-        matches!(
-            self,
-            SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
-                | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. }
-        )
+        match self {
+            SpecialRoute::AwsBedrockConverse { .. }
+            | SpecialRoute::AwsBedrockConverseStream { .. }
+            | SpecialRoute::AwsBedrockInvokeModel { .. }
+            | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. }
+            | SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
+            | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => true,
+
+            SpecialRoute::AnthropicV1Messages { .. }
+            | SpecialRoute::OpenaiV1ChatCompletions { .. }
+            | SpecialRoute::OpenaiV1Responses { .. } => false,
+        }
     }
 
     /// Returns `true` if this route type extracts the model from the JSON request body.
     pub fn must_check_model_in_body(&self) -> bool {
-        matches!(
-            self,
+        match self {
             SpecialRoute::AnthropicV1Messages { .. }
-                | SpecialRoute::OpenaiV1ChatCompletions { .. }
-                | SpecialRoute::OpenaiV1Responses { .. }
-        )
+            | SpecialRoute::OpenaiV1ChatCompletions { .. }
+            | SpecialRoute::OpenaiV1Responses { .. } => true,
+
+            SpecialRoute::AwsBedrockConverse { .. }
+            | SpecialRoute::AwsBedrockConverseStream { .. }
+            | SpecialRoute::AwsBedrockInvokeModel { .. }
+            | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. }
+            | SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
+            | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => false,
+        }
     }
 }
 
@@ -281,8 +332,8 @@ mod tests {
             Some(vec![LiteralOrRegex::Literal("my-model-deprecated".into())].as_slice())
         );
 
-        // Total provider count: 3 (openai + anthropic merged with builtin + custom)
-        assert_eq!(config.providers.len(), 4);
+        // Total provider count: builtin (openai + anthropic + google_ai_studio + aws_bedrock) + custom
+        assert_eq!(config.providers.len(), 5);
     }
 
     #[test]
@@ -529,7 +580,8 @@ mod tests {
 
     #[test]
     fn test_must_check_model_in_url() {
-        let route = LiteralOrRegex::Literal("/v1beta/models/gemini-2.0-flash:generateContent".into());
+        let route =
+            LiteralOrRegex::Literal("/v1beta/models/gemini-2.0-flash:generateContent".into());
         let google = SpecialRoute::GoogleV1betaModelsGenerateContent {
             route: route.clone(),
             credential: None,
@@ -556,8 +608,7 @@ mod tests {
     #[test]
     fn test_check_model_in_url_no_capture_group() {
         // Regex without a capture group — matches but cannot extract the model.
-        let route =
-            LiteralOrRegex::parse("regex::/v1beta/models/[^/]+:generateContent").unwrap();
+        let route = LiteralOrRegex::parse("regex::/v1beta/models/[^/]+:generateContent").unwrap();
         let special = SpecialRoute::GoogleV1betaModelsGenerateContent {
             route,
             credential: None,
@@ -581,9 +632,6 @@ mod tests {
 
         let path = "/v1beta/models/gemini-2.0-flash:generateContent";
         assert!(special.must_check_model_in_url());
-        assert_eq!(
-            special.check_model_in_url(path),
-            Some("gemini-2.0-flash")
-        );
+        assert_eq!(special.check_model_in_url(path), Some("gemini-2.0-flash"));
     }
 }

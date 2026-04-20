@@ -6,6 +6,16 @@ special_routes = [
     { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
 ]
 
+[providers.aws_bedrock]
+hostname = "amazonaws.com"
+credential = { type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime" }
+special_routes = [
+    { type = "aws_bedrock_converse", route = "regex::/model/([^/]+)/converse$" },
+    { type = "aws_bedrock_converse_stream", route = "regex::/model/([^/]+)/converse-stream$" },
+    { type = "aws_bedrock_invoke_model", route = "regex::/model/([^/]+)/invoke$" },
+    { type = "aws_bedrock_invoke_model_with_response_stream", route = "regex::/model/([^/]+)/invoke-with-response-stream$" },
+]
+
 [providers.google_ai_studio]
 hostname = "generativelanguage.googleapis.com"
 credential = { type = "header", source = "env::GEMINI_API_KEY", header = "x-goog-api-key" }

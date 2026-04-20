@@ -1,0 +1,28 @@
+[package]
+name = "nanogateway-aws"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aws-config = { workspace = true }
+aws-credential-types = { workspace = true }
+aws-sigv4 = { workspace = true }
+aws-smithy-runtime-api = { workspace = true }
+aws-types = { workspace = true }
+nanogateway-config = { path = "../nanogateway-config" }
+secrecy = { workspace = true }
+sha2 = "0.10"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+hex = "0.4.3"
+reqwest = { workspace = true }
+sha2 = "0.10"
+tokio = { workspace = true }
+
+[lints]
+workspace = true

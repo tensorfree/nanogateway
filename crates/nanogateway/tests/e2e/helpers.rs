@@ -1,25 +1,34 @@
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 
 use axum::Json;
+use axum::body::Body;
 use axum::extract::Query;
 use axum::http::HeaderMap;
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
-use socket2::{Domain, Socket, Type};
+use futures_util::stream;
+use tokio_stream::StreamExt;
 
+/// Returns all request headers as a JSON object.
+/// If a header appears multiple times, values are joined with `, ` (HTTP semantics).
 fn header_json(headers: &HeaderMap) -> serde_json::Value {
-    let auth = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let x_api_key = headers
-        .get("x-api-key")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    serde_json::json!({ "authorization": auth, "x-api-key": x_api_key })
+    let mut map = serde_json::Map::new();
+    for (name, value) in headers.iter() {
+        let key = name.as_str().to_owned();
+        let val = value.to_str().unwrap_or("").to_owned();
+        map.entry(key)
+            .and_modify(|existing| {
+                if let serde_json::Value::String(s) = existing {
+                    s.push_str(", ");
+                    s.push_str(&val);
+                }
+            })
+            .or_insert(serde_json::Value::String(val));
+    }
+    serde_json::Value::Object(map)
 }
 
 /// Returns a `Command` for the nanogateway binary with a clean environment.
@@ -34,30 +43,9 @@ pub fn nanogateway_bin() -> Command {
     cmd
 }
 
-/// Binds a socket with `SO_REUSEPORT` to port 0 and returns the bound socket and actual port.
-/// The bound socket must be kept alive until Pingora has bound the same address.
-fn bind_reuseport() -> (Socket, u16) {
-    let socket = Socket::new(Domain::IPV4, Type::STREAM, None).expect("create socket");
-    socket.set_reuse_port(true).expect("set SO_REUSEPORT");
-    socket
-        .bind(
-            &"127.0.0.1:0"
-                .parse::<std::net::SocketAddr>()
-                .expect("parse addr")
-                .into(),
-        )
-        .expect("bind");
-    let addr = socket.local_addr().expect("local addr");
-    let port = addr.as_socket_ipv4().expect("ipv4 addr").port();
-    (socket, port)
-}
-
 pub struct GatewayProcess {
     child: Child,
     port: u16,
-    // Holds the bound `SO_REUSEPORT` socket alive until dropped.
-    // Dropping this before the gateway binds would reintroduce the TOCTOU race.
-    _bound_socket: Socket,
 }
 
 impl GatewayProcess {
@@ -73,46 +61,49 @@ impl Drop for GatewayProcess {
     }
 }
 
-/// Starts the gateway on a random port and waits for it to be ready.
-/// Uses `SO_REUSEPORT` to avoid any TOCTOU race on port allocation.
+/// Starts the gateway on port 0 (OS-assigned) and discovers the actual port
+/// by parsing the "listening on ..." log line from stdout.
 pub fn start_gateway(
     config: Option<&std::path::Path>,
     env_vars: Vec<(&str, &str)>,
 ) -> GatewayProcess {
-    let (bound_socket, port) = bind_reuseport();
-
     let mut cmd = nanogateway_bin();
-    cmd.args(["--bind-address", &format!("127.0.0.1:{port}")]);
+    cmd.args(["--bind-address", "127.0.0.1:0"]);
     if let Some(path) = config {
         cmd.args(["--config", path.to_str().expect("valid path")]);
     }
     for (key, value) in env_vars {
         cmd.env(key, value);
     }
+    // tracing outputs to stdout by default; capture it to parse the listening port.
+    cmd.env("RUST_LOG", "info");
+    cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
     let mut child = cmd.spawn().expect("failed to spawn gateway");
+    let stdout = child.stdout.take().expect("stdout");
+    let reader = BufReader::new(stdout);
 
-    // Wait for the server to be ready by polling the port.
-    // Our reservation socket is only bound (not listening), so a successful
-    // TCP connect means Pingora is now accepting connections on this port.
-    for _ in 0..50 {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        // Check if the child has exited (startup failure)
-        if let Some(status) = child.try_wait().expect("try_wait") {
-            panic!("gateway exited during startup with {status}");
-        }
-        if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
-            return GatewayProcess {
-                child,
-                port,
-                _bound_socket: bound_socket,
-            };
+    // Parse the port from the "listening on 127.0.0.1:<port>" log line.
+    let mut port = None;
+    let mut lines = reader.lines();
+    for line in &mut lines {
+        let line = line.expect("read line");
+        if line.contains("listening on ")
+            && let Some(p) = line.rsplit(':').next().and_then(|p| p.parse::<u16>().ok())
+        {
+            port = Some(p);
+            break;
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    panic!("gateway did not start within 5 seconds");
+
+    let port = port.expect("gateway did not log listening address");
+
+    // Drain remaining stdout in a background thread to prevent the gateway
+    // from blocking on stdout writes when the pipe buffer fills up.
+    std::thread::spawn(move || for _ in lines {});
+
+    GatewayProcess { child, port }
 }
 
 /// Starts a local HTTP mock server that echoes request details back as JSON.
@@ -147,6 +138,20 @@ pub fn start_mock_upstream() -> u16 {
         .route(
             "/v1/messages",
             post(|Json(body): Json<serde_json::Value>| async move { Json(body) }),
+        )
+        // Sends 3 chunks with 500ms delays between them (total ~1s).
+        // Used to verify the proxy streams responses instead of buffering.
+        .route(
+            "/slow-stream",
+            get(|| async {
+                let chunks: Vec<Result<String, std::io::Error>> = vec![
+                    Ok("chunk1\n".to_owned()),
+                    Ok("chunk2\n".to_owned()),
+                    Ok("chunk3\n".to_owned()),
+                ];
+                let stream = stream::iter(chunks).throttle(std::time::Duration::from_millis(500));
+                Body::from_stream(stream).into_response()
+            }),
         )
         // Catch-all: handles any path for GET (echoes query params) and POST (echoes body).
         .fallback(

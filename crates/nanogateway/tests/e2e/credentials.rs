@@ -87,7 +87,10 @@ async fn test_credential_none_no_auth_header() {
 
     assert_eq!(resp.status(), 200);
     let body: serde_json::Value = resp.json().await.expect("parse json");
-    assert_eq!(body["authorization"], "");
+    assert!(
+        body.get("authorization").is_none(),
+        "expected no authorization header"
+    );
 }
 
 #[tokio::test]
@@ -130,7 +133,10 @@ async fn test_special_route_credential_overrides_top_level() {
     assert_eq!(resp.status(), 200);
     let body: serde_json::Value = resp.json().await.expect("parse json");
     assert_eq!(body["authorization"], "Bearer route-token");
-    assert_eq!(body["x-api-key"], "");
+    assert!(
+        body.get("x-api-key").is_none(),
+        "expected no x-api-key header"
+    );
 }
 
 #[tokio::test]
@@ -169,7 +175,10 @@ async fn test_special_route_without_credential_uses_top_level() {
 
     assert_eq!(resp.status(), 200);
     let body: serde_json::Value = resp.json().await.expect("parse json");
-    assert_eq!(body["authorization"], "");
+    assert!(
+        body.get("authorization").is_none(),
+        "expected no authorization header"
+    );
     assert_eq!(body["x-api-key"], "top-level-token");
 }
 
@@ -269,6 +278,52 @@ async fn test_invalid_credential_header_name_fails_startup() {
     assert!(
         stdout.contains("invalid HTTP header name"),
         "expected error about invalid header name, got: {stdout}"
+    );
+}
+
+/// Gateway credential overrides a matching header sent by the client (#12).
+#[tokio::test]
+async fn test_credential_overrides_client_header() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            credential = {{ type = "bearer", source = "env::NANOGATEWAY_TEST_SECRET" }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(
+        Some(tmp.path()),
+        vec![("NANOGATEWAY_TEST_SECRET", "gateway-token")],
+    );
+
+    // Client sends its own Authorization header — gateway should override it.
+    let resp = reqwest::Client::new()
+        .get(gw.url("/mock/headers"))
+        .header("Authorization", "Bearer client-token")
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(
+        body["authorization"], "Bearer gateway-token",
+        "gateway should override client's Authorization header, got: {body}"
+    );
+    // Should NOT contain the client's token anywhere (no comma-separated append)
+    let auth_value = body["authorization"].as_str().expect("auth is string");
+    assert!(
+        !auth_value.contains("client-token"),
+        "client token should not appear: {auth_value}"
     );
 }
 

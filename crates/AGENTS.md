@@ -3,6 +3,7 @@ This folder is the Cargo workspace root.
 ## Crates
 
 - `nanogateway`: gateway binary
+- `nanogateway-aws`: library for AWS credential resolution and SigV4 request signing
 - `nanogateway-config`: library for loading the configuration (TOML), starting with built-in defaults and optionally user-provided overrides
 
 ## Rust Development
