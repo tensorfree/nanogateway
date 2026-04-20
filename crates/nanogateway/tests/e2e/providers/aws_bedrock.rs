@@ -4,10 +4,11 @@ const BEDROCK_MODEL: &str = "global.anthropic.claude-haiku-4-5-20251001-v1:0";
 
 const AWS_ENV_VARS: &[&str] = &[
     "AWS_ACCESS_KEY_ID",
+    "AWS_CREDENTIAL_EXPIRATION",
+    "AWS_PROFILE",
+    "AWS_REGION",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
-    "AWS_REGION",
-    "AWS_CREDENTIAL_EXPIRATION",
     // HOME is needed so the AWS SDK can find ~/.aws/credentials and ~/.aws/config.
     "HOME",
 ];

@@ -144,6 +144,10 @@ impl AppState {
             resolved_credentials,
             http_client: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .no_zstd()
                 .build()
                 .map_err(|e| vec![CredentialError::Other(e.to_string())])?,
         })
