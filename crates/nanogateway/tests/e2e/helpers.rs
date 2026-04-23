@@ -31,10 +31,21 @@ fn header_json(headers: &HeaderMap) -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
+/// Returns the path to the nanogateway binary.
+///
+/// Prefers `NEXTEST_BIN_EXE_nanogateway` (set at runtime by `cargo nextest run
+/// --archive-file` after extracting a relocated archive) and falls back to the
+/// compile-time `CARGO_BIN_EXE_nanogateway` for regular `cargo test` / non-archive
+/// nextest runs.
+fn nanogateway_bin_path() -> String {
+    std::env::var("NEXTEST_BIN_EXE_nanogateway")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_nanogateway").to_owned())
+}
+
 /// Returns a `Command` for the nanogateway binary with a clean environment.
 /// Only `PATH` (for DNS resolution) and `RUST_LOG` (for tracing output) are preserved.
 pub fn nanogateway_bin() -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nanogateway"));
+    let mut cmd = Command::new(nanogateway_bin_path());
     cmd.env_clear();
     if let Ok(path) = std::env::var("PATH") {
         cmd.env("PATH", path);

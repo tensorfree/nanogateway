@@ -1,0 +1,28 @@
+FROM rust:1.93.0-slim AS base
+
+RUN apt-get update && apt-get install -y curl ca-certificates && rm -rf /var/lib/apt/lists/*
+
+RUN curl -LsSf https://get.nexte.st/latest/linux-musl | tar zxf - -C /usr/local/cargo/bin
+
+FROM base AS builder
+
+WORKDIR /app
+
+COPY . .
+
+RUN cargo nextest archive --locked --all-features --archive-file tests.tar.zst
+
+FROM base AS test-env
+
+WORKDIR /app
+
+COPY . ./
+RUN rm -rf target
+
+COPY --from=builder /app/tests.tar.zst /app/tests.tar.zst
+
+COPY --from=builder /usr/local/cargo/registry /usr/local/cargo/registry
+
+ENV CI=true
+
+CMD ["cargo", "nextest", "run", "--no-fail-fast", "--archive-file", "tests.tar.zst", "--workspace-remap", "/app", "--config-file", "/app/.config/nextest.toml", "--profile", "ci"]

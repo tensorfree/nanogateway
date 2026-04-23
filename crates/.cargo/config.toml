@@ -1,4 +1,5 @@
 [alias]
+nt = ["nextest", "run", "--workspace", "--all-features"]
 test-unit = "nextest run --lib --bins"
 test-e2e = ["nextest", "run", "--features", "e2e_tests"]
 build-e2e = "build --bin nanogateway --features e2e_tests"

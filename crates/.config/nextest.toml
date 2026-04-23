@@ -1,0 +1,15 @@
+[profile.default]
+retries = { backoff = "fixed", count = 2, delay = "5s", jitter = true }
+slow-timeout = { period = "10s", terminate-after = 3 }
+
+[[profile.default.overrides]]
+filter = 'kind(lib) | kind(bin)'
+retries = 0
+slow-timeout = { period = "10s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+filter = 'kind(test)'
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+[profile.ci.junit]
+path = "junit.xml"

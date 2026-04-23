@@ -1,8 +1,16 @@
 use std::io::Write;
 use std::process::Command;
 
+/// Returns the path to the nanogateway binary.
+///
+/// Prefers `NEXTEST_BIN_EXE_nanogateway` (set at runtime by `cargo nextest run
+/// --archive-file` after extracting a relocated archive) and falls back to the
+/// compile-time `CARGO_BIN_EXE_nanogateway` for regular `cargo test` / non-archive
+/// nextest runs.
 fn nanogateway_bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_nanogateway"))
+    let path = std::env::var("NEXTEST_BIN_EXE_nanogateway")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_nanogateway").to_owned());
+    Command::new(path)
 }
 
 #[test]

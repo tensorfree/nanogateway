@@ -300,13 +300,12 @@ pub async fn proxy_handler(
 
     // Build upstream headers: start with downstream headers (filtered), then override
     // with credential headers. Using a HeaderMap ensures insert() replaces, not appends.
+    //
+    // We intentionally do NOT insert a `host` header — `filter_proxy_headers` strips it,
+    // and reqwest derives `Host` (HTTP/1.1) or `:authority` (HTTP/2) from the request URL.
+    // Setting `host` explicitly conflicts with `:authority` over HTTP/2 and some upstreams
+    // (notably Google's) respond with PROTOCOL_ERROR.
     let mut upstream_headers = filter_proxy_headers(&headers);
-    upstream_headers.insert(
-        "host",
-        hostname
-            .parse()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-    );
 
     // Inject credential (insert overrides any matching downstream header).
     match credential {

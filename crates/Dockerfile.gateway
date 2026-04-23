@@ -1,0 +1,23 @@
+ARG PROFILE="dev"
+
+FROM lukemathwalker/cargo-chef:latest-rust-1 AS chef
+WORKDIR /src
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+ARG PROFILE
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --recipe-path recipe.json --profile ${PROFILE}
+COPY . .
+RUN cargo build --bin nanogateway --profile ${PROFILE}
+# Cargo puts `dev` builds in `target/debug`; all other profiles go in `target/${PROFILE}`.
+RUN if [ "${PROFILE}" = "dev" ]; then cp -r /src/target/debug /out; else cp -r /src/target/${PROFILE} /out; fi
+
+FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
+WORKDIR /app
+COPY --from=builder /out/nanogateway /usr/local/bin/nanogateway
+EXPOSE 3000
+ENTRYPOINT ["/usr/local/bin/nanogateway"]

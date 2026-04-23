@@ -1,0 +1,34 @@
+# cargo-deny
+
+[sources]
+unknown-git = "deny"
+
+[bans]
+deny = [
+    { name = "native-tls" },
+    { name = "openssl" },
+    { name = "openssl-sys" },
+]
+multiple-versions = "allow"
+
+[advisories]
+ignore = []
+
+[licenses]
+version = 2
+private = { ignore = true }
+allow = [
+    "Unicode-3.0",
+    "Apache-2.0",
+    "MIT",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "CC0-1.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "Zlib",
+    "MIT-0",
+    "BSD-2-Clause",
+    "MPL-2.0",
+]
