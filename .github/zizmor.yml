@@ -1,0 +1,29 @@
+rules:
+  # pinact owns SHA-pinning enforcement; suppress here to avoid duplicate failures.
+  unpinned-uses:
+    ignore:
+      - ci.yml
+      - build-gateway-container.yml
+      - build-test-container.yml
+      - actions-security.yml
+
+  # Concurrency cancellation is a design choice; using the merge queue plus
+  # Namespace's own queueing means we don't want PR runs cancelled mid-flight.
+  concurrency-limits:
+    ignore:
+      - ci.yml
+      - build-gateway-container.yml
+      - build-test-container.yml
+      - actions-security.yml
+
+  # dtolnay/rust-toolchain is preferred over plain rustup for its caching and
+  # parallel component install behaviour — keeping it is an explicit choice.
+  superfluous-actions:
+    ignore:
+      - ci.yml
+
+  # dtolnay/rust-toolchain publishes only via `master`; no tags exist to pin to,
+  # so a SHA pointing at master is the best available reference.
+  stale-action-refs:
+    ignore:
+      - ci.yml

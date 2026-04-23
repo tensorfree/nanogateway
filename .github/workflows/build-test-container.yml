@@ -3,40 +3,48 @@ name: Build nanogateway-test Container
 on:
   workflow_call:
 
+permissions:
+  contents: read
+
 jobs:
   build-test-container:
+    name: Build nanogateway-test container
     runs-on: namespace-profile-tensorzero-1x2
     permissions:
-      # Permission to checkout the repository
       contents: read
-      # Permission to fetch GitHub OIDC token authentication
-      id-token: write
+      id-token: write  # OIDC token for Namespace registry auth
 
     steps:
       - name: Check out the repo
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
 
       - name: Install Namespace CLI
-        uses: namespacelabs/nscloud-setup@d1c625762f7c926a54bd39252efff0705fd11c64
+        uses: namespacelabs/nscloud-setup@d1c625762f7c926a54bd39252efff0705fd11c64 # v0.0.10
 
       - name: Configure Namespace-powered Buildx
-        uses: namespacelabs/nscloud-setup-buildx-action@f5814dcf37a16cce0624d5bec2ab879654294aa0
+        uses: namespacelabs/nscloud-setup-buildx-action@f5814dcf37a16cce0624d5bec2ab879654294aa0 # v0.0.22
         with:
           wait-for-builder: true
           tag: build-nanogateway-test
 
       - name: Build `nanogateway-test` container
+        env:
+          GITHUB_SHA: ${{ github.sha }}
         run: |
           docker buildx build -f crates/Dockerfile.tests crates/ \
-            -t nscr.io/igvf4asmf8kri/nanogateway-test:sha-${{ github.sha }}
+            -t "nscr.io/igvf4asmf8kri/nanogateway-test:sha-${GITHUB_SHA}"
 
       - name: Login to Namespace registry
         run: nsc docker login
 
       - name: Push `nanogateway-test` container to Namespace registry
+        env:
+          GITHUB_SHA: ${{ github.sha }}
         run: |
           for i in 1 2 3 4 5; do
-            docker push nscr.io/igvf4asmf8kri/nanogateway-test:sha-${{ github.sha }} && exit 0
+            docker push "nscr.io/igvf4asmf8kri/nanogateway-test:sha-${GITHUB_SHA}" && exit 0
             echo "Push attempt $i failed, retrying in 10s..."
             sleep 10
           done
