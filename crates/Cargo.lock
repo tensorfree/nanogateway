@@ -2036,6 +2036,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanogateway-otel"
+version = "0.0.0"
+dependencies = [
+ "nanogateway-genai-types",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
