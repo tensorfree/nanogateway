@@ -1,5 +1,11 @@
 [workspace]
-members = ["nanogateway", "nanogateway-aws", "nanogateway-config", "nanogateway-gcp"]
+members = [
+    "nanogateway",
+    "nanogateway-aws",
+    "nanogateway-config",
+    "nanogateway-gcp",
+    "nanogateway-genai-types",
+]
 resolver = "2"
 
 [workspace.package]
@@ -20,6 +26,7 @@ bytes = "1"
 google-cloud-auth = "1"
 clap = { version = "4", features = ["derive"] }
 http = "1"
+jsonschema = { version = "0.46", default-features = false }
 regex = "1"
 secrecy = "0.10"
 axum = "0.8"
