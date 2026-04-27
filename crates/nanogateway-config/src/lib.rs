@@ -3,7 +3,8 @@ mod deep_merge;
 mod literal_or_regex;
 
 pub use credential::{
-    Credential, CredentialError, CredentialSource, LiteralOrCredentialSource, ResolvedCredential,
+    Credential, CredentialError, CredentialSource, GcpCredential, LiteralOrCredentialSource,
+    ResolvedCredential,
 };
 pub use literal_or_regex::{LiteralOrRegex, is_allowed};
 
@@ -77,7 +78,8 @@ pub struct ProviderConfig {
 /// The `type` determines how the model is extracted:
 /// - Body-based types (`anthropic_v1_messages`, `openai_v1_chat_completions`, `openai_v1_responses`):
 ///   model is extracted from the `"model"` field in the JSON request body.
-/// - URL-based types (`google_v1beta_models_generate_content`, `google_v1beta_models_stream_generate_content`):
+/// - URL-based types (`google_v1beta_models_generate_content`, `google_v1beta_models_stream_generate_content`,
+///   `gcp_vertex_v1_models_generate_content`, `gcp_vertex_v1_models_stream_generate_content`):
 ///   model is extracted from the URL path between `/models/` and `:`.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -103,6 +105,16 @@ pub enum SpecialRoute {
         credential: Option<Credential>,
     },
     AwsBedrockInvokeModelWithResponseStream {
+        route: LiteralOrRegex,
+        #[serde(default)]
+        credential: Option<Credential>,
+    },
+    GcpVertexV1ModelsGenerateContent {
+        route: LiteralOrRegex,
+        #[serde(default)]
+        credential: Option<Credential>,
+    },
+    GcpVertexV1ModelsStreamGenerateContent {
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
@@ -138,6 +150,8 @@ impl SpecialRoute {
             | SpecialRoute::AwsBedrockConverseStream { route, .. }
             | SpecialRoute::AwsBedrockInvokeModel { route, .. }
             | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { route, .. }
+            | SpecialRoute::GcpVertexV1ModelsGenerateContent { route, .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { route, .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { route, .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { route, .. }
             | SpecialRoute::OpenaiV1ChatCompletions { route, .. }
@@ -153,6 +167,8 @@ impl SpecialRoute {
             | SpecialRoute::AwsBedrockConverseStream { credential, .. }
             | SpecialRoute::AwsBedrockInvokeModel { credential, .. }
             | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { credential, .. }
+            | SpecialRoute::GcpVertexV1ModelsGenerateContent { credential, .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { credential, .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { credential, .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { credential, .. }
             | SpecialRoute::OpenaiV1ChatCompletions { credential, .. }
@@ -170,6 +186,8 @@ impl SpecialRoute {
             | SpecialRoute::AwsBedrockConverseStream { route, .. }
             | SpecialRoute::AwsBedrockInvokeModel { route, .. }
             | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { route, .. }
+            | SpecialRoute::GcpVertexV1ModelsGenerateContent { route, .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { route, .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { route, .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { route, .. } => {
                 route.capture(path)
@@ -188,6 +206,8 @@ impl SpecialRoute {
             | SpecialRoute::AwsBedrockConverseStream { .. }
             | SpecialRoute::AwsBedrockInvokeModel { .. }
             | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. }
+            | SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => true,
 
@@ -208,6 +228,8 @@ impl SpecialRoute {
             | SpecialRoute::AwsBedrockConverseStream { .. }
             | SpecialRoute::AwsBedrockInvokeModel { .. }
             | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. }
+            | SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => false,
         }
@@ -332,8 +354,8 @@ mod tests {
             Some(vec![LiteralOrRegex::Literal("my-model-deprecated".into())].as_slice())
         );
 
-        // Total provider count: builtin (openai + anthropic + google_ai_studio + aws_bedrock) + custom
-        assert_eq!(config.providers.len(), 5);
+        // Total provider count: builtin (openai + anthropic + google_ai_studio + aws_bedrock + gcp_vertex) + custom
+        assert_eq!(config.providers.len(), 6);
     }
 
     #[test]
@@ -633,5 +655,71 @@ mod tests {
         let path = "/v1beta/models/gemini-2.0-flash:generateContent";
         assert!(special.must_check_model_in_url());
         assert_eq!(special.check_model_in_url(path), Some("gemini-2.0-flash"));
+    }
+
+    #[test]
+    fn test_gcp_vertex_special_routes_capture_model() {
+        let route =
+            LiteralOrRegex::parse("regex::/publishers/[^/]+/models/([^/:]+):generateContent")
+                .unwrap();
+        let special = SpecialRoute::GcpVertexV1ModelsGenerateContent {
+            route,
+            credential: None,
+        };
+
+        // Google publisher (Gemini)
+        let path = "/v1/projects/my-proj/locations/global/publishers/google/models/gemini-3-flash-preview:generateContent";
+        assert!(special.must_check_model_in_url());
+        assert!(!special.must_check_model_in_body());
+        assert!(special.route().matches(path));
+        assert_eq!(
+            special.check_model_in_url(path),
+            Some("gemini-3-flash-preview")
+        );
+
+        // Anthropic publisher (Claude on Vertex) — same regex captures
+        let claude_path = "/v1/projects/my-proj/locations/us-central1/publishers/anthropic/models/claude-sonnet-4-5@20250929:generateContent";
+        assert_eq!(
+            special.check_model_in_url(claude_path),
+            Some("claude-sonnet-4-5@20250929")
+        );
+    }
+
+    #[test]
+    fn test_gcp_vertex_stream_special_route_does_not_match_non_stream() {
+        let route =
+            LiteralOrRegex::parse("regex::/publishers/[^/]+/models/([^/:]+):streamGenerateContent")
+                .unwrap();
+        let special = SpecialRoute::GcpVertexV1ModelsStreamGenerateContent {
+            route,
+            credential: None,
+        };
+        let non_stream = "/v1/projects/p/locations/global/publishers/google/models/gemini-3-flash-preview:generateContent";
+        assert!(
+            !special.route().matches(non_stream),
+            "stream route must not match :generateContent"
+        );
+    }
+
+    #[test]
+    fn test_gcp_vertex_builtin_routes_present() {
+        // The builtin defaults must register both Vertex routes so that
+        // `model_allowlist` / `model_denylist` work out of the box.
+        let cfg = default_config();
+        let provider = cfg
+            .providers
+            .get("gcp_vertex")
+            .expect("gcp_vertex provider missing from defaults");
+        let kinds: Vec<_> = provider
+            .special_routes
+            .iter()
+            .map(|sr| match sr {
+                SpecialRoute::GcpVertexV1ModelsGenerateContent { .. } => "generate",
+                SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. } => "stream",
+                _ => "other",
+            })
+            .collect();
+        assert!(kinds.contains(&"generate"), "kinds: {kinds:?}");
+        assert!(kinds.contains(&"stream"), "kinds: {kinds:?}");
     }
 }

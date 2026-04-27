@@ -6,6 +6,7 @@ use nanogateway_aws::{ResolvedAwsCredential, sign_request};
 use nanogateway_config::{
     Config, Credential, CredentialError, ProviderConfig, ResolvedCredential, is_allowed,
 };
+use nanogateway_gcp::ResolvedGcpCredential;
 use secrecy::ExposeSecret;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -17,11 +18,12 @@ pub struct AppState {
     pub http_client: reqwest::Client,
 }
 
-/// A credential that has been resolved at startup, either a simple header-based
-/// credential or an AWS SigV4 credential.
+/// A credential that has been resolved at startup: either a simple header-based
+/// credential, an AWS SigV4 credential, or a GCP ADC-backed credential.
 pub enum ProviderCredential {
     Simple(ResolvedCredential),
     Aws(ResolvedAwsCredential),
+    Gcp(ResolvedGcpCredential),
 }
 
 pub struct ResolvedProviderCredentials {
@@ -45,6 +47,10 @@ async fn resolve_credential(
         credential.validate().map_err(|e| vec![e])?;
         let resolved = nanogateway_aws::resolve_aws_credential(credential).await?;
         Ok(ProviderCredential::Aws(resolved))
+    } else if credential.is_gcp() {
+        credential.validate().map_err(|e| vec![e])?;
+        let resolved = nanogateway_gcp::resolve_gcp_credential(credential).await?;
+        Ok(ProviderCredential::Gcp(resolved))
     } else {
         credential
             .resolve()
@@ -358,6 +364,23 @@ pub async fn proxy_handler(
             })?;
 
             for (header_name, header_value) in &signed.headers {
+                upstream_headers.insert(
+                    reqwest::header::HeaderName::from_bytes(header_name.as_bytes())
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                    header_value
+                        .parse()
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                );
+            }
+        }
+        Some(ProviderCredential::Gcp(gcp_credential)) => {
+            let headers = nanogateway_gcp::prepare_headers(gcp_credential)
+                .await
+                .map_err(|e| {
+                    tracing::error!("GCP auth failed: {e}");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                })?;
+            for (header_name, header_value) in &headers {
                 upstream_headers.insert(
                     reqwest::header::HeaderName::from_bytes(header_name.as_bytes())
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,

@@ -2,6 +2,7 @@ use http::header::HeaderName;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::path::PathBuf;
 
 /// How the gateway authenticates with an upstream provider.
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -35,6 +36,39 @@ pub enum Credential {
         source: CredentialSource,
         header: String,
     },
+    Gcp(GcpCredential),
+}
+
+/// Google Cloud credential configuration. Uses the `google-cloud-auth` crate's
+/// Application Default Credentials (ADC) chain. The call surface is tiny: one
+/// cached `Credentials` handle per provider, whose `.headers()` method returns
+/// a ready-to-merge `HeaderMap` (including `Authorization: Bearer …` and an
+/// optional `x-goog-user-project`).
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GcpCredential {
+    /// Optional. Path to an ADC-compatible credentials JSON file, equivalent
+    /// to setting `GOOGLE_APPLICATION_CREDENTIALS` but scoped to this provider.
+    /// Accepts any of the four ADC JSON types — the SDK dispatches on the
+    /// `type` field inside the file:
+    ///   - `"service_account"`              — service account key
+    ///   - `"authorized_user"`              — `gcloud auth application-default login`
+    ///   - `"impersonated_service_account"` — impersonation config
+    ///   - `"external_account"`             — Workload Identity Federation
+    ///
+    /// If unset, the SDK's ADC chain runs (env var → well-known file → MDS).
+    #[serde(default)]
+    pub credentials_file: Option<PathBuf>,
+
+    /// Optional. Defaults to `["https://www.googleapis.com/auth/cloud-platform"]`
+    /// when unset.
+    #[serde(default)]
+    pub scopes: Option<Vec<String>>,
+
+    /// Optional. Sets `x-goog-user-project` for billing/quota attribution.
+    /// Can be overridden at runtime by `GOOGLE_CLOUD_QUOTA_PROJECT` (SDK behavior).
+    #[serde(default)]
+    pub quota_project: Option<LiteralOrCredentialSource>,
 }
 
 /// A credential resolved at startup. The secret value has been loaded from its source.
@@ -49,6 +83,11 @@ impl Credential {
     /// Returns `true` if this is an `Aws` credential.
     pub fn is_aws(&self) -> bool {
         matches!(self, Credential::Aws { .. })
+    }
+
+    /// Returns `true` if this is a `Gcp` credential.
+    pub fn is_gcp(&self) -> bool {
+        matches!(self, Credential::Gcp(_))
     }
 
     /// Validates the credential configuration.
@@ -99,6 +138,10 @@ impl Credential {
                 "AWS credentials must be resolved via `nanogateway_aws::resolve_aws_credential`"
                     .to_owned(),
             )),
+            Credential::Gcp(_) => Err(CredentialError::GcpResolve(
+                "GCP credentials must be resolved via `nanogateway_gcp::resolve_gcp_credential`"
+                    .to_owned(),
+            )),
             Credential::Bearer { source } => {
                 let token = resolve_source(source)?;
                 Ok(ResolvedCredential::Bearer(SecretString::from(token)))
@@ -141,6 +184,8 @@ pub enum CredentialError {
     AwsPartialKeys(String),
     #[error("AWS credential resolution error: {0}")]
     AwsResolve(String),
+    #[error("GCP credential resolution error: {0}")]
+    GcpResolve(String),
     #[error("{0}")]
     Other(String),
 }
@@ -529,5 +574,122 @@ mod tests {
         let cred: Credential = toml::from_str(toml_str).expect("deserialize");
         assert!(cred.is_aws());
         assert!(!Credential::None.is_aws());
+    }
+
+    #[test]
+    fn test_deserialize_credential_gcp_zero_config() {
+        let toml_str = r#"
+            type = "gcp"
+        "#;
+        let cred: Credential = toml::from_str(toml_str).expect("deserialize");
+        match &cred {
+            Credential::Gcp(gcp) => {
+                assert!(gcp.credentials_file.is_none());
+                assert!(gcp.scopes.is_none());
+                assert!(gcp.quota_project.is_none());
+            }
+            other => panic!("expected Gcp, got {other:?}"),
+        }
+        cred.validate().expect("validation should pass");
+    }
+
+    #[test]
+    fn test_deserialize_credential_gcp_full() {
+        let toml_str = r#"
+            type = "gcp"
+            credentials_file = "/secrets/sa.json"
+            scopes = ["https://www.googleapis.com/auth/cloud-platform"]
+            quota_project = "my-billing-project"
+        "#;
+        let cred: Credential = toml::from_str(toml_str).expect("deserialize");
+        match &cred {
+            Credential::Gcp(gcp) => {
+                assert_eq!(
+                    gcp.credentials_file.as_deref(),
+                    Some(std::path::Path::new("/secrets/sa.json"))
+                );
+                assert_eq!(
+                    gcp.scopes.as_deref(),
+                    Some(&["https://www.googleapis.com/auth/cloud-platform".to_owned()][..])
+                );
+                assert_eq!(
+                    gcp.quota_project,
+                    Some(LiteralOrCredentialSource::Literal(
+                        "my-billing-project".to_owned()
+                    ))
+                );
+            }
+            other => panic!("expected Gcp, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_deserialize_credential_gcp_quota_project_from_env() {
+        let toml_str = r#"
+            type = "gcp"
+            quota_project = "env::GCP_QUOTA_PROJECT"
+        "#;
+        let cred: Credential = toml::from_str(toml_str).expect("deserialize");
+        match &cred {
+            Credential::Gcp(gcp) => {
+                assert_eq!(
+                    gcp.quota_project,
+                    Some(LiteralOrCredentialSource::Env(
+                        "GCP_QUOTA_PROJECT".to_owned()
+                    ))
+                );
+            }
+            other => panic!("expected Gcp, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_credential_gcp_is_gcp() {
+        let cred: Credential = toml::from_str(r#"type = "gcp""#).expect("deserialize");
+        assert!(cred.is_gcp());
+        assert!(!cred.is_aws());
+        assert!(!Credential::None.is_gcp());
+    }
+
+    #[test]
+    fn test_credential_gcp_resolve_errors() {
+        let cred: Credential = toml::from_str(r#"type = "gcp""#).expect("deserialize");
+        let err = cred.resolve().unwrap_err();
+        assert!(matches!(err, CredentialError::GcpResolve(_)));
+    }
+
+    #[test]
+    fn test_credential_gcp_roundtrip() {
+        let toml_str = r#"
+            type = "gcp"
+            credentials_file = "/secrets/sa.json"
+            quota_project = "env::GCP_QUOTA_PROJECT"
+        "#;
+        let cred: Credential = toml::from_str(toml_str).expect("deserialize");
+        #[derive(Serialize)]
+        struct Wrapper<'a> {
+            credential: &'a Credential,
+        }
+        let w = Wrapper { credential: &cred };
+        let serialized = toml::to_string(&w).expect("serialize");
+        let deserialized: toml::Value = toml::from_str(&serialized).expect("re-deserialize");
+        let round = deserialized
+            .get("credential")
+            .expect("credential present")
+            .clone();
+        let again: Credential = round.try_into().expect("Credential from value");
+        assert!(again.is_gcp());
+    }
+
+    #[test]
+    fn test_credential_gcp_rejects_unknown_field() {
+        let toml_str = r#"
+            type = "gcp"
+            location = "us-central1"
+        "#;
+        assert!(
+            toml::from_str::<Credential>(toml_str).is_err(),
+            "unknown field `location` should fail — regional hostnames go on ProviderConfig.hostname"
+        );
     }
 }

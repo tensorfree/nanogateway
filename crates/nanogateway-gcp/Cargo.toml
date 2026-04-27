@@ -1,0 +1,23 @@
+[package]
+name = "nanogateway-gcp"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+google-cloud-auth = { workspace = true }
+http = { workspace = true }
+nanogateway-config = { path = "../nanogateway-config" }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

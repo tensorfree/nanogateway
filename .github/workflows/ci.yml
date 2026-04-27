@@ -65,6 +65,9 @@ jobs:
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
       AWS_REGION: ${{ secrets.AWS_REGION }}
+      # Host path to the GCP service-account JSON; mounted into the test container.
+      # Project ID is extracted from the JSON below into GOOGLE_CLOUD_PROJECT.
+      GCP_JWT_KEY_PATH: ${{ github.workspace }}/gcp_jwt_key.json
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
@@ -82,6 +85,14 @@ jobs:
         run: |
           docker pull "nscr.io/igvf4asmf8kri/nanogateway-test:sha-${GITHUB_SHA}"
           docker tag "nscr.io/igvf4asmf8kri/nanogateway-test:sha-${GITHUB_SHA}" "tensorzero/nanogateway-test:sha-${GITHUB_SHA}"
+
+      - name: Write GCP JWT key to file and extract project
+        env:
+          GCP_JWT_KEY: ${{ secrets.GCP_JWT_KEY }}
+        run: |
+          printf '%s' "$GCP_JWT_KEY" > "$GCP_JWT_KEY_PATH"
+          project_id=$(jq -r '.project_id' "$GCP_JWT_KEY_PATH")
+          echo "GOOGLE_CLOUD_PROJECT=$project_id" >> "$GITHUB_ENV"
 
       - name: Run tests
         run: docker compose run --rm test

@@ -1,5 +1,5 @@
 [workspace]
-members = ["nanogateway", "nanogateway-aws", "nanogateway-config"]
+members = ["nanogateway", "nanogateway-aws", "nanogateway-config", "nanogateway-gcp"]
 resolver = "2"
 
 [workspace.package]
@@ -17,6 +17,7 @@ aws-sigv4 = "1"
 aws-smithy-runtime-api = "1"
 aws-types = "1"
 bytes = "1"
+google-cloud-auth = "1"
 clap = { version = "4", features = ["derive"] }
 http = "1"
 regex = "1"

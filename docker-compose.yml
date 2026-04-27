@@ -11,3 +11,12 @@ services:
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
       AWS_REGION: ${AWS_REGION:-}
+      GOOGLE_APPLICATION_CREDENTIALS: /app/gcp_jwt_key.json
+      GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT:-}
+    volumes:
+      # Bind the host SA-key file into the container at a fixed path. When the
+      # host var is unset (local dev without GCP creds), the default points at a
+      # nonexistent file; Docker creates an empty directory at the target, ADC
+      # fails to parse, and the builtin `gcp_vertex` provider gets skipped at
+      # startup — leaving non-GCP tests unaffected.
+      - ${GCP_JWT_KEY_PATH:-./gcp_jwt_key.json}:/app/gcp_jwt_key.json:ro

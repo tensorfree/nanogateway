@@ -16,6 +16,14 @@ special_routes = [
     { type = "aws_bedrock_invoke_model_with_response_stream", route = "regex::/model/([^/]+)/invoke-with-response-stream$" },
 ]
 
+[providers.gcp_vertex]
+hostname = "aiplatform.googleapis.com"
+credential = { type = "gcp" }
+special_routes = [
+    { type = "gcp_vertex_v1_models_generate_content", route = "regex::/publishers/[^/]+/models/([^/:]+):generateContent" },
+    { type = "gcp_vertex_v1_models_stream_generate_content", route = "regex::/publishers/[^/]+/models/([^/:]+):streamGenerateContent" },
+]
+
 [providers.google_ai_studio]
 hostname = "generativelanguage.googleapis.com"
 credential = { type = "header", source = "env::GEMINI_API_KEY", header = "x-goog-api-key" }
