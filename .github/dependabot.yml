@@ -1,19 +1,32 @@
 version: 2
 updates:
-  - package-ecosystem: github-actions
-    directory: /
+  - package-ecosystem: "cargo"
+    directory: "/crates"
     schedule:
-      interval: weekly
-      day: monday
-    open-pull-requests-limit: 0
+      interval: "weekly"
+      day: "monday"
+    labels: []
+    open-pull-requests-limit: 0 # only send security updates
     cooldown:
-      default-days: 7
+      default-days: 3
 
-  - package-ecosystem: cargo
-    directory: /crates
+  - package-ecosystem: "docker"
+    directories:
+      - "/**"
     schedule:
-      interval: weekly
-      day: monday
-    open-pull-requests-limit: 0
+      interval: "weekly"
+      day: "monday"
+    labels: []
+    open-pull-requests-limit: 0 # only send security updates
     cooldown:
-      default-days: 7
+      default-days: 3
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    labels: []
+    open-pull-requests-limit: 0 # only send security updates
+    cooldown:
+      default-days: 3
