@@ -2093,6 +2093,7 @@ dependencies = [
 name = "nanogateway-otel"
 version = "0.0.0"
 dependencies = [
+ "axum",
  "gag",
  "http 1.4.0",
  "log",

@@ -1,0 +1,311 @@
+//! HTTP-trace middleware: creates the outer `kind = SERVER` span per §8.2 of
+//! the design doc.
+//!
+//! Mounted onto the axum router via [`axum::middleware::from_fn_with_state`].
+//! For every inbound request the middleware:
+//!
+//! 1. Extracts an incoming W3C `traceparent` / `tracestate` (§9). When the
+//!    caller is OTel-instrumented, the gateway's span becomes a child of the
+//!    caller's trace; when absent, the span starts a new trace.
+//! 2. Synthesizes `http.route = /{provider}` from the URL path. axum's
+//!    `MatchedPath` is unhelpful for nanogateway because the router uses a
+//!    catch-all; the provider is parsed by [`provider_route_segment`].
+//! 3. Builds a `tracing` span with the §8.1 HTTP attribute set plus
+//!    `otel.kind = "server"` and `otel.name = "{METHOD} /{provider}"`.
+//!    `tracing-opentelemetry` translates the `otel.*` and `http.*` fields to
+//!    OTel span attributes.
+//! 4. Attaches an [`InFlightOtelOnlySpan`] (a [`TaskTracker`] token wrapped
+//!    for the OTel `Context`) so [`crate::ObservabilityHandle::shutdown`]
+//!    waits for in-flight spans to drain before flushing the exporter
+//!    (§11.3). Descendants of this span — notably the parse-and-record
+//!    background task arriving in PR 8 — inherit the token via OTel Context
+//!    propagation.
+//! 5. After `next.run`, records `http.response.status_code` and maps a 5xx
+//!    response to `otel.status_code = "ERROR"` (§8.3). 4xx is left at
+//!    `Status::Unset` per spec — caller-driven errors aren't gateway errors.
+//!
+//! Outbound `traceparent` injection onto the upstream `reqwest` request is
+//! the inner CLIENT span's job and lands in PR 5.
+
+use crate::subscriber::InFlightOtelOnlySpan;
+use axum::extract::{Request, State};
+use axum::middleware::Next;
+use axum::response::Response;
+use opentelemetry::propagation::{Extractor, TextMapPropagator};
+use opentelemetry_sdk::propagation::TraceContextPropagator;
+use std::sync::Arc;
+use tokio_util::task::TaskTracker;
+use tracing::{Instrument, Span, field};
+use tracing_opentelemetry::OpenTelemetrySpanExt;
+
+/// `tower::Layer` shared state: the [`TaskTracker`] from
+/// [`crate::ObservabilityHandle::shutdown_tracker`]. Wrap into `axum::extract::State`
+/// at mount time.
+pub type HttpTraceState = Arc<TaskTracker>;
+
+/// Axum middleware. Mount via:
+/// ```ignore
+/// let state: nanogateway_otel::HttpTraceState = Arc::clone(&handle.shutdown_tracker);
+/// router.layer(axum::middleware::from_fn_with_state(state, http_trace_middleware))
+/// ```
+pub async fn http_trace_middleware(
+    State(tracker): State<HttpTraceState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    // ---- Pre-handler: extract context, synthesize route, build span ------
+    let propagator = TraceContextPropagator::new();
+    let extracted = propagator.extract(&HeaderExtractor(request.headers()));
+
+    let method = request.method().clone();
+    let route = synthesize_route(request.uri().path());
+    let span_name = format!("{} {}", method.as_str(), route);
+    let protocol_version = network_protocol_version(request.version());
+
+    let host = request
+        .headers()
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let user_agent = request
+        .headers()
+        .get(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    let span = tracing::info_span!(
+        target: "nanogateway",
+        "inbound_http",
+        otel.kind = "server",
+        otel.name = %span_name,
+        otel.status_code = field::Empty,
+        http.request.method = %method,
+        http.route = %route,
+        http.response.status_code = field::Empty,
+        url.path = %request.uri().path(),
+        url.query = request.uri().query().unwrap_or(""),
+        url.scheme = request.uri().scheme_str().unwrap_or("http"),
+        network.protocol.version = %protocol_version,
+        server.address = field::Empty,
+        user_agent.original = field::Empty,
+        error.type = field::Empty,
+    );
+
+    if let Some(host) = host.as_deref() {
+        // Strip optional port for `server.address` per HTTP semconv. Actual
+        // port lives on `server.port` once we plumb it through (PR 5 — for
+        // the outbound CLIENT span; the inbound port isn't useful since
+        // axum already terminated TCP).
+        span.record("server.address", parse_server_address(host));
+    }
+    if let Some(ua) = user_agent.as_deref() {
+        span.record("user_agent.original", ua);
+    }
+
+    // Combine the extracted parent context with our InFlightOtelOnlySpan
+    // (TaskTracker token) so descendant spans — including any background
+    // task spawned during request handling — inherit the token.
+    let token = InFlightOtelOnlySpan(tracker.token());
+    let parent_with_token = extracted.with_value(token);
+    // `set_parent` returns a Result on this `tracing` version (presumably
+    // future-proofing for fallible parent assignment); ignore — there is no
+    // recovery path if it fails, and the span just becomes a root.
+    let _ = span.set_parent(parent_with_token);
+
+    // ---- Run handler inside the span -------------------------------------
+    let response = next.run(request).instrument(span.clone()).await;
+
+    // ---- Post-handler: record status -------------------------------------
+    record_response(&span, &response);
+
+    response
+}
+
+/// Synthesize `http.route` from a request path. nanogateway's axum router
+/// uses a catch-all so `MatchedPath` is empty; we use the same provider
+/// extraction the proxy handler uses (logic mirrored, not shared, to avoid a
+/// nanogateway → nanogateway-otel circular dep).
+///
+/// Returns `/{provider}` for paths with a non-empty first segment, else `/`.
+fn synthesize_route(path: &str) -> String {
+    match provider_route_segment(path) {
+        Some(provider) => format!("/{provider}"),
+        None => "/".to_owned(),
+    }
+}
+
+/// Mirror of `nanogateway::proxy::parse_provider_from_path`'s first-segment
+/// extraction. Returns `None` for empty / root-only paths.
+fn provider_route_segment(path: &str) -> Option<&str> {
+    let trimmed = path.strip_prefix('/')?;
+    let provider = match trimmed.find('/') {
+        Some(idx) => &trimmed[..idx],
+        None => trimmed,
+    };
+    if provider.is_empty() {
+        None
+    } else {
+        Some(provider)
+    }
+}
+
+/// Strip the optional port from a `Host` header value for `server.address`,
+/// honoring bracketed IPv6 literals. Splitting naively on `:` corrupts
+/// `[2001:db8::1]:3000` → `"[2001"` and `[::1]` → `"["`.
+///
+/// Bracketed IPv6: returns the address without brackets (`[::1]:3000` → `::1`).
+/// Otherwise: returns the substring before the first `:` (or the whole input
+/// if no port is present).
+fn parse_server_address(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &rest[..end];
+        }
+        // Malformed (no closing bracket); record as-is rather than mangle.
+        return host;
+    }
+    match host.find(':') {
+        Some(idx) => &host[..idx],
+        None => host,
+    }
+}
+
+/// Map `http::Version` to the OTel `network.protocol.version` format
+/// (`1.1`, `2`, `3`, …) — the `Debug` impl produces `HTTP/1.1`, which the
+/// semconv does not accept.
+fn network_protocol_version(version: http::Version) -> &'static str {
+    match version {
+        http::Version::HTTP_09 => "0.9",
+        http::Version::HTTP_10 => "1.0",
+        http::Version::HTTP_11 => "1.1",
+        http::Version::HTTP_2 => "2",
+        http::Version::HTTP_3 => "3",
+        // `http::Version` is non-exhaustive; fall back to Debug for any
+        // future variant rather than silently mislabeling.
+        _ => "unknown",
+    }
+}
+
+/// Map response status onto the span. Per §8.3:
+/// - 5xx → `otel.status_code = "ERROR"`, `error.type = "{status_code}"`
+/// - 4xx → leave `Status::Unset` (caller error, not gateway error)
+/// - else → leave `Status::Unset` (PR 3b's exporter wrapper rewrites to `Ok`
+///   immediately before export, see §8.3)
+fn record_response(span: &Span, response: &Response) {
+    let status = response.status();
+    span.record("http.response.status_code", status.as_u16());
+    if status.is_server_error() {
+        span.record("otel.status_code", "ERROR");
+        span.record("error.type", status.as_str());
+    }
+}
+
+// =============================================================================
+// HeaderExtractor — adapts `http::HeaderMap` to OTel's `Extractor` trait.
+// =============================================================================
+
+struct HeaderExtractor<'a>(&'a http::HeaderMap);
+
+impl Extractor for HeaderExtractor<'_> {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).and_then(|v| v.to_str().ok())
+    }
+
+    fn keys(&self) -> Vec<&str> {
+        self.0.keys().map(http::HeaderName::as_str).collect()
+    }
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_segment_extracted() {
+        assert_eq!(provider_route_segment("/openai/v1/chat"), Some("openai"));
+        assert_eq!(provider_route_segment("/anthropic"), Some("anthropic"));
+        assert_eq!(
+            provider_route_segment("/aws_bedrock/model/foo/converse"),
+            Some("aws_bedrock")
+        );
+    }
+
+    #[test]
+    fn provider_segment_none_for_root() {
+        assert_eq!(provider_route_segment("/"), None);
+        assert_eq!(provider_route_segment(""), None);
+        assert_eq!(provider_route_segment("///"), None);
+    }
+
+    #[test]
+    fn synthesize_route_examples() {
+        assert_eq!(synthesize_route("/openai/v1/chat/completions"), "/openai");
+        assert_eq!(synthesize_route("/anthropic/v1/messages"), "/anthropic");
+        assert_eq!(synthesize_route("/"), "/");
+        assert_eq!(synthesize_route(""), "/");
+    }
+
+    #[test]
+    fn header_extractor_returns_value() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "traceparent",
+            http::HeaderValue::from_static(
+                "00-aabbccddeeff00112233445566778899-0011223344556677-01",
+            ),
+        );
+        let extractor = HeaderExtractor(&headers);
+        assert_eq!(
+            extractor.get("traceparent"),
+            Some("00-aabbccddeeff00112233445566778899-0011223344556677-01")
+        );
+        assert!(extractor.get("missing").is_none());
+        assert!(extractor.keys().contains(&"traceparent"));
+    }
+
+    #[test]
+    fn parse_server_address_strips_ipv4_port() {
+        assert_eq!(parse_server_address("example.com:8080"), "example.com");
+        assert_eq!(parse_server_address("example.com"), "example.com");
+        assert_eq!(parse_server_address("10.1.2.80:443"), "10.1.2.80");
+        assert_eq!(parse_server_address("10.1.2.80"), "10.1.2.80");
+    }
+
+    #[test]
+    fn parse_server_address_handles_ipv6() {
+        assert_eq!(parse_server_address("[2001:db8::1]:3000"), "2001:db8::1");
+        assert_eq!(parse_server_address("[2001:db8::1]"), "2001:db8::1");
+        assert_eq!(parse_server_address("[::1]:8080"), "::1");
+        assert_eq!(parse_server_address("[::1]"), "::1");
+    }
+
+    #[test]
+    fn parse_server_address_malformed_ipv6_unchanged() {
+        // No closing bracket — record verbatim rather than slice into bytes.
+        assert_eq!(parse_server_address("[2001:db8::1"), "[2001:db8::1");
+    }
+
+    #[test]
+    fn network_protocol_version_matches_semconv() {
+        assert_eq!(network_protocol_version(http::Version::HTTP_09), "0.9");
+        assert_eq!(network_protocol_version(http::Version::HTTP_10), "1.0");
+        assert_eq!(network_protocol_version(http::Version::HTTP_11), "1.1");
+        assert_eq!(network_protocol_version(http::Version::HTTP_2), "2");
+        assert_eq!(network_protocol_version(http::Version::HTTP_3), "3");
+    }
+
+    #[test]
+    fn header_extractor_skips_non_ascii() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "x-binary",
+            http::HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+        );
+        let extractor = HeaderExtractor(&headers);
+        assert!(extractor.get("x-binary").is_none());
+    }
+}

@@ -12,6 +12,7 @@ e2e_tests = []
 [dependencies]
 nanogateway-config = { path = "../nanogateway-config" }
 nanogateway-genai-types = { path = "../nanogateway-genai-types" }
+axum = { workspace = true }
 http = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-otlp = { workspace = true }

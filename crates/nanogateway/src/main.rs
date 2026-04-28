@@ -3,9 +3,12 @@ mod proxy;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
+use axum::middleware::from_fn_with_state;
 use axum::routing::any;
 use clap::Parser;
-use nanogateway_otel::{LogFormat, ObservabilityHandle, setup_observability};
+use nanogateway_otel::{
+    HttpTraceState, LogFormat, ObservabilityHandle, http_trace_middleware, setup_observability,
+};
 use std::collections::HashSet;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -75,6 +78,11 @@ async fn main() -> ExitCode {
         }
     };
 
+    // The trace-context middleware wraps every request: extracts incoming
+    // W3C `traceparent`, opens the SERVER span, attaches a TaskTracker token
+    // so graceful shutdown waits for in-flight spans (§11.3, §9, §8.2).
+    let trace_state: HttpTraceState = Arc::clone(&handle.shutdown_tracker);
+
     let app = Router::new()
         .route("/", any(proxy::proxy_handler))
         .route("/{*path}", any(proxy::proxy_handler))
@@ -82,6 +90,7 @@ async fn main() -> ExitCode {
         // Accept encoded requests and transparently decompress them.
         // Supported encodings: gzip, br, zstd.
         .layer(RequestDecompressionLayer::new())
+        .layer(from_fn_with_state(trace_state, http_trace_middleware))
         .with_state(state);
 
     let bind_address = args.bind_address.to_string();

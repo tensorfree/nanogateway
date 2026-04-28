@@ -20,6 +20,7 @@
 pub mod exporter_wrapper;
 pub mod extractor;
 pub mod loose;
+pub mod middleware;
 pub mod parsers;
 pub mod parts;
 pub mod subscriber;
@@ -27,6 +28,7 @@ pub mod tracing_bug;
 
 pub use extractor::{IntoGenAi, LooseExtractor, LooseParseFromBytes, TypedExtractor};
 pub use loose::{Loose, ParseError, ParseErrorKind, ParseStage};
+pub use middleware::{HttpTraceState, http_trace_middleware};
 pub use parts::{RequestParts, ResponseParts, SamplingParams, TokenUsage};
 pub use subscriber::{
     DelayedOtelEnable, InFlightOtelOnlySpan, LogFormat, ObservabilityError, ObservabilityHandle,
