@@ -31,6 +31,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      security-events: write # upload SARIF findings to Code Scanning
+      actions: read # required by zizmor-action for private/internal repos
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -39,7 +41,6 @@ jobs:
       - uses: zizmorcore/zizmor-action@b1d7e1fb5de872772f31590499237e7cce841e8e # v0.5.3
         with:
           persona: pedantic
-          advanced-security: false # repo lacks Code Scanning; rely on job exit code
 
   security:
     name: security
