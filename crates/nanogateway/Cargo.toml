@@ -14,13 +14,13 @@ http = { workspace = true }
 nanogateway-aws = { path = "../nanogateway-aws" }
 nanogateway-config = { path = "../nanogateway-config" }
 nanogateway-gcp = { path = "../nanogateway-gcp" }
+nanogateway-otel = { path = "../nanogateway-otel" }
 reqwest = { workspace = true }
 secrecy = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
 futures-util = { workspace = true }

@@ -5,19 +5,35 @@ use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::routing::any;
 use clap::Parser;
+use nanogateway_otel::{LogFormat, ObservabilityHandle, setup_observability};
 use std::collections::HashSet;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 use tower_http::decompression::RequestDecompressionLayer;
-use tracing_subscriber::EnvFilter;
+
+/// How long `shutdown` waits for in-flight spans before flushing the OTLP
+/// exporter. Matches common k8s `terminationGracePeriodSeconds`.
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    let mut handle = match setup_observability(LogFormat::Pretty) {
+        Ok(h) => h,
+        Err(e) => {
+            // Bootstrap-only path: this runs before the subscriber is
+            // installed, so `tracing::error!` would be a no-op. eprintln is
+            // the only way to surface this to the operator.
+            #[expect(
+                clippy::print_stderr,
+                reason = "subscriber setup failed; tracing isn't available yet"
+            )]
+            {
+                eprintln!("failed to install tracing subscriber: {e}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
 
     let args = cli::Args::parse();
 
@@ -32,12 +48,29 @@ async fn main() -> ExitCode {
         None => (nanogateway_config::Config::default(), HashSet::new()),
     };
 
+    // Resolve `[observability]` (TOML > env > default) and hand it to
+    // `enable_otel`. That call is what builds the OTLP exporter from the
+    // resolved endpoint/protocol/headers, swaps the real tracer into the
+    // subscriber's slot, and flips the emission gate.
+    let observability = match config.observability.resolve() {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!("invalid `[observability]` config: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = handle.enable_otel(observability) {
+        tracing::error!("failed to enable OTel: {e}");
+        return ExitCode::FAILURE;
+    }
+
     let state = match proxy::AppState::new(config, &user_specified_providers).await {
         Ok(s) => Arc::new(s),
         Err(errors) => {
             for e in &errors {
                 tracing::error!("{e}");
             }
+            graceful_shutdown(handle).await;
             return ExitCode::FAILURE;
         }
     };
@@ -56,6 +89,7 @@ async fn main() -> ExitCode {
         Ok(l) => l,
         Err(e) => {
             tracing::error!("failed to bind to {bind_address}: {e}");
+            graceful_shutdown(handle).await;
             return ExitCode::FAILURE;
         }
     };
@@ -67,10 +101,50 @@ async fn main() -> ExitCode {
         Err(_) => tracing::info!("listening on {bind_address}"),
     }
 
-    if let Err(e) = axum::serve(listener, app).await {
+    let serve_result = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
+    if let Err(e) = serve_result {
         tracing::error!("server error: {e}");
+        graceful_shutdown(handle).await;
         return ExitCode::FAILURE;
     }
 
+    graceful_shutdown(handle).await;
     ExitCode::SUCCESS
+}
+
+/// Resolves on the first SIGINT or SIGTERM, signaling axum to drain. SIGTERM
+/// is the standard signal Kubernetes sends for pod shutdown, so without it the
+/// graceful drain path would never trigger in containerized deployments and
+/// in-flight spans could be lost.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                let _ = sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
+/// Wait for in-flight spans to drain, then shut down the OTLP exporter.
+/// Spans owned by background tasks (the §8 parse-and-record path in PR 8)
+/// outlive the request handler, so without this they'd be lost on SIGTERM.
+async fn graceful_shutdown(handle: ObservabilityHandle) {
+    handle.shutdown(SHUTDOWN_DRAIN_TIMEOUT).await;
 }

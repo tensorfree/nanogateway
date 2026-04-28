@@ -1,3 +1,9 @@
 allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-unwrap-in-tests = true
+
+# Banned methods. Each entry must include a `reason` so reviewers see why
+# without having to chase the rule's history.
+disallowed-methods = [
+    { path = "tracing_subscriber::layer::Layer::with_filter", reason = "Wrap the filter in `tracing_subscriber::filter::dynamic_filter_fn` to defeat callsite caching (tokio-rs/tracing#2519). The sanctioned entry point lives in `nanogateway_otel::tracing_bug`." },
+]

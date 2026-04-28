@@ -1,29 +1,34 @@
 //! OTel GenAI exporter for nanogateway.
 //!
-//! v1 surface (PR 2 of 12 — see `docs/otel-genai-exports.md` §16):
+//! Public surface (PR 3b of 12 — see `docs/otel-genai-exports.md` §16):
 //!
-//! - [`Loose<T>`](loose::Loose) — always-success carrier for the loose-parsing
-//!   pipeline. Failures accumulate in a side-channel `Vec<ParseError>`.
-//! - [`LooseParseFromBytes`](extractor::LooseParseFromBytes) +
-//!   [`IntoGenAi`](extractor::IntoGenAi) — the two parser stages.
+//! - [`Loose<T>`](loose::Loose), [`ParseError`](loose::ParseError), and the
+//!   two parser stages [`LooseParseFromBytes`](extractor::LooseParseFromBytes)
+//!   and [`IntoGenAi`](extractor::IntoGenAi).
 //! - [`LooseExtractor`](extractor::LooseExtractor) — the proxy-facing dispatch
-//!   trait; built-ins are [`TypedExtractor`](extractor::TypedExtractor)
-//!   compositions of the two stages.
+//!   trait, with [`TypedExtractor`](extractor::TypedExtractor) as the v1
+//!   built-in adapter.
 //! - [`RequestParts`](parts::RequestParts) /
-//!   [`ResponseParts`](parts::ResponseParts) — OTel-shaped output of the
-//!   pipeline that span emission code reads when populating `gen_ai.*`
-//!   attributes.
+//!   [`ResponseParts`](parts::ResponseParts) — OTel-shaped output.
+//! - [`setup_observability`](subscriber::setup_observability) and
+//!   [`ObservabilityHandle`](subscriber::ObservabilityHandle) — subscriber
+//!   wiring, OTLP export, graceful shutdown.
 //!
-//! Parsers (`parsers::openai_chat`, `parsers::anthropic_messages`) are
-//! placeholders in this PR and will be filled in PRs 7, 9, and 10. Subscriber
-//! wiring, the response-stream tee, the trace-context middleware, and the
-//! exporter pipeline land in subsequent PRs.
+//! The provider parsers (`parsers::*`) are placeholders in this PR and will
+//! be filled in PRs 7, 9, and 10.
 
+pub mod exporter_wrapper;
 pub mod extractor;
 pub mod loose;
 pub mod parsers;
 pub mod parts;
+pub mod subscriber;
+pub mod tracing_bug;
 
 pub use extractor::{IntoGenAi, LooseExtractor, LooseParseFromBytes, TypedExtractor};
 pub use loose::{Loose, ParseError, ParseErrorKind, ParseStage};
 pub use parts::{RequestParts, ResponseParts, SamplingParams, TokenUsage};
+pub use subscriber::{
+    DelayedOtelEnable, InFlightOtelOnlySpan, LogFormat, ObservabilityError, ObservabilityHandle,
+    setup_observability,
+};

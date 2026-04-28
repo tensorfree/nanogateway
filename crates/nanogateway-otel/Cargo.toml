@@ -6,10 +6,33 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+e2e_tests = []
+
 [dependencies]
+nanogateway-config = { path = "../nanogateway-config" }
 nanogateway-genai-types = { path = "../nanogateway-genai-types" }
+http = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry-otlp = { workspace = true }
+opentelemetry-semantic-conventions = { workspace = true, features = [
+    "semconv_experimental",
+] }
+opentelemetry_sdk = { workspace = true }
+secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+gag = "1"
+log = "0.4"
 
 [lints]
 workspace = true
