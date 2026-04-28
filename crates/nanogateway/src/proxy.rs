@@ -7,10 +7,15 @@ use nanogateway_config::{
     Config, Credential, CredentialError, ProviderConfig, ResolvedCredential, is_allowed,
 };
 use nanogateway_gcp::ResolvedGcpCredential;
+use nanogateway_otel::{
+    UNKNOWN_OPERATION, inject_traceparent, inner_span_name, operation_name_for,
+    parse_server_address, parse_server_port, provider_name_for, unmapped_span_name,
+};
 use secrecy::ExposeSecret;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
+use tracing::{Instrument, field};
 
 pub struct AppState {
     pub config: Config,
@@ -158,6 +163,15 @@ impl AppState {
                 .map_err(|e| vec![CredentialError::Other(e.to_string())])?,
         })
     }
+}
+
+/// Derive `server.port` for the inner CLIENT span: the explicit port if the
+/// hostname carries one (e.g. `localhost:3000`, `[::1]:8080`), else the
+/// scheme default. Bracketed-IPv6 parsing is delegated to
+/// [`parse_server_port`] so that `[::1]:8080` yields `8080` rather than
+/// falling back to the scheme default.
+fn port_for(scheme: &str, hostname: &str) -> u16 {
+    parse_server_port(hostname).unwrap_or(if scheme == "https" { 443 } else { 80 })
 }
 
 fn parse_provider_from_path(path: &str) -> Option<(&str, &str)> {
@@ -393,17 +407,82 @@ pub async fn proxy_handler(
         None => {}
     }
 
+    // ---- Inner CLIENT span (§8.2) -----------------------------------------
+    // Built after credentials are resolved so config errors don't leak into
+    // the inference-span timeline. Wraps the upstream `.send()` future via
+    // `.instrument(...)` so the OTel context the propagator injects is this
+    // span's, completing the inbound→outbound trace chain (§9).
+    let gen_ai_provider_name = provider_name_for(provider_name);
+    let (operation_name, url_extracted_model) = match matched_special_route_index {
+        Some(idx) => {
+            let route = &provider.special_routes[idx];
+            let model = route.check_model_in_url(path_without_provider);
+            (operation_name_for(route), model)
+        }
+        None => (UNKNOWN_OPERATION, None),
+    };
+    let span_name = if matched_special_route_index.is_some() {
+        inner_span_name(operation_name, url_extracted_model)
+    } else {
+        unmapped_span_name(method.as_str(), provider_name)
+    };
+    // `server.address` strips an optional port from the (potentially
+    // AWS-rewritten) hostname; `server.port` derives from the URL or the
+    // scheme default. Both helpers honor bracketed IPv6 literals so a
+    // `[::1]:8080` upstream records `server.address = "::1"` /
+    // `server.port = 8080` rather than corrupted values.
+    let server_address = parse_server_address(&hostname);
+    let server_port = port_for(scheme, &hostname);
+
+    let inner_span = tracing::info_span!(
+        target: "nanogateway",
+        "inference",
+        otel.kind = "client",
+        otel.name = %span_name,
+        otel.status_code = field::Empty,
+        gen_ai.provider.name = %gen_ai_provider_name,
+        gen_ai.operation.name = %operation_name,
+        gen_ai.request.model = field::Empty,
+        server.address = %server_address,
+        server.port = server_port,
+        http.request.method = %method,
+        http.response.status_code = field::Empty,
+        error.type = field::Empty,
+    );
+    if let Some(model) = url_extracted_model {
+        inner_span.record("gen_ai.request.model", model);
+    }
+
+    // Inject this span's OTel context as the outbound `traceparent`. When
+    // OTel is disabled the propagator is unregistered and this is a no-op
+    // (§9). When enabled, the upstream provider — if also OTel-instrumented —
+    // sees nanogateway as its parent.
+    inject_traceparent(&inner_span, &mut upstream_headers);
+
     let upstream_req = state
         .http_client
         .request(method, &upstream_url)
         .headers(upstream_headers);
 
-    let upstream_resp = upstream_req.body(body).send().await.map_err(|e| {
-        tracing::error!("upstream request failed: {e}");
-        StatusCode::BAD_GATEWAY
-    })?;
+    let send_span = inner_span.clone();
+    let upstream_resp = upstream_req
+        .body(body)
+        .send()
+        .instrument(send_span)
+        .await
+        .map_err(|e| {
+            inner_span.record("otel.status_code", "ERROR");
+            inner_span.record("error.type", "upstream_request_failed");
+            tracing::error!("upstream request failed: {e}");
+            StatusCode::BAD_GATEWAY
+        })?;
 
     let status = upstream_resp.status();
+    inner_span.record("http.response.status_code", status.as_u16());
+    if status.is_server_error() {
+        inner_span.record("otel.status_code", "ERROR");
+        inner_span.record("error.type", status.as_str());
+    }
     let resp_headers = upstream_resp.headers().clone();
 
     // Stream the response body through instead of buffering it.

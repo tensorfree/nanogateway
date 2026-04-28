@@ -156,7 +156,7 @@ fn provider_route_segment(path: &str) -> Option<&str> {
 /// Bracketed IPv6: returns the address without brackets (`[::1]:3000` → `::1`).
 /// Otherwise: returns the substring before the first `:` (or the whole input
 /// if no port is present).
-fn parse_server_address(host: &str) -> &str {
+pub fn parse_server_address(host: &str) -> &str {
     if let Some(rest) = host.strip_prefix('[') {
         if let Some(end) = rest.find(']') {
             return &rest[..end];
@@ -168,6 +168,23 @@ fn parse_server_address(host: &str) -> &str {
         Some(idx) => &host[..idx],
         None => host,
     }
+}
+
+/// Extract the explicit port from a `Host` header value, honoring bracketed
+/// IPv6 literals. Returns `None` when no port is present (the caller is
+/// expected to apply the scheme default — `80` / `443`).
+///
+/// Mirrors [`parse_server_address`]'s splitting rules: for non-bracketed
+/// inputs, the first `:` is the host/port boundary.
+pub fn parse_server_port(host: &str) -> Option<u16> {
+    if let Some(rest) = host.strip_prefix('[') {
+        let end = rest.find(']')?;
+        return rest[end + 1..]
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok());
+    }
+    host.split_once(':')
+        .and_then(|(_, p)| p.parse::<u16>().ok())
 }
 
 /// Map `http::Version` to the OTel `network.protocol.version` format
@@ -287,6 +304,28 @@ mod tests {
     fn parse_server_address_malformed_ipv6_unchanged() {
         // No closing bracket — record verbatim rather than slice into bytes.
         assert_eq!(parse_server_address("[2001:db8::1"), "[2001:db8::1");
+    }
+
+    #[test]
+    fn parse_server_port_extracts_ipv4_port() {
+        assert_eq!(parse_server_port("example.com:8080"), Some(8080));
+        assert_eq!(parse_server_port("example.com"), None);
+        assert_eq!(parse_server_port("10.1.2.80:443"), Some(443));
+        assert_eq!(parse_server_port("10.1.2.80"), None);
+    }
+
+    #[test]
+    fn parse_server_port_handles_ipv6() {
+        assert_eq!(parse_server_port("[2001:db8::1]:3000"), Some(3000));
+        assert_eq!(parse_server_port("[2001:db8::1]"), None);
+        assert_eq!(parse_server_port("[::1]:8080"), Some(8080));
+        assert_eq!(parse_server_port("[::1]"), None);
+    }
+
+    #[test]
+    fn parse_server_port_malformed_or_unparseable_returns_none() {
+        assert_eq!(parse_server_port("[2001:db8::1"), None);
+        assert_eq!(parse_server_port("example.com:not-a-port"), None);
     }
 
     #[test]

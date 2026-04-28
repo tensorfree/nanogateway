@@ -19,6 +19,7 @@
 
 pub mod exporter_wrapper;
 pub mod extractor;
+pub mod genai_attrs;
 pub mod loose;
 pub mod middleware;
 pub mod parsers;
@@ -27,8 +28,14 @@ pub mod subscriber;
 pub mod tracing_bug;
 
 pub use extractor::{IntoGenAi, LooseExtractor, LooseParseFromBytes, TypedExtractor};
+pub use genai_attrs::{
+    UNKNOWN_OPERATION, inject_traceparent, inner_span_name, operation_name_for, provider_name_for,
+    unmapped_span_name,
+};
 pub use loose::{Loose, ParseError, ParseErrorKind, ParseStage};
-pub use middleware::{HttpTraceState, http_trace_middleware};
+pub use middleware::{
+    HttpTraceState, http_trace_middleware, parse_server_address, parse_server_port,
+};
 pub use parts::{RequestParts, ResponseParts, SamplingParams, TokenUsage};
 pub use subscriber::{
     DelayedOtelEnable, InFlightOtelOnlySpan, LogFormat, ObservabilityError, ObservabilityHandle,
