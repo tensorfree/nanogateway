@@ -1,12 +1,17 @@
 mod credential;
 mod deep_merge;
 mod literal_or_regex;
+mod observability;
 
 pub use credential::{
     Credential, CredentialError, CredentialSource, GcpCredential, LiteralOrCredentialSource,
     ResolvedCredential,
 };
 pub use literal_or_regex::{LiteralOrRegex, is_allowed};
+pub use observability::{
+    EnvSource, ObservabilityConfig, ObservabilityError, OtlpConfig, OtlpProtocol, OtlpTracesConfig,
+    ResolvedOtlpTracesConfig, StdEnvSource,
+};
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -18,6 +23,11 @@ const DEFAULT_CONFIG_TOML: &str = include_str!("../builtin/defaults.toml");
 pub struct Config {
     #[serde(default)]
     pub providers: HashMap<String, ProviderConfig>,
+
+    /// `[observability]` section — optional. If absent, trace export is
+    /// disabled unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set in the environment.
+    #[serde(default)]
+    pub observability: ObservabilityConfig,
 }
 
 #[expect(
