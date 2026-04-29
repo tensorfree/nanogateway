@@ -20,13 +20,23 @@
 //!    (§11.3). Descendants of this span — notably the parse-and-record
 //!    background task arriving in PR 8 — inherit the token via OTel Context
 //!    propagation.
-//! 5. After `next.run`, records `http.response.status_code` and maps a 5xx
+//! 5. Honors `nanogateway-otel-capture-content: false` (§10.1). When the
+//!    header is present and `false` (case-insensitive), attaches a
+//!    [`crate::capture_content::CaptureContentOptOut`] marker to the OTel
+//!    `Context` so descendants inherit it via Context propagation, and
+//!    records `nanogateway.otel.content_suppressed = true` on the SERVER
+//!    span. Parsers (PR 7+) consult the marker before serializing
+//!    `gen_ai.{input,output}.messages` etc. All `nanogateway-otel-*` headers
+//!    are stripped from the request before it reaches the proxy handler so
+//!    these gateway-internal controls never leak to upstream providers.
+//! 6. After `next.run`, records `http.response.status_code` and maps a 5xx
 //!    response to `otel.status_code = "ERROR"` (§8.3). 4xx is left at
 //!    `Status::Unset` per spec — caller-driven errors aren't gateway errors.
 //!
 //! Outbound `traceparent` injection onto the upstream `reqwest` request is
-//! the inner CLIENT span's job and lands in PR 5.
+//! the inner CLIENT span's job (PR 5).
 
+use crate::capture_content::{INBOUND_HEADER_PREFIX, header_opts_out, with_opt_out};
 use crate::subscriber::InFlightOtelOnlySpan;
 use axum::extract::{Request, State};
 use axum::middleware::Next;
@@ -50,7 +60,7 @@ pub type HttpTraceState = Arc<TaskTracker>;
 /// ```
 pub async fn http_trace_middleware(
     State(tracker): State<HttpTraceState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     // ---- Pre-handler: extract context, synthesize route, build span ------
@@ -73,6 +83,16 @@ pub async fn http_trace_middleware(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
+    // §10.1 per-request opt-out: `nanogateway-otel-capture-content: false`
+    // suppresses content recording for this request only. One-way — there is
+    // no per-request opt-IN.
+    let suppress_content = header_opts_out(request.headers());
+
+    // Strip the gateway-internal `nanogateway-otel-*` control headers before
+    // the request reaches the proxy handler — they are protocol between the
+    // caller and this middleware and must not leak to upstream providers.
+    strip_internal_headers(request.headers_mut());
+
     let span = tracing::info_span!(
         target: "nanogateway",
         "inbound_http",
@@ -89,6 +109,7 @@ pub async fn http_trace_middleware(
         server.address = field::Empty,
         user_agent.original = field::Empty,
         error.type = field::Empty,
+        nanogateway.otel.content_suppressed = field::Empty,
     );
 
     if let Some(host) = host.as_deref() {
@@ -101,16 +122,25 @@ pub async fn http_trace_middleware(
     if let Some(ua) = user_agent.as_deref() {
         span.record("user_agent.original", ua);
     }
+    if suppress_content {
+        span.record("nanogateway.otel.content_suppressed", true);
+    }
 
     // Combine the extracted parent context with our InFlightOtelOnlySpan
     // (TaskTracker token) so descendant spans — including any background
-    // task spawned during request handling — inherit the token.
+    // task spawned during request handling — inherit the token. When the
+    // caller opted out, also attach `CaptureContentOptOut`; the parse-and-
+    // record task in PR 8 will read it via `is_content_suppressed` before
+    // serializing content attributes.
     let token = InFlightOtelOnlySpan(tracker.token());
-    let parent_with_token = extracted.with_value(token);
+    let mut parent = extracted.with_value(token);
+    if suppress_content {
+        parent = with_opt_out(parent);
+    }
     // `set_parent` returns a Result on this `tracing` version (presumably
     // future-proofing for fallible parent assignment); ignore — there is no
     // recovery path if it fails, and the span just becomes a root.
-    let _ = span.set_parent(parent_with_token);
+    let _ = span.set_parent(parent);
 
     // ---- Run handler inside the span -------------------------------------
     let response = next.run(request).instrument(span.clone()).await;
@@ -185,6 +215,22 @@ pub fn parse_server_port(host: &str) -> Option<u16> {
     }
     host.split_once(':')
         .and_then(|(_, p)| p.parse::<u16>().ok())
+}
+
+/// Remove all headers whose name starts with [`INBOUND_HEADER_PREFIX`]
+/// (`nanogateway-otel-`). These are gateway-internal controls and must not
+/// be forwarded upstream. Header names are ASCII-case-insensitive per RFC
+/// 7230 §3.2; `HeaderName::as_str` returns lowercase, so a `starts_with`
+/// check is safe.
+fn strip_internal_headers(headers: &mut http::HeaderMap) {
+    let to_remove: Vec<http::HeaderName> = headers
+        .keys()
+        .filter(|name| name.as_str().starts_with(INBOUND_HEADER_PREFIX))
+        .cloned()
+        .collect();
+    for name in to_remove {
+        headers.remove(&name);
+    }
 }
 
 /// Map `http::Version` to the OTel `network.protocol.version` format
@@ -335,6 +381,28 @@ mod tests {
         assert_eq!(network_protocol_version(http::Version::HTTP_11), "1.1");
         assert_eq!(network_protocol_version(http::Version::HTTP_2), "2");
         assert_eq!(network_protocol_version(http::Version::HTTP_3), "3");
+    }
+
+    #[test]
+    fn strip_internal_headers_removes_prefixed_only() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "nanogateway-otel-capture-content",
+            http::HeaderValue::from_static("false"),
+        );
+        headers.insert(
+            "Nanogateway-Otel-Future-Knob",
+            http::HeaderValue::from_static("x"),
+        );
+        headers.insert("authorization", http::HeaderValue::from_static("Bearer x"));
+        headers.insert("content-type", http::HeaderValue::from_static("text/plain"));
+
+        strip_internal_headers(&mut headers);
+
+        assert!(!headers.contains_key("nanogateway-otel-capture-content"));
+        assert!(!headers.contains_key("nanogateway-otel-future-knob"));
+        assert!(headers.contains_key("authorization"));
+        assert!(headers.contains_key("content-type"));
     }
 
     #[test]

@@ -17,6 +17,7 @@
 //! The provider parsers (`parsers::*`) are placeholders in this PR and will
 //! be filled in PRs 7, 9, and 10.
 
+pub mod capture_content;
 pub mod exporter_wrapper;
 pub mod extractor;
 pub mod genai_attrs;
@@ -27,6 +28,10 @@ pub mod parts;
 pub mod subscriber;
 pub mod tracing_bug;
 
+pub use capture_content::{
+    CAPTURE_CONTENT_HEADER, CaptureContentOptOut, INBOUND_HEADER_PREFIX, is_content_suppressed,
+    is_content_suppressed_in,
+};
 pub use extractor::{IntoGenAi, LooseExtractor, LooseParseFromBytes, TypedExtractor};
 pub use genai_attrs::{
     UNKNOWN_OPERATION, inject_traceparent, inner_span_name, operation_name_for, provider_name_for,
