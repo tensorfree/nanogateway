@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 
 /// A value plus any non-fatal parse errors produced while constructing it.
 ///
-/// `Loose` always carries a `T`; failures are side-data the span emission code
-/// reports via `nanogateway.otel.parse_status` and the
+/// `Loose` always carries a `T`; failures are side-data the span emission
+/// code reports via `nanogateway.otel.request_parse_status` /
+/// `nanogateway.otel.response_parse_status` and the
 /// `nanogateway.otel.parse_errors` counter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Loose<T> {
@@ -105,9 +106,10 @@ impl<T: Default> Default for Loose<T> {
 
 /// One non-fatal failure encountered during parsing.
 ///
-/// Errors are bounded-cardinality by the discriminant (see [`ParseErrorKind`])
-/// so they can be safely emitted as the `nanogateway.otel.parse_error_kind`
-/// span attribute and as the `kind` dimension of the parse-error counter.
+/// Errors are bounded-cardinality by the discriminant (see
+/// [`ParseErrorKind`]) so they can be safely emitted as the
+/// `nanogateway.otel.{request,response}_parse_error_kind` span attributes
+/// and as the `kind` dimension of the parse-error counter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParseError {
     pub kind: ParseErrorKind,
@@ -190,8 +192,9 @@ impl ParseErrorKind {
         }
     }
 
-    /// The string used for the `nanogateway.otel.parse_error_kind` span
-    /// attribute and the `kind` metric dimension. Stable across crate
+    /// The string used for the
+    /// `nanogateway.otel.{request,response}_parse_error_kind` span
+    /// attributes and the `kind` metric dimension. Stable across crate
     /// versions — renaming is a breaking change.
     pub fn as_str(self) -> &'static str {
         match self {

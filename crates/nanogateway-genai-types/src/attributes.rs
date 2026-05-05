@@ -62,13 +62,22 @@ pub const SERVER_PORT: &str = "server.port";
 
 /// Sub-namespace for attributes nanogateway emits beyond what semconv defines.
 pub mod nanogateway {
-    /// Set when the loose parser succeeded fully on no fields. Value: `"failed"`.
-    /// When the parser succeeded on some fields but not others, value: `"partial"`.
-    pub const PARSE_STATUS: &str = "nanogateway.otel.parse_status";
+    /// Request-side parse status. `"failed"` when the loose parser
+    /// succeeded on no fields, `"partial"` when it succeeded on some.
+    pub const REQUEST_PARSE_STATUS: &str = "nanogateway.otel.request_parse_status";
 
-    /// Array of [`crate::attributes::nanogateway::PARSE_STATUS`]'s underlying
-    /// error-kind discriminants — bounded cardinality enum names.
-    pub const PARSE_ERROR_KIND: &str = "nanogateway.otel.parse_error_kind";
+    /// Array of request-side error-kind discriminants — bounded
+    /// cardinality enum names paired with [`REQUEST_PARSE_STATUS`].
+    pub const REQUEST_PARSE_ERROR_KIND: &str = "nanogateway.otel.request_parse_error_kind";
+
+    /// Response-side parse status. Same `"failed"` / `"partial"` values
+    /// as [`REQUEST_PARSE_STATUS`]; held in a distinct field so the
+    /// async response parse can't overwrite request-side parse signals.
+    pub const RESPONSE_PARSE_STATUS: &str = "nanogateway.otel.response_parse_status";
+
+    /// Array of response-side error-kind discriminants — bounded
+    /// cardinality enum names paired with [`RESPONSE_PARSE_STATUS`].
+    pub const RESPONSE_PARSE_ERROR_KIND: &str = "nanogateway.otel.response_parse_error_kind";
 
     /// Set to `true` when the response body exceeded the configured cap and
     /// content attributes were not recorded.

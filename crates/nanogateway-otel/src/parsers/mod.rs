@@ -16,27 +16,65 @@ pub mod anthropic_messages;
 pub mod openai_chat;
 
 use crate::loose::Loose;
-use crate::parts::RequestParts;
+use crate::parts::{RequestParts, ResponseParts};
 use nanogateway_config::SpecialRoute;
+
+/// Function pointer type for non-streaming response parsers.
+pub type ResponseParser = fn(&[u8]) -> Loose<ResponseParts>;
+
+/// Function pointer type for request-body parsers.
+pub type RequestParser = fn(&[u8]) -> Loose<RequestParts>;
 
 /// Returns `true` if a request-body parser exists for this route variant.
 /// `proxy_handler` consults this before reading the request body — for
 /// routes with no parser there's no point spending parse-time.
 pub fn has_request_parser(route: &SpecialRoute) -> bool {
-    matches!(route, SpecialRoute::OpenaiV1ChatCompletions { .. })
+    request_parser_for(route).is_some()
 }
 
-/// Dispatch table: bytes → typed mirror → `RequestParts` keyed on the
-/// matched [`SpecialRoute`] variant. Routes without a parser yield an empty
-/// `Loose` (no value, no errors) — the caller decides whether to skip the
-/// body read entirely via [`has_request_parser`].
-pub fn parse_request_for(route: &SpecialRoute, bytes: &[u8]) -> Loose<RequestParts> {
+/// Returns `Some(parser)` if a request-body parser exists for this route.
+/// Function-pointer return so the parser can be moved into a spawned task
+/// without cloning the entire `SpecialRoute` (which contains a `Regex`).
+pub fn request_parser_for(route: &SpecialRoute) -> Option<RequestParser> {
     match route {
-        SpecialRoute::OpenaiV1ChatCompletions { .. } => openai_chat::parse_request(bytes),
-        // Other variants land in PRs 9 (OpenAI streaming response is
-        // separate from the request parser) and 10 (Anthropic). Until
-        // they ship, fall through to the empty default.
-        _ => Loose::ok(RequestParts::default()),
+        SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_request),
+        _ => None,
+    }
+}
+
+/// Dispatch table for request-body parsing. Routes without a parser yield
+/// an empty `Loose` (no value, no errors) — the caller decides whether to
+/// skip the body read entirely via [`has_request_parser`].
+pub fn parse_request_for(route: &SpecialRoute, bytes: &[u8]) -> Loose<RequestParts> {
+    match request_parser_for(route) {
+        Some(p) => p(bytes),
+        None => Loose::ok(RequestParts::default()),
+    }
+}
+
+/// Returns `true` if a non-streaming response-body parser exists for this
+/// route variant.
+pub fn has_response_parser(route: &SpecialRoute) -> bool {
+    response_parser_for(route).is_some()
+}
+
+/// Returns `Some(parser)` if a non-streaming response-body parser exists.
+/// Used by `proxy.rs`'s spawned parse-and-record task — the function
+/// pointer crosses the `tokio::spawn` boundary cleanly.
+///
+/// Streaming response parsing (different wire format) lands in PR 9.
+pub fn response_parser_for(route: &SpecialRoute) -> Option<ResponseParser> {
+    match route {
+        SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_response),
+        _ => None,
+    }
+}
+
+/// Dispatch table for non-streaming response parsing.
+pub fn parse_response_for(route: &SpecialRoute, bytes: &[u8]) -> Loose<ResponseParts> {
+    match response_parser_for(route) {
+        Some(p) => p(bytes),
+        None => Loose::ok(ResponseParts::default()),
     }
 }
 
@@ -90,5 +128,35 @@ mod tests {
         assert!(loose.is_ok());
         assert!(loose.value.model.is_none());
         assert!(loose.value.messages.is_none());
+    }
+
+    #[test]
+    fn has_response_parser_only_openai_chat_for_now() {
+        assert!(has_response_parser(
+            &SpecialRoute::OpenaiV1ChatCompletions {
+                route: lit("/v1/chat/completions"),
+                credential: None,
+            }
+        ));
+        assert!(!has_response_parser(&SpecialRoute::AnthropicV1Messages {
+            route: lit("/v1/messages"),
+            credential: None,
+        }));
+    }
+
+    #[test]
+    fn parse_response_for_openai_chat_routes_through() {
+        let route = SpecialRoute::OpenaiV1ChatCompletions {
+            route: lit("/v1/chat/completions"),
+            credential: None,
+        };
+        let bytes = br#"{
+            "id": "chatcmpl-1",
+            "model": "gpt-4o",
+            "choices": [{"finish_reason":"stop","message":{"role":"assistant","content":"hi"}}]
+        }"#;
+        let loose = parse_response_for(&route, bytes);
+        assert!(loose.is_ok());
+        assert_eq!(loose.value.response_id.as_deref(), Some("chatcmpl-1"));
     }
 }

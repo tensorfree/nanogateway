@@ -122,3 +122,67 @@ pub struct OpenAIResponseFormat {
     #[serde(rename = "type")]
     pub r#type: Option<String>,
 }
+
+// =============================================================================
+// Response types — `chat.completion` envelope
+// =============================================================================
+
+/// Top-level non-streaming response body. Streaming uses
+/// `chat.completion.chunk` with deltas — that mirror lands in PR 9.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OpenAIChatCompletionsResponse {
+    pub id: Option<String>,
+    pub object: Option<String>,
+    pub created: Option<i64>,
+    pub model: Option<String>,
+    pub choices: Vec<OpenAIChoice>,
+    pub usage: Option<OpenAIUsage>,
+    pub system_fingerprint: Option<String>,
+}
+
+/// One generation. `index` is 0-based and gives the slot in `choices`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OpenAIChoice {
+    pub index: Option<u32>,
+    pub message: Option<OpenAIChoiceMessage>,
+    pub finish_reason: Option<String>,
+}
+
+/// Output message attached to a choice.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OpenAIChoiceMessage {
+    pub role: Option<String>,
+    pub content: Option<OpenAIMessageContent>,
+    pub tool_calls: Option<Vec<OpenAIToolCall>>,
+    pub refusal: Option<String>,
+}
+
+/// Token-usage block. OpenAI added `*_tokens_details` for cache visibility
+/// in late 2024; older envelopes lack the field and `serde(default)`
+/// handles that.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OpenAIUsage {
+    pub prompt_tokens: Option<i64>,
+    pub completion_tokens: Option<i64>,
+    pub total_tokens: Option<i64>,
+    pub prompt_tokens_details: Option<OpenAIPromptTokensDetails>,
+    pub completion_tokens_details: Option<OpenAICompletionTokensDetails>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OpenAIPromptTokensDetails {
+    pub cached_tokens: Option<i64>,
+    pub audio_tokens: Option<i64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OpenAICompletionTokensDetails {
+    pub reasoning_tokens: Option<i64>,
+    pub audio_tokens: Option<i64>,
+}

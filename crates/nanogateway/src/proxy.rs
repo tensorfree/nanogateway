@@ -8,9 +8,10 @@ use nanogateway_config::{
 };
 use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_otel::{
-    UNKNOWN_OPERATION, has_request_parser, inject_traceparent, inner_span_name,
-    is_content_suppressed, operation_name_for, parse_request_for, parse_server_address,
-    parse_server_port, provider_name_for, unmapped_span_name,
+    CapturedBody, ResponseParser, UNKNOWN_OPERATION, has_request_parser, inject_traceparent,
+    inner_span_name, is_content_suppressed, operation_name_for, parse_request_for,
+    parse_server_address, parse_server_port, provider_name_for, response_parser_for, tee_stream,
+    unmapped_span_name,
 };
 
 use secrecy::ExposeSecret;
@@ -176,12 +177,108 @@ fn port_for(scheme: &str, hostname: &str) -> u16 {
     parse_server_port(hostname).unwrap_or(if scheme == "https" { 443 } else { 80 })
 }
 
+/// Drain the tee's captured body onto the inner CLIENT span. Records the
+/// disconnect / over-cap markers regardless of parsing outcome; runs the
+/// supplied parser when present; gates content writes on the §10.1
+/// capture-content opt-out marker.
+fn record_captured_response(
+    span: &tracing::Span,
+    captured: CapturedBody,
+    parser: Option<ResponseParser>,
+) {
+    // Record both lifecycle markers up front: over-cap and client-
+    // disconnect aren't mutually exclusive (the tee can hit cap *and* be
+    // dropped before end-of-stream), so the disconnect signal must
+    // survive even when we skip the parse path due to body_dropped.
+    if captured.was_dropped() {
+        span.record("nanogateway.otel.body_dropped", true);
+    }
+    if captured.client_disconnected() {
+        span.record("nanogateway.otel.client_disconnected", true);
+    }
+
+    if captured.was_dropped() {
+        // Don't attempt to parse — buffer is empty by design.
+        return;
+    }
+
+    let Some(parser) = parser else { return };
+    let bytes = captured.bytes();
+    if bytes.is_empty() {
+        return;
+    }
+
+    let loose = parser(bytes);
+    record_response_parts(span, &loose);
+}
+
+/// Drain a parsed `Loose<ResponseParts>` onto the inner CLIENT span. Non-
+/// content fields land unconditionally; content fields gate on §10.1.
+fn record_response_parts(
+    span: &tracing::Span,
+    loose: &nanogateway_otel::Loose<nanogateway_otel::ResponseParts>,
+) {
+    let parts = &loose.value;
+
+    if let Some(id) = parts.response_id.as_deref() {
+        span.record("gen_ai.response.id", id);
+    }
+    if let Some(model) = parts.response_model.as_deref() {
+        span.record("gen_ai.response.model", model);
+    }
+    if let Some(reasons) = parts.finish_reasons.as_ref()
+        && let Ok(s) = serde_json::to_string(reasons)
+    {
+        span.record("gen_ai.response.finish_reasons", s.as_str());
+    }
+    if let Some(input) = parts.usage.input {
+        span.record("gen_ai.usage.input_tokens", input);
+    }
+    if let Some(output) = parts.usage.output {
+        span.record("gen_ai.usage.output_tokens", output);
+    }
+    if let Some(cache_read) = parts.usage.cache_read {
+        span.record("gen_ai.usage.cache_read.input_tokens", cache_read);
+    }
+    if let Some(cache_creation) = parts.usage.cache_creation {
+        span.record("gen_ai.usage.cache_creation.input_tokens", cache_creation);
+    }
+
+    // Content field — gated on the §10.1 opt-out marker.
+    if !is_content_suppressed()
+        && let Some(messages) = parts.messages.as_ref()
+        && let Ok(s) = serde_json::to_string(messages)
+    {
+        span.record("gen_ai.output.messages", s.as_str());
+    }
+
+    // Parse-error summary (§13). Held in `response_parse_*` fields so the
+    // async response-side write can't overwrite the request-side signal
+    // recorded earlier in the request handler.
+    if !loose.errors.is_empty() {
+        let any_value_set = parts.response_id.is_some()
+            || parts.response_model.is_some()
+            || parts.messages.is_some()
+            || parts.finish_reasons.is_some()
+            || !parts.usage.is_empty();
+        let status = if any_value_set { "partial" } else { "failed" };
+        span.record("nanogateway.otel.response_parse_status", status);
+        let mut kinds: Vec<&'static str> = loose.errors.iter().map(|e| e.kind.as_str()).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        if let Ok(s) = serde_json::to_string(&kinds) {
+            span.record("nanogateway.otel.response_parse_error_kind", s.as_str());
+        }
+    }
+}
+
 /// Drain a parsed `Loose<RequestParts>` onto the inner CLIENT span:
 /// sampling/model/format fields land unconditionally; content fields
 /// (`gen_ai.input.messages`, `gen_ai.system_instructions`,
 /// `gen_ai.tool.definitions`) are gated on the §10.1 capture-content
 /// opt-out marker. Parse failures get summarized in
-/// `nanogateway.otel.parse_status` / `parse_error_kind`.
+/// `nanogateway.otel.request_parse_status` /
+/// `nanogateway.otel.request_parse_error_kind`.
 fn record_request_parts(
     span: &tracing::Span,
     loose: &nanogateway_otel::Loose<nanogateway_otel::RequestParts>,
@@ -264,13 +361,13 @@ fn record_request_parts(
             || parts.choice_count.is_some()
             || parts.output_type.is_some();
         let status = if any_value_set { "partial" } else { "failed" };
-        span.record("nanogateway.otel.parse_status", status);
+        span.record("nanogateway.otel.request_parse_status", status);
         // Bounded-cardinality kind set, deduplicated.
         let mut kinds: Vec<&'static str> = loose.errors.iter().map(|e| e.kind.as_str()).collect();
         kinds.sort_unstable();
         kinds.dedup();
         if let Ok(s) = serde_json::to_string(&kinds) {
-            span.record("nanogateway.otel.parse_error_kind", s.as_str());
+            span.record("nanogateway.otel.request_parse_error_kind", s.as_str());
         }
     }
 }
@@ -558,8 +655,20 @@ pub async fn proxy_handler(
         gen_ai.input.messages = field::Empty,
         gen_ai.system_instructions = field::Empty,
         gen_ai.tool.definitions = field::Empty,
-        nanogateway.otel.parse_status = field::Empty,
-        nanogateway.otel.parse_error_kind = field::Empty,
+        gen_ai.output.messages = field::Empty,
+        gen_ai.response.id = field::Empty,
+        gen_ai.response.model = field::Empty,
+        gen_ai.response.finish_reasons = field::Empty,
+        gen_ai.usage.input_tokens = field::Empty,
+        gen_ai.usage.output_tokens = field::Empty,
+        gen_ai.usage.cache_creation.input_tokens = field::Empty,
+        gen_ai.usage.cache_read.input_tokens = field::Empty,
+        nanogateway.otel.request_parse_status = field::Empty,
+        nanogateway.otel.request_parse_error_kind = field::Empty,
+        nanogateway.otel.response_parse_status = field::Empty,
+        nanogateway.otel.response_parse_error_kind = field::Empty,
+        nanogateway.otel.body_dropped = field::Empty,
+        nanogateway.otel.client_disconnected = field::Empty,
         server.address = %server_address,
         server.port = server_port,
         http.request.method = %method,
@@ -576,10 +685,15 @@ pub async fn proxy_handler(
     // content fields (`gen_ai.input.messages`, `gen_ai.system_instructions`,
     // `gen_ai.tool.definitions`) gate on the §10.1 capture-content opt-out
     // marker the middleware may have attached.
+    //
+    // Capture `stream` so the response side can skip the non-streaming
+    // parser when the upstream body will be SSE.
+    let mut request_is_streaming = false;
     if let Some(idx) = matched_special_route_index {
         let route = &provider.special_routes[idx];
         if has_request_parser(route) {
             let loose = parse_request_for(route, &body);
+            request_is_streaming = loose.value.stream == Some(true);
             record_request_parts(&inner_span, &loose);
         }
     }
@@ -616,10 +730,51 @@ pub async fn proxy_handler(
     }
     let resp_headers = upstream_resp.headers().clone();
 
-    // Stream the response body through instead of buffering it.
-    // This is critical for streaming endpoints (SSE, event-stream) where
-    // the client needs to see tokens as they arrive.
+    // ---- Response-body tee (§7) -------------------------------------------
+    // Wrap the upstream stream so each chunk forwards to the client AND
+    // accumulates into a buffer (capped per `[telemetry].response_body_cap_bytes`,
+    // default 4 MiB; for v1 we use a hard-coded constant — the resolved
+    // value will plumb through in a follow-up).
+    //
+    // Skip the tee entirely when there is no parser to consume the
+    // captured body — copying every chunk and spawning a task only to
+    // early-return is avoidable overhead on unsupported routes.
+    //
+    // Skip it for streaming requests too: the upstream body is SSE
+    // (`data: ...` frames), not JSON, and the non-stream parser would
+    // systematically emit `invalid_json` for otherwise healthy traffic.
+    // Streaming response parsing lands in PR 9.
     let resp_body = upstream_resp.bytes_stream();
+    let response_parser = matched_special_route_index
+        .map(|idx| &provider.special_routes[idx])
+        .and_then(response_parser_for)
+        .filter(|_| !request_is_streaming);
+
+    let response_body = match response_parser {
+        Some(parser) => {
+            let (forwarded, captured_rx) = tee_stream(resp_body, RESPONSE_BODY_CAP_BYTES);
+            // Spawn the parse-and-record task. Holds a clone of
+            // `inner_span` so it can record on the span after the request
+            // handler has returned; `Instrument` propagates the OTel
+            // Context (and therefore the `InFlightOtelOnlySpan` token
+            // from §11.3) so graceful shutdown waits for this task to
+            // drain before flushing the exporter.
+            let parse_span = inner_span.clone();
+            tokio::spawn(
+                async move {
+                    if let Ok(captured) = captured_rx.await {
+                        record_captured_response(&parse_span, captured, Some(parser));
+                    }
+                    // Sender dropped without firing is unreachable —
+                    // TeeStream::Drop fires unconditionally. If it
+                    // happens, leave the span as-is.
+                }
+                .instrument(inner_span.clone()),
+            );
+            Body::from_stream(forwarded)
+        }
+        None => Body::from_stream(resp_body),
+    };
 
     let filtered_resp_headers = filter_proxy_headers(&resp_headers);
     let mut response = axum::response::Response::builder().status(status);
@@ -627,9 +782,14 @@ pub async fn proxy_handler(
         response = response.header(name, value);
     }
     response
-        .body(Body::from_stream(resp_body))
+        .body(response_body)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
+
+/// Hard-coded for v1; the resolved `[telemetry].response_body_cap_bytes`
+/// value will plumb through `AppState` in a follow-up. Matches §10's
+/// default of 4 MiB.
+const RESPONSE_BODY_CAP_BYTES: usize = 4 * 1024 * 1024;
 
 /// Headers that a proxy must not forward (RFC 7230 §6.1 hop-by-hop headers,
 /// plus `host` and `content-length` which the proxy sets itself).

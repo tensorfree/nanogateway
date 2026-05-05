@@ -528,7 +528,12 @@ mod tests {
         assert!(field_is_otel_relevant("otel.name"));
         assert!(field_is_otel_relevant("otel.kind"));
         assert!(field_is_otel_relevant("gen_ai.input.messages"));
-        assert!(field_is_otel_relevant("nanogateway.otel.parse_status"));
+        assert!(field_is_otel_relevant(
+            "nanogateway.otel.request_parse_status"
+        ));
+        assert!(field_is_otel_relevant(
+            "nanogateway.otel.response_parse_status"
+        ));
         assert!(!field_is_otel_relevant("http.request.method"));
         assert!(!field_is_otel_relevant("user_id"));
     }

@@ -21,15 +21,17 @@ pub mod types;
 
 use crate::extractor::{IntoGenAi, LooseParseFromBytes};
 use crate::loose::{Loose, ParseError, ParseErrorKind};
-use crate::parts::{RequestParts, SamplingParams};
+use crate::parts::{RequestParts, ResponseParts, SamplingParams, TokenUsage};
 use nanogateway_genai_types::{
-    GenAiInputMessage, GenAiKnownRole, GenAiPart, GenAiRole, GenAiToolDefinition,
+    GenAiFinishReason, GenAiInputMessage, GenAiKnownFinishReason, GenAiKnownRole,
+    GenAiOutputMessage, GenAiPart, GenAiRole, GenAiToolDefinition,
 };
 use serde_json::{Value, json};
 pub use types::{
-    OpenAIChatCompletionsRequest, OpenAIContentPart, OpenAIFunctionDef, OpenAIMessage,
-    OpenAIMessageContent, OpenAIResponseFormat, OpenAIStop, OpenAITool, OpenAIToolCall,
-    OpenAIToolCallFunction,
+    OpenAIChatCompletionsRequest, OpenAIChatCompletionsResponse, OpenAIChoice, OpenAIChoiceMessage,
+    OpenAICompletionTokensDetails, OpenAIContentPart, OpenAIFunctionDef, OpenAIMessage,
+    OpenAIMessageContent, OpenAIPromptTokensDetails, OpenAIResponseFormat, OpenAIStop, OpenAITool,
+    OpenAIToolCall, OpenAIToolCallFunction, OpenAIUsage,
 };
 
 // =============================================================================
@@ -110,8 +112,8 @@ fn classify_message(
     system_parts: &mut Vec<GenAiPart>,
     errors: &mut Vec<ParseError>,
 ) {
-    let role_str = msg.role.as_deref().unwrap_or("");
-    match role_str {
+    let role_opt = msg.role.as_deref();
+    match role_opt.unwrap_or("") {
         "system" | "developer" => {
             if let Some(content) = msg.content {
                 content_to_parts(content, system_parts, errors);
@@ -132,7 +134,7 @@ fn classify_message(
             });
         }
         _ => {
-            let role = role_to_genai(role_str, errors);
+            let role = role_to_genai(role_opt, GenAiKnownRole::User, errors);
             let mut parts: Vec<GenAiPart> = Vec::new();
             if let Some(content) = msg.content {
                 content_to_parts(content, &mut parts, errors);
@@ -277,17 +279,21 @@ fn convert_tools(tools: Vec<OpenAITool>, errors: &mut Vec<ParseError>) -> Vec<Ge
         .collect()
 }
 
-fn role_to_genai(role: &str, errors: &mut Vec<ParseError>) -> GenAiRole {
+fn role_to_genai(
+    role: Option<&str>,
+    default: GenAiKnownRole,
+    errors: &mut Vec<ParseError>,
+) -> GenAiRole {
     match role {
-        "user" => GenAiKnownRole::User.into(),
-        "assistant" => GenAiKnownRole::Assistant.into(),
-        "tool" => GenAiKnownRole::Tool.into(),
-        "system" => GenAiKnownRole::System.into(),
-        "" => {
+        Some("user") => GenAiKnownRole::User.into(),
+        Some("assistant") => GenAiKnownRole::Assistant.into(),
+        Some("tool") => GenAiKnownRole::Tool.into(),
+        Some("system") => GenAiKnownRole::System.into(),
+        None | Some("") => {
             errors.push(ParseError::kind(ParseErrorKind::MissingRequiredField));
-            GenAiKnownRole::User.into()
+            default.into()
         }
-        other => {
+        Some(other) => {
             errors.push(ParseError::with_context(
                 ParseErrorKind::UnknownRole,
                 other.to_owned(),
@@ -301,6 +307,100 @@ fn role_to_genai(role: &str, errors: &mut Vec<ParseError>) -> GenAiRole {
 /// Composes the two stages via `Loose::and_then`.
 pub fn parse_request(bytes: &[u8]) -> Loose<RequestParts> {
     OpenAIChatCompletionsRequest::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai)
+}
+
+// =============================================================================
+// Response parser
+// =============================================================================
+
+impl IntoGenAi<ResponseParts> for OpenAIChatCompletionsResponse {
+    fn into_gen_ai(self) -> Loose<ResponseParts> {
+        let mut errors = Vec::new();
+
+        let usage = self
+            .usage
+            .map(|u| TokenUsage {
+                input: u.prompt_tokens,
+                output: u.completion_tokens,
+                cache_creation: None, // not separately reported by OpenAI
+                cache_read: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
+            })
+            .unwrap_or_default();
+
+        let mut messages = Vec::new();
+        let mut finish_reasons = Vec::new();
+
+        for choice in self.choices {
+            let finish_reason = match choice.finish_reason.as_deref() {
+                Some(s) => finish_reason_to_genai(s, &mut errors),
+                None => {
+                    // Mirror the missing-role handling: surface a parse signal
+                    // rather than fabricating a benign `Stop`. The default
+                    // remains `Stop` so the field stays populated.
+                    errors.push(ParseError::kind(ParseErrorKind::MissingRequiredField));
+                    GenAiKnownFinishReason::Stop.into()
+                }
+            };
+            finish_reasons.push(finish_reason.clone());
+
+            if let Some(msg) = choice.message {
+                let role =
+                    role_to_genai(msg.role.as_deref(), GenAiKnownRole::Assistant, &mut errors);
+                let mut parts: Vec<GenAiPart> = Vec::new();
+                if let Some(content) = msg.content {
+                    content_to_parts(content, &mut parts, &mut errors);
+                }
+                if let Some(tool_calls) = msg.tool_calls {
+                    for tc in tool_calls {
+                        parts.push(convert_tool_call(tc, &mut errors));
+                    }
+                }
+                messages.push(GenAiOutputMessage {
+                    role,
+                    parts,
+                    finish_reason,
+                    name: None,
+                });
+            }
+        }
+
+        let parts = ResponseParts {
+            messages: Some(messages).filter(|m| !m.is_empty()),
+            response_id: self.id,
+            response_model: self.model,
+            finish_reasons: Some(finish_reasons).filter(|f| !f.is_empty()),
+            usage,
+        };
+
+        Loose {
+            value: parts,
+            errors,
+        }
+    }
+}
+
+/// Two-stage response parse, for the dispatcher in `parsers/mod.rs`.
+pub fn parse_response(bytes: &[u8]) -> Loose<ResponseParts> {
+    OpenAIChatCompletionsResponse::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai)
+}
+
+/// Map OpenAI's `finish_reason` strings to the OTel-blessed enum.
+fn finish_reason_to_genai(s: &str, errors: &mut Vec<ParseError>) -> GenAiFinishReason {
+    match s {
+        "stop" => GenAiKnownFinishReason::Stop.into(),
+        "length" => GenAiKnownFinishReason::Length.into(),
+        "content_filter" => GenAiKnownFinishReason::ContentFilter.into(),
+        // OpenAI also emits "function_call" for legacy function-calling
+        // responses; treat as `tool_call` per intent.
+        "tool_calls" | "function_call" => GenAiKnownFinishReason::ToolCall.into(),
+        other => {
+            errors.push(ParseError::with_context(
+                ParseErrorKind::UnknownFinishReason,
+                other.to_owned(),
+            ));
+            GenAiFinishReason::Custom(other.to_owned())
+        }
+    }
 }
 
 // Suppress an "unused import" when only the re-export is used.
@@ -741,5 +841,228 @@ mod tests {
         assert_eq!(r.system_instructions.unwrap().len(), 1);
         assert_eq!(r.messages.unwrap().len(), 1);
         assert_eq!(r.sampling.temperature, Some(0.5));
+    }
+
+    // ---- Response parser -------------------------------------------------
+
+    #[test]
+    fn response_minimal() {
+        let bytes = br#"{
+            "id": "chatcmpl-abc",
+            "model": "gpt-4o-2024-08-06",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role":"assistant","content":"Hello!"}
+            }],
+            "usage": {
+                "prompt_tokens": 12,
+                "completion_tokens": 5,
+                "total_tokens": 17
+            }
+        }"#;
+        let loose = parse_response(bytes);
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        let r = loose.value;
+        assert_eq!(r.response_id.as_deref(), Some("chatcmpl-abc"));
+        assert_eq!(r.response_model.as_deref(), Some("gpt-4o-2024-08-06"));
+        assert_eq!(r.usage.input, Some(12));
+        assert_eq!(r.usage.output, Some(5));
+        assert!(r.usage.cache_read.is_none());
+        let msgs = r.messages.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].role, GenAiKnownRole::Assistant.into());
+        assert_eq!(msgs[0].finish_reason, GenAiKnownFinishReason::Stop.into());
+        assert_eq!(
+            msgs[0].parts[0],
+            GenAiPart::Text {
+                content: "Hello!".into()
+            }
+        );
+        let frs = r.finish_reasons.unwrap();
+        assert_eq!(frs, vec![GenAiKnownFinishReason::Stop.into()]);
+    }
+
+    #[test]
+    fn response_invalid_json_yields_error() {
+        let loose = parse_response(b"<not json>");
+        assert!(!loose.is_ok());
+        assert_eq!(loose.errors[0].kind, ParseErrorKind::InvalidJson);
+        assert!(loose.value.response_id.is_none());
+    }
+
+    #[test]
+    fn response_with_tool_call_finishes_with_tool_call() {
+        let bytes = br#"{
+            "id": "x",
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role":"assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id":"call_1",
+                        "type":"function",
+                        "function":{"name":"f","arguments":"{\"a\":1}"}
+                    }]
+                }
+            }]
+        }"#;
+        let loose = parse_response(bytes);
+        let r = loose.value;
+        let msg = &r.messages.unwrap()[0];
+        assert_eq!(msg.finish_reason, GenAiKnownFinishReason::ToolCall.into());
+        match &msg.parts[0] {
+            GenAiPart::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                assert_eq!(id.as_deref(), Some("call_1"));
+                assert_eq!(name, "f");
+                assert_eq!(arguments, &json!({"a": 1}));
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn response_missing_finish_reason_records_error() {
+        // No `finish_reason` on the choice — must surface a parse error
+        // rather than silently substituting `stop`.
+        let bytes = br#"{
+            "choices":[{"message":{"role":"assistant","content":"hi"}}]
+        }"#;
+        let loose = parse_response(bytes);
+        assert_eq!(loose.errors.len(), 1);
+        assert_eq!(loose.errors[0].kind, ParseErrorKind::MissingRequiredField);
+        // Default still populated so consumers can render the field.
+        assert_eq!(
+            loose.value.messages.unwrap()[0].finish_reason,
+            GenAiKnownFinishReason::Stop.into()
+        );
+    }
+
+    #[test]
+    fn response_unknown_finish_reason_falls_through() {
+        let bytes = br#"{
+            "choices":[{"finish_reason":"max_steps","message":{"role":"assistant","content":""}}]
+        }"#;
+        let loose = parse_response(bytes);
+        assert_eq!(loose.errors.len(), 1);
+        assert_eq!(loose.errors[0].kind, ParseErrorKind::UnknownFinishReason);
+        assert_eq!(
+            loose.value.messages.unwrap()[0].finish_reason,
+            GenAiFinishReason::Custom("max_steps".into())
+        );
+    }
+
+    #[test]
+    fn response_cache_read_from_prompt_tokens_details() {
+        let bytes = br#"{
+            "id":"x",
+            "choices":[],
+            "usage":{
+                "prompt_tokens": 100,
+                "completion_tokens": 30,
+                "total_tokens": 130,
+                "prompt_tokens_details": {"cached_tokens": 64}
+            }
+        }"#;
+        let loose = parse_response(bytes);
+        let u = &loose.value.usage;
+        assert_eq!(u.input, Some(100));
+        assert_eq!(u.output, Some(30));
+        assert_eq!(u.cache_read, Some(64));
+        assert!(u.cache_creation.is_none());
+    }
+
+    #[test]
+    fn response_multiple_choices_collects_finish_reasons() {
+        let bytes = br#"{
+            "choices":[
+                {"finish_reason":"stop","message":{"role":"assistant","content":"a"}},
+                {"finish_reason":"length","message":{"role":"assistant","content":"b"}}
+            ]
+        }"#;
+        let loose = parse_response(bytes);
+        let frs = loose.value.finish_reasons.unwrap();
+        assert_eq!(
+            frs,
+            vec![
+                GenAiKnownFinishReason::Stop.into(),
+                GenAiKnownFinishReason::Length.into()
+            ]
+        );
+        assert_eq!(loose.value.messages.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn response_assistant_with_array_content_maps_text_parts() {
+        let bytes = br#"{
+            "choices":[{
+                "finish_reason":"stop",
+                "message":{
+                    "role":"assistant",
+                    "content":[{"type":"text","text":"hello"},{"type":"text","text":" world"}]
+                }
+            }]
+        }"#;
+        let loose = parse_response(bytes);
+        let parts = &loose.value.messages.unwrap()[0].parts;
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[0],
+            GenAiPart::Text {
+                content: "hello".into()
+            }
+        );
+        assert_eq!(
+            parts[1],
+            GenAiPart::Text {
+                content: " world".into()
+            }
+        );
+    }
+
+    #[test]
+    fn response_missing_role_defaults_to_assistant() {
+        // OpenAI responses always come from the assistant — when the role
+        // is absent we surface a MissingRequiredField error but default to
+        // Assistant rather than User.
+        let bytes = br#"{
+            "choices":[{"finish_reason":"stop","message":{"content":"hi"}}]
+        }"#;
+        let loose = parse_response(bytes);
+        assert!(
+            loose
+                .errors
+                .iter()
+                .any(|e| e.kind == ParseErrorKind::MissingRequiredField)
+        );
+        assert_eq!(
+            loose.value.messages.unwrap()[0].role,
+            GenAiKnownRole::Assistant.into()
+        );
+    }
+
+    #[test]
+    fn response_unknown_role_uses_custom() {
+        let bytes = br#"{
+            "choices":[{"finish_reason":"stop","message":{"role":"system","content":"x"}}]
+        }"#;
+        // assistant is the typical role for output, but spec allows any
+        // string; "system" is handled as Known::System on the genai side
+        // (no error).
+        let loose = parse_response(bytes);
+        assert!(
+            loose.is_ok(),
+            "system role should not error: {:?}",
+            loose.errors
+        );
+        assert_eq!(
+            loose.value.messages.unwrap()[0].role,
+            GenAiKnownRole::System.into()
+        );
     }
 }

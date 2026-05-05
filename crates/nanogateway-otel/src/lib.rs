@@ -26,6 +26,7 @@ pub mod middleware;
 pub mod parsers;
 pub mod parts;
 pub mod subscriber;
+pub mod tee;
 pub mod tracing_bug;
 
 pub use capture_content::{
@@ -41,9 +42,13 @@ pub use loose::{Loose, ParseError, ParseErrorKind, ParseStage};
 pub use middleware::{
     HttpTraceState, http_trace_middleware, parse_server_address, parse_server_port,
 };
-pub use parsers::{has_request_parser, parse_request_for};
+pub use parsers::{
+    RequestParser, ResponseParser, has_request_parser, has_response_parser, parse_request_for,
+    parse_response_for, request_parser_for, response_parser_for,
+};
 pub use parts::{RequestParts, ResponseParts, SamplingParams, TokenUsage};
 pub use subscriber::{
     DelayedOtelEnable, InFlightOtelOnlySpan, LogFormat, ObservabilityError, ObservabilityHandle,
     setup_observability,
 };
+pub use tee::{CapturedBody, TeeStream, tee_stream};
