@@ -41,6 +41,7 @@ pub use loose::{Loose, ParseError, ParseErrorKind, ParseStage};
 pub use middleware::{
     HttpTraceState, http_trace_middleware, parse_server_address, parse_server_port,
 };
+pub use parsers::{has_request_parser, parse_request_for};
 pub use parts::{RequestParts, ResponseParts, SamplingParams, TokenUsage};
 pub use subscriber::{
     DelayedOtelEnable, InFlightOtelOnlySpan, LogFormat, ObservabilityError, ObservabilityHandle,

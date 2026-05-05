@@ -21,9 +21,10 @@
 //! of the design doc: a future Rhai-style scripted extractor would implement
 //! this trait directly without going through `TypedExtractor`.
 
-use crate::loose::Loose;
+use crate::loose::{Loose, ParseError, ParseErrorKind};
 use crate::parts::{RequestParts, ResponseParts};
 use core::marker::PhantomData;
+use serde::de::DeserializeOwned;
 
 // =============================================================================
 // Stage 1: bytes -> typed Rust mirror
@@ -31,12 +32,51 @@ use core::marker::PhantomData;
 
 /// Loose-parse from raw bytes into a typed Rust mirror.
 ///
+/// The blanket impl below covers every JSON-shaped mirror (`Default +
+/// DeserializeOwned`), so providers don't write a body for this trait — they
+/// just declare their wire mirror with the usual serde derives and get the
+/// two-pass parse for free.
+///
 /// Implementors MUST always return a `Loose<Self>` — there is no `Result<>` in
-/// the pipeline. On total failure (malformed JSON, etc.), use
-/// [`Loose::empty_with_error`] to produce a `Self::default()` value alongside
-/// the error.
+/// the pipeline.
 pub trait LooseParseFromBytes: Sized {
     fn loose_parse(bytes: &[u8]) -> Loose<Self>;
+}
+
+/// Standard two-pass JSON parse:
+///
+/// 1. `bytes → serde_json::Value` — failures here are genuine JSON
+///    malformation (syntax errors, truncation) and surface as
+///    [`ParseErrorKind::InvalidJson`].
+/// 2. `Value → Self` — failures here are valid JSON whose shape doesn't
+///    match the typed mirror (wrong field type, untagged-enum mismatch) and
+///    surface as [`ParseErrorKind::UnexpectedShape`].
+///
+/// Splitting the passes keeps parse telemetry able to distinguish "client
+/// sent garbage" from "schema drifted" — both signals matter to operators
+/// for different reasons.
+impl<T> LooseParseFromBytes for T
+where
+    T: Default + DeserializeOwned,
+{
+    fn loose_parse(bytes: &[u8]) -> Loose<Self> {
+        let value: serde_json::Value = match serde_json::from_slice(bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                return Loose::empty_with_error(ParseError::with_context(
+                    ParseErrorKind::InvalidJson,
+                    e.to_string(),
+                ));
+            }
+        };
+        match serde_json::from_value::<Self>(value) {
+            Ok(v) => Loose::ok(v),
+            Err(e) => Loose::empty_with_error(ParseError::with_context(
+                ParseErrorKind::UnexpectedShape,
+                e.to_string(),
+            )),
+        }
+    }
 }
 
 // =============================================================================

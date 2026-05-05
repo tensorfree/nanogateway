@@ -8,9 +8,11 @@ use nanogateway_config::{
 };
 use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_otel::{
-    UNKNOWN_OPERATION, inject_traceparent, inner_span_name, operation_name_for,
-    parse_server_address, parse_server_port, provider_name_for, unmapped_span_name,
+    UNKNOWN_OPERATION, has_request_parser, inject_traceparent, inner_span_name,
+    is_content_suppressed, operation_name_for, parse_request_for, parse_server_address,
+    parse_server_port, provider_name_for, unmapped_span_name,
 };
+
 use secrecy::ExposeSecret;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -172,6 +174,105 @@ impl AppState {
 /// falling back to the scheme default.
 fn port_for(scheme: &str, hostname: &str) -> u16 {
     parse_server_port(hostname).unwrap_or(if scheme == "https" { 443 } else { 80 })
+}
+
+/// Drain a parsed `Loose<RequestParts>` onto the inner CLIENT span:
+/// sampling/model/format fields land unconditionally; content fields
+/// (`gen_ai.input.messages`, `gen_ai.system_instructions`,
+/// `gen_ai.tool.definitions`) are gated on the §10.1 capture-content
+/// opt-out marker. Parse failures get summarized in
+/// `nanogateway.otel.parse_status` / `parse_error_kind`.
+fn record_request_parts(
+    span: &tracing::Span,
+    loose: &nanogateway_otel::Loose<nanogateway_otel::RequestParts>,
+) {
+    let parts = &loose.value;
+
+    // Body-extracted model wins over the URL-extracted model recorded earlier:
+    // for OpenAI/Anthropic the model is in the body, never in the URL.
+    if let Some(model) = parts.model.as_deref() {
+        span.record("gen_ai.request.model", model);
+    }
+    if let Some(temperature) = parts.sampling.temperature {
+        span.record("gen_ai.request.temperature", temperature);
+    }
+    if let Some(top_p) = parts.sampling.top_p {
+        span.record("gen_ai.request.top_p", top_p);
+    }
+    if let Some(top_k) = parts.sampling.top_k {
+        span.record("gen_ai.request.top_k", top_k);
+    }
+    if let Some(max_tokens) = parts.sampling.max_tokens {
+        span.record("gen_ai.request.max_tokens", max_tokens);
+    }
+    if let Some(freq) = parts.sampling.frequency_penalty {
+        span.record("gen_ai.request.frequency_penalty", freq);
+    }
+    if let Some(pres) = parts.sampling.presence_penalty {
+        span.record("gen_ai.request.presence_penalty", pres);
+    }
+    if let Some(stream) = parts.stream {
+        span.record("gen_ai.request.stream", stream);
+    }
+    if let Some(seed) = parts.seed {
+        span.record("gen_ai.request.seed", seed);
+    }
+    if let Some(stops) = parts.stop_sequences.as_deref() {
+        // OTel attribute values can be string arrays — JSON-encode for now;
+        // PR 12's e2e harness will assert the shape arrives intact.
+        if let Ok(s) = serde_json::to_string(stops) {
+            span.record("gen_ai.request.stop_sequences", s.as_str());
+        }
+    }
+    if let Some(n) = parts.choice_count {
+        span.record("gen_ai.request.choice.count", n);
+    }
+    if let Some(otype) = parts.output_type.as_deref() {
+        span.record("gen_ai.output.type", otype);
+    }
+
+    // Content fields — gated on the §10.1 opt-out marker.
+    let suppressed = is_content_suppressed();
+    if !suppressed {
+        if let Some(messages) = parts.messages.as_ref()
+            && let Ok(s) = serde_json::to_string(messages)
+        {
+            span.record("gen_ai.input.messages", s.as_str());
+        }
+        if let Some(sys) = parts.system_instructions.as_ref()
+            && let Ok(s) = serde_json::to_string(sys)
+        {
+            span.record("gen_ai.system_instructions", s.as_str());
+        }
+        if let Some(tools) = parts.tool_definitions.as_ref()
+            && let Ok(s) = serde_json::to_string(tools)
+        {
+            span.record("gen_ai.tool.definitions", s.as_str());
+        }
+    }
+
+    // Parse-error summary attributes (§13).
+    if !loose.errors.is_empty() {
+        let any_value_set = parts.model.is_some()
+            || parts.messages.is_some()
+            || parts.system_instructions.is_some()
+            || parts.tool_definitions.is_some()
+            || !parts.sampling.is_empty()
+            || parts.stream.is_some()
+            || parts.seed.is_some()
+            || parts.stop_sequences.is_some()
+            || parts.choice_count.is_some()
+            || parts.output_type.is_some();
+        let status = if any_value_set { "partial" } else { "failed" };
+        span.record("nanogateway.otel.parse_status", status);
+        // Bounded-cardinality kind set, deduplicated.
+        let mut kinds: Vec<&'static str> = loose.errors.iter().map(|e| e.kind.as_str()).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        if let Ok(s) = serde_json::to_string(&kinds) {
+            span.record("nanogateway.otel.parse_error_kind", s.as_str());
+        }
+    }
 }
 
 fn parse_provider_from_path(path: &str) -> Option<(&str, &str)> {
@@ -443,6 +544,22 @@ pub async fn proxy_handler(
         gen_ai.provider.name = %gen_ai_provider_name,
         gen_ai.operation.name = %operation_name,
         gen_ai.request.model = field::Empty,
+        gen_ai.request.stream = field::Empty,
+        gen_ai.request.seed = field::Empty,
+        gen_ai.request.temperature = field::Empty,
+        gen_ai.request.top_p = field::Empty,
+        gen_ai.request.top_k = field::Empty,
+        gen_ai.request.max_tokens = field::Empty,
+        gen_ai.request.frequency_penalty = field::Empty,
+        gen_ai.request.presence_penalty = field::Empty,
+        gen_ai.request.stop_sequences = field::Empty,
+        gen_ai.request.choice.count = field::Empty,
+        gen_ai.output.type = field::Empty,
+        gen_ai.input.messages = field::Empty,
+        gen_ai.system_instructions = field::Empty,
+        gen_ai.tool.definitions = field::Empty,
+        nanogateway.otel.parse_status = field::Empty,
+        nanogateway.otel.parse_error_kind = field::Empty,
         server.address = %server_address,
         server.port = server_port,
         http.request.method = %method,
@@ -451,6 +568,20 @@ pub async fn proxy_handler(
     );
     if let Some(model) = url_extracted_model {
         inner_span.record("gen_ai.request.model", model);
+    }
+
+    // ---- Request-body parsing (§6, §13) -----------------------------------
+    // Run when a parser exists for the matched route. Sampling parameters
+    // and `gen_ai.request.model` (body-extracted) always land on the span;
+    // content fields (`gen_ai.input.messages`, `gen_ai.system_instructions`,
+    // `gen_ai.tool.definitions`) gate on the §10.1 capture-content opt-out
+    // marker the middleware may have attached.
+    if let Some(idx) = matched_special_route_index {
+        let route = &provider.special_routes[idx];
+        if has_request_parser(route) {
+            let loose = parse_request_for(route, &body);
+            record_request_parts(&inner_span, &loose);
+        }
     }
 
     // Inject this span's OTel context as the outbound `traceparent`. When
