@@ -10,8 +10,8 @@ use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_otel::{
     CapturedBody, ResponseParser, UNKNOWN_OPERATION, has_request_parser, inject_traceparent,
     inner_span_name, is_content_suppressed, operation_name_for, parse_request_for,
-    parse_server_address, parse_server_port, provider_name_for, response_parser_for, tee_stream,
-    unmapped_span_name,
+    parse_server_address, parse_server_port, provider_name_for, response_parser_for,
+    streaming_response_parser_for, tee_stream, unmapped_span_name,
 };
 
 use secrecy::ExposeSecret;
@@ -685,15 +685,10 @@ pub async fn proxy_handler(
     // content fields (`gen_ai.input.messages`, `gen_ai.system_instructions`,
     // `gen_ai.tool.definitions`) gate on the §10.1 capture-content opt-out
     // marker the middleware may have attached.
-    //
-    // Capture `stream` so the response side can skip the non-streaming
-    // parser when the upstream body will be SSE.
-    let mut request_is_streaming = false;
     if let Some(idx) = matched_special_route_index {
         let route = &provider.special_routes[idx];
         if has_request_parser(route) {
             let loose = parse_request_for(route, &body);
-            request_is_streaming = loose.value.stream == Some(true);
             record_request_parts(&inner_span, &loose);
         }
     }
@@ -739,16 +734,28 @@ pub async fn proxy_handler(
     // Skip the tee entirely when there is no parser to consume the
     // captured body — copying every chunk and spawning a task only to
     // early-return is avoidable overhead on unsupported routes.
-    //
-    // Skip it for streaming requests too: the upstream body is SSE
-    // (`data: ...` frames), not JSON, and the non-stream parser would
-    // systematically emit `invalid_json` for otherwise healthy traffic.
-    // Streaming response parsing lands in PR 9.
     let resp_body = upstream_resp.bytes_stream();
+    // Pick streaming vs non-streaming parser based on response Content-Type.
+    // OpenAI streams as `text/event-stream`; everything else is JSON. Per
+    // RFC 7231 §3.1.1.1 the type/subtype tokens are case-insensitive, and a
+    // valid value may carry parameters (e.g. `text/event-stream; charset=utf-8`)
+    // — strip those before comparing.
+    let is_event_stream = resp_headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| {
+            let media_type = s.split(';').next().unwrap_or("").trim();
+            media_type.eq_ignore_ascii_case("text/event-stream")
+        });
     let response_parser = matched_special_route_index
         .map(|idx| &provider.special_routes[idx])
-        .and_then(response_parser_for)
-        .filter(|_| !request_is_streaming);
+        .and_then(|route| {
+            if is_event_stream {
+                streaming_response_parser_for(route)
+            } else {
+                response_parser_for(route)
+            }
+        });
 
     let response_body = match response_parser {
         Some(parser) => {

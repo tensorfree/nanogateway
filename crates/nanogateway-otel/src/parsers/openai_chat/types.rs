@@ -186,3 +186,71 @@ pub struct OpenAICompletionTokensDetails {
     pub reasoning_tokens: Option<i64>,
     pub audio_tokens: Option<i64>,
 }
+
+// =============================================================================
+// Streaming response — `chat.completion.chunk` events
+// =============================================================================
+//
+// OpenAI's streaming response is an SSE stream of `data: {chunk}\n\n`
+// events terminated by `data: [DONE]`. Each chunk has the same envelope as
+// the non-streaming response but with a `delta` per choice instead of a
+// `message`. Across chunks the parser concatenates text content and tool
+// call arguments per index.
+
+/// One `chat.completion.chunk` event payload.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OpenAIChatCompletionChunk {
+    pub id: Option<String>,
+    pub object: Option<String>,
+    pub created: Option<i64>,
+    pub model: Option<String>,
+    pub choices: Vec<OpenAIChunkChoice>,
+    /// Populated only on the final chunk and only when the request set
+    /// `stream_options.include_usage = true`. When absent, usage is not
+    /// recorded for streaming responses.
+    pub usage: Option<OpenAIUsage>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OpenAIChunkChoice {
+    pub index: Option<u32>,
+    pub delta: Option<OpenAIDelta>,
+    pub finish_reason: Option<String>,
+}
+
+/// Incremental delta. Each field is set only on the chunks where it
+/// actually changes; the aggregator concatenates `content` and per-tool-call
+/// `arguments` strings, and remembers the last `role` / `finish_reason`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OpenAIDelta {
+    pub role: Option<String>,
+    /// Streaming content is always a string (no parts array). The
+    /// non-streaming response can use either; we use one type for both.
+    pub content: Option<String>,
+    pub tool_calls: Option<Vec<OpenAIDeltaToolCall>>,
+    pub refusal: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OpenAIDeltaToolCall {
+    /// Required to disambiguate concurrent tool calls in a single response;
+    /// the same `index` across chunks references the same tool call.
+    pub index: Option<u32>,
+    pub id: Option<String>,
+    #[serde(rename = "type")]
+    pub r#type: Option<String>,
+    pub function: Option<OpenAIDeltaToolCallFunction>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct OpenAIDeltaToolCallFunction {
+    pub name: Option<String>,
+    /// Streamed in pieces — concat across chunks, then JSON-parse once at
+    /// the end (same logic as the non-streaming `tool_calls.arguments`).
+    pub arguments: Option<String>,
+}

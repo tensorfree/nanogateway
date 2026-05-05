@@ -14,6 +14,7 @@
 
 pub mod anthropic_messages;
 pub mod openai_chat;
+pub mod shared;
 
 use crate::loose::Loose;
 use crate::parts::{RequestParts, ResponseParts};
@@ -75,6 +76,17 @@ pub fn parse_response_for(route: &SpecialRoute, bytes: &[u8]) -> Loose<ResponseP
     match response_parser_for(route) {
         Some(p) => p(bytes),
         None => Loose::ok(ResponseParts::default()),
+    }
+}
+
+/// Returns `Some(parser)` if a streaming response-body parser exists.
+/// `proxy_handler` decides between this and the non-streaming parser based
+/// on the upstream `Content-Type` header (`text/event-stream` → streaming).
+/// Function-pointer return so the parser can move into a spawned task.
+pub fn streaming_response_parser_for(route: &SpecialRoute) -> Option<ResponseParser> {
+    match route {
+        SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_streaming_response),
+        _ => None,
     }
 }
 
@@ -157,6 +169,37 @@ mod tests {
         }"#;
         let loose = parse_response_for(&route, bytes);
         assert!(loose.is_ok());
+        assert_eq!(loose.value.response_id.as_deref(), Some("chatcmpl-1"));
+    }
+
+    #[test]
+    fn streaming_response_parser_for_only_openai_chat_for_now() {
+        assert!(
+            streaming_response_parser_for(&SpecialRoute::OpenaiV1ChatCompletions {
+                route: lit("/v1/chat/completions"),
+                credential: None,
+            })
+            .is_some()
+        );
+        assert!(
+            streaming_response_parser_for(&SpecialRoute::AnthropicV1Messages {
+                route: lit("/v1/messages"),
+                credential: None,
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn streaming_response_parser_for_openai_chat_routes_through() {
+        let route = SpecialRoute::OpenaiV1ChatCompletions {
+            route: lit("/v1/chat/completions"),
+            credential: None,
+        };
+        let bytes = b"data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let parser = streaming_response_parser_for(&route).expect("parser exists");
+        let loose = parser(bytes);
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         assert_eq!(loose.value.response_id.as_deref(), Some("chatcmpl-1"));
     }
 }

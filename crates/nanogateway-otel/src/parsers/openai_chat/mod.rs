@@ -28,11 +28,16 @@ use nanogateway_genai_types::{
 };
 use serde_json::{Value, json};
 pub use types::{
-    OpenAIChatCompletionsRequest, OpenAIChatCompletionsResponse, OpenAIChoice, OpenAIChoiceMessage,
-    OpenAICompletionTokensDetails, OpenAIContentPart, OpenAIFunctionDef, OpenAIMessage,
-    OpenAIMessageContent, OpenAIPromptTokensDetails, OpenAIResponseFormat, OpenAIStop, OpenAITool,
-    OpenAIToolCall, OpenAIToolCallFunction, OpenAIUsage,
+    OpenAIChatCompletionChunk, OpenAIChatCompletionsRequest, OpenAIChatCompletionsResponse,
+    OpenAIChoice, OpenAIChoiceMessage, OpenAIChunkChoice, OpenAICompletionTokensDetails,
+    OpenAIContentPart, OpenAIDelta, OpenAIDeltaToolCall, OpenAIDeltaToolCallFunction,
+    OpenAIFunctionDef, OpenAIMessage, OpenAIMessageContent, OpenAIPromptTokensDetails,
+    OpenAIResponseFormat, OpenAIStop, OpenAITool, OpenAIToolCall, OpenAIToolCallFunction,
+    OpenAIUsage,
 };
+
+use crate::parsers::shared::sse;
+use std::collections::BTreeMap;
 
 // =============================================================================
 // Stage 2: typed mirror -> OTel RequestParts
@@ -382,6 +387,238 @@ impl IntoGenAi<ResponseParts> for OpenAIChatCompletionsResponse {
 /// Two-stage response parse, for the dispatcher in `parsers/mod.rs`.
 pub fn parse_response(bytes: &[u8]) -> Loose<ResponseParts> {
     OpenAIChatCompletionsResponse::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai)
+}
+
+// =============================================================================
+// Streaming response — SSE → chunks → aggregated response → ResponseParts
+// =============================================================================
+
+/// Wrapper holding a parsed sequence of `chat.completion.chunk` events.
+/// Stage 1 (`LooseParseFromBytes`) tokenizes the SSE buffer and JSON-parses
+/// each `data:` payload. Stage 2 (`IntoGenAi<ResponseParts>`) aggregates
+/// the chunks (per-choice content concat + per-tool-call argument concat)
+/// then maps via the existing non-streaming `IntoGenAi` impl.
+#[derive(Debug, Default)]
+pub struct OpenAIChatCompletionsStream {
+    pub chunks: Vec<OpenAIChatCompletionChunk>,
+    /// Errors collected from individual `data:` payloads that failed to
+    /// JSON-parse. We don't fail the whole parse — partial streams are
+    /// recoverable (e.g. a client disconnect mid-event).
+    pub stage1_errors: Vec<ParseError>,
+}
+
+impl LooseParseFromBytes for OpenAIChatCompletionsStream {
+    fn loose_parse(bytes: &[u8]) -> Loose<Self> {
+        let events = sse::parse_events(bytes);
+        let mut chunks = Vec::new();
+        let mut errors = Vec::new();
+
+        for event in events {
+            // OpenAI signals end-of-stream with `data: [DONE]`. Skip it
+            // silently — it's not JSON.
+            if event.data == "[DONE]" {
+                continue;
+            }
+            // Some SSE bodies include keep-alive comments only; the
+            // tokenizer skips comment lines, so empty `data` here means a
+            // genuinely empty payload — skip it too.
+            if event.data.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<OpenAIChatCompletionChunk>(&event.data) {
+                Ok(chunk) => chunks.push(chunk),
+                Err(e) => errors.push(ParseError::with_context(
+                    ParseErrorKind::InvalidJson,
+                    format!("openai chat completions chunk: {e}"),
+                )),
+            }
+        }
+
+        Loose {
+            value: Self {
+                chunks,
+                stage1_errors: errors,
+            },
+            errors: Vec::new(),
+        }
+    }
+}
+
+impl IntoGenAi<ResponseParts> for OpenAIChatCompletionsStream {
+    fn into_gen_ai(self) -> Loose<ResponseParts> {
+        let stage1_errors = self.stage1_errors;
+        let aggregated = aggregate_chunks(self.chunks);
+        let mut downstream = aggregated.into_gen_ai();
+        // Prepend stage-1 errors so failure-attribution preserves order.
+        let mut errors = stage1_errors;
+        errors.append(&mut downstream.errors);
+        Loose {
+            value: downstream.value,
+            errors,
+        }
+    }
+}
+
+/// Two-stage streaming-response parse, for the dispatcher.
+pub fn parse_streaming_response(bytes: &[u8]) -> Loose<ResponseParts> {
+    OpenAIChatCompletionsStream::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai)
+}
+
+/// Per-choice accumulator built up across delta chunks.
+#[derive(Debug, Default)]
+struct ChoiceAcc {
+    role: Option<String>,
+    content: String,
+    /// Whether any chunk carried `delta.content` (even `""`). Distinguishes
+    /// "no content streamed" from "empty content streamed" so an empty
+    /// completion still surfaces a `Text("")` part, matching the
+    /// non-streaming parser.
+    content_seen: bool,
+    /// Tool calls keyed by `index` per OpenAI's streaming convention
+    /// (each chunk references a tool call by index; the index is stable).
+    tool_calls: BTreeMap<u32, ToolCallAcc>,
+    /// Refusal text streams in pieces just like `content` — concat across
+    /// chunks.
+    refusal: String,
+    /// Same role as `content_seen` for refusals.
+    refusal_seen: bool,
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct ToolCallAcc {
+    id: Option<String>,
+    type_: Option<String>,
+    name: Option<String>,
+    arguments: String,
+}
+
+/// Aggregate a sequence of `chat.completion.chunk` events into a
+/// fully-formed `OpenAIChatCompletionsResponse`. Reusing the response type
+/// means the existing `IntoGenAi<ResponseParts>` impl handles the actual
+/// OTel mapping — keeps the wire-shape↔OTel logic in one place.
+fn aggregate_chunks(chunks: Vec<OpenAIChatCompletionChunk>) -> OpenAIChatCompletionsResponse {
+    let mut id = None;
+    let mut model = None;
+    let mut created = None;
+    let mut usage: Option<OpenAIUsage> = None;
+    let mut choices: BTreeMap<u32, ChoiceAcc> = BTreeMap::new();
+
+    for chunk in chunks {
+        if id.is_none() {
+            id = chunk.id;
+        }
+        if model.is_none() {
+            model = chunk.model;
+        }
+        if created.is_none() {
+            created = chunk.created;
+        }
+        // Usage typically arrives only on the final chunk (and only if the
+        // caller passed `stream_options.include_usage = true`). Last-write
+        // wins in case the wire shape changes.
+        if chunk.usage.is_some() {
+            usage = chunk.usage;
+        }
+
+        for chunk_choice in chunk.choices {
+            let idx = chunk_choice.index.unwrap_or(0);
+            let acc = choices.entry(idx).or_default();
+            if let Some(delta) = chunk_choice.delta {
+                if let Some(role) = delta.role {
+                    acc.role = Some(role);
+                }
+                if let Some(content) = delta.content {
+                    acc.content.push_str(&content);
+                    acc.content_seen = true;
+                }
+                if let Some(refusal) = delta.refusal {
+                    acc.refusal.push_str(&refusal);
+                    acc.refusal_seen = true;
+                }
+                if let Some(tool_calls) = delta.tool_calls {
+                    for tc in tool_calls {
+                        let tc_idx = tc.index.unwrap_or(0);
+                        let tc_acc = acc.tool_calls.entry(tc_idx).or_default();
+                        if let Some(id) = tc.id {
+                            tc_acc.id = Some(id);
+                        }
+                        if let Some(t) = tc.r#type {
+                            tc_acc.type_ = Some(t);
+                        }
+                        if let Some(f) = tc.function {
+                            if let Some(name) = f.name {
+                                tc_acc.name = Some(name);
+                            }
+                            if let Some(args) = f.arguments {
+                                tc_acc.arguments.push_str(&args);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(fr) = chunk_choice.finish_reason {
+                acc.finish_reason = Some(fr);
+            }
+        }
+    }
+
+    let response_choices = choices
+        .into_iter()
+        .map(|(idx, acc)| {
+            let content = if acc.content_seen {
+                Some(OpenAIMessageContent::Text(acc.content))
+            } else {
+                None
+            };
+            let tool_calls = if acc.tool_calls.is_empty() {
+                None
+            } else {
+                Some(
+                    acc.tool_calls
+                        .into_values()
+                        .map(|tc_acc| OpenAIToolCall {
+                            id: tc_acc.id,
+                            r#type: tc_acc.type_,
+                            function: Some(OpenAIToolCallFunction {
+                                name: tc_acc.name,
+                                arguments: if tc_acc.arguments.is_empty() {
+                                    None
+                                } else {
+                                    Some(tc_acc.arguments)
+                                },
+                            }),
+                        })
+                        .collect(),
+                )
+            };
+            let refusal = if acc.refusal_seen {
+                Some(acc.refusal)
+            } else {
+                None
+            };
+            OpenAIChoice {
+                index: Some(idx),
+                finish_reason: acc.finish_reason,
+                message: Some(OpenAIChoiceMessage {
+                    role: acc.role,
+                    content,
+                    tool_calls,
+                    refusal,
+                }),
+            }
+        })
+        .collect();
+
+    OpenAIChatCompletionsResponse {
+        id,
+        object: Some("chat.completion".to_owned()),
+        created,
+        model,
+        choices: response_choices,
+        usage,
+        system_fingerprint: None,
+    }
 }
 
 /// Map OpenAI's `finish_reason` strings to the OTel-blessed enum.
@@ -1064,5 +1301,722 @@ mod tests {
             loose.value.messages.unwrap()[0].role,
             GenAiKnownRole::System.into()
         );
+    }
+
+    // ---- Streaming response parser ---------------------------------------
+
+    fn make_stream(events: &[&str]) -> Vec<u8> {
+        let mut s = String::new();
+        for ev in events {
+            s.push_str("data: ");
+            s.push_str(ev);
+            s.push_str("\n\n");
+        }
+        s.into_bytes()
+    }
+
+    #[test]
+    fn streaming_minimal_text_aggregation() {
+        let bytes = make_stream(&[
+            r#"{"id":"chatcmpl-x","model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}"#,
+            r#"{"id":"chatcmpl-x","choices":[{"index":0,"delta":{"content":"Hello"}}]}"#,
+            r#"{"id":"chatcmpl-x","choices":[{"index":0,"delta":{"content":", world"}}]}"#,
+            r#"{"id":"chatcmpl-x","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            "[DONE]",
+        ]);
+        let loose = parse_streaming_response(&bytes);
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        let r = loose.value;
+        assert_eq!(r.response_id.as_deref(), Some("chatcmpl-x"));
+        assert_eq!(r.response_model.as_deref(), Some("gpt-4o"));
+        let msgs = r.messages.unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].role, GenAiKnownRole::Assistant.into());
+        assert_eq!(msgs[0].finish_reason, GenAiKnownFinishReason::Stop.into());
+        assert_eq!(
+            msgs[0].parts[0],
+            GenAiPart::Text {
+                content: "Hello, world".into()
+            }
+        );
+    }
+
+    #[test]
+    fn streaming_all_empty_content_fragments_yield_empty_text_part() {
+        // Every streamed `delta.content` is an empty string. The aggregator
+        // must still surface a `Text("")` part so streaming telemetry matches
+        // the non-streaming parser, which emits `Text("")` for `content: ""`.
+        let stream_bytes = make_stream(&[
+            r#"{"id":"x","model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":""}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            "[DONE]",
+        ]);
+        let stream_loose = parse_streaming_response(&stream_bytes);
+        assert!(stream_loose.is_ok(), "errors: {:?}", stream_loose.errors);
+        let stream_msg = &stream_loose.value.messages.as_ref().unwrap()[0];
+        assert_eq!(stream_msg.parts.len(), 1);
+        assert_eq!(
+            stream_msg.parts[0],
+            GenAiPart::Text {
+                content: String::new()
+            }
+        );
+
+        // Cross-check parity with the non-streaming parser given an empty
+        // `content` string — both telemetry paths should produce the same
+        // single `Text("")` part.
+        let non_streaming_bytes = br#"{
+            "id":"x",
+            "model":"gpt-4o",
+            "choices":[{
+                "index":0,
+                "finish_reason":"stop",
+                "message":{"role":"assistant","content":""}
+            }]
+        }"#;
+        let non_streaming_loose = parse_response(non_streaming_bytes);
+        assert!(
+            non_streaming_loose.is_ok(),
+            "errors: {:?}",
+            non_streaming_loose.errors
+        );
+        let non_streaming_msg = &non_streaming_loose.value.messages.as_ref().unwrap()[0];
+        assert_eq!(non_streaming_msg.parts, stream_msg.parts);
+    }
+
+    #[test]
+    fn streaming_no_content_delta_yields_no_text_part() {
+        // No chunk carries `delta.content` at all (only role + tool/finish
+        // chunks). The aggregator must NOT fabricate an empty Text part —
+        // distinguishing "no content streamed" from "empty content streamed".
+        let bytes = make_stream(&[
+            r#"{"id":"x","choices":[{"index":0,"delta":{"role":"assistant"}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            "[DONE]",
+        ]);
+        let loose = parse_streaming_response(&bytes);
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        let msg = &loose.value.messages.unwrap()[0];
+        assert!(msg.parts.is_empty(), "unexpected parts: {:?}", msg.parts);
+    }
+
+    #[test]
+    fn streaming_done_sentinel_skipped() {
+        let bytes = b"data: [DONE]\n\n";
+        let loose = parse_streaming_response(bytes);
+        assert!(loose.is_ok());
+        assert!(loose.value.messages.is_none());
+    }
+
+    #[test]
+    fn streaming_tool_call_arguments_concatenate_across_chunks() {
+        let bytes = make_stream(&[
+            r#"{"id":"x","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get_weather","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Paris\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ]);
+        let loose = parse_streaming_response(&bytes);
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        let msg = &loose.value.messages.unwrap()[0];
+        assert_eq!(msg.finish_reason, GenAiKnownFinishReason::ToolCall.into());
+        match &msg.parts[0] {
+            GenAiPart::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                assert_eq!(id.as_deref(), Some("call_1"));
+                assert_eq!(name, "get_weather");
+                assert_eq!(arguments, &json!({"city": "Paris"}));
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn streaming_usage_in_final_chunk() {
+        let bytes = make_stream(&[
+            r#"{"id":"x","model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"#,
+            "[DONE]",
+        ]);
+        let loose = parse_streaming_response(&bytes);
+        assert_eq!(loose.value.usage.input, Some(10));
+        assert_eq!(loose.value.usage.output, Some(2));
+    }
+
+    #[test]
+    fn streaming_invalid_chunk_json_doesnt_break_remainder() {
+        let bytes = make_stream(&[
+            r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":"a"}}]}"#,
+            r#"{ malformed garbage "#,
+            r#"{"choices":[{"index":0,"delta":{"content":"b"},"finish_reason":"stop"}]}"#,
+            "[DONE]",
+        ]);
+        let loose = parse_streaming_response(&bytes);
+        assert_eq!(loose.errors.len(), 1);
+        assert_eq!(loose.errors[0].kind, ParseErrorKind::InvalidJson);
+        let parts = &loose.value.messages.unwrap()[0].parts;
+        assert_eq!(
+            parts[0],
+            GenAiPart::Text {
+                content: "ab".into()
+            }
+        );
+    }
+
+    #[test]
+    fn streaming_empty_buffer_yields_empty_loose() {
+        let loose = parse_streaming_response(b"");
+        assert!(loose.is_ok());
+        assert!(loose.value.messages.is_none());
+    }
+
+    #[test]
+    fn streaming_two_choices_aggregate_independently() {
+        let bytes = make_stream(&[
+            r#"{"id":"x","choices":[{"index":0,"delta":{"role":"assistant","content":"A"}}]}"#,
+            r#"{"choices":[{"index":1,"delta":{"role":"assistant","content":"B"}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"-end"},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[{"index":1,"delta":{},"finish_reason":"length"}]}"#,
+            "[DONE]",
+        ]);
+        let loose = parse_streaming_response(&bytes);
+        let msgs = loose.value.messages.unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(
+            msgs[0].parts[0],
+            GenAiPart::Text {
+                content: "A-end".into()
+            }
+        );
+        assert_eq!(
+            msgs[1].parts[0],
+            GenAiPart::Text {
+                content: "B".into()
+            }
+        );
+        assert_eq!(msgs[0].finish_reason, GenAiKnownFinishReason::Stop.into());
+        assert_eq!(msgs[1].finish_reason, GenAiKnownFinishReason::Length.into());
+        let frs = loose.value.finish_reasons.unwrap();
+        assert_eq!(frs.len(), 2);
+    }
+
+    #[test]
+    fn streaming_refusal_concatenates_across_chunks() {
+        // OpenAI streams refusals in pieces just like content. The aggregator
+        // must concat the refusal string and surface it on the aggregated
+        // response so the existing response-mapping logic can act on it.
+        let bytes = make_stream(&[
+            r#"{"id":"x","choices":[{"index":0,"delta":{"role":"assistant","refusal":"I can't"}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"refusal":" help with that."}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}"#,
+            "[DONE]",
+        ]);
+        let stream = OpenAIChatCompletionsStream::loose_parse(&bytes);
+        let aggregated = aggregate_chunks(stream.value.chunks);
+        let msg = aggregated.choices[0]
+            .message
+            .as_ref()
+            .expect("message present");
+        assert_eq!(msg.refusal.as_deref(), Some("I can't help with that."));
+    }
+
+    #[test]
+    fn streaming_partial_buffer_no_done_still_aggregates() {
+        // Simulates a client disconnect mid-stream — the aggregator still
+        // emits whatever it has. Final finish_reason missing → defaults to
+        // Stop on the GenAi side.
+        let bytes = make_stream(&[
+            r#"{"id":"x","model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":" world"}}]}"#,
+        ]);
+        let loose = parse_streaming_response(&bytes);
+        let msg = &loose.value.messages.unwrap()[0];
+        assert_eq!(
+            msg.parts[0],
+            GenAiPart::Text {
+                content: "hello world".into()
+            }
+        );
+        assert_eq!(msg.finish_reason, GenAiKnownFinishReason::Stop.into());
+    }
+
+    // ---- Streaming aggregation edge cases (tool calls, write-precedence) -
+
+    #[test]
+    fn streaming_two_tool_calls_in_same_choice_interleaved() {
+        // Two distinct tool calls on choice 0, distinguished by tool-call
+        // `index`. Chunks for each tool call are interleaved; the
+        // accumulator keys by index so the merged tool calls come out in
+        // index order regardless of arrival order.
+        let bytes = make_stream(&[
+            r#"{"id":"x","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"f1","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_b","type":"function","function":{"name":"f2","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"a\":1}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"b\":2}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ]);
+        let loose = parse_streaming_response(&bytes);
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        let parts = &loose.value.messages.unwrap()[0].parts;
+        assert_eq!(parts.len(), 2);
+        match &parts[0] {
+            GenAiPart::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                assert_eq!(id.as_deref(), Some("call_a"));
+                assert_eq!(name, "f1");
+                assert_eq!(arguments, &json!({"a": 1}));
+            }
+            other => panic!("expected ToolCall at parts[0], got {other:?}"),
+        }
+        match &parts[1] {
+            GenAiPart::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                assert_eq!(id.as_deref(), Some("call_b"));
+                assert_eq!(name, "f2");
+                assert_eq!(arguments, &json!({"b": 2}));
+            }
+            other => panic!("expected ToolCall at parts[1], got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn streaming_tool_call_id_then_args_split_across_chunks() {
+        // Real-world OpenAI stream: id+type+name arrive in the opening
+        // chunk, then arguments stream piecemeal in chunks that omit
+        // id/name. The accumulator must merge fields from any chunk that
+        // shares the tool-call index.
+        let bytes = make_stream(&[
+            r#"{"id":"x","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_z","type":"function","function":{"name":"do_thing"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"k\":"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"v\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ]);
+        let loose = parse_streaming_response(&bytes);
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        match &loose.value.messages.unwrap()[0].parts[0] {
+            GenAiPart::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                assert_eq!(id.as_deref(), Some("call_z"));
+                assert_eq!(name, "do_thing");
+                assert_eq!(arguments, &json!({"k": "v"}));
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn streaming_tool_call_missing_index_defaults_to_zero() {
+        // Some providers omit the per-tool-call `index` field when only one
+        // tool call is in flight. The aggregator falls back to 0, so
+        // chunks without an index merge with chunks at index 0.
+        let bytes = make_stream(&[
+            r#"{"id":"x","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"id":"call_q","type":"function","function":{"name":"f","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"{\"x\":1}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ]);
+        let loose = parse_streaming_response(&bytes);
+        let parts = &loose.value.messages.unwrap()[0].parts;
+        assert_eq!(parts.len(), 1);
+        match &parts[0] {
+            GenAiPart::ToolCall { id, arguments, .. } => {
+                assert_eq!(id.as_deref(), Some("call_q"));
+                assert_eq!(arguments, &json!({"x": 1}));
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn streaming_tool_call_concatenated_args_invalid_json() {
+        // Each chunk's argument fragment is fine on its own but the
+        // concatenated result is invalid JSON (e.g. truncated mid-stream).
+        // Should surface ToolCallArgumentsNotJson and pass the raw string
+        // through as-is.
+        let bytes = make_stream(&[
+            r#"{"id":"x","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"f","arguments":"{\"a\":"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ]);
+        let loose = parse_streaming_response(&bytes);
+        assert_eq!(loose.errors.len(), 1);
+        assert_eq!(
+            loose.errors[0].kind,
+            ParseErrorKind::ToolCallArgumentsNotJson
+        );
+        match &loose.value.messages.unwrap()[0].parts[0] {
+            GenAiPart::ToolCall { arguments, .. } => {
+                assert_eq!(arguments, &Value::String("{\"a\":1".into()));
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn streaming_content_and_tool_calls_in_same_choice() {
+        // OpenAI can interleave a textual prologue with tool calls in a
+        // single choice (e.g. "Let me check..." before the actual call).
+        // Both must end up on the aggregated message, with text parts
+        // emitted before tool calls.
+        let bytes = make_stream(&[
+            r#"{"id":"x","choices":[{"index":0,"delta":{"role":"assistant","content":"Let me check"}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":" the weather."}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"get_weather","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ]);
+        let loose = parse_streaming_response(&bytes);
+        let parts = &loose.value.messages.unwrap()[0].parts;
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[0],
+            GenAiPart::Text {
+                content: "Let me check the weather.".into()
+            }
+        );
+        match &parts[1] {
+            GenAiPart::ToolCall {
+                name, arguments, ..
+            } => {
+                assert_eq!(name, "get_weather");
+                assert_eq!(arguments, &json!({}));
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn streaming_envelope_id_and_model_first_write_wins() {
+        // `id`, `model`, and `created` are set from the first chunk that
+        // carries them — later chunks must not overwrite. Guards against
+        // an upstream proxy that re-emits envelope metadata mid-stream
+        // with different values.
+        let bytes = make_stream(&[
+            r#"{"id":"first","model":"gpt-4o","created":1700000000,"choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}]}"#,
+            r#"{"id":"second","model":"different","created":1800000000,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            "[DONE]",
+        ]);
+        let loose = parse_streaming_response(&bytes);
+        assert_eq!(loose.value.response_id.as_deref(), Some("first"));
+        assert_eq!(loose.value.response_model.as_deref(), Some("gpt-4o"));
+    }
+
+    #[test]
+    fn streaming_finish_reason_last_write_wins_per_choice() {
+        // Within a single choice, if more than one chunk carries
+        // `finish_reason`, the most recent one wins. Documents the chosen
+        // last-write-wins behavior so we don't regress to e.g. first-win.
+        let bytes = make_stream(&[
+            r#"{"id":"x","choices":[{"index":0,"delta":{"role":"assistant","content":"a"},"finish_reason":"length"}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"b"},"finish_reason":"stop"}]}"#,
+            "[DONE]",
+        ]);
+        let loose = parse_streaming_response(&bytes);
+        let msg = &loose.value.messages.unwrap()[0];
+        assert_eq!(msg.finish_reason, GenAiKnownFinishReason::Stop.into());
+    }
+
+    #[test]
+    fn streaming_usage_last_write_wins() {
+        // Per OpenAI's docs usage arrives only on the final chunk, but if
+        // earlier chunks happen to include it (provider quirk), the
+        // last-seen value wins.
+        let bytes = make_stream(&[
+            r#"{"id":"x","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#,
+            "[DONE]",
+        ]);
+        let loose = parse_streaming_response(&bytes);
+        assert_eq!(loose.value.usage.input, Some(10));
+        assert_eq!(loose.value.usage.output, Some(5));
+    }
+
+    #[test]
+    fn streaming_tool_call_no_args_streamed_yields_null() {
+        // A tool call whose `arguments` are never streamed (neither as
+        // empty string nor at all) yields `Value::Null` after aggregation,
+        // not an empty string and not a JSON parse error.
+        let bytes = make_stream(&[
+            r#"{"id":"x","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"noop"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ]);
+        let loose = parse_streaming_response(&bytes);
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        match &loose.value.messages.unwrap()[0].parts[0] {
+            GenAiPart::ToolCall {
+                name, arguments, ..
+            } => {
+                assert_eq!(name, "noop");
+                assert_eq!(arguments, &Value::Null);
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn streaming_tool_call_indices_arrive_out_of_order() {
+        // Chunks for higher tool-call indices arrive before lower ones.
+        // The BTreeMap on tool-call index emits them in numeric order
+        // regardless of arrival order.
+        let bytes = make_stream(&[
+            r#"{"id":"x","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":2,"id":"c2","type":"function","function":{"name":"third","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c0","type":"function","function":{"name":"first","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c1","type":"function","function":{"name":"second","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ]);
+        let loose = parse_streaming_response(&bytes);
+        let parts = &loose.value.messages.unwrap()[0].parts;
+        assert_eq!(parts.len(), 3);
+        let names: Vec<&str> = parts
+            .iter()
+            .filter_map(|p| match p {
+                GenAiPart::ToolCall { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, vec!["first", "second", "third"]);
+    }
+
+    // ---- Non-streaming tool-call edge cases ------------------------------
+
+    #[test]
+    fn stage2_assistant_multiple_tool_calls_preserves_order() {
+        let request = OpenAIChatCompletionsRequest {
+            messages: vec![OpenAIMessage {
+                role: Some("assistant".into()),
+                content: None,
+                tool_calls: Some(vec![
+                    OpenAIToolCall {
+                        id: Some("call_1".into()),
+                        r#type: Some("function".into()),
+                        function: Some(OpenAIToolCallFunction {
+                            name: Some("a".into()),
+                            arguments: Some("{}".into()),
+                        }),
+                    },
+                    OpenAIToolCall {
+                        id: Some("call_2".into()),
+                        r#type: Some("function".into()),
+                        function: Some(OpenAIToolCallFunction {
+                            name: Some("b".into()),
+                            arguments: Some("{}".into()),
+                        }),
+                    },
+                ]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let loose = request.into_gen_ai();
+        let parts = &loose.value.messages.unwrap()[0].parts;
+        assert_eq!(parts.len(), 2);
+        match &parts[0] {
+            GenAiPart::ToolCall { id, name, .. } => {
+                assert_eq!(id.as_deref(), Some("call_1"));
+                assert_eq!(name, "a");
+            }
+            other => panic!("expected ToolCall at parts[0], got {other:?}"),
+        }
+        match &parts[1] {
+            GenAiPart::ToolCall { id, name, .. } => {
+                assert_eq!(id.as_deref(), Some("call_2"));
+                assert_eq!(name, "b");
+            }
+            other => panic!("expected ToolCall at parts[1], got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stage2_assistant_with_text_and_tool_calls_emits_both() {
+        // An assistant input message with both `content` and `tool_calls`
+        // — all parts must be present, with text emitted before tool
+        // calls.
+        let request = OpenAIChatCompletionsRequest {
+            messages: vec![OpenAIMessage {
+                role: Some("assistant".into()),
+                content: Some(OpenAIMessageContent::Text("Calling now".into())),
+                tool_calls: Some(vec![OpenAIToolCall {
+                    id: Some("c".into()),
+                    r#type: Some("function".into()),
+                    function: Some(OpenAIToolCallFunction {
+                        name: Some("f".into()),
+                        arguments: Some("{}".into()),
+                    }),
+                }]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let loose = request.into_gen_ai();
+        let parts = &loose.value.messages.unwrap()[0].parts;
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[0],
+            GenAiPart::Text {
+                content: "Calling now".into()
+            }
+        );
+        assert!(matches!(&parts[1], GenAiPart::ToolCall { .. }));
+    }
+
+    #[test]
+    fn stage2_tool_call_missing_function_yields_empty_name() {
+        // A loose-parsed tool call with no `function` field still becomes
+        // a ToolCall part; name defaults to empty, arguments to Null. No
+        // parse error is raised because the loose schema accepts it.
+        let request = OpenAIChatCompletionsRequest {
+            messages: vec![OpenAIMessage {
+                role: Some("assistant".into()),
+                tool_calls: Some(vec![OpenAIToolCall {
+                    id: Some("c".into()),
+                    r#type: Some("function".into()),
+                    function: None,
+                }]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let loose = request.into_gen_ai();
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        match &loose.value.messages.unwrap()[0].parts[0] {
+            GenAiPart::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                assert_eq!(id.as_deref(), Some("c"));
+                assert_eq!(name, "");
+                assert_eq!(arguments, &Value::Null);
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stage2_tool_call_empty_arguments_string_yields_null() {
+        // Some clients send `arguments: ""` for zero-arg tools instead of
+        // omitting the field. This must map to `Value::Null` and must not
+        // raise ToolCallArgumentsNotJson — empty is a valid no-arg signal.
+        let request = OpenAIChatCompletionsRequest {
+            messages: vec![OpenAIMessage {
+                role: Some("assistant".into()),
+                tool_calls: Some(vec![OpenAIToolCall {
+                    id: Some("c".into()),
+                    r#type: Some("function".into()),
+                    function: Some(OpenAIToolCallFunction {
+                        name: Some("ping".into()),
+                        arguments: Some("".into()),
+                    }),
+                }]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let loose = request.into_gen_ai();
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        match &loose.value.messages.unwrap()[0].parts[0] {
+            GenAiPart::ToolCall { arguments, .. } => {
+                assert_eq!(arguments, &Value::Null)
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stage2_tool_message_with_array_content_serializes_as_json_array() {
+        // A `role: tool` message whose `content` is a structured parts
+        // array should serialize each part (including the `type` tag) as
+        // a JSON object inside a JSON array, in original order.
+        let mut extra1 = serde_json::Map::new();
+        extra1.insert("text".to_owned(), json!("first"));
+        let mut extra2 = serde_json::Map::new();
+        extra2.insert("text".to_owned(), json!("second"));
+        let request = OpenAIChatCompletionsRequest {
+            messages: vec![OpenAIMessage {
+                role: Some("tool".into()),
+                tool_call_id: Some("c1".into()),
+                content: Some(OpenAIMessageContent::Parts(vec![
+                    OpenAIContentPart {
+                        r#type: Some("text".into()),
+                        extra: extra1,
+                    },
+                    OpenAIContentPart {
+                        r#type: Some("text".into()),
+                        extra: extra2,
+                    },
+                ])),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let loose = request.into_gen_ai();
+        match &loose.value.messages.unwrap()[0].parts[0] {
+            GenAiPart::ToolCallResponse { id, response } => {
+                assert_eq!(id.as_deref(), Some("c1"));
+                assert_eq!(
+                    response,
+                    &json!([
+                        {"type":"text","text":"first"},
+                        {"type":"text","text":"second"}
+                    ])
+                );
+            }
+            other => panic!("expected ToolCallResponse, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stage2_unknown_tool_type_recorded_and_skipped() {
+        // `tools[*].type` other than `function` (e.g. `code_interpreter`)
+        // is not yet supported. The unknown tool drops out and an error is
+        // recorded, but other tools in the same request still survive.
+        let request = OpenAIChatCompletionsRequest {
+            messages: vec![],
+            tools: Some(vec![
+                OpenAITool {
+                    r#type: Some("code_interpreter".into()),
+                    function: None,
+                },
+                OpenAITool {
+                    r#type: Some("function".into()),
+                    function: Some(OpenAIFunctionDef {
+                        name: Some("ok".into()),
+                        description: None,
+                        parameters: None,
+                    }),
+                },
+            ]),
+            ..Default::default()
+        };
+        let loose = request.into_gen_ai();
+        assert_eq!(loose.errors.len(), 1);
+        assert_eq!(loose.errors[0].kind, ParseErrorKind::UnknownContentBlock);
+        let tools = loose.value.tool_definitions.unwrap();
+        assert_eq!(tools.len(), 1);
+        match &tools[0] {
+            GenAiToolDefinition::Function { name, .. } => assert_eq!(name, "ok"),
+            other => panic!("expected Function, got {other:?}"),
+        }
     }
 }
