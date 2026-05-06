@@ -96,6 +96,12 @@ impl IntoGenAi<RequestParts> for OpenAIChatCompletionsRequest {
             // Per spec: only set when value is in the request and != 1.
             choice_count: self.n.filter(|&n| n != 1),
             output_type,
+            // The OpenAI request mirror doesn't yet model `tool_choice`,
+            // `metadata.user`, or `reasoning`; left as None until those
+            // fields are added.
+            tool_choice: None,
+            request_metadata: None,
+            reasoning: None,
         };
 
         Loose {
@@ -653,7 +659,7 @@ fn _import_anchor_for_json_macro() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nanogateway_genai_types::{GenAiKnownRole, GenAiPart};
+    use nanogateway_genai_types::{GenAiKnownRole, GenAiPart, GenAiRole};
 
     // ---- Stage 1: byte-level (LooseParseFromBytes) -----------------------
 

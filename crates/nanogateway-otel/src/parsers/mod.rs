@@ -6,11 +6,11 @@
 //! response in later PRs) plus `LooseParseFromBytes` + `IntoGenAi` impls.
 //! [`parse_request_for`] dispatches on the matched [`SpecialRoute`] variant.
 //!
-//! v1 ships parsers for OpenAI Chat Completions (PR 7 — this PR) and
-//! Anthropic Messages (PR 10). All other `SpecialRoute` variants currently
-//! return an empty [`Loose<RequestParts>`] — the inner CLIENT span still
-//! gets non-content attributes (provider, operation, model from URL when
-//! available) via §12's best-effort path.
+//! v1 ships parsers for OpenAI Chat Completions and Anthropic Messages.
+//! All other `SpecialRoute` variants currently return an empty
+//! [`Loose<RequestParts>`] — the inner CLIENT span still gets non-content
+//! attributes (provider, operation, model from URL when available) via
+//! §12's best-effort path.
 
 pub mod anthropic_messages;
 pub mod openai_chat;
@@ -39,6 +39,7 @@ pub fn has_request_parser(route: &SpecialRoute) -> bool {
 pub fn request_parser_for(route: &SpecialRoute) -> Option<RequestParser> {
     match route {
         SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_request),
+        SpecialRoute::AnthropicV1Messages { .. } => Some(anthropic_messages::parse_request),
         _ => None,
     }
 }
@@ -67,6 +68,7 @@ pub fn has_response_parser(route: &SpecialRoute) -> bool {
 pub fn response_parser_for(route: &SpecialRoute) -> Option<ResponseParser> {
     match route {
         SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_response),
+        SpecialRoute::AnthropicV1Messages { .. } => Some(anthropic_messages::parse_response),
         _ => None,
     }
 }
@@ -86,7 +88,18 @@ pub fn parse_response_for(route: &SpecialRoute, bytes: &[u8]) -> Loose<ResponseP
 pub fn streaming_response_parser_for(route: &SpecialRoute) -> Option<ResponseParser> {
     match route {
         SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_streaming_response),
+        SpecialRoute::AnthropicV1Messages { .. } => {
+            Some(anthropic_messages::parse_streaming_response)
+        }
         _ => None,
+    }
+}
+
+/// Dispatch table for streaming response parsing.
+pub fn parse_streaming_response_for(route: &SpecialRoute, bytes: &[u8]) -> Loose<ResponseParts> {
+    match streaming_response_parser_for(route) {
+        Some(p) => p(bytes),
+        None => Loose::ok(ResponseParts::default()),
     }
 }
 
@@ -100,13 +113,12 @@ mod tests {
     }
 
     #[test]
-    fn has_request_parser_only_openai_chat_for_now() {
+    fn has_request_parser_for_supported_routes() {
         assert!(has_request_parser(&SpecialRoute::OpenaiV1ChatCompletions {
             route: lit("/v1/chat/completions"),
             credential: None,
         }));
-        // PR 10 will flip this on for Anthropic.
-        assert!(!has_request_parser(&SpecialRoute::AnthropicV1Messages {
+        assert!(has_request_parser(&SpecialRoute::AnthropicV1Messages {
             route: lit("/v1/messages"),
             credential: None,
         }));
@@ -131,9 +143,21 @@ mod tests {
     }
 
     #[test]
-    fn parse_request_for_unmapped_route_returns_empty() {
+    fn parse_request_for_anthropic_messages_routes_through() {
         let route = SpecialRoute::AnthropicV1Messages {
             route: lit("/v1/messages"),
+            credential: None,
+        };
+        let bytes = br#"{"model":"claude-3-5-sonnet","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#;
+        let loose = parse_request_for(&route, bytes);
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        assert_eq!(loose.value.model.as_deref(), Some("claude-3-5-sonnet"));
+    }
+
+    #[test]
+    fn parse_request_for_unmapped_route_returns_empty() {
+        let route = SpecialRoute::GoogleV1betaModelsGenerateContent {
+            route: lit("/x"),
             credential: None,
         };
         let loose = parse_request_for(&route, b"any bytes");
@@ -143,14 +167,14 @@ mod tests {
     }
 
     #[test]
-    fn has_response_parser_only_openai_chat_for_now() {
+    fn has_response_parser_for_supported_routes() {
         assert!(has_response_parser(
             &SpecialRoute::OpenaiV1ChatCompletions {
                 route: lit("/v1/chat/completions"),
                 credential: None,
             }
         ));
-        assert!(!has_response_parser(&SpecialRoute::AnthropicV1Messages {
+        assert!(has_response_parser(&SpecialRoute::AnthropicV1Messages {
             route: lit("/v1/messages"),
             credential: None,
         }));
@@ -173,7 +197,26 @@ mod tests {
     }
 
     #[test]
-    fn streaming_response_parser_for_only_openai_chat_for_now() {
+    fn parse_response_for_anthropic_messages_routes_through() {
+        let route = SpecialRoute::AnthropicV1Messages {
+            route: lit("/v1/messages"),
+            credential: None,
+        };
+        let bytes = br#"{
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-3-5-sonnet",
+            "content": [{"type":"text","text":"hi"}],
+            "stop_reason": "end_turn"
+        }"#;
+        let loose = parse_response_for(&route, bytes);
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        assert_eq!(loose.value.response_id.as_deref(), Some("msg_1"));
+    }
+
+    #[test]
+    fn has_streaming_response_parser_for_supported_routes() {
         assert!(
             streaming_response_parser_for(&SpecialRoute::OpenaiV1ChatCompletions {
                 route: lit("/v1/chat/completions"),
@@ -186,7 +229,7 @@ mod tests {
                 route: lit("/v1/messages"),
                 credential: None,
             })
-            .is_none()
+            .is_some()
         );
     }
 
@@ -201,5 +244,17 @@ mod tests {
         let loose = parser(bytes);
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         assert_eq!(loose.value.response_id.as_deref(), Some("chatcmpl-1"));
+    }
+
+    #[test]
+    fn parse_streaming_response_for_anthropic_messages_routes_through() {
+        let route = SpecialRoute::AnthropicV1Messages {
+            route: lit("/v1/messages"),
+            credential: None,
+        };
+        let bytes = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"claude-3-5-sonnet\"}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let loose = parse_streaming_response_for(&route, bytes);
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        assert_eq!(loose.value.response_id.as_deref(), Some("msg_1"));
     }
 }

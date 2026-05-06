@@ -9,6 +9,7 @@ use nanogateway_genai_types::{
     GenAiFinishReason, GenAiInputMessage, GenAiOutputMessage, GenAiPart, GenAiToolDefinition,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Result of parsing a request body.
 ///
@@ -60,6 +61,26 @@ pub struct RequestParts {
     /// `gen_ai.output.type`. `text` | `json` | `image` | `speech` | custom.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_type: Option<String>,
+
+    /// Tool-selection policy from the request (`tool_choice`). Provider shapes
+    /// vary — OpenAI uses `"auto" | "required" | {"type":"function",...}`,
+    /// Anthropic uses `{"type":"auto"|"any"|"tool"|"none", ...}` — so this is
+    /// preserved as a raw JSON value rather than normalized. Not in the OTel
+    /// gen_ai spec; the gateway-side emission code decides how to surface it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<Value>,
+
+    /// Provider-supplied request metadata (e.g. Anthropic's `metadata` object,
+    /// which carries `user_id`). Shape is provider-specific; preserved
+    /// verbatim. Not in the OTel gen_ai spec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_metadata: Option<Value>,
+
+    /// Reasoning / extended-thinking config from the request (Anthropic's
+    /// `thinking` field, OpenAI's `reasoning` parameter, etc.). Shape is
+    /// provider-specific; preserved verbatim. Not in the OTel gen_ai spec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<Value>,
 }
 
 /// Result of parsing a response body (non-streaming or post-aggregation).
