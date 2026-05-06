@@ -1,9 +1,8 @@
 mod cli;
+mod routes;
 
-use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware::from_fn_with_state;
-use axum::routing::any;
 use clap::Parser;
 use nanogateway::proxy;
 use nanogateway_otel::{
@@ -83,9 +82,7 @@ async fn main() -> ExitCode {
     // so graceful shutdown waits for in-flight spans (§11.3, §9, §8.2).
     let trace_state: HttpTraceState = Arc::clone(&handle.shutdown_tracker);
 
-    let app = Router::new()
-        .route("/", any(proxy::proxy_handler))
-        .route("/{*path}", any(proxy::proxy_handler))
+    let app = routes::router()
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
         // Accept encoded requests and transparently decompress them.
         // Supported encodings: gzip, br, zstd.
