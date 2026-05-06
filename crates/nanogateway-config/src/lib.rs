@@ -69,6 +69,16 @@ pub struct ProviderConfig {
     pub model_allowlist: Option<Vec<LiteralOrRegex>>,
     #[serde(default)]
     pub model_denylist: Option<Vec<LiteralOrRegex>>,
+    /// Override for the `gen_ai.provider.name` OTel attribute, used when the
+    /// TOML provider key isn't a built-in one. Lets a user-defined provider
+    /// like `[providers.my_openai_proxy]` opt into spec-compliant tagging
+    /// (e.g. `otel_provider_name = "openai"`). When unset, the OTel mapping
+    /// falls back to the built-in table or the TOML key itself.
+    ///
+    /// An explicit empty string (`otel_provider_name = ""`) is rejected at
+    /// load time — omit the field instead of supplying a blank value.
+    #[serde(default, deserialize_with = "deserialize_non_empty_optional_string")]
+    pub otel_provider_name: Option<String>,
     #[serde(default)]
     pub route_allowlist: Option<Vec<LiteralOrRegex>>,
     #[serde(default)]
@@ -248,6 +258,25 @@ impl SpecialRoute {
 
 fn default_use_tls() -> bool {
     true
+}
+
+/// Deserializer for fields that are semantically `Option<String>` but where
+/// an explicit empty string is meaningless. Rejects `""` at load time so
+/// the runtime never has to treat `Some("")` as "unset".
+fn deserialize_non_empty_optional_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer)?;
+    if s.is_empty() {
+        Err(serde::de::Error::custom(
+            "must be a non-empty string; omit the field to leave it unset",
+        ))
+    } else {
+        Ok(Some(s))
+    }
 }
 
 /// The result of loading a config file, including metadata about which providers
@@ -586,6 +615,45 @@ mod tests {
         let path = std::path::Path::new("/tmp/nonexistent_nanogateway_config.toml");
         let err = Config::from_file(path).unwrap_err();
         assert!(matches!(err, ConfigError::ReadFile(..)));
+    }
+
+    #[test]
+    fn test_otel_provider_name_override_round_trips() {
+        // Built-in provider keeps its default mapping when no override is set.
+        // User-defined provider declares the spec-blessed alias.
+        let tmp = write_temp_config(
+            r#"
+            [providers.my_openai_proxy]
+            hostname = "openai-proxy.internal"
+            otel_provider_name = "openai"
+            "#,
+        );
+        let config = Config::from_file(tmp.path()).expect("parse config").config;
+
+        let openai = &config.providers["openai"];
+        assert!(openai.otel_provider_name.is_none());
+
+        let proxy = &config.providers["my_openai_proxy"];
+        assert_eq!(proxy.otel_provider_name.as_deref(), Some("openai"));
+        assert_eq!(proxy.hostname, "openai-proxy.internal");
+    }
+
+    #[test]
+    fn test_otel_provider_name_empty_string_rejected() {
+        // `Some("")` is meaningless — force users to either omit the field
+        // or supply a real value, instead of silently treating `""` as unset.
+        let tmp = write_temp_config(
+            r#"
+            [providers.my_openai_proxy]
+            hostname = "openai-proxy.internal"
+            otel_provider_name = ""
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("non-empty"),
+            "expected non-empty-string error, got: {err}"
+        );
     }
 
     #[test]

@@ -4,9 +4,10 @@
 //! Three concerns:
 //!
 //! 1. [`provider_name_for`] — derive the spec-blessed `gen_ai.provider.name`
-//!    enum value from the TOML provider key. v1 hardcodes the built-in
-//!    five-provider mapping; the per-provider `otel_provider_name` override
-//!    arrives in PR 11.
+//!    enum value from the TOML provider key, with an optional explicit
+//!    override (`[providers.X] otel_provider_name = "..."`) that takes
+//!    precedence so user-defined providers can opt into spec-compliant
+//!    tagging.
 //! 2. [`operation_name_for`] — derive `gen_ai.operation.name` from the
 //!    matched [`SpecialRoute`]. Independent of provider name (Google's
 //!    OpenAI-compat route under `[providers.google_ai_studio]` still has
@@ -26,22 +27,30 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 // gen_ai.provider.name
 // =============================================================================
 
-/// Returns the spec-blessed `gen_ai.provider.name` for a built-in provider's
-/// TOML key, or the key itself for user-defined providers.
+/// Returns the spec-blessed `gen_ai.provider.name` for a provider.
 ///
-/// Built-ins (per design doc §10):
+/// Resolution order:
 ///
-/// | TOML key | `gen_ai.provider.name` |
-/// |---|---|
-/// | `openai` | `openai` |
-/// | `anthropic` | `anthropic` |
-/// | `google_ai_studio` | `gcp.gemini` |
-/// | `gcp_vertex` | `gcp.vertex_ai` |
-/// | `aws_bedrock` | `aws.bedrock` |
+/// 1. Explicit `[providers.X] otel_provider_name = "..."` override, if set.
+///    Lets user-defined providers opt into spec-compliant tagging (e.g. an
+///    OpenAI-compatible proxy under `[providers.my_openai_proxy]` declaring
+///    `otel_provider_name = "openai"`). The config layer rejects empty
+///    strings at load time, so `Some("")` cannot reach this function.
+/// 2. Built-in mapping (per design doc §10):
 ///
-/// User-defined providers fall through to their TOML key. PR 11 adds a
-/// `[providers.X] otel_provider_name = "..."` override for that case.
-pub fn provider_name_for(toml_key: &str) -> &str {
+///    | TOML key | `gen_ai.provider.name` |
+///    |---|---|
+///    | `openai` | `openai` |
+///    | `anthropic` | `anthropic` |
+///    | `google_ai_studio` | `gcp.gemini` |
+///    | `gcp_vertex` | `gcp.vertex_ai` |
+///    | `aws_bedrock` | `aws.bedrock` |
+///
+/// 3. The TOML key itself.
+pub fn provider_name_for<'a>(toml_key: &'a str, override_value: Option<&'a str>) -> &'a str {
+    if let Some(o) = override_value {
+        return o;
+    }
     match toml_key {
         "openai" => "openai",
         "anthropic" => "anthropic",
@@ -174,17 +183,36 @@ mod tests {
 
     #[test]
     fn provider_name_for_builtins() {
-        assert_eq!(provider_name_for("openai"), "openai");
-        assert_eq!(provider_name_for("anthropic"), "anthropic");
-        assert_eq!(provider_name_for("google_ai_studio"), "gcp.gemini");
-        assert_eq!(provider_name_for("gcp_vertex"), "gcp.vertex_ai");
-        assert_eq!(provider_name_for("aws_bedrock"), "aws.bedrock");
+        assert_eq!(provider_name_for("openai", None), "openai");
+        assert_eq!(provider_name_for("anthropic", None), "anthropic");
+        assert_eq!(provider_name_for("google_ai_studio", None), "gcp.gemini");
+        assert_eq!(provider_name_for("gcp_vertex", None), "gcp.vertex_ai");
+        assert_eq!(provider_name_for("aws_bedrock", None), "aws.bedrock");
     }
 
     #[test]
     fn provider_name_for_unknown_falls_through() {
-        assert_eq!(provider_name_for("my_proxy"), "my_proxy");
-        assert_eq!(provider_name_for(""), "");
+        assert_eq!(provider_name_for("my_proxy", None), "my_proxy");
+        assert_eq!(provider_name_for("", None), "");
+    }
+
+    #[test]
+    fn provider_name_for_override_takes_precedence_over_builtin() {
+        // User reroutes the built-in `openai` name (unusual but legal).
+        assert_eq!(
+            provider_name_for("openai", Some("openai_alias")),
+            "openai_alias",
+        );
+    }
+
+    #[test]
+    fn provider_name_for_override_lifts_user_provider_to_builtin() {
+        // The motivating case: an OpenAI-compatible proxy under a custom
+        // TOML key opts into spec-blessed tagging.
+        assert_eq!(
+            provider_name_for("my_openai_proxy", Some("openai")),
+            "openai",
+        );
     }
 
     // --- operation_name_for --------------------------------------------------

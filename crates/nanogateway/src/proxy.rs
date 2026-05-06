@@ -606,7 +606,8 @@ pub async fn proxy_handler(
     // the inference-span timeline. Wraps the upstream `.send()` future via
     // `.instrument(...)` so the OTel context the propagator injects is this
     // span's, completing the inbound→outbound trace chain (§9).
-    let gen_ai_provider_name = provider_name_for(provider_name);
+    let gen_ai_provider_name =
+        provider_name_for(provider_name, provider.otel_provider_name.as_deref());
     let (operation_name, url_extracted_model) = match matched_special_route_index {
         Some(idx) => {
             let route = &provider.special_routes[idx];
