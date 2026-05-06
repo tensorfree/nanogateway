@@ -52,6 +52,9 @@ jobs:
 
   test:
     needs: [build-test-container]
+    # Skip on dependabot PRs — they intentionally don't have access to
+    # secrets the test job needs. The merge queue runs the full job.
+    if: ${{ !(github.event_name == 'pull_request' && github.actor == 'dependabot[bot]') }}
     # Push fresh provider-proxy cache entries to R2 only after the merge queue
     # job (the deterministic, trusted gate). PR runs read-only; daily-tests.yml
     # handles cron-based regen.
