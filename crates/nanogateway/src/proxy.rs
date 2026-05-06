@@ -192,6 +192,18 @@ fn record_captured_response(
     if captured.client_disconnected() {
         span.record("nanogateway.otel.client_disconnected", true);
     }
+    // Upstream surfaced `Poll::Ready(Some(Err(_)))` mid-stream — the
+    // client saw a truncated response, but the response status had
+    // already been written. Flip the inner CLIENT span to ERROR and
+    // stash the formatted error message for trace consumers. We still
+    // run the parser below: bytes captured before the error may form a
+    // complete provider response (e.g. a full SSE final-chunk arrived
+    // just before the connection died).
+    if let Some(err) = captured.upstream_error() {
+        span.record("otel.status_code", "ERROR");
+        span.record("error.type", "upstream_response_stream_failed");
+        span.record("nanogateway.otel.response_stream_error", err);
+    }
 
     if captured.was_dropped() {
         // Don't attempt to parse — buffer is empty by design.
@@ -666,6 +678,7 @@ pub async fn proxy_handler(
         nanogateway.otel.response_parse_error_kind = field::Empty,
         nanogateway.otel.body_dropped = field::Empty,
         nanogateway.otel.client_disconnected = field::Empty,
+        nanogateway.otel.response_stream_error = field::Empty,
         server.address = %server_address,
         server.port = server_port,
         http.request.method = %method,

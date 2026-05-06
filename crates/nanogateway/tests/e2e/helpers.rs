@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 
@@ -363,6 +363,73 @@ pub fn start_canned_genai_upstream() -> u16 {
         }
     }
     panic!("canned upstream did not start");
+}
+
+/// Starts a raw-TCP mock upstream that flushes a fully-formed response
+/// head plus a partial body and then closes the connection without the
+/// terminating chunked trailer. Used to exercise the gateway's
+/// tee-stream-error path: the upstream advertises chunked transfer-
+/// encoding, writes one chunk, then drops the socket — so reqwest's
+/// `send()` succeeds (head is intact, status 200) but `bytes_stream()`
+/// observes `Poll::Ready(Some(Err(_)))` mid-flight. The tee stashes the
+/// formatted error on `CapturedBody::Full`, and the proxy surfaces it
+/// on the inner CLIENT span.
+///
+/// We bypass axum here on purpose: `axum::serve` + `Body::from_stream`
+/// folds a stream-error into a connection abort *before* writing the
+/// response head, which produces a `send()`-side failure rather than a
+/// body-stream error — the wrong path for this test.
+pub fn start_failing_stream_upstream() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind failing upstream");
+    let port = listener.local_addr().expect("local addr").port();
+    listener.set_nonblocking(false).expect("blocking listener");
+
+    std::thread::spawn(move || {
+        loop {
+            let mut stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(_) => return,
+            };
+            // Drain the request head so the client sees its write flush.
+            // Reading until \r\n\r\n is enough — we don't care about the
+            // body for this test (POST payload may follow but the test
+            // closes the socket after writing the partial response).
+            let mut buf = [0u8; 4096];
+            let mut accumulated = Vec::new();
+            while accumulated.windows(4).all(|w| w != b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => accumulated.extend_from_slice(&buf[..n]),
+                }
+                if accumulated.len() > 64 * 1024 {
+                    break;
+                }
+            }
+
+            // Chunked-encoded response with one chunk and no terminator.
+            // The hex length (`3e` == 62 bytes) matches the body fragment
+            // below so reqwest reads the full chunk before the EOF.
+            let response = b"HTTP/1.1 200 OK\r\n\
+                Content-Type: application/json\r\n\
+                Transfer-Encoding: chunked\r\n\
+                Connection: close\r\n\
+                \r\n\
+                3e\r\n\
+                {\"id\":\"chatcmpl-mock-fail\",\"object\":\"chat.completion\",\"choices\":[\r\n";
+            let _ = stream.write_all(response);
+            // Drop without writing the `0\r\n\r\n` terminator — reqwest
+            // surfaces an error from `bytes_stream()`.
+            drop(stream);
+        }
+    });
+
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+            return port;
+        }
+    }
+    panic!("failing upstream did not start");
 }
 
 /// Writes a config file that points a provider at a local mock server (plain HTTP).

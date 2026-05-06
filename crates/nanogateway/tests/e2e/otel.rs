@@ -23,8 +23,8 @@
 //! Skipped without the `e2e_tests` feature flag.
 
 use super::helpers::{
-    start_canned_genai_upstream, start_gateway, start_mock_upstream, write_config,
-    write_mock_provider_config,
+    start_canned_genai_upstream, start_failing_stream_upstream, start_gateway, start_mock_upstream,
+    write_config, write_mock_provider_config,
 };
 use nanogateway_otel::test_collector::OtlpTestCollector;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
@@ -529,6 +529,81 @@ async fn test_otel_anthropic_messages_inference_emits_gen_ai_attributes() {
             .map(|s| s.contains("stop"))
             .unwrap_or(false),
         "finish_reasons missing 'stop' (mapped from end_turn): {client:#?}",
+    );
+}
+
+#[tokio::test]
+async fn test_otel_upstream_response_stream_error_records_on_span() {
+    // Drive the tee's error-capture path end-to-end. The upstream returns
+    // a 200 (so the gateway already wrote the response head) and then
+    // surfaces a stream error mid-body. The tee should stash the
+    // formatted error on `CapturedBody::Full`, and the spawned recording
+    // task should flip the inner CLIENT span to ERROR with the matching
+    // `error.type` and `nanogateway.otel.response_stream_error` markers.
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_failing_stream_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "openai"
+        special_routes = [{{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = reqwest::Client::new()
+        .post(gw.url("/mock/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "ping"}],
+        }))
+        .send()
+        .await
+        .expect("send request");
+    // The upstream wrote headers before failing, so the gateway forwards
+    // a 200. The body itself is truncated; reading it may yield partial
+    // bytes or an error — either is fine for this test.
+    assert_eq!(resp.status(), 200);
+    let _ = resp.bytes().await;
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span: {captured:#?}"));
+
+    // Stream error must flip the span to ERROR with the dedicated
+    // `error.type` marker (low-cardinality, distinct from the request-
+    // send-side `upstream_request_failed`).
+    assert_eq!(
+        string_attr(&client.attributes, "error.type"),
+        Some("upstream_response_stream_failed"),
+        "expected error.type=upstream_response_stream_failed: {client:#?}",
+    );
+    // OTel SDK exports `otel.status_code = ERROR` as the proto Status
+    // field rather than a string attribute, so we read the `status` on
+    // the span directly. Status code 2 == ERROR per OTLP proto.
+    assert_eq!(
+        client.status.as_ref().map(|s| s.code),
+        Some(2),
+        "expected status.code=ERROR: {client:#?}",
+    );
+    // The actual upstream error message rides along on the dedicated
+    // nanogateway marker. We don't assert on the exact wording (it's
+    // shaped by reqwest/hyper internals — "error decoding response body"
+    // / "connection closed before message completed" / similar) — only
+    // that *some* non-empty diagnostic landed.
+    let err_msg = string_attr(&client.attributes, "nanogateway.otel.response_stream_error")
+        .unwrap_or_else(|| panic!("no nanogateway.otel.response_stream_error: {client:#?}"));
+    assert!(
+        !err_msg.is_empty(),
+        "response_stream_error must be non-empty",
     );
 }
 

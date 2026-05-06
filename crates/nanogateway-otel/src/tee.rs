@@ -7,7 +7,11 @@
 //!
 //! Three captured states (`CapturedBody`):
 //!
-//! - **`Full`** — stream ended normally; the buffer holds the full body.
+//! - **`Full`** — stream ended; the buffer holds the bytes observed up to
+//!   that point. `error` is `Some(_)` when the upstream surfaced
+//!   `Poll::Ready(Some(Err(_)))` mid-stream, otherwise `None` for a clean
+//!   end-of-stream. Partial bytes captured before an error are still
+//!   parseable.
 //! - **`Dropped`** — accumulated bytes exceeded the configured cap; the
 //!   buffer is dropped entirely. Callers record
 //!   `nanogateway.otel.body_dropped = true` and skip content recording.
@@ -30,14 +34,24 @@ use tokio::sync::oneshot;
 /// the wrapper is dropped (whichever happens first).
 #[derive(Debug)]
 pub enum CapturedBody {
-    /// Stream completed normally; full body is buffered.
-    Full(Bytes),
+    /// Stream completed; `body` holds whatever bytes were buffered. When
+    /// `error` is `Some`, the stream surfaced `Poll::Ready(Some(Err(_)))`
+    /// mid-flight (the message is the formatted error). When `None`, the
+    /// stream ended cleanly with `Poll::Ready(None)`.
+    Full { body: Bytes, error: Option<String> },
     /// Cumulative bytes exceeded the cap. The buffer was dropped to keep
     /// memory bounded; record `nanogateway.otel.body_dropped = true`.
     /// `client_disconnected` is `true` when the wrapper was also dropped
     /// before observing end-of-stream — over-cap and disconnect aren't
     /// mutually exclusive, and the recording layer needs both signals.
-    Dropped { client_disconnected: bool },
+    /// `error` is `Some` when the upstream surfaced
+    /// `Poll::Ready(Some(Err(_)))` after the buffer had already been
+    /// dropped over cap — the recording layer flags the inner CLIENT
+    /// span as failed even though the body itself is unrecoverable.
+    Dropped {
+        client_disconnected: bool,
+        error: Option<String>,
+    },
     /// The wrapper was dropped before the stream finished — the client
     /// closed the connection. Whatever was buffered up to that point is
     /// returned; some parsers can still recover useful content.
@@ -49,7 +63,8 @@ impl CapturedBody {
     /// Returns an empty slice when the buffer was dropped over cap.
     pub fn bytes(&self) -> &[u8] {
         match self {
-            Self::Full(b) | Self::ClientDisconnected { partial: b } => b,
+            Self::Full { body, .. } => body,
+            Self::ClientDisconnected { partial } => partial,
             Self::Dropped { .. } => &[],
         }
     }
@@ -66,9 +81,29 @@ impl CapturedBody {
             self,
             Self::ClientDisconnected { .. }
                 | Self::Dropped {
-                    client_disconnected: true
+                    client_disconnected: true,
+                    ..
                 }
         )
+    }
+
+    /// The formatted upstream error if the stream ended with
+    /// `Poll::Ready(Some(Err(_)))`, otherwise `None`. Set on both the
+    /// `Full` variant (error before over-cap, body still buffered) and
+    /// the `Dropped` variant (error after over-cap, body unrecoverable).
+    /// `ClientDisconnected` never carries an error — that path fires
+    /// when the wrapper itself is dropped, so no upstream `Err` was
+    /// observed.
+    pub fn upstream_error(&self) -> Option<&str> {
+        match self {
+            Self::Full {
+                error: Some(msg), ..
+            }
+            | Self::Dropped {
+                error: Some(msg), ..
+            } => Some(msg.as_str()),
+            _ => None,
+        }
     }
 }
 
@@ -96,6 +131,7 @@ impl<S> TeeStream<S> {
 impl<S, E> Stream for TeeStream<S>
 where
     S: Stream<Item = Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
 {
     type Item = Result<Bytes, E>;
 
@@ -116,16 +152,26 @@ where
                 }
             }
             // Upstream error or end-of-stream: fire whatever we have. On
-            // an error the reqwest stream surfaces it to the client too.
-            Poll::Ready(Some(Err(_))) | Poll::Ready(None) => {
+            // an error the reqwest stream surfaces it to the client too;
+            // we additionally stash the formatted error so the recording
+            // task can flag the inner CLIENT span as failed.
+            Poll::Ready(end) => {
                 if !this.finished {
                     this.finished = true;
+                    let upstream_error = match end {
+                        Some(Err(e)) => Some(e.to_string()),
+                        Some(Ok(_)) | None => None,
+                    };
                     let body = if this.over_cap {
                         CapturedBody::Dropped {
                             client_disconnected: false,
+                            error: upstream_error,
                         }
                     } else {
-                        CapturedBody::Full(Bytes::from(std::mem::take(&mut this.buffer)))
+                        CapturedBody::Full {
+                            body: Bytes::from(std::mem::take(&mut this.buffer)),
+                            error: upstream_error,
+                        }
                     };
                     this.signal(body);
                 }
@@ -150,6 +196,9 @@ impl<S> Drop for TeeStream<S> {
         let body = if self.over_cap {
             CapturedBody::Dropped {
                 client_disconnected: true,
+                // Wrapper-drop path: no upstream `Err` was observed, so
+                // there's nothing to record beyond the disconnect signal.
+                error: None,
             }
         } else {
             CapturedBody::ClientDisconnected {
@@ -170,6 +219,7 @@ impl<S> Drop for TeeStream<S> {
 pub fn tee_stream<S, E>(inner: S, cap: usize) -> (TeeStream<S>, oneshot::Receiver<CapturedBody>)
 where
     S: Stream<Item = Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
 {
     let (tx, rx) = oneshot::channel();
     let stream = TeeStream {
@@ -192,11 +242,15 @@ mod tests {
     use super::*;
     use futures_util::stream::{self, StreamExt};
 
-    fn ok_chunks(chunks: Vec<&'static [u8]>) -> impl Stream<Item = Result<Bytes, ()>> + Unpin {
+    fn ok_chunks(
+        chunks: Vec<&'static [u8]>,
+    ) -> impl Stream<Item = Result<Bytes, &'static str>> + Unpin {
+        // Error type carries `Display` so the tee's `E: Display` bound is
+        // satisfied — the mock chunks never actually surface an error.
         stream::iter(
             chunks
                 .into_iter()
-                .map(|b| Ok::<_, ()>(Bytes::from_static(b))),
+                .map(|b| Ok::<_, &'static str>(Bytes::from_static(b))),
         )
     }
 
@@ -213,7 +267,10 @@ mod tests {
 
         let captured = rx.await.expect("oneshot fires");
         match captured {
-            CapturedBody::Full(b) => assert_eq!(&b[..], b"hello, world"),
+            CapturedBody::Full { body, error } => {
+                assert_eq!(&body[..], b"hello, world");
+                assert!(error.is_none(), "clean end-of-stream sets error=None");
+            }
             other => panic!("expected Full, got {other:?}"),
         }
         assert_eq!(&forwarded[..], b"hello, world");
@@ -232,17 +289,54 @@ mod tests {
         drop(tee);
 
         let captured = rx.await.unwrap();
-        // Stream finished normally; the client did not disconnect.
+        // Stream finished normally; the client did not disconnect, no error.
         assert!(matches!(
             captured,
             CapturedBody::Dropped {
-                client_disconnected: false
+                client_disconnected: false,
+                error: None,
             }
         ));
         assert!(captured.was_dropped());
         assert!(!captured.client_disconnected());
+        assert!(captured.upstream_error().is_none());
         // Forwarded stream is unaffected — client still got everything.
         assert_eq!(&forwarded[..], b"aaaabbbbcccc");
+    }
+
+    #[tokio::test]
+    async fn over_cap_then_upstream_error_records_error() {
+        // Push past cap (buffer dropped) then surface an upstream error.
+        // The buffer is unrecoverable, but the error message should still
+        // ride along on `Dropped` so the recording layer can flag the
+        // span — over-cap is informational, the upstream Err is the
+        // actual failure signal.
+        let stream = stream::iter(vec![
+            Ok::<_, &'static str>(Bytes::from_static(b"aaaa")),
+            Ok::<_, &'static str>(Bytes::from_static(b"bbbb")),
+            Err::<Bytes, _>("upstream blew up"),
+        ]);
+        let (mut tee, rx) = tee_stream(stream, 6);
+
+        let _ = tee.next().await.unwrap().unwrap();
+        let _ = tee.next().await.unwrap().unwrap(); // pushes over cap
+        let err = tee.next().await.unwrap();
+        assert!(err.is_err());
+        drop(tee);
+
+        let captured = rx.await.unwrap();
+        match &captured {
+            CapturedBody::Dropped {
+                client_disconnected,
+                error,
+            } => {
+                assert!(!client_disconnected, "stream surfaced Err, not a drop");
+                assert_eq!(error.as_deref(), Some("upstream blew up"));
+            }
+            other => panic!("expected Dropped, got {other:?}"),
+        }
+        assert!(captured.was_dropped());
+        assert_eq!(captured.upstream_error(), Some("upstream blew up"));
     }
 
     #[tokio::test]
@@ -262,11 +356,14 @@ mod tests {
         assert!(matches!(
             captured,
             CapturedBody::Dropped {
-                client_disconnected: true
+                client_disconnected: true,
+                error: None,
             }
         ));
         assert!(captured.was_dropped());
         assert!(captured.client_disconnected());
+        // Wrapper-drop path: no upstream Err was observed.
+        assert!(captured.upstream_error().is_none());
     }
 
     #[tokio::test]
@@ -308,10 +405,19 @@ mod tests {
         drop(tee);
 
         let captured = rx.await.unwrap();
-        match captured {
-            CapturedBody::Full(b) => assert_eq!(&b[..], b"partial"),
+        match &captured {
+            CapturedBody::Full { body, error } => {
+                assert_eq!(&body[..], b"partial");
+                assert_eq!(
+                    error.as_deref(),
+                    Some("upstream blew up"),
+                    "Display-formatted upstream error must round-trip onto Full",
+                );
+            }
             other => panic!("expected Full, got {other:?}"),
         }
+        // And the helper accessor surfaces it.
+        assert_eq!(captured.upstream_error(), Some("upstream blew up"));
     }
 
     #[tokio::test]
@@ -321,27 +427,51 @@ mod tests {
         assert!(tee.next().await.is_none());
         drop(tee);
         match rx.await.unwrap() {
-            CapturedBody::Full(b) => assert!(b.is_empty()),
+            CapturedBody::Full { body, error } => {
+                assert!(body.is_empty());
+                assert!(error.is_none());
+            }
             other => panic!("expected Full(empty), got {other:?}"),
         }
     }
 
     #[test]
     fn captured_body_helpers() {
-        let full = CapturedBody::Full(Bytes::from_static(b"x"));
+        let full = CapturedBody::Full {
+            body: Bytes::from_static(b"x"),
+            error: None,
+        };
         assert_eq!(full.bytes(), b"x");
         assert!(!full.was_dropped());
         assert!(!full.client_disconnected());
+        assert!(full.upstream_error().is_none());
+
+        let full_err = CapturedBody::Full {
+            body: Bytes::from_static(b"partial"),
+            error: Some("connection reset".to_owned()),
+        };
+        assert_eq!(full_err.bytes(), b"partial");
+        assert_eq!(full_err.upstream_error(), Some("connection reset"));
 
         let dropped = CapturedBody::Dropped {
             client_disconnected: false,
+            error: None,
         };
         assert_eq!(dropped.bytes(), b"");
         assert!(dropped.was_dropped());
         assert!(!dropped.client_disconnected());
+        assert!(dropped.upstream_error().is_none());
+
+        let dropped_err = CapturedBody::Dropped {
+            client_disconnected: false,
+            error: Some("connection reset".to_owned()),
+        };
+        assert_eq!(dropped_err.bytes(), b"");
+        assert_eq!(dropped_err.upstream_error(), Some("connection reset"));
 
         let dropped_disc = CapturedBody::Dropped {
             client_disconnected: true,
+            error: None,
         };
         assert!(dropped_disc.was_dropped());
         assert!(dropped_disc.client_disconnected());
@@ -351,5 +481,6 @@ mod tests {
         };
         assert_eq!(disc.bytes(), b"abc");
         assert!(disc.client_disconnected());
+        assert!(disc.upstream_error().is_none());
     }
 }
