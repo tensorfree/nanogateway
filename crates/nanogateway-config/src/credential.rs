@@ -75,7 +75,6 @@ pub struct GcpCredential {
 #[derive(Debug)]
 pub enum ResolvedCredential {
     None,
-    Bearer(SecretString),
     Header { value: SecretString, header: String },
 }
 
@@ -144,7 +143,10 @@ impl Credential {
             )),
             Credential::Bearer { source } => {
                 let token = resolve_source(source)?;
-                Ok(ResolvedCredential::Bearer(SecretString::from(token)))
+                Ok(ResolvedCredential::Header {
+                    value: SecretString::from(format!("Bearer {token}")),
+                    header: "Authorization".to_owned(),
+                })
             }
             Credential::Header { source, header } => {
                 // Validate the header name at startup so invalid names fail fast

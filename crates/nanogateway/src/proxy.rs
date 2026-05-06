@@ -106,10 +106,6 @@ async fn resolve_provider_credentials(
 
 fn credential_header(credential: &ResolvedCredential) -> Option<(String, String)> {
     match credential {
-        ResolvedCredential::Bearer(secret) => Some((
-            "Authorization".to_owned(),
-            format!("Bearer {}", secret.expose_secret()),
-        )),
         ResolvedCredential::Header { value, header } => {
             Some((header.clone(), value.expose_secret().to_string()))
         }
