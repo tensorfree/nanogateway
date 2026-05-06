@@ -13,6 +13,12 @@ services:
       AWS_REGION: ${AWS_REGION:-}
       GOOGLE_APPLICATION_CREDENTIALS: /app/gcp_jwt_key.json
       GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT:-}
+      # When set, the gateway's reqwest client routes outbound provider calls
+      # through the MITM cache (gated by the `e2e_tests` feature, which is on
+      # for nextest archive builds). Default empty so `docker compose run
+      # --rm test` works locally without spinning up the proxy; CI sets this
+      # to `http://provider-proxy:3003` and runs `--profile provider-proxy`.
+      NANOGATEWAY_E2E_PROXY: ${NANOGATEWAY_E2E_PROXY:-}
     volumes:
       # Bind the host SA-key file into the container at a fixed path. When the
       # host var is unset (local dev without GCP creds), the default points at a
@@ -20,3 +26,34 @@ services:
       # fails to parse, and the builtin `gcp_vertex` provider gets skipped at
       # startup — leaving non-GCP tests unaffected.
       - ${GCP_JWT_KEY_PATH:-./gcp_jwt_key.json}:/app/gcp_jwt_key.json:ro
+    # Compose silently ignores depends_on entries pointing at services not in
+    # an active profile, so this only takes effect when `--profile
+    # provider-proxy` is passed.
+    depends_on:
+      provider-proxy:
+        condition: service_healthy
+        required: false
+
+  # Caching MITM proxy that records (and replays) provider HTTPS calls made by
+  # the gateway during e2e tests. Profile-gated so `docker compose run --rm
+  # test` still works locally without it. Pinned to a tensorzero/tensorzero
+  # SHA: the provider-proxy crate lives there and is not republished under a
+  # stable tag. Cache mode is configurable via PROVIDER_PROXY_CACHE_MODE
+  # (read-old-write-new | read-only | read-write).
+  provider-proxy:
+    profiles: ["provider-proxy"]
+    image: tensorzero/provider-proxy:sha-fc38d31fbb64e7c209cfb632495c9f682151de87
+    user: "${DOCKER_UID:-1000}:${DOCKER_GID:-1000}"
+    volumes:
+      - ./ci/provider-proxy-cache:/app/ci/provider-proxy-cache
+    command:
+      [
+        "--cache-path",
+        "/app/ci/provider-proxy-cache",
+        "--mode",
+        "${PROVIDER_PROXY_CACHE_MODE:-read-old-write-new}",
+      ]
+    healthcheck:
+      start_period: 10s
+      start_interval: 1s
+      timeout: 1s

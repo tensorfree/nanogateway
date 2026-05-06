@@ -1,0 +1,50 @@
+name: Daily Tests
+run-name: Daily Tests
+
+# Runs the e2e suite on a daily schedule with the provider-proxy cache
+# bypassed, then re-uploads a fresh cache to R2. This both detects provider
+# drift / flakiness and regenerates the cache so subsequent PR runs replay
+# against current provider behavior.
+#
+# See: https://github.com/tensorzero/tensorzero/issues/5380
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 0 * * *" # 00:00 UTC daily
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  build-test-container:
+    uses: ./.github/workflows/build-test-container.yml
+    permissions:
+      contents: read
+      id-token: write  # OIDC token for Namespace registry auth
+
+  test:
+    needs: [build-test-container]
+    uses: ./.github/workflows/tests.yml
+    permissions:
+      contents: read
+      id-token: write  # OIDC token for Namespace registry auth
+    with:
+      # Start with an empty local cache: read provider responses fresh, write
+      # new entries as the run progresses, then upload to replace the bucket.
+      provider_proxy_cache_mode: read-old-write-new
+      use_provider_proxy_cache: false
+      upload_provider_proxy_cache: true
+    secrets:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      GCP_JWT_KEY: ${{ secrets.GCP_JWT_KEY }}
+      DOCKERHUB_LIMITED_TOKEN: ${{ secrets.DOCKERHUB_LIMITED_TOKEN }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}

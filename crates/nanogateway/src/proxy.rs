@@ -149,19 +149,49 @@ impl AppState {
             config.providers.remove(name);
         }
 
+        let http_client =
+            build_http_client().map_err(|e| vec![CredentialError::Other(e.to_string())])?;
+
         Ok(Self {
             config,
             resolved_credentials,
-            http_client: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .no_gzip()
-                .no_brotli()
-                .no_deflate()
-                .no_zstd()
-                .build()
-                .map_err(|e| vec![CredentialError::Other(e.to_string())])?,
+            http_client,
         })
     }
+}
+
+/// Builds the outbound reqwest client. Under the `e2e_tests` feature, honors
+/// `NANOGATEWAY_E2E_PROXY` to route provider HTTPS through a caching MITM
+/// proxy and accepts the proxy's self-signed cert. The proxy is bypassed for
+/// loopback / docker-internal hostnames so tests that point a provider at a
+/// local mock still go direct.
+fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    let builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd();
+
+    #[cfg(feature = "e2e_tests")]
+    let builder = match std::env::var("NANOGATEWAY_E2E_PROXY") {
+        // Empty string is treated as unset so docker-compose can pass a
+        // passthrough default (`${NANOGATEWAY_E2E_PROXY:-}`) without forcing
+        // the gateway to attempt to use it.
+        Ok(proxy_url) if !proxy_url.is_empty() => {
+            tracing::info!("Using proxy URL from NANOGATEWAY_E2E_PROXY: {proxy_url}");
+            builder
+                .proxy(
+                    reqwest::Proxy::all(proxy_url)?.no_proxy(reqwest::NoProxy::from_string(
+                        "localhost,0.0.0.0,127.0.0.1,provider-proxy",
+                    )),
+                )
+                .danger_accept_invalid_certs(true)
+        }
+        _ => builder,
+    };
+
+    builder.build()
 }
 
 /// Derive `server.port` for the inner CLIENT span: the explicit port if the

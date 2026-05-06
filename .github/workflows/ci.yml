@@ -51,56 +51,28 @@ jobs:
       id-token: write  # OIDC token for Namespace registry auth
 
   test:
-    name: Tests
     needs: [build-test-container]
-    runs-on: namespace-profile-tensorzero-1x2
-    environment: e2e-tests
+    # Push fresh provider-proxy cache entries to R2 only after the merge queue
+    # job (the deterministic, trusted gate). PR runs read-only; daily-tests.yml
+    # handles cron-based regen.
+    uses: ./.github/workflows/tests.yml
     permissions:
       contents: read
       id-token: write  # OIDC token for Namespace registry auth
-    env:
-      NANOGATEWAY_TEST_TAG: sha-${{ github.sha }}
+    with:
+      provider_proxy_cache_mode: read-old-write-new
+      use_provider_proxy_cache: true
+      upload_provider_proxy_cache: ${{ github.event_name == 'merge_group' }}
+    secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      AWS_REGION: ${{ vars.AWS_REGION }}
-      # Host path to the GCP service-account JSON; mounted into the test container.
-      # Project ID is extracted from the JSON below into GOOGLE_CLOUD_PROJECT.
-      GCP_JWT_KEY_PATH: ${{ github.workspace }}/gcp_jwt_key.json
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-
-      - name: Install Namespace CLI
-        uses: namespacelabs/nscloud-setup@df198f982fcecfb8264bea3f1274b56a61b6dfdc # v0.0.12
-
-      - name: Login to Namespace registry
-        run: nsc docker login
-
-      - name: Pull test container from Namespace registry
-        env:
-          GITHUB_SHA: ${{ github.sha }}
-        run: |
-          docker pull "nscr.io/igvf4asmf8kri/nanogateway-test:sha-${GITHUB_SHA}"
-          docker tag "nscr.io/igvf4asmf8kri/nanogateway-test:sha-${GITHUB_SHA}" "tensorzero/nanogateway-test:sha-${GITHUB_SHA}"
-
-      - name: Write GCP JWT key to file and extract project
-        env:
-          GCP_JWT_KEY: ${{ secrets.GCP_JWT_KEY }}
-        run: |
-          printf '%s' "$GCP_JWT_KEY" > "$GCP_JWT_KEY_PATH"
-          project_id=$(jq -r '.project_id' "$GCP_JWT_KEY_PATH")
-          echo "GOOGLE_CLOUD_PROJECT=$project_id" >> "$GITHUB_ENV"
-
-      - name: Run tests
-        run: docker compose run --rm test
-
-      - name: Print docker compose logs on failure
-        if: failure()
-        run: docker compose logs
+      GCP_JWT_KEY: ${{ secrets.GCP_JWT_KEY }}
+      DOCKERHUB_LIMITED_TOKEN: ${{ secrets.DOCKERHUB_LIMITED_TOKEN }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
   check-all-jobs-passed:
     name: Check all jobs passed

@@ -1,0 +1,153 @@
+name: Tests
+
+on:
+  workflow_call:
+    inputs:
+      provider_proxy_cache_mode:
+        description: "Cache mode forwarded to provider-proxy (read-old-write-new | read-only | read-write)."
+        type: string
+        default: read-old-write-new
+      use_provider_proxy_cache:
+        description: "When true, restore the provider-proxy cache from GH Actions cache and R2 before running tests."
+        type: boolean
+        default: true
+      upload_provider_proxy_cache:
+        description: "When true, push the provider-proxy cache to R2 after a passing run."
+        type: boolean
+        default: false
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: true
+      OPENAI_API_KEY:
+        required: true
+      GEMINI_API_KEY:
+        required: true
+      AWS_ACCESS_KEY_ID:
+        required: true
+      AWS_SECRET_ACCESS_KEY:
+        required: true
+      GCP_JWT_KEY:
+        required: true
+      DOCKERHUB_LIMITED_TOKEN:
+        required: true
+      R2_ACCESS_KEY_ID:
+        required: true
+      R2_SECRET_ACCESS_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test:
+    name: Tests
+    runs-on: namespace-profile-tensorzero-1x2
+    environment: e2e-tests
+    permissions:
+      contents: read
+      id-token: write  # OIDC token for Namespace registry auth
+    env:
+      NANOGATEWAY_TEST_TAG: sha-${{ github.sha }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      # Host path to the GCP service-account JSON; mounted into the test container.
+      # Project ID is extracted from the JSON below into GOOGLE_CLOUD_PROJECT.
+      GCP_JWT_KEY_PATH: ${{ github.workspace }}/gcp_jwt_key.json
+      # Forwarded to the `provider-proxy` service in docker-compose.yml.
+      PROVIDER_PROXY_CACHE_MODE: ${{ inputs.provider_proxy_cache_mode }}
+      # The gateway only routes through the proxy when this is set; compose
+      # propagates it into the test container, which forwards it to the spawned
+      # gateway subprocess. See helpers.rs for the explicit allowlist.
+      NANOGATEWAY_E2E_PROXY: http://provider-proxy:3003
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Namespace CLI
+        uses: namespacelabs/nscloud-setup@df198f982fcecfb8264bea3f1274b56a61b6dfdc # v0.0.12
+
+      - name: Login to Namespace registry
+        run: nsc docker login
+
+      - name: Login to Docker Hub
+        # Required to pull `tensorzero/provider-proxy` (private repo).
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          username: tensorzero
+          password: ${{ secrets.DOCKERHUB_LIMITED_TOKEN }}
+
+      - name: Pull test container from Namespace registry
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          docker pull "nscr.io/igvf4asmf8kri/nanogateway-test:sha-${GITHUB_SHA}"
+          docker tag "nscr.io/igvf4asmf8kri/nanogateway-test:sha-${GITHUB_SHA}" "tensorzero/nanogateway-test:sha-${GITHUB_SHA}"
+
+      - name: Pull provider-proxy image
+        # `provider-proxy` is profile-gated; without `--profile`, compose
+        # treats the service as absent. Pull it explicitly so the start in
+        # the next step doesn't pay the full pull cost on a cold runner.
+        run: docker compose --profile provider-proxy pull provider-proxy
+
+      - name: Prepare cache directory
+        # Pre-create the bind-mount source so docker doesn't create it as
+        # root on the host — otherwise the upload step (which runs as the
+        # runner user) can't read what the proxy wrote.
+        run: mkdir -p ./ci/provider-proxy-cache
+
+      # Restore the most recent cache snapshot saved by a prior run on this
+      # runner. Saves a network round-trip for the common case where the cache
+      # hasn't drifted since the last run; the R2 sync below still backfills
+      # entries created on other runners.
+      - name: Restore provider-proxy cache (GH Actions)
+        if: ${{ inputs.use_provider_proxy_cache }}
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ./ci/provider-proxy-cache/
+          key: provider-proxy-cache-${{ github.run_id }}
+          restore-keys: provider-proxy-cache-
+
+      - name: Download provider-proxy cache from R2
+        if: ${{ inputs.use_provider_proxy_cache }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          PROVIDER_PROXY_CACHE_BUCKET: nanogateway-e2e-cache
+        run: ./ci/download-provider-proxy-cache.sh
+
+      - name: Write GCP JWT key to file and extract project
+        env:
+          GCP_JWT_KEY: ${{ secrets.GCP_JWT_KEY }}
+        run: |
+          printf '%s' "$GCP_JWT_KEY" > "$GCP_JWT_KEY_PATH"
+          project_id=$(jq -r '.project_id' "$GCP_JWT_KEY_PATH")
+          echo "GOOGLE_CLOUD_PROJECT=$project_id" >> "$GITHUB_ENV"
+
+      - name: Run tests
+        # Map host UID/GID into provider-proxy so cache files written by the
+        # container are owned by the runner user, keeping the R2 upload step
+        # (which runs on the host) able to read them.
+        run: DOCKER_UID=$(id -u) DOCKER_GID=$(id -g) docker compose --profile provider-proxy run --rm test
+
+      - name: Print docker compose logs on failure
+        if: failure()
+        run: docker compose --profile provider-proxy logs
+
+      - name: Upload provider-proxy cache to R2
+        # Only push from trusted, deterministic runs (merge queue / cron),
+        # never from PR forks. Skips on prior failure to avoid persisting
+        # cache entries from a broken run.
+        if: ${{ inputs.upload_provider_proxy_cache && success() }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          PROVIDER_PROXY_CACHE_BUCKET: nanogateway-e2e-cache
+        run: ./ci/upload-provider-proxy-cache.sh

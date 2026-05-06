@@ -43,12 +43,17 @@ fn nanogateway_bin_path() -> String {
 }
 
 /// Returns a `Command` for the nanogateway binary with a clean environment.
-/// Only `PATH` (for DNS resolution) and `RUST_LOG` (for tracing output) are preserved.
+/// Only `PATH` (for DNS resolution) and `RUST_LOG` (for tracing output) are
+/// preserved, plus `NANOGATEWAY_E2E_PROXY` so the gateway routes outbound
+/// provider traffic through the caching MITM proxy when CI sets it.
 pub fn nanogateway_bin() -> Command {
     let mut cmd = Command::new(nanogateway_bin_path());
     cmd.env_clear();
     if let Ok(path) = std::env::var("PATH") {
         cmd.env("PATH", path);
+    }
+    if let Ok(proxy) = std::env::var("NANOGATEWAY_E2E_PROXY") {
+        cmd.env("NANOGATEWAY_E2E_PROXY", proxy);
     }
     cmd.env("RUST_LOG", "error");
     cmd
