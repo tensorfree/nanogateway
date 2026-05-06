@@ -36,8 +36,17 @@ opentelemetry-otlp = { version = "0.31", features = [
     "http-proto",
     "reqwest-blocking-client",
 ] }
+# `gen-tonic-messages` gives us the `ExportTraceServiceRequest` / `ResourceSpans`
+# prost-decodable types used by the in-process e2e OTLP/HTTP collector. We
+# never pull in the gRPC server stubs (no `gen-tonic` / `tonic` feature) — the
+# collector is a plain axum handler that decodes protobuf request bodies.
+opentelemetry-proto = { version = "0.31", default-features = false, features = [
+    "gen-tonic-messages",
+    "trace",
+] }
 opentelemetry-semantic-conventions = "0.31"
 opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
+prost = "0.14"
 regex = "1"
 secrecy = "0.10"
 axum = "0.8"

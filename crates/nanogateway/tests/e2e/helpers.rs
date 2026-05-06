@@ -63,6 +63,35 @@ impl GatewayProcess {
     pub fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.port)
     }
+
+    /// Send SIGTERM and block until the gateway exits. Used by tests that
+    /// need the §11.3 graceful-shutdown path to run — e.g. the OTel e2e
+    /// tests, where the OTLP exporter only flushes batched spans on
+    /// shutdown.
+    ///
+    /// `unsafe_code = "forbid"` rules out a direct `libc::kill` call, so
+    /// this shells out to `/bin/kill`. Shell ≠ great taste, but the only
+    /// alternative is a new dep (`nix`) for one signal send.
+    pub fn shutdown_gracefully(mut self, timeout: std::time::Duration) {
+        let pid = self.child.id().to_string();
+        let _ = Command::new("/bin/kill").args(["-TERM", &pid]).status();
+
+        // Poll for exit. `Child::try_wait` is non-blocking; the OTel
+        // shutdown path waits up to ~15s for in-flight spans + an OTLP
+        // batch flush, so callers should pass a timeout that covers it.
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if std::time::Instant::now() >= deadline => break,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                Err(_) => break,
+            }
+        }
+        // Fell through the timeout; SIGKILL as a last resort.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 impl Drop for GatewayProcess {
@@ -193,6 +222,147 @@ pub fn start_mock_upstream() -> u16 {
         }
     }
     panic!("mock server did not start");
+}
+
+/// Starts a mock upstream that returns canned realistic completion bodies.
+/// Use this when a test needs the parser/IntoGenAi pipeline to actually
+/// see provider-shaped responses — `start_mock_upstream`'s echo handler
+/// would parse but populate almost nothing on `ResponseParts`.
+///
+/// Routes:
+///
+/// - `POST /v1/chat/completions` — OpenAI Chat Completions (non-streaming).
+/// - `POST /v1/chat/completions/stream` — OpenAI streaming (SSE).
+/// - `POST /v1/messages` — Anthropic Messages (non-streaming). Switches to
+///   SSE when the request body sets `"stream": true`.
+pub fn start_canned_genai_upstream() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind canned upstream");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let chat_handler = post(|Json(body): Json<serde_json::Value>| async move {
+        let req_model = body
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("gpt-4o-mini");
+        // Mirror the OpenAI Chat Completions response shape closely
+        // enough that `parse_response` populates response_id / model /
+        // finish reasons / usage / output messages.
+        Json(serde_json::json!({
+            "id": "chatcmpl-mock-001",
+            "object": "chat.completion",
+            "created": 1_700_000_000,
+            "model": format!("{req_model}-2024"),
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "Hi from the canned mock."},
+                "finish_reason": "stop",
+            }],
+            "usage": {
+                "prompt_tokens": 11,
+                "completion_tokens": 7,
+                "total_tokens": 18,
+            },
+        }))
+    });
+
+    let chat_stream_handler = post(|Json(body): Json<serde_json::Value>| async move {
+        let req_model = body
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("gpt-4o-mini")
+            .to_owned();
+        // Two delta chunks (role+content + content) and a final chunk
+        // with `finish_reason`. `[DONE]` sentinel mirrors the live
+        // OpenAI stream.
+        let chunks: Vec<Result<String, std::io::Error>> = vec![
+            Ok(format!(
+                "data: {{\"id\":\"chatcmpl-mock-stream\",\"object\":\"chat.completion.chunk\",\"model\":\"{req_model}-stream\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":\"Hi \"}},\"finish_reason\":null}}]}}\n\n",
+            )),
+            Ok(format!(
+                "data: {{\"id\":\"chatcmpl-mock-stream\",\"object\":\"chat.completion.chunk\",\"model\":\"{req_model}-stream\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"streaming.\"}},\"finish_reason\":null}}]}}\n\n",
+            )),
+            Ok(format!(
+                "data: {{\"id\":\"chatcmpl-mock-stream\",\"object\":\"chat.completion.chunk\",\"model\":\"{req_model}-stream\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":11,\"completion_tokens\":4,\"total_tokens\":15}}}}\n\n",
+            )),
+            Ok("data: [DONE]\n\n".to_owned()),
+        ];
+        let stream = stream::iter(chunks);
+        (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            Body::from_stream(stream),
+        )
+    });
+
+    let messages_handler = post(|Json(body): Json<serde_json::Value>| async move {
+        let req_model = body
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("claude-3-5-sonnet")
+            .to_owned();
+        let stream_requested = body
+            .get("stream")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        if !stream_requested {
+            return Json(serde_json::json!({
+                "id": "msg_mock-001",
+                "type": "message",
+                "role": "assistant",
+                "model": req_model,
+                "content": [{"type": "text", "text": "Hi from the canned mock."}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 12, "output_tokens": 6},
+            }))
+            .into_response();
+        }
+
+        // Anthropic streaming uses named SSE events with the explicit
+        // content-block lifecycle. Three deltas → stop.
+        let chunks: Vec<Result<String, std::io::Error>> = vec![
+                Ok(format!(
+                    "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_mock-stream\",\"role\":\"assistant\",\"model\":\"{req_model}\",\"usage\":{{\"input_tokens\":12,\"output_tokens\":0}}}}}}\n\n",
+                )),
+                Ok("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n".to_owned()),
+                Ok("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi \"}}\n\n".to_owned()),
+                Ok("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"streaming.\"}}\n\n".to_owned()),
+                Ok("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n".to_owned()),
+                Ok("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n".to_owned()),
+                Ok("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_owned()),
+            ];
+        let stream = stream::iter(chunks);
+        (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            Body::from_stream(stream),
+        )
+            .into_response()
+    });
+
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", chat_handler)
+        .route("/v1/chat/completions/stream", chat_stream_handler)
+        .route("/v1/messages", messages_handler);
+
+    listener
+        .set_nonblocking(true)
+        .expect("set_nonblocking on canned listener");
+
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .expect("create runtime")
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("from_std");
+                axum::serve(listener, app).await.expect("serve");
+            });
+    });
+
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+            return port;
+        }
+    }
+    panic!("canned upstream did not start");
 }
 
 /// Writes a config file that points a provider at a local mock server (plain HTTP).

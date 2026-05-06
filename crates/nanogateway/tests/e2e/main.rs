@@ -3,7 +3,9 @@
 
 mod credentials;
 mod helpers;
+mod in_process_otel;
 mod models;
+mod otel;
 mod providers;
 mod proxy;
 mod routes;

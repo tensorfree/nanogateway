@@ -25,8 +25,11 @@ pub mod loose;
 pub mod middleware;
 pub mod parsers;
 pub mod parts;
+pub mod span_leak_detector;
 pub mod subscriber;
 pub mod tee;
+#[cfg(feature = "e2e_tests")]
+pub mod test_collector;
 pub mod tracing_bug;
 
 pub use capture_content::{
@@ -47,6 +50,9 @@ pub use parsers::{
     parse_response_for, request_parser_for, response_parser_for, streaming_response_parser_for,
 };
 pub use parts::{RequestParts, ResponseParts, SamplingParams, TokenUsage};
+pub use span_leak_detector::SpanLeakDetector;
+#[cfg(feature = "e2e_tests")]
+pub use subscriber::setup_observability_with_layer;
 pub use subscriber::{
     DelayedOtelEnable, InFlightOtelOnlySpan, LogFormat, ObservabilityError, ObservabilityHandle,
     setup_observability,

@@ -402,6 +402,101 @@ fn install_json(
 }
 
 // =============================================================================
+// Test-only: subscriber install with an extra `Layer` (e.g. `SpanLeakDetector`)
+// =============================================================================
+
+/// Same as [`setup_observability`], but threads a caller-supplied
+/// [`tracing_subscriber::Layer`] onto the subscriber stack underneath the
+/// production fmt + OTel layers. Intended for the in-process span-leak
+/// verification at `tests/e2e/in_process_otel.rs`: the caller installs a
+/// [`crate::SpanLeakDetector`] alongside the real production layers, drives
+/// a request through the gateway router, calls
+/// [`ObservabilityHandle::shutdown`], and then asserts no spans were left
+/// open.
+///
+/// The extra layer sits *closest* to the registry (innermost), so the fmt
+/// and OTel layers continue to see spans in the same order they would in
+/// production. Any layer that implements `Layer<Registry>` works — the
+/// constraint is `Layer<Registry>` rather than `Layer<S>` for a generic
+/// `S` because that's the simplest bound that lets the chain compose.
+#[cfg(feature = "e2e_tests")]
+pub fn setup_observability_with_layer<L>(
+    log_format: LogFormat,
+    extra: L,
+) -> Result<ObservabilityHandle, ObservabilityError>
+where
+    L: tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync + 'static,
+{
+    let placeholder_provider = Arc::new(SdkTracerProvider::builder().build());
+    let placeholder_tracer = placeholder_provider.tracer("nanogateway-otel");
+
+    let real_tracer: Arc<OnceLock<SdkTracer>> = Arc::new(OnceLock::new());
+    let swappable = SwappableTracer {
+        real: Arc::clone(&real_tracer),
+        placeholder: placeholder_tracer,
+    };
+
+    let fmt_env_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    match log_format {
+        LogFormat::Pretty => install_pretty_with_layer(fmt_env_filter, swappable, extra)?,
+        LogFormat::Json => install_json_with_layer(fmt_env_filter, swappable, extra)?,
+    }
+
+    Ok(ObservabilityHandle {
+        delayed_enable: Some(DelayedOtelEnable { real_tracer }),
+        shutdown_tracker: Arc::new(TaskTracker::new()),
+        tracer_provider: placeholder_provider,
+    })
+}
+
+#[cfg(feature = "e2e_tests")]
+fn install_pretty_with_layer<L>(
+    fmt_env_filter: EnvFilter,
+    tracer: SwappableTracer,
+    extra: L,
+) -> Result<(), ObservabilityError>
+where
+    L: tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync + 'static,
+{
+    let subscriber = tracing_subscriber::registry()
+        .with(extra)
+        .with(apply_filter_fixing_tracing_bug(
+            tracing_subscriber::fmt::layer(),
+            fmt_env_filter,
+        ))
+        .with(apply_filter_fixing_tracing_bug(
+            tracing_opentelemetry::layer().with_tracer(tracer),
+            filter::filter_fn(accept_for_otel),
+        ));
+    tracing::subscriber::set_global_default(subscriber)
+        .map_err(|e| ObservabilityError::SubscriberInit(e.to_string()))
+}
+
+#[cfg(feature = "e2e_tests")]
+fn install_json_with_layer<L>(
+    fmt_env_filter: EnvFilter,
+    tracer: SwappableTracer,
+    extra: L,
+) -> Result<(), ObservabilityError>
+where
+    L: tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync + 'static,
+{
+    let subscriber = tracing_subscriber::registry()
+        .with(extra)
+        .with(apply_filter_fixing_tracing_bug(
+            tracing_subscriber::fmt::layer().json(),
+            fmt_env_filter,
+        ))
+        .with(apply_filter_fixing_tracing_bug(
+            tracing_opentelemetry::layer().with_tracer(tracer),
+            filter::filter_fn(accept_for_otel),
+        ));
+    tracing::subscriber::set_global_default(subscriber)
+        .map_err(|e| ObservabilityError::SubscriberInit(e.to_string()))
+}
+
+// =============================================================================
 // Helpers
 // =============================================================================
 

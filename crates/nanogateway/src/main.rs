@@ -1,11 +1,11 @@
 mod cli;
-mod proxy;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware::from_fn_with_state;
 use axum::routing::any;
 use clap::Parser;
+use nanogateway::proxy;
 use nanogateway_otel::{
     HttpTraceState, LogFormat, ObservabilityHandle, http_trace_middleware, setup_observability,
 };

@@ -7,7 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-e2e_tests = []
+# Pulls in `test_collector` (in-process OTLP/HTTP collector) and the wire-
+# format message types it decodes. Production builds skip these deps.
+e2e_tests = ["dep:opentelemetry-proto", "dep:prost"]
 
 [dependencies]
 nanogateway-config = { path = "../nanogateway-config" }
@@ -18,10 +20,12 @@ futures-util = { workspace = true }
 http = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-otlp = { workspace = true }
+opentelemetry-proto = { workspace = true, optional = true }
 opentelemetry-semantic-conventions = { workspace = true, features = [
     "semconv_experimental",
 ] }
 opentelemetry_sdk = { workspace = true }
+prost = { workspace = true, optional = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
