@@ -546,11 +546,12 @@ impl LooseParseFromBytes for OpenAIChatCompletionsStream {
 
 impl IntoGenAi<ResponseParts> for OpenAIChatCompletionsStream {
     fn into_gen_ai(self) -> Loose<ResponseParts> {
-        let stage1_errors = self.stage1_errors;
-        let aggregated = aggregate_chunks(self.chunks);
+        // Stage-1 errors come first; aggregation appends per-chunk
+        // shape failures next; the downstream IntoGenAi pass appends
+        // its own at the tail. Order = pipeline order.
+        let mut errors = self.stage1_errors;
+        let aggregated = aggregate_chunks(self.chunks, &mut errors);
         let mut downstream = aggregated.into_gen_ai();
-        // Prepend stage-1 errors so failure-attribution preserves order.
-        let mut errors = stage1_errors;
         errors.append(&mut downstream.errors);
         Loose {
             value: downstream.value,
@@ -610,17 +611,34 @@ fn concat_fallible(acc: &mut Option<Fallible<String>>, incoming: Fallible<String
 }
 
 /// Pull the index off a chunk choice / tool call, defaulting to 0 when
-/// missing or unparseable. Index is keying-only — unlike payload fields,
-/// preserving its `Err` doesn't help downstream consumers.
-fn index_or_zero(idx: Option<Fallible<u32>>) -> u32 {
-    idx.and_then(Fallible::into_ok).unwrap_or(0)
+/// missing or unparseable. Index is keying-only (an `Err` index that
+/// collapses to 0 may collide with a sibling that legitimately had
+/// `index = 0`), but the surfaced error tells the operator the wire
+/// shape drifted.
+fn index_or_zero(
+    idx: Option<Fallible<u32>>,
+    field: &'static str,
+    errors: &mut Vec<ParseError>,
+) -> u32 {
+    idx.into_ok_or_record(field, errors).unwrap_or(0)
 }
 
 /// Aggregate a sequence of `chat.completion.chunk` events into a
 /// fully-formed `OpenAIChatCompletionsResponse`. Reusing the response type
 /// means the existing `IntoGenAi<ResponseParts>` impl handles the actual
 /// OTel mapping — keeps the wire-shape↔OTel logic in one place.
-fn aggregate_chunks(chunks: Vec<OpenAIChatCompletionChunk>) -> OpenAIChatCompletionsResponse {
+///
+/// Per-field `Fallible::Err` values on payload fields (id, model, role,
+/// content, etc.) flow through the accumulators into the rebuilt response
+/// struct, so the downstream `IntoGenAi` pass surfaces them. Container-
+/// level fallibilities (a chunk's whole `choices` array, an entire delta,
+/// a tool_calls list, a tool call's `function`) can't propagate through
+/// aggregation because we'd need their inner shape to merge, so those are
+/// pushed onto `errors` directly here.
+fn aggregate_chunks(
+    chunks: Vec<OpenAIChatCompletionChunk>,
+    errors: &mut Vec<ParseError>,
+) -> OpenAIChatCompletionsResponse {
     let mut id: Option<Fallible<String>> = None;
     let mut model: Option<Fallible<String>> = None;
     let mut created: Option<Fallible<i64>> = None;
@@ -644,17 +662,21 @@ fn aggregate_chunks(chunks: Vec<OpenAIChatCompletionChunk>) -> OpenAIChatComplet
             usage = Some(u);
         }
 
-        let chunk_choices = match chunk.choices {
-            Fallible::Ok(v) => v,
-            Fallible::Err(_) => continue,
+        let chunk_choices = match chunk.choices.into_ok_or_record("choices", errors) {
+            Some(v) => v,
+            None => continue,
         };
         for chunk_choice in chunk_choices {
-            let idx = index_or_zero(chunk_choice.index);
+            let idx = index_or_zero(chunk_choice.index, "choices.index", errors);
             let acc = choices.entry(idx).or_default();
             // A delta itself can be `Fallible::Err`; in that case there's
-            // no inner shape to merge, so skip it. Sibling fields on the
-            // same `chunk_choice` (`finish_reason`) still apply.
-            if let Some(Fallible::Ok(delta)) = chunk_choice.delta {
+            // no inner shape to merge, so the error is recorded and the
+            // delta block is skipped. Sibling fields on the same
+            // `chunk_choice` (`finish_reason`) still apply.
+            if let Some(delta) = chunk_choice
+                .delta
+                .into_ok_or_record("choices.delta", errors)
+            {
                 if let Some(role) = delta.role {
                     acc.role = Some(role);
                 }
@@ -664,9 +686,13 @@ fn aggregate_chunks(chunks: Vec<OpenAIChatCompletionChunk>) -> OpenAIChatComplet
                 if let Some(refusal) = delta.refusal {
                     concat_fallible(&mut acc.refusal, refusal);
                 }
-                if let Some(Fallible::Ok(tool_calls)) = delta.tool_calls {
+                if let Some(tool_calls) = delta
+                    .tool_calls
+                    .into_ok_or_record("choices.delta.tool_calls", errors)
+                {
                     for tc in tool_calls {
-                        let tc_idx = index_or_zero(tc.index);
+                        let tc_idx =
+                            index_or_zero(tc.index, "choices.delta.tool_calls.index", errors);
                         let tc_acc = acc.tool_calls.entry(tc_idx).or_default();
                         if let Some(id) = tc.id {
                             tc_acc.id = Some(id);
@@ -674,7 +700,10 @@ fn aggregate_chunks(chunks: Vec<OpenAIChatCompletionChunk>) -> OpenAIChatComplet
                         if let Some(t) = tc.r#type {
                             tc_acc.type_ = Some(t);
                         }
-                        if let Some(Fallible::Ok(f)) = tc.function {
+                        if let Some(f) = tc
+                            .function
+                            .into_ok_or_record("choices.delta.tool_calls.function", errors)
+                        {
                             if let Some(name) = f.name {
                                 tc_acc.name = Some(name);
                             }
@@ -1683,7 +1712,7 @@ mod tests {
             "[DONE]",
         ]);
         let stream = OpenAIChatCompletionsStream::loose_parse(&bytes);
-        let aggregated = aggregate_chunks(stream.value.chunks);
+        let aggregated = aggregate_chunks(stream.value.chunks, &mut Vec::new());
         let choices = aggregated.choices.into_ok().expect("choices Ok");
         let choice = &choices[0];
         let msg = choice
