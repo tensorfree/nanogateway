@@ -59,14 +59,11 @@ impl IntoGenAi<RequestParts> for OpenAIChatCompletionsRequest {
             top_k: None,
             // OpenAI deprecated `max_tokens` in favor of
             // `max_completion_tokens` — accept either, prefer the new
-            // name. If the new name parsed as `Err`, surface that rather
-            // than silently falling back, so the operator sees the bad
-            // payload.
-            max_tokens: match self.max_completion_tokens {
-                Some(Fallible::Ok(v)) => Some(Fallible::Ok(v)),
-                Some(Fallible::Err(e)) => Some(Fallible::Err(e)),
-                None => self.max_tokens,
-            },
+            // name. `Option::or` preserves any `Some(_)` from the new
+            // name (including `Fallible::Err`), so a bad payload on the
+            // new field surfaces to the operator instead of silently
+            // falling back to the legacy field.
+            max_tokens: self.max_completion_tokens.or(self.max_tokens),
             frequency_penalty: self.frequency_penalty,
             presence_penalty: self.presence_penalty,
         };
@@ -78,17 +75,18 @@ impl IntoGenAi<RequestParts> for OpenAIChatCompletionsRequest {
             })
         });
 
-        let output_type = self.response_format.and_then(|f| match f {
-            Fallible::Ok(rf) => match rf.r#type {
-                Some(Fallible::Ok(t)) => Some(Fallible::Ok(match t.as_str() {
+        let output_type = self
+            .response_format
+            .and_then(|f| match f {
+                Fallible::Ok(rf) => rf.r#type,
+                Fallible::Err(e) => Some(Fallible::Err(e)),
+            })
+            .map(|f| {
+                f.map(|t| match t.as_str() {
                     "json_object" | "json_schema" => "json".to_owned(),
                     _ => t,
-                })),
-                Some(Fallible::Err(e)) => Some(Fallible::Err(e)),
-                None => None,
-            },
-            Fallible::Err(e) => Some(Fallible::Err(e)),
-        });
+                })
+            });
 
         let messages_field = match self.messages {
             Fallible::Ok(raw_msgs) => {
