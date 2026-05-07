@@ -58,17 +58,32 @@ impl IntoGenAi<RequestParts> for OpenAIChatCompletionsRequest {
             // OpenAI Chat Completions has no top_k.
             top_k: None,
             // OpenAI deprecated `max_tokens` in favor of
-            // `max_completion_tokens` — accept either, prefer the new name.
-            max_tokens: pick_either(self.max_completion_tokens, self.max_tokens),
+            // `max_completion_tokens` — accept either, prefer the new
+            // name. If the new name parsed as `Err`, surface that rather
+            // than silently falling back, so the operator sees the bad
+            // payload.
+            max_tokens: match self.max_completion_tokens {
+                Some(Fallible::Ok(v)) => Some(Fallible::Ok(v)),
+                Some(Fallible::Err(e)) => Some(Fallible::Err(e)),
+                None => self.max_tokens,
+            },
             frequency_penalty: self.frequency_penalty,
             presence_penalty: self.presence_penalty,
         };
 
-        let stop_sequences = self.stop.map(|f| f.map(stop_to_vec));
+        let stop_sequences = self.stop.map(|f| {
+            f.map(|s| match s {
+                OpenAIStop::Single(s) => vec![s],
+                OpenAIStop::Multiple(vs) => vs,
+            })
+        });
 
         let output_type = self.response_format.and_then(|f| match f {
             Fallible::Ok(rf) => match rf.r#type {
-                Some(Fallible::Ok(t)) => Some(Fallible::Ok(map_response_format_type(t))),
+                Some(Fallible::Ok(t)) => Some(Fallible::Ok(match t.as_str() {
+                    "json_object" | "json_schema" => "json".to_owned(),
+                    _ => t,
+                })),
                 Some(Fallible::Err(e)) => Some(Fallible::Err(e)),
                 None => None,
             },
@@ -133,40 +148,6 @@ impl IntoGenAi<RequestParts> for OpenAIChatCompletionsRequest {
             value: parts,
             errors,
         }
-    }
-}
-
-// =============================================================================
-// Helpers
-// =============================================================================
-
-/// Prefer `primary` when its value is present and `Ok`; fall back to
-/// `secondary` otherwise. Used for `max_completion_tokens` / `max_tokens`
-/// where OpenAI deprecated the latter in favor of the former.
-fn pick_either<T>(
-    primary: Option<Fallible<T>>,
-    secondary: Option<Fallible<T>>,
-) -> Option<Fallible<T>> {
-    match primary {
-        Some(Fallible::Ok(v)) => Some(Fallible::Ok(v)),
-        // If primary errored, surface that error rather than silently
-        // falling back — the operator should see the bad payload.
-        Some(Fallible::Err(e)) => Some(Fallible::Err(e)),
-        None => secondary,
-    }
-}
-
-fn stop_to_vec(s: OpenAIStop) -> Vec<String> {
-    match s {
-        OpenAIStop::Single(s) => vec![s],
-        OpenAIStop::Multiple(vs) => vs,
-    }
-}
-
-fn map_response_format_type(t: String) -> String {
-    match t.as_str() {
-        "json_object" | "json_schema" => "json".to_owned(),
-        _ => t,
     }
 }
 

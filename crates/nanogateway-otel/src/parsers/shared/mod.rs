@@ -32,8 +32,3 @@ pub fn role_to_genai(role: &str, errors: &mut Vec<ParseError>) -> GenAiRole {
         }
     }
 }
-
-pub enum Fallible<T> {
-    Ok(T),
-    Err(String),
-}
