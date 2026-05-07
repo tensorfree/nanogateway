@@ -11,7 +11,7 @@
 //! 1. [`crate::extractor::LooseParseFromBytes`] — bytes → typed Rust mirror
 //! 2. [`crate::extractor::IntoGenAi`] — typed Rust mirror → OTel-shaped output
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// A value plus any non-fatal parse errors produced while constructing it.
 ///
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 /// code reports via `nanogateway.otel.request_parse_status` /
 /// `nanogateway.otel.response_parse_status` and the
 /// `nanogateway.otel.parse_errors` counter.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Loose<T> {
     pub value: T,
     pub errors: Vec<ParseError>,
@@ -110,7 +110,7 @@ impl<T: Default> Default for Loose<T> {
 /// [`ParseErrorKind`]) so they can be safely emitted as the
 /// `nanogateway.otel.{request,response}_parse_error_kind` span attributes
 /// and as the `kind` dimension of the parse-error counter.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ParseError {
     pub kind: ParseErrorKind,
     /// Optional human-readable detail (e.g. the JSON pointer of a missing
@@ -141,15 +141,17 @@ impl ParseError {
 /// Bounded-cardinality enum used as the `kind` dimension on every
 /// parse-failure observation. New variants MUST be added here (rather than
 /// passed as ad-hoc strings) so the counter cardinality stays bounded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParseErrorKind {
     // -- bytes-stage failures --
     /// Top-level JSON parse failed.
     InvalidJson,
     /// JSON parsed but the structural shape (object vs array, etc.) didn't
-    /// match what the typed mirror expected.
-    UnexpectedShape,
+    /// match what the typed mirror expected. `field` carries the OTel
+    /// attribute / mirror field name when the failure is tied to a single
+    /// named field; `None` indicates a top-level body deserialize failure.
+    UnexpectedShape { field: Option<&'static str> },
     /// A required wire-level field was missing.
     MissingRequiredField,
 
@@ -180,7 +182,7 @@ impl ParseErrorKind {
     /// "the provider added an enum variant we don't handle yet" (stage 2).
     pub fn stage(self) -> ParseStage {
         match self {
-            Self::InvalidJson | Self::UnexpectedShape | Self::MissingRequiredField => {
+            Self::InvalidJson | Self::UnexpectedShape { .. } | Self::MissingRequiredField => {
                 ParseStage::BytesToType
             }
             Self::UnknownFinishReason
@@ -192,6 +194,19 @@ impl ParseErrorKind {
         }
     }
 
+    /// The OTel attribute / mirror field name this error is tied to, when
+    /// known. Currently only [`Self::UnexpectedShape`] carries one;
+    /// other variants always return `None`. Surfaced in the
+    /// `nanogateway.otel.{request,response}_parse_errors` span attribute
+    /// alongside the per-error message so operators can pinpoint which
+    /// field's wire shape drifted.
+    pub fn field(self) -> Option<&'static str> {
+        match self {
+            Self::UnexpectedShape { field } => field,
+            _ => None,
+        }
+    }
+
     /// The string used for the
     /// `nanogateway.otel.{request,response}_parse_error_kind` span
     /// attributes and the `kind` metric dimension. Stable across crate
@@ -199,7 +214,7 @@ impl ParseErrorKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::InvalidJson => "invalid_json",
-            Self::UnexpectedShape => "unexpected_shape",
+            Self::UnexpectedShape { .. } => "unexpected_shape",
             Self::MissingRequiredField => "missing_required_field",
             Self::UnknownFinishReason => "unknown_finish_reason",
             Self::UnknownRole => "unknown_role",
@@ -212,7 +227,7 @@ impl ParseErrorKind {
 }
 
 /// The pipeline stage at which a parse error originated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParseStage {
     /// `LooseParseFromBytes` — bytes to typed Rust mirror.

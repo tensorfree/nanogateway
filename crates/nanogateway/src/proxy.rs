@@ -10,10 +10,11 @@ use nanogateway_config::{
 };
 use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_otel::{
-    CapturedBody, ResponseParser, UNKNOWN_OPERATION, has_request_parser, inject_traceparent,
-    inner_span_name, is_content_suppressed, operation_name_for, parse_request_for,
-    parse_server_address, parse_server_port, provider_name_for, response_parser_for,
-    streaming_response_parser_for, tee_stream, unmapped_span_name,
+    CapturedBody, Fallible, ParseError, ParseErrorKind, ResponseParser, UNKNOWN_OPERATION,
+    has_request_parser, inject_traceparent, inner_span_name, is_content_suppressed,
+    operation_name_for, parse_request_for, parse_server_address, parse_server_port,
+    provider_name_for, response_parser_for, streaming_response_parser_for, tee_stream,
+    unmapped_span_name,
 };
 use tensorzero_http::{DEFAULT_HTTP_CLIENT_TIMEOUT, HttpClientError, TensorzeroHttpClient};
 
@@ -228,48 +229,131 @@ fn record_captured_response(
         return;
     }
 
-    let loose = parser(bytes);
-    record_response_parts(span, &loose);
+    let mut loose = parser(bytes);
+    record_response_parts(span, &mut loose);
+}
+
+/// Record an `Option<Fallible<T>>` onto `span` for any `T` that
+/// implements `tracing::field::Value`. On `Ok` the value is recorded
+/// with the matching typed visitor; on `Err` a
+/// [`ParseErrorKind::UnexpectedShape`] entry is appended to `errors`
+/// (carrying the field name in the kind and the underlying message as
+/// context). `None` is a no-op.
+///
+/// For non-`Value` types (vectors, structs), call
+/// `Fallible::and_then(serde_json::to_string)` first to land at
+/// `Fallible<String>`.
+fn record_field<T: tracing::field::Value>(
+    span: &tracing::Span,
+    field_name: &'static str,
+    fallible: Option<&Fallible<T>>,
+    errors: &mut Vec<ParseError>,
+) {
+    match fallible {
+        Some(Fallible::Ok(v)) => {
+            span.record(field_name, v);
+        }
+        Some(Fallible::Err(e)) => {
+            errors.push(ParseError::with_context(
+                ParseErrorKind::UnexpectedShape {
+                    field: Some(field_name),
+                },
+                e.clone(),
+            ));
+        }
+        None => {}
+    }
+}
+
+/// Flatten the `Vec<ParseError>` into the JSON shape recorded on
+/// `nanogateway.otel.{request,response}_parse_errors`. Each entry has a
+/// stable `kind` discriminant, the OTel field name (when the kind carries
+/// one), and the per-error message. This is the unbounded-cardinality
+/// companion to the bounded `_parse_error_kind` list — operators read it
+/// to find which field's wire shape drifted, without it polluting metric
+/// dimensions.
+fn parse_errors_attr_value(errors: &[ParseError]) -> Option<String> {
+    let details: Vec<serde_json::Value> = errors
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "kind": e.kind.as_str(),
+                "field": e.kind.field(),
+                "message": e.context,
+            })
+        })
+        .collect();
+    serde_json::to_string(&details).ok()
 }
 
 /// Drain a parsed `Loose<ResponseParts>` onto the inner CLIENT span. Non-
 /// content fields land unconditionally; content fields gate on §10.1.
 fn record_response_parts(
     span: &tracing::Span,
-    loose: &nanogateway_otel::Loose<nanogateway_otel::ResponseParts>,
+    loose: &mut nanogateway_otel::Loose<nanogateway_otel::ResponseParts>,
 ) {
     let parts = &loose.value;
+    let errors = &mut loose.errors;
 
-    if let Some(id) = parts.response_id.as_deref() {
-        span.record("gen_ai.response.id", id);
-    }
-    if let Some(model) = parts.response_model.as_deref() {
-        span.record("gen_ai.response.model", model);
-    }
-    if let Some(reasons) = parts.finish_reasons.as_ref()
-        && let Ok(s) = serde_json::to_string(reasons)
-    {
-        span.record("gen_ai.response.finish_reasons", s.as_str());
-    }
-    if let Some(input) = parts.usage.input {
-        span.record("gen_ai.usage.input_tokens", input);
-    }
-    if let Some(output) = parts.usage.output {
-        span.record("gen_ai.usage.output_tokens", output);
-    }
-    if let Some(cache_read) = parts.usage.cache_read {
-        span.record("gen_ai.usage.cache_read.input_tokens", cache_read);
-    }
-    if let Some(cache_creation) = parts.usage.cache_creation {
-        span.record("gen_ai.usage.cache_creation.input_tokens", cache_creation);
-    }
+    record_field(
+        span,
+        "gen_ai.response.id",
+        parts.response_id.as_ref(),
+        errors,
+    );
+    record_field(
+        span,
+        "gen_ai.response.model",
+        parts.response_model.as_ref(),
+        errors,
+    );
+    let finish_reasons_json = parts
+        .finish_reasons
+        .as_ref()
+        .map(|f| f.and_then(serde_json::to_string));
+    record_field(
+        span,
+        "gen_ai.response.finish_reasons",
+        finish_reasons_json.as_ref(),
+        errors,
+    );
+    record_field(
+        span,
+        "gen_ai.usage.input_tokens",
+        parts.usage.input.as_ref(),
+        errors,
+    );
+    record_field(
+        span,
+        "gen_ai.usage.output_tokens",
+        parts.usage.output.as_ref(),
+        errors,
+    );
+    record_field(
+        span,
+        "gen_ai.usage.cache_read.input_tokens",
+        parts.usage.cache_read.as_ref(),
+        errors,
+    );
+    record_field(
+        span,
+        "gen_ai.usage.cache_creation.input_tokens",
+        parts.usage.cache_creation.as_ref(),
+        errors,
+    );
 
     // Content field — gated on the §10.1 opt-out marker.
-    if !is_content_suppressed()
-        && let Some(messages) = parts.messages.as_ref()
-        && let Ok(s) = serde_json::to_string(messages)
-    {
-        span.record("gen_ai.output.messages", s.as_str());
+    if !is_content_suppressed() {
+        let messages_json = parts
+            .messages
+            .as_ref()
+            .map(|f| f.and_then(serde_json::to_string));
+        record_field(
+            span,
+            "gen_ai.output.messages",
+            messages_json.as_ref(),
+            errors,
+        );
     }
 
     // Parse-error summary (§13). Held in `response_parse_*` fields so the
@@ -289,6 +373,9 @@ fn record_response_parts(
         if let Ok(s) = serde_json::to_string(&kinds) {
             span.record("nanogateway.otel.response_parse_error_kind", s.as_str());
         }
+        if let Some(s) = parse_errors_attr_value(&loose.errors) {
+            span.record("nanogateway.otel.response_parse_errors", s.as_str());
+        }
     }
 }
 
@@ -301,71 +388,110 @@ fn record_response_parts(
 /// `nanogateway.otel.request_parse_error_kind`.
 fn record_request_parts(
     span: &tracing::Span,
-    loose: &nanogateway_otel::Loose<nanogateway_otel::RequestParts>,
+    loose: &mut nanogateway_otel::Loose<nanogateway_otel::RequestParts>,
 ) {
     let parts = &loose.value;
+    let errors = &mut loose.errors;
 
     // Body-extracted model wins over the URL-extracted model recorded earlier:
     // for OpenAI/Anthropic the model is in the body, never in the URL.
-    if let Some(model) = parts.model.as_deref() {
-        span.record("gen_ai.request.model", model);
-    }
-    if let Some(temperature) = parts.sampling.temperature {
-        span.record("gen_ai.request.temperature", temperature);
-    }
-    if let Some(top_p) = parts.sampling.top_p {
-        span.record("gen_ai.request.top_p", top_p);
-    }
-    if let Some(top_k) = parts.sampling.top_k {
-        span.record("gen_ai.request.top_k", top_k);
-    }
-    if let Some(max_tokens) = parts.sampling.max_tokens {
-        span.record("gen_ai.request.max_tokens", max_tokens);
-    }
-    if let Some(freq) = parts.sampling.frequency_penalty {
-        span.record("gen_ai.request.frequency_penalty", freq);
-    }
-    if let Some(pres) = parts.sampling.presence_penalty {
-        span.record("gen_ai.request.presence_penalty", pres);
-    }
-    if let Some(stream) = parts.stream {
-        span.record("gen_ai.request.stream", stream);
-    }
-    if let Some(seed) = parts.seed {
-        span.record("gen_ai.request.seed", seed);
-    }
-    if let Some(stops) = parts.stop_sequences.as_deref() {
-        // OTel attribute values can be string arrays — JSON-encode for now;
-        // PR 12's e2e harness will assert the shape arrives intact.
-        if let Ok(s) = serde_json::to_string(stops) {
-            span.record("gen_ai.request.stop_sequences", s.as_str());
-        }
-    }
-    if let Some(n) = parts.choice_count {
-        span.record("gen_ai.request.choice.count", n);
-    }
-    if let Some(otype) = parts.output_type.as_deref() {
-        span.record("gen_ai.output.type", otype);
-    }
+    record_field(span, "gen_ai.request.model", parts.model.as_ref(), errors);
+    record_field(
+        span,
+        "gen_ai.request.temperature",
+        parts.sampling.temperature.as_ref(),
+        errors,
+    );
+    record_field(
+        span,
+        "gen_ai.request.top_p",
+        parts.sampling.top_p.as_ref(),
+        errors,
+    );
+    record_field(
+        span,
+        "gen_ai.request.top_k",
+        parts.sampling.top_k.as_ref(),
+        errors,
+    );
+    record_field(
+        span,
+        "gen_ai.request.max_tokens",
+        parts.sampling.max_tokens.as_ref(),
+        errors,
+    );
+    record_field(
+        span,
+        "gen_ai.request.frequency_penalty",
+        parts.sampling.frequency_penalty.as_ref(),
+        errors,
+    );
+    record_field(
+        span,
+        "gen_ai.request.presence_penalty",
+        parts.sampling.presence_penalty.as_ref(),
+        errors,
+    );
+    record_field(span, "gen_ai.request.stream", parts.stream.as_ref(), errors);
+    record_field(span, "gen_ai.request.seed", parts.seed.as_ref(), errors);
+    // OTel attribute values can be string arrays — JSON-encode for now;
+    // the e2e harness asserts the shape arrives intact.
+    let stop_sequences_json = parts
+        .stop_sequences
+        .as_ref()
+        .map(|f| f.and_then(serde_json::to_string));
+    record_field(
+        span,
+        "gen_ai.request.stop_sequences",
+        stop_sequences_json.as_ref(),
+        errors,
+    );
+    record_field(
+        span,
+        "gen_ai.request.choice.count",
+        parts.choice_count.as_ref(),
+        errors,
+    );
+    record_field(
+        span,
+        "gen_ai.output.type",
+        parts.output_type.as_ref(),
+        errors,
+    );
 
     // Content fields — gated on the §10.1 opt-out marker.
     let suppressed = is_content_suppressed();
     if !suppressed {
-        if let Some(messages) = parts.messages.as_ref()
-            && let Ok(s) = serde_json::to_string(messages)
-        {
-            span.record("gen_ai.input.messages", s.as_str());
-        }
-        if let Some(sys) = parts.system_instructions.as_ref()
-            && let Ok(s) = serde_json::to_string(sys)
-        {
-            span.record("gen_ai.system_instructions", s.as_str());
-        }
-        if let Some(tools) = parts.tool_definitions.as_ref()
-            && let Ok(s) = serde_json::to_string(tools)
-        {
-            span.record("gen_ai.tool.definitions", s.as_str());
-        }
+        let messages_json = parts
+            .messages
+            .as_ref()
+            .map(|f| f.and_then(serde_json::to_string));
+        let system_instructions_json = parts
+            .system_instructions
+            .as_ref()
+            .map(|f| f.and_then(serde_json::to_string));
+        let tool_definitions_json = parts
+            .tool_definitions
+            .as_ref()
+            .map(|f| f.and_then(serde_json::to_string));
+        record_field(
+            span,
+            "gen_ai.input.messages",
+            messages_json.as_ref(),
+            errors,
+        );
+        record_field(
+            span,
+            "gen_ai.system_instructions",
+            system_instructions_json.as_ref(),
+            errors,
+        );
+        record_field(
+            span,
+            "gen_ai.tool.definitions",
+            tool_definitions_json.as_ref(),
+            errors,
+        );
     }
 
     // Parse-error summary attributes (§13).
@@ -388,6 +514,9 @@ fn record_request_parts(
         kinds.dedup();
         if let Ok(s) = serde_json::to_string(&kinds) {
             span.record("nanogateway.otel.request_parse_error_kind", s.as_str());
+        }
+        if let Some(s) = parse_errors_attr_value(&loose.errors) {
+            span.record("nanogateway.otel.request_parse_errors", s.as_str());
         }
     }
 }
@@ -688,8 +817,10 @@ pub async fn proxy_handler(
         gen_ai.usage.cache_read.input_tokens = field::Empty,
         nanogateway.otel.request_parse_status = field::Empty,
         nanogateway.otel.request_parse_error_kind = field::Empty,
+        nanogateway.otel.request_parse_errors = field::Empty,
         nanogateway.otel.response_parse_status = field::Empty,
         nanogateway.otel.response_parse_error_kind = field::Empty,
+        nanogateway.otel.response_parse_errors = field::Empty,
         nanogateway.otel.body_dropped = field::Empty,
         nanogateway.otel.client_disconnected = field::Empty,
         nanogateway.otel.response_stream_error = field::Empty,
@@ -712,8 +843,8 @@ pub async fn proxy_handler(
     if let Some(idx) = matched_special_route_index {
         let route = &provider.special_routes[idx];
         if has_request_parser(route) {
-            let loose = parse_request_for(route, &body);
-            record_request_parts(&inner_span, &loose);
+            let mut loose = parse_request_for(route, &body);
+            record_request_parts(&inner_span, &mut loose);
         }
     }
 

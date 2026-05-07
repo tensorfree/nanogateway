@@ -70,6 +70,11 @@ pub mod nanogateway {
     /// cardinality enum names paired with [`REQUEST_PARSE_STATUS`].
     pub const REQUEST_PARSE_ERROR_KIND: &str = "nanogateway.otel.request_parse_error_kind";
 
+    /// JSON-encoded array of `{kind, field, message}` objects, one per
+    /// request-side parse failure. Unbounded-cardinality detail companion
+    /// to [`REQUEST_PARSE_ERROR_KIND`]; never used as a metric dimension.
+    pub const REQUEST_PARSE_ERRORS: &str = "nanogateway.otel.request_parse_errors";
+
     /// Response-side parse status. Same `"failed"` / `"partial"` values
     /// as [`REQUEST_PARSE_STATUS`]; held in a distinct field so the
     /// async response parse can't overwrite request-side parse signals.
@@ -78,6 +83,11 @@ pub mod nanogateway {
     /// Array of response-side error-kind discriminants — bounded
     /// cardinality enum names paired with [`RESPONSE_PARSE_STATUS`].
     pub const RESPONSE_PARSE_ERROR_KIND: &str = "nanogateway.otel.response_parse_error_kind";
+
+    /// JSON-encoded array of `{kind, field, message}` objects, one per
+    /// response-side parse failure. Unbounded-cardinality detail companion
+    /// to [`RESPONSE_PARSE_ERROR_KIND`]; never used as a metric dimension.
+    pub const RESPONSE_PARSE_ERRORS: &str = "nanogateway.otel.response_parse_errors";
 
     /// Set to `true` when the response body exceeded the configured cap and
     /// content attributes were not recorded.

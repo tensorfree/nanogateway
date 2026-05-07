@@ -72,7 +72,7 @@ where
         match serde_json::from_value::<Self>(value) {
             Ok(v) => Loose::ok(v),
             Err(e) => Loose::empty_with_error(ParseError::with_context(
-                ParseErrorKind::UnexpectedShape,
+                ParseErrorKind::UnexpectedShape { field: None },
                 e.to_string(),
             )),
         }
@@ -183,6 +183,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fallible::{Fallible, OptFallibleExt};
     use crate::loose::{ParseError, ParseErrorKind};
     use std::sync::Arc;
 
@@ -208,7 +209,7 @@ mod tests {
     impl IntoGenAi<RequestParts> for DummyReq {
         fn into_gen_ai(self) -> Loose<RequestParts> {
             Loose::ok(RequestParts {
-                model: Some("dummy-1".into()),
+                model: Some(Fallible::Ok("dummy-1".into())),
                 ..RequestParts::default()
             })
         }
@@ -222,7 +223,7 @@ mod tests {
     impl IntoGenAi<ResponseParts> for DummyResp {
         fn into_gen_ai(self) -> Loose<ResponseParts> {
             Loose::ok(ResponseParts {
-                response_id: Some("resp_1".into()),
+                response_id: Some(Fallible::Ok("resp_1".into())),
                 ..ResponseParts::default()
             })
         }
@@ -237,7 +238,7 @@ mod tests {
         fn into_gen_ai(self) -> Loose<ResponseParts> {
             Loose::with_error(
                 ResponseParts {
-                    response_id: Some("stream_1".into()),
+                    response_id: Some(Fallible::Ok("stream_1".into())),
                     ..ResponseParts::default()
                 },
                 ParseError::kind(ParseErrorKind::StreamingAggregationFailed),
@@ -252,7 +253,10 @@ mod tests {
         let ext = DummyExtractor::new();
         let out = ext.extract_request(b"non-empty");
         assert!(out.is_ok());
-        assert_eq!(out.value.model.as_deref(), Some("dummy-1"));
+        assert_eq!(
+            out.value.model.as_ok_value().map(String::as_str),
+            Some("dummy-1")
+        );
     }
 
     #[test]
@@ -263,7 +267,10 @@ mod tests {
         // default value and left model = None (because DummyReq's mapping
         // always sets it, but DummyReq::default()'s mapping does too — so
         // confirm errors are preserved AND value was overwritten).
-        assert_eq!(out.value.model.as_deref(), Some("dummy-1"));
+        assert_eq!(
+            out.value.model.as_ok_value().map(String::as_str),
+            Some("dummy-1")
+        );
         assert_eq!(out.errors.len(), 1);
         assert_eq!(out.errors[0].kind, ParseErrorKind::InvalidJson);
     }
@@ -273,14 +280,20 @@ mod tests {
         let ext = DummyExtractor::new();
         let out = ext.extract_response(b"any");
         assert!(out.is_ok());
-        assert_eq!(out.value.response_id.as_deref(), Some("resp_1"));
+        assert_eq!(
+            out.value.response_id.as_ok_value().map(String::as_str),
+            Some("resp_1")
+        );
     }
 
     #[test]
     fn typed_extractor_streaming_carries_aggregation_error() {
         let ext = DummyExtractor::new();
         let out = ext.extract_streaming_response(b"any");
-        assert_eq!(out.value.response_id.as_deref(), Some("stream_1"));
+        assert_eq!(
+            out.value.response_id.as_ok_value().map(String::as_str),
+            Some("stream_1")
+        );
         assert_eq!(out.errors.len(), 1);
         assert_eq!(
             out.errors[0].kind,

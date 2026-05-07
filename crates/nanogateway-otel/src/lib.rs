@@ -20,6 +20,7 @@
 pub mod capture_content;
 pub mod exporter_wrapper;
 pub mod extractor;
+pub mod fallible;
 pub mod genai_attrs;
 pub mod loose;
 pub mod middleware;
@@ -37,6 +38,7 @@ pub use capture_content::{
     is_content_suppressed_in,
 };
 pub use extractor::{IntoGenAi, LooseExtractor, LooseParseFromBytes, TypedExtractor};
+pub use fallible::{Fallible, OptFallibleExt};
 pub use genai_attrs::{
     UNKNOWN_OPERATION, inject_traceparent, inner_span_name, operation_name_for, provider_name_for,
     unmapped_span_name,

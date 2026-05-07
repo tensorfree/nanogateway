@@ -376,6 +376,104 @@ async fn test_otel_openai_chat_inference_emits_gen_ai_attributes() {
     );
 }
 
+/// Per-field parse failures must surface on the inner CLIENT span: sibling
+/// fields keep recording their values, and the bad field is reported via
+/// the §13 parse-error attributes. The mistyped `temperature` (string
+/// where the parser expects an f64) lands as a `Fallible::Err` carrying
+/// the serde error message; that flows through `record_field` into both
+/// the bounded-cardinality `_parse_error_kind` set and the per-error
+/// detail `_parse_errors` JSON.
+#[tokio::test]
+async fn test_otel_request_per_field_parse_failure_records_field_and_message() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        special_routes = [{{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    // `temperature` as a string (instead of a number) is the only mistyped
+    // field. The two-pass `Fallible` deserializer captures the failure
+    // without aborting the surrounding struct, so `model` and `max_tokens`
+    // must still parse.
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/mock/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": "hot",
+            "max_tokens": 32,
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    // Sibling fields landed despite the bad temperature.
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.request.model"),
+        Some("gpt-4o-mini"),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.request.max_tokens"),
+        Some(32),
+    );
+    // The bad field did not record.
+    assert!(
+        client
+            .attributes
+            .iter()
+            .all(|kv| kv.key != "gen_ai.request.temperature"),
+        "temperature should not be recorded when it failed to parse: {client:#?}",
+    );
+
+    // Some fields parsed → status is "partial", not "failed".
+    assert_eq!(
+        string_attr(&client.attributes, "nanogateway.otel.request_parse_status"),
+        Some("partial"),
+    );
+    // Bounded-cardinality kind set carries the unexpected_shape discriminant.
+    let kind_set = string_attr(
+        &client.attributes,
+        "nanogateway.otel.request_parse_error_kind",
+    )
+    .unwrap_or_else(|| panic!("no request_parse_error_kind on span: {client:#?}"));
+    assert_eq!(kind_set, r#"["unexpected_shape"]"#);
+
+    // Per-error detail attribute carries the field name + exact serde
+    // error message. The kind/field/message tuple is the contract that
+    // `ParseErrorKind::UnexpectedShape { field }` is meant to surface.
+    let errors_attr = string_attr(&client.attributes, "nanogateway.otel.request_parse_errors")
+        .unwrap_or_else(|| panic!("no request_parse_errors on span: {client:#?}"));
+    let parsed: serde_json::Value =
+        serde_json::from_str(errors_attr).expect("request_parse_errors is JSON");
+    let arr = parsed.as_array().expect("request_parse_errors is an array");
+    assert_eq!(arr.len(), 1, "expected exactly one parse error: {arr:#?}");
+    assert_eq!(
+        arr[0],
+        serde_json::json!({
+            "kind": "unexpected_shape",
+            "field": "gen_ai.request.temperature",
+            "message": "invalid type: string \"hot\", expected f64",
+        }),
+    );
+}
+
 #[tokio::test]
 async fn test_otel_openai_chat_streaming_aggregates_into_gen_ai_attributes() {
     let collector = OtlpTestCollector::start().await;
