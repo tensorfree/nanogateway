@@ -14,6 +14,7 @@
 //! with `#[serde(default)]` on the enclosing struct, missing fields land
 //! as `Fallible::Ok(default)` (or `None` for `Option<Fallible<T>>`).
 
+use crate::loose::{ParseError, ParseErrorKind};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer};
 
@@ -53,6 +54,26 @@ impl<T> Fallible<T> {
         match self {
             Self::Ok(v) => Some(v),
             Self::Err(_) => None,
+        }
+    }
+
+    /// Consume into `Option<T>`, recording any error onto `errors` as a
+    /// [`ParseErrorKind::UnexpectedShape`] tagged with `field`. Use this
+    /// at conversion call-sites that would otherwise silently drop the
+    /// failure (`if let Some(Fallible::Ok(x)) = ...` or
+    /// `.and_then(Fallible::into_ok)`) — the error then surfaces on the
+    /// `nanogateway.otel.{request,response}_parse_errors` span attribute
+    /// instead of disappearing.
+    pub fn into_ok_or_record(self, field: &'static str, errors: &mut Vec<ParseError>) -> Option<T> {
+        match self {
+            Self::Ok(v) => Some(v),
+            Self::Err(e) => {
+                errors.push(ParseError::with_context(
+                    ParseErrorKind::UnexpectedShape { field: Some(field) },
+                    e,
+                ));
+                None
+            }
         }
     }
 
@@ -103,6 +124,11 @@ pub trait OptFallibleExt<T> {
     fn as_ok_value(&self) -> Option<&T>;
     /// `Some(&str)` if present and `Err`; `None` otherwise.
     fn as_err_msg(&self) -> Option<&str>;
+    /// Two-layer flatten of [`Fallible::into_ok_or_record`]: `None` stays
+    /// `None` (no error to record), `Some(Fallible::Ok(v))` returns
+    /// `Some(v)`, and `Some(Fallible::Err(e))` pushes onto `errors` and
+    /// returns `None`.
+    fn into_ok_or_record(self, field: &'static str, errors: &mut Vec<ParseError>) -> Option<T>;
 }
 
 impl<T> OptFallibleExt<T> for Option<Fallible<T>> {
@@ -111,6 +137,9 @@ impl<T> OptFallibleExt<T> for Option<Fallible<T>> {
     }
     fn as_err_msg(&self) -> Option<&str> {
         self.as_ref().and_then(Fallible::as_err)
+    }
+    fn into_ok_or_record(self, field: &'static str, errors: &mut Vec<ParseError>) -> Option<T> {
+        self?.into_ok_or_record(field, errors)
     }
 }
 

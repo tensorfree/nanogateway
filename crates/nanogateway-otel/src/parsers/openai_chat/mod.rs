@@ -23,7 +23,7 @@
 pub mod types;
 
 use crate::extractor::{IntoGenAi, LooseParseFromBytes};
-use crate::fallible::Fallible;
+use crate::fallible::{Fallible, OptFallibleExt};
 use crate::loose::{Loose, ParseError, ParseErrorKind};
 use crate::parts::{RequestParts, ResponseParts, SamplingParams, TokenUsage};
 use nanogateway_genai_types::{
@@ -157,11 +157,11 @@ fn classify_message(
     system_parts: &mut Vec<GenAiPart>,
     errors: &mut Vec<ParseError>,
 ) {
-    let role_string = msg.role.as_ref().and_then(Fallible::as_ok).cloned();
+    let role_string = msg.role.into_ok_or_record("messages.role", errors);
     let role_str = role_string.as_deref().unwrap_or("");
     match role_str {
         "system" | "developer" => {
-            if let Some(Fallible::Ok(content)) = msg.content {
+            if let Some(content) = msg.content.into_ok_or_record("messages.content", errors) {
                 content_to_parts(content, system_parts, errors);
             }
         }
@@ -171,25 +171,30 @@ fn classify_message(
             // and `tool_call_id` as the matching call id.
             let response = msg
                 .content
-                .and_then(Fallible::into_ok)
-                .map(content_to_value)
+                .into_ok_or_record("messages.content", errors)
+                .map(|c| content_to_value(c, errors))
                 .unwrap_or(Value::Null);
             messages.push(GenAiInputMessage {
                 role: GenAiKnownRole::Tool.into(),
                 parts: vec![GenAiPart::ToolCallResponse {
-                    id: msg.tool_call_id.and_then(Fallible::into_ok),
+                    id: msg
+                        .tool_call_id
+                        .into_ok_or_record("messages.tool_call_id", errors),
                     response,
                 }],
-                name: msg.name.and_then(Fallible::into_ok),
+                name: msg.name.into_ok_or_record("messages.name", errors),
             });
         }
         _ => {
             let role = role_to_genai(Some(role_str), GenAiKnownRole::User, errors);
             let mut parts: Vec<GenAiPart> = Vec::new();
-            if let Some(Fallible::Ok(content)) = msg.content {
+            if let Some(content) = msg.content.into_ok_or_record("messages.content", errors) {
                 content_to_parts(content, &mut parts, errors);
             }
-            if let Some(Fallible::Ok(tool_calls)) = msg.tool_calls {
+            if let Some(tool_calls) = msg
+                .tool_calls
+                .into_ok_or_record("messages.tool_calls", errors)
+            {
                 for tc in tool_calls {
                     parts.push(convert_tool_call(tc, errors));
                 }
@@ -197,7 +202,7 @@ fn classify_message(
             messages.push(GenAiInputMessage {
                 role,
                 parts,
-                name: msg.name.and_then(Fallible::into_ok),
+                name: msg.name.into_ok_or_record("messages.name", errors),
             });
         }
     }
@@ -222,7 +227,7 @@ fn content_to_parts(
 
 /// Reduce `content` to a single JSON `Value` for use as a tool-call
 /// response. Strings stay strings; arrays serialize as JSON arrays.
-fn content_to_value(content: OpenAIMessageContent) -> Value {
+fn content_to_value(content: OpenAIMessageContent, errors: &mut Vec<ParseError>) -> Value {
     match content {
         OpenAIMessageContent::Text(s) => Value::String(s),
         OpenAIMessageContent::Parts(parts) => {
@@ -230,7 +235,10 @@ fn content_to_value(content: OpenAIMessageContent) -> Value {
                 .into_iter()
                 .map(|p| {
                     let mut obj = p.extra;
-                    if let Some(Fallible::Ok(t)) = p.r#type {
+                    if let Some(t) = p
+                        .r#type
+                        .into_ok_or_record("messages.content.parts.type", errors)
+                    {
                         obj.insert("type".to_owned(), Value::String(t));
                     }
                     Value::Object(obj)
@@ -290,12 +298,15 @@ fn convert_content_part(part: OpenAIContentPart, errors: &mut Vec<ParseError>) -
 }
 
 fn convert_tool_call(tc: OpenAIToolCall, errors: &mut Vec<ParseError>) -> GenAiPart {
-    let function = tc.function.and_then(Fallible::into_ok);
+    let function = tc.function.into_ok_or_record("tool_calls.function", errors);
     let (name, arguments_str) = function
         .map(|f| {
             (
-                f.name.and_then(Fallible::into_ok).unwrap_or_default(),
-                f.arguments.and_then(Fallible::into_ok),
+                f.name
+                    .into_ok_or_record("tool_calls.function.name", errors)
+                    .unwrap_or_default(),
+                f.arguments
+                    .into_ok_or_record("tool_calls.function.arguments", errors),
             )
         })
         .unwrap_or_default();
@@ -313,7 +324,7 @@ fn convert_tool_call(tc: OpenAIToolCall, errors: &mut Vec<ParseError>) -> GenAiP
         },
     };
     GenAiPart::ToolCall {
-        id: tc.id.and_then(Fallible::into_ok),
+        id: tc.id.into_ok_or_record("tool_calls.id", errors),
         name,
         arguments,
     }
@@ -323,17 +334,23 @@ fn convert_tools(tools: Vec<OpenAITool>, errors: &mut Vec<ParseError>) -> Vec<Ge
     tools
         .into_iter()
         .filter_map(|t| {
-            let type_str = t.r#type.and_then(Fallible::into_ok);
+            let type_str = t.r#type.into_ok_or_record("tools.type", errors);
             match type_str.as_deref() {
-                Some("function") | None => {
-                    t.function
-                        .and_then(Fallible::into_ok)
-                        .map(|f| GenAiToolDefinition::Function {
-                            name: f.name.and_then(Fallible::into_ok).unwrap_or_default(),
-                            description: f.description.and_then(Fallible::into_ok),
-                            parameters: f.parameters.and_then(Fallible::into_ok),
-                        })
-                }
+                Some("function") | None => t
+                    .function
+                    .into_ok_or_record("tools.function", errors)
+                    .map(|f| GenAiToolDefinition::Function {
+                        name: f
+                            .name
+                            .into_ok_or_record("tools.function.name", errors)
+                            .unwrap_or_default(),
+                        description: f
+                            .description
+                            .into_ok_or_record("tools.function.description", errors),
+                        parameters: f
+                            .parameters
+                            .into_ok_or_record("tools.function.parameters", errors),
+                    }),
                 Some(other) => {
                     errors.push(ParseError::with_context(
                         ParseErrorKind::UnknownContentBlock,
