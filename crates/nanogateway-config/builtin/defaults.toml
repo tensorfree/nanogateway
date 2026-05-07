@@ -3,7 +3,7 @@ hostname = "api.anthropic.com"
 credential = { type = "header", source = "env::ANTHROPIC_API_KEY", header = "X-API-Key" }
 special_routes = [
     { type = "anthropic_v1_messages", route = "/v1/messages" },
-    { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
+    { type = "openai_v1_chat_completions", route = "/v1/chat/completions", credential = { type = "bearer", source = "env::ANTHROPIC_API_KEY" } },
 ]
 
 [providers.aws_bedrock]

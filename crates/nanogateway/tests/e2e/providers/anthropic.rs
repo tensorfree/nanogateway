@@ -66,3 +66,38 @@ async fn test_anthropic_chat_completions_returns_tokyo() {
         "body did not mention Tokyo: {body}"
     );
 }
+
+// Edge Case: clients like the OpenAI Python SDK always send their own
+// `Authorization: Bearer <key>` (the SDK requires an `api_key`). Anthropic's
+// OpenAI-compatible `/v1/chat/completions` prefers `Authorization` over
+// `X-API-Key`, so the route's `credential` override emits `Authorization:
+// Bearer` to overwrite the client header (`HeaderMap::insert` replaces).
+#[tokio::test]
+async fn test_anthropic_chat_completions_overwrites_client_authorization() {
+    let gw = start_anthropic_gateway();
+
+    let resp = reqwest::Client::new()
+        .post(gw.url("/anthropic/v1/chat/completions"))
+        .bearer_auth("sk-not-an-anthropic-key")
+        .json(&serde_json::json!({
+            "model": ANTHROPIC_MODEL,
+            "max_tokens": 64,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "What is the capital of Japan?"
+                }
+            ]
+        }))
+        .send()
+        .await
+        .expect("request failed");
+
+    let status = resp.status();
+    let body = resp.text().await.expect("read body");
+    assert_eq!(status, 200, "body: {body}");
+    assert!(
+        body.to_ascii_lowercase().contains("tokyo"),
+        "body did not mention Tokyo: {body}"
+    );
+}
