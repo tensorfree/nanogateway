@@ -568,33 +568,56 @@ pub fn parse_streaming_response(bytes: &[u8]) -> Loose<ResponseParts> {
     OpenAIChatCompletionsStream::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai)
 }
 
-/// Per-choice accumulator built up across delta chunks.
+/// Per-choice accumulator built up across delta chunks. Each field stays
+/// in `Option<Fallible<...>>` so per-field error info from individual
+/// chunks survives aggregation rather than being silently dropped — the
+/// alternative (round-tripping through plain `Option<T>`) was the source
+/// of the original bug this refactor fixes.
 #[derive(Debug, Default)]
 struct ChoiceAcc {
-    role: Option<String>,
-    content: String,
-    /// Whether any chunk carried `delta.content` (even `""`). Distinguishes
-    /// "no content streamed" from "empty content streamed" so an empty
-    /// completion still surfaces a `Text("")` part, matching the
-    /// non-streaming parser.
-    content_seen: bool,
+    /// Last-write-wins on any non-`None` chunk value, preserving `Err`.
+    role: Option<Fallible<String>>,
+    /// Concatenated text content. `None` distinguishes "no chunk carried
+    /// content" from "empty content was streamed" (the latter is
+    /// `Some(Fallible::Ok(""))`).
+    content: Option<Fallible<String>>,
     /// Tool calls keyed by `index` per OpenAI's streaming convention
     /// (each chunk references a tool call by index; the index is stable).
     tool_calls: BTreeMap<u32, ToolCallAcc>,
-    /// Refusal text streams in pieces just like `content` — concat across
-    /// chunks.
-    refusal: String,
-    /// Same role as `content_seen` for refusals.
-    refusal_seen: bool,
-    finish_reason: Option<String>,
+    /// Same shape as `content`, for refusal text.
+    refusal: Option<Fallible<String>>,
+    finish_reason: Option<Fallible<String>>,
 }
 
 #[derive(Debug, Default)]
 struct ToolCallAcc {
-    id: Option<String>,
-    type_: Option<String>,
-    name: Option<String>,
-    arguments: String,
+    id: Option<Fallible<String>>,
+    type_: Option<Fallible<String>>,
+    name: Option<Fallible<String>>,
+    arguments: Option<Fallible<String>>,
+}
+
+/// Append an incoming string chunk onto a concat accumulator. Once any
+/// chunk lands as `Fallible::Err`, the accumulator stays in `Err` for the
+/// rest of the stream — the partial concat would lie about what actually
+/// arrived, so we surface the error instead.
+fn concat_fallible(acc: &mut Option<Fallible<String>>, incoming: Fallible<String>) {
+    let merged = match (acc.take(), incoming) {
+        (None, x) => x,
+        (Some(Fallible::Err(e)), _) | (Some(Fallible::Ok(_)), Fallible::Err(e)) => Fallible::Err(e),
+        (Some(Fallible::Ok(mut s)), Fallible::Ok(t)) => {
+            s.push_str(&t);
+            Fallible::Ok(s)
+        }
+    };
+    *acc = Some(merged);
+}
+
+/// Pull the index off a chunk choice / tool call, defaulting to 0 when
+/// missing or unparseable. Index is keying-only — unlike payload fields,
+/// preserving its `Err` doesn't help downstream consumers.
+fn index_or_zero(idx: Option<Fallible<u32>>) -> u32 {
+    idx.and_then(Fallible::into_ok).unwrap_or(0)
 }
 
 /// Aggregate a sequence of `chat.completion.chunk` events into a
@@ -602,26 +625,26 @@ struct ToolCallAcc {
 /// means the existing `IntoGenAi<ResponseParts>` impl handles the actual
 /// OTel mapping — keeps the wire-shape↔OTel logic in one place.
 fn aggregate_chunks(chunks: Vec<OpenAIChatCompletionChunk>) -> OpenAIChatCompletionsResponse {
-    let mut id: Option<String> = None;
-    let mut model: Option<String> = None;
-    let mut created: Option<i64> = None;
-    let mut usage: Option<OpenAIUsage> = None;
+    let mut id: Option<Fallible<String>> = None;
+    let mut model: Option<Fallible<String>> = None;
+    let mut created: Option<Fallible<i64>> = None;
+    let mut usage: Option<Fallible<OpenAIUsage>> = None;
     let mut choices: BTreeMap<u32, ChoiceAcc> = BTreeMap::new();
 
     for chunk in chunks {
         if id.is_none() {
-            id = chunk.id.and_then(Fallible::into_ok);
+            id = chunk.id;
         }
         if model.is_none() {
-            model = chunk.model.and_then(Fallible::into_ok);
+            model = chunk.model;
         }
         if created.is_none() {
-            created = chunk.created.and_then(Fallible::into_ok);
+            created = chunk.created;
         }
         // Usage typically arrives only on the final chunk (and only if the
         // caller passed `stream_options.include_usage = true`). Last-write
         // wins in case the wire shape changes.
-        if let Some(u) = chunk.usage.and_then(Fallible::into_ok) {
+        if let Some(u) = chunk.usage {
             usage = Some(u);
         }
 
@@ -630,42 +653,43 @@ fn aggregate_chunks(chunks: Vec<OpenAIChatCompletionChunk>) -> OpenAIChatComplet
             Fallible::Err(_) => continue,
         };
         for chunk_choice in chunk_choices {
-            let idx = chunk_choice.index.and_then(Fallible::into_ok).unwrap_or(0);
+            let idx = index_or_zero(chunk_choice.index);
             let acc = choices.entry(idx).or_default();
-            if let Some(delta) = chunk_choice.delta.and_then(Fallible::into_ok) {
-                if let Some(role) = delta.role.and_then(Fallible::into_ok) {
+            // A delta itself can be `Fallible::Err`; in that case there's
+            // no inner shape to merge, so skip it. Sibling fields on the
+            // same `chunk_choice` (`finish_reason`) still apply.
+            if let Some(Fallible::Ok(delta)) = chunk_choice.delta {
+                if let Some(role) = delta.role {
                     acc.role = Some(role);
                 }
-                if let Some(content) = delta.content.and_then(Fallible::into_ok) {
-                    acc.content.push_str(&content);
-                    acc.content_seen = true;
+                if let Some(content) = delta.content {
+                    concat_fallible(&mut acc.content, content);
                 }
-                if let Some(refusal) = delta.refusal.and_then(Fallible::into_ok) {
-                    acc.refusal.push_str(&refusal);
-                    acc.refusal_seen = true;
+                if let Some(refusal) = delta.refusal {
+                    concat_fallible(&mut acc.refusal, refusal);
                 }
-                if let Some(tool_calls) = delta.tool_calls.and_then(Fallible::into_ok) {
+                if let Some(Fallible::Ok(tool_calls)) = delta.tool_calls {
                     for tc in tool_calls {
-                        let tc_idx = tc.index.and_then(Fallible::into_ok).unwrap_or(0);
+                        let tc_idx = index_or_zero(tc.index);
                         let tc_acc = acc.tool_calls.entry(tc_idx).or_default();
-                        if let Some(id) = tc.id.and_then(Fallible::into_ok) {
+                        if let Some(id) = tc.id {
                             tc_acc.id = Some(id);
                         }
-                        if let Some(t) = tc.r#type.and_then(Fallible::into_ok) {
+                        if let Some(t) = tc.r#type {
                             tc_acc.type_ = Some(t);
                         }
-                        if let Some(f) = tc.function.and_then(Fallible::into_ok) {
-                            if let Some(name) = f.name.and_then(Fallible::into_ok) {
+                        if let Some(Fallible::Ok(f)) = tc.function {
+                            if let Some(name) = f.name {
                                 tc_acc.name = Some(name);
                             }
-                            if let Some(args) = f.arguments.and_then(Fallible::into_ok) {
-                                tc_acc.arguments.push_str(&args);
+                            if let Some(args) = f.arguments {
+                                concat_fallible(&mut tc_acc.arguments, args);
                             }
                         }
                     }
                 }
             }
-            if let Some(fr) = chunk_choice.finish_reason.and_then(Fallible::into_ok) {
+            if let Some(fr) = chunk_choice.finish_reason {
                 acc.finish_reason = Some(fr);
             }
         }
@@ -674,11 +698,7 @@ fn aggregate_chunks(chunks: Vec<OpenAIChatCompletionChunk>) -> OpenAIChatComplet
     let response_choices: Vec<OpenAIChoice> = choices
         .into_iter()
         .map(|(idx, acc)| {
-            let content = if acc.content_seen {
-                Some(Fallible::Ok(OpenAIMessageContent::Text(acc.content)))
-            } else {
-                None
-            };
+            let content = acc.content.map(|f| f.map(OpenAIMessageContent::Text));
             let tool_calls = if acc.tool_calls.is_empty() {
                 None
             } else {
@@ -686,45 +706,36 @@ fn aggregate_chunks(chunks: Vec<OpenAIChatCompletionChunk>) -> OpenAIChatComplet
                     acc.tool_calls
                         .into_values()
                         .map(|tc_acc| OpenAIToolCall {
-                            id: tc_acc.id.map(Fallible::Ok),
-                            r#type: tc_acc.type_.map(Fallible::Ok),
+                            id: tc_acc.id,
+                            r#type: tc_acc.type_,
                             function: Some(Fallible::Ok(OpenAIToolCallFunction {
-                                name: tc_acc.name.map(Fallible::Ok),
-                                arguments: if tc_acc.arguments.is_empty() {
-                                    None
-                                } else {
-                                    Some(Fallible::Ok(tc_acc.arguments))
-                                },
+                                name: tc_acc.name,
+                                arguments: tc_acc.arguments,
                             })),
                         })
                         .collect(),
                 ))
             };
-            let refusal = if acc.refusal_seen {
-                Some(Fallible::Ok(acc.refusal))
-            } else {
-                None
-            };
             OpenAIChoice {
                 index: Some(Fallible::Ok(idx)),
-                finish_reason: acc.finish_reason.map(Fallible::Ok),
+                finish_reason: acc.finish_reason,
                 message: Some(Fallible::Ok(OpenAIChoiceMessage {
-                    role: acc.role.map(Fallible::Ok),
+                    role: acc.role,
                     content,
                     tool_calls,
-                    refusal,
+                    refusal: acc.refusal,
                 })),
             }
         })
         .collect();
 
     OpenAIChatCompletionsResponse {
-        id: id.map(Fallible::Ok),
+        id,
         object: Some(Fallible::Ok("chat.completion".to_owned())),
-        created: created.map(Fallible::Ok),
-        model: model.map(Fallible::Ok),
+        created,
+        model,
         choices: Fallible::Ok(response_choices),
-        usage: usage.map(Fallible::Ok),
+        usage,
         system_fingerprint: None,
     }
 }
