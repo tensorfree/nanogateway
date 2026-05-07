@@ -3,7 +3,9 @@
 //! body into [`crate::RequestParts`].
 //!
 //! Each submodule supplies typed Rust mirrors (request, response, streaming
-//! response in later PRs) plus `LooseParseFromBytes` + `IntoGenAi` impls.
+//! response) plus `IntoGenAi` impls; the bytes-to-mirror stage runs through
+//! [`crate::extractor::loose_parse`] (or, for SSE-shaped streams,
+//! a custom inherent `loose_parse` on the stream type).
 //! [`parse_request_for`] dispatches on the matched [`SpecialRoute`] variant.
 //!
 //! v1 ships parsers for OpenAI Chat Completions and Anthropic Messages.

@@ -15,13 +15,13 @@
 
 pub mod types;
 
-use crate::extractor::{IntoGenAi, LooseParseFromBytes};
+use crate::extractor::{IntoGenAi, loose_parse};
 use crate::loose::{Loose, ParseError, ParseErrorKind};
-use crate::parsers::shared::{role_to_genai, sse};
+use crate::parsers::shared::{Context, role_to_genai, sse};
 use crate::parts::{RequestParts, ResponseParts, SamplingParams, TokenUsage};
 use nanogateway_genai_types::{
     GenAiFinishReason, GenAiInputMessage, GenAiKnownFinishReason, GenAiKnownModality,
-    GenAiOutputMessage, GenAiPart, GenAiToolDefinition,
+    GenAiKnownRole, GenAiOutputMessage, GenAiPart, GenAiToolDefinition,
 };
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -35,13 +35,11 @@ pub use types::{
 
 // =============================================================================
 // Stage 2: typed mirrors -> OTel parts
-// (Stage 1 is the blanket impl in `crate::extractor`.)
+// (Stage 1 is `loose_parse` in `crate::extractor`.)
 // =============================================================================
 
 impl IntoGenAi<RequestParts> for AnthropicMessagesRequest {
-    fn into_gen_ai(self) -> Loose<RequestParts> {
-        let mut errors = Vec::new();
-
+    fn into_gen_ai(self, ctx: &Context, errors: &mut Vec<ParseError>) -> RequestParts {
         let sampling = SamplingParams {
             temperature: self.temperature,
             top_p: self.top_p,
@@ -54,24 +52,39 @@ impl IntoGenAi<RequestParts> for AnthropicMessagesRequest {
 
         let system_instructions = self
             .system
-            .map(|s| match s {
-                AnthropicSystem::Text(t) => vec![GenAiPart::Text { content: t }],
-                AnthropicSystem::Blocks(blocks) => blocks
-                    .into_iter()
-                    .map(|b| convert_content_block(b, &mut errors))
-                    .collect(),
+            .map(|s| {
+                let sys_ctx = ctx.with_field("system");
+                match s {
+                    AnthropicSystem::Text(t) => vec![GenAiPart::Text { content: t }],
+                    AnthropicSystem::Blocks(blocks) => blocks
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, b)| convert_content_block(b, &sys_ctx.with_index(i), errors))
+                        .collect(),
+                }
             })
             .filter(|p: &Vec<GenAiPart>| !p.is_empty());
 
         let mut messages: Vec<GenAiInputMessage> = Vec::new();
-        for msg in self.messages {
-            let role = role_to_genai(msg.role.as_deref().unwrap_or(""), &mut errors);
+        let messages_ctx = ctx.with_field("messages");
+        for (i, msg) in self.messages.into_iter().enumerate() {
+            let msg_ctx = messages_ctx.with_index(i);
+            let role = role_to_genai(
+                msg.role.as_deref().unwrap_or(""),
+                GenAiKnownRole::User,
+                &msg_ctx.with_field("role"),
+                errors,
+            );
             let parts = match msg.content {
                 Some(AnthropicContent::Text(t)) => vec![GenAiPart::Text { content: t }],
-                Some(AnthropicContent::Blocks(blocks)) => blocks
-                    .into_iter()
-                    .map(|b| convert_content_block(b, &mut errors))
-                    .collect(),
+                Some(AnthropicContent::Blocks(blocks)) => {
+                    let content_ctx = msg_ctx.with_field("content");
+                    blocks
+                        .into_iter()
+                        .enumerate()
+                        .map(|(j, b)| convert_content_block(b, &content_ctx.with_index(j), errors))
+                        .collect()
+                }
                 None => Vec::new(),
             };
             messages.push(GenAiInputMessage {
@@ -81,11 +94,16 @@ impl IntoGenAi<RequestParts> for AnthropicMessagesRequest {
             });
         }
 
-        let tool_definitions = self
-            .tools
-            .map(|tools| tools.into_iter().map(convert_tool).collect());
+        let tool_definitions = self.tools.map(|tools| {
+            let tools_ctx = ctx.with_field("tools");
+            tools
+                .into_iter()
+                .enumerate()
+                .map(|(i, t)| convert_tool(t, &tools_ctx.with_index(i)))
+                .collect()
+        });
 
-        let parts = RequestParts {
+        RequestParts {
             model: self.model,
             messages: Some(messages).filter(|m| !m.is_empty()),
             system_instructions,
@@ -102,19 +120,12 @@ impl IntoGenAi<RequestParts> for AnthropicMessagesRequest {
             tool_choice: self.tool_choice,
             request_metadata: self.metadata,
             reasoning: self.thinking,
-        };
-
-        Loose {
-            value: parts,
-            errors,
         }
     }
 }
 
 impl IntoGenAi<ResponseParts> for AnthropicMessagesResponse {
-    fn into_gen_ai(self) -> Loose<ResponseParts> {
-        let mut errors = Vec::new();
-
+    fn into_gen_ai(self, ctx: &Context, errors: &mut Vec<ParseError>) -> ResponseParts {
         let usage = self
             .usage
             .map(|u| TokenUsage {
@@ -125,14 +136,25 @@ impl IntoGenAi<ResponseParts> for AnthropicMessagesResponse {
             })
             .unwrap_or_default();
 
-        let role = role_to_genai(self.role.as_deref().unwrap_or("assistant"), &mut errors);
+        let role = role_to_genai(
+            self.role.as_deref().unwrap_or("assistant"),
+            GenAiKnownRole::Assistant,
+            &ctx.with_field("role"),
+            errors,
+        );
+        let content_ctx = ctx.with_field("content");
         let parts: Vec<GenAiPart> = self
             .content
             .into_iter()
-            .map(|b| convert_content_block(b, &mut errors))
+            .enumerate()
+            .map(|(i, b)| convert_content_block(b, &content_ctx.with_index(i), errors))
             .collect();
 
-        let finish_reason = stop_reason_to_genai(self.stop_reason.as_deref(), &mut errors);
+        let finish_reason = stop_reason_to_genai(
+            self.stop_reason.as_deref(),
+            &ctx.with_field("stop_reason"),
+            errors,
+        );
 
         // Anthropic returns one message per response (no `n`). Skip the
         // synthetic message if the response carries no id and no content —
@@ -152,17 +174,12 @@ impl IntoGenAi<ResponseParts> for AnthropicMessagesResponse {
             )
         };
 
-        let parts = ResponseParts {
+        ResponseParts {
             messages,
             response_id: self.id,
             response_model: self.model,
             finish_reasons,
             usage,
-        };
-
-        Loose {
-            value: parts,
-            errors,
         }
     }
 }
@@ -178,8 +195,11 @@ pub struct AnthropicMessagesStream {
     pub stage1_errors: Vec<ParseError>,
 }
 
-impl LooseParseFromBytes for AnthropicMessagesStream {
-    fn loose_parse(bytes: &[u8]) -> Loose<Self> {
+impl AnthropicMessagesStream {
+    /// Stage 1: tokenize the SSE buffer and JSON-parse each `data:` payload
+    /// into an [`AnthropicStreamEvent`]. Per-event JSON failures are
+    /// collected into `stage1_errors` rather than failing the whole parse.
+    pub fn loose_parse(bytes: &[u8]) -> Loose<Self> {
         let sse_events = sse::parse_events(bytes);
         let mut events = Vec::new();
         let mut errors = Vec::new();
@@ -208,29 +228,37 @@ impl LooseParseFromBytes for AnthropicMessagesStream {
 }
 
 impl IntoGenAi<ResponseParts> for AnthropicMessagesStream {
-    fn into_gen_ai(self) -> Loose<ResponseParts> {
-        let mut errors = self.stage1_errors;
-        let aggregated = aggregate_stream(self.events, &mut errors);
-        let mut downstream = aggregated.into_gen_ai();
-        errors.append(&mut downstream.errors);
-        Loose {
-            value: downstream.value,
-            errors,
-        }
+    fn into_gen_ai(self, ctx: &Context, errors: &mut Vec<ParseError>) -> ResponseParts {
+        errors.extend(self.stage1_errors);
+        let aggregated = aggregate_stream(self.events, ctx, errors);
+        aggregated.into_gen_ai(ctx, errors)
     }
 }
 
-/// Two-stage convenience entry points used by `parsers/mod.rs`.
+/// Two-stage convenience entry points used by `parsers/mod.rs`. Stage-1
+/// shape errors at the top level pick up a JSON path from
+/// [`loose_parse`]; per-field stage-1 failures (wrapped in
+/// `Fallible::Err`) get their path during stage 2 by walking the typed
+/// mirror with a [`Context`].
 pub fn parse_request(bytes: &[u8]) -> Loose<RequestParts> {
-    AnthropicMessagesRequest::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai)
+    let stage1 = loose_parse::<AnthropicMessagesRequest>(bytes);
+    let mut errors = stage1.errors;
+    let value = stage1.value.into_gen_ai(&Context::new(), &mut errors);
+    Loose { value, errors }
 }
 
 pub fn parse_response(bytes: &[u8]) -> Loose<ResponseParts> {
-    AnthropicMessagesResponse::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai)
+    let stage1 = loose_parse::<AnthropicMessagesResponse>(bytes);
+    let mut errors = stage1.errors;
+    let value = stage1.value.into_gen_ai(&Context::new(), &mut errors);
+    Loose { value, errors }
 }
 
 pub fn parse_streaming_response(bytes: &[u8]) -> Loose<ResponseParts> {
-    AnthropicMessagesStream::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai)
+    let stage1 = AnthropicMessagesStream::loose_parse(bytes);
+    let mut errors = stage1.errors;
+    let value = stage1.value.into_gen_ai(&Context::new(), &mut errors);
+    Loose { value, errors }
 }
 
 // =============================================================================
@@ -255,6 +283,7 @@ struct BlockAcc {
 /// `IntoGenAi<ResponseParts>` impl handles the actual OTel mapping.
 fn aggregate_stream(
     events: Vec<AnthropicStreamEvent>,
+    ctx: &Context,
     errors: &mut Vec<ParseError>,
 ) -> AnthropicMessagesResponse {
     let mut id = None;
@@ -360,12 +389,12 @@ fn aggregate_stream(
                 }
             }
             AnthropicStreamEvent::Error(e) => {
-                let ctx = e
+                let msg = e
                     .error
                     .as_ref()
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "anthropic stream error".to_owned());
-                errors.push(ParseError::with_context(ParseErrorKind::Other, ctx));
+                errors.push(ctx.error(ParseErrorKind::Other, msg));
             }
             // `content_block_stop`, `message_stop`, `ping`, and `Unknown`
             // carry no information we need to record.
@@ -391,9 +420,11 @@ fn aggregate_stream(
     // Materialize each accumulated block back into an
     // `AnthropicContentBlock` so the existing non-streaming
     // `IntoGenAi<ResponseParts>` does the OTel mapping.
+    let content_ctx = ctx.with_field("content");
     let content: Vec<AnthropicContentBlock> = blocks
         .into_values()
-        .map(|acc| materialize_block(acc, errors))
+        .enumerate()
+        .map(|(i, acc)| materialize_block(acc, &content_ctx.with_index(i), errors))
         .collect();
 
     AnthropicMessagesResponse {
@@ -413,7 +444,11 @@ fn aggregate_stream(
 /// content field to the accumulated string; for tool_use we install the
 /// concatenated arguments string into `input` (the non-streaming parser
 /// will JSON-parse it during mapping).
-fn materialize_block(acc: BlockAcc, errors: &mut Vec<ParseError>) -> AnthropicContentBlock {
+fn materialize_block(
+    acc: BlockAcc,
+    ctx: &Context,
+    errors: &mut Vec<ParseError>,
+) -> AnthropicContentBlock {
     let mut out = acc.seed;
     let block_type = out.r#type.as_deref().unwrap_or("").to_owned();
     match block_type.as_str() {
@@ -439,7 +474,7 @@ fn materialize_block(acc: BlockAcc, errors: &mut Vec<ParseError>) -> AnthropicCo
                         // chunks that don't form valid JSON. Surface this the
                         // same way the OpenAI parser does, so downstream
                         // parse-status logic doesn't treat the partial as clean.
-                        errors.push(ParseError::with_context(
+                        errors.push(ctx.error(
                             ParseErrorKind::ToolCallArgumentsNotJson,
                             acc.tool_use_args.clone(),
                         ));
@@ -471,7 +506,7 @@ fn materialize_block(acc: BlockAcc, errors: &mut Vec<ParseError>) -> AnthropicCo
 /// etc.) become `Generic` so the `type` discriminator and any tool-specific
 /// configuration round-trip into telemetry rather than being silently
 /// flattened into `Function`.
-fn convert_tool(tool: AnthropicTool) -> GenAiToolDefinition {
+fn convert_tool(tool: AnthropicTool, _ctx: &Context) -> GenAiToolDefinition {
     let AnthropicTool {
         r#type,
         name,
@@ -504,7 +539,11 @@ fn convert_tool(tool: AnthropicTool) -> GenAiToolDefinition {
     }
 }
 
-fn convert_content_block(block: AnthropicContentBlock, errors: &mut Vec<ParseError>) -> GenAiPart {
+fn convert_content_block(
+    block: AnthropicContentBlock,
+    ctx: &Context,
+    errors: &mut Vec<ParseError>,
+) -> GenAiPart {
     let block_type = block.r#type.as_deref().unwrap_or("").to_owned();
     let mut extra = block.extra;
     match block_type.as_str() {
@@ -515,7 +554,7 @@ fn convert_content_block(block: AnthropicContentBlock, errors: &mut Vec<ParseErr
                 .unwrap_or("")
                 .to_owned(),
         },
-        "image" => convert_image(extra, errors),
+        "image" => convert_image(extra, ctx, errors),
         "tool_use" => GenAiPart::ToolCall {
             id: extra.get("id").and_then(Value::as_str).map(str::to_owned),
             name: extra
@@ -540,10 +579,7 @@ fn convert_content_block(block: AnthropicContentBlock, errors: &mut Vec<ParseErr
                 .to_owned(),
         },
         other => {
-            errors.push(ParseError::with_context(
-                ParseErrorKind::UnknownContentBlock,
-                other.to_owned(),
-            ));
+            errors.push(ctx.error(ParseErrorKind::UnknownContentBlock, other.to_owned()));
             // Preserve the original shape for diagnostic value.
             if !block_type.is_empty() {
                 extra.insert("type".to_owned(), Value::String(block_type));
@@ -556,7 +592,11 @@ fn convert_content_block(block: AnthropicContentBlock, errors: &mut Vec<ParseErr
 }
 
 /// Anthropic image: `{type:"image", source:{type:"base64",media_type:"...",data:"..."} | {type:"url",url:"..."}}`.
-fn convert_image(mut extra: Map<String, Value>, errors: &mut Vec<ParseError>) -> GenAiPart {
+fn convert_image(
+    mut extra: Map<String, Value>,
+    ctx: &Context,
+    errors: &mut Vec<ParseError>,
+) -> GenAiPart {
     let source = extra.remove("source");
     match source {
         Some(Value::Object(mut src)) => {
@@ -589,7 +629,7 @@ fn convert_image(mut extra: Map<String, Value>, errors: &mut Vec<ParseError>) ->
                         .to_owned(),
                 },
                 other => {
-                    errors.push(ParseError::with_context(
+                    errors.push(ctx.error(
                         ParseErrorKind::UnknownContentBlock,
                         format!("anthropic image source type `{other}`"),
                     ));
@@ -603,7 +643,10 @@ fn convert_image(mut extra: Map<String, Value>, errors: &mut Vec<ParseError>) ->
             }
         }
         _ => {
-            errors.push(ParseError::kind(ParseErrorKind::MissingRequiredField));
+            errors.push(
+                ctx.with_field("source")
+                    .error_at_path(ParseErrorKind::MissingRequiredField),
+            );
             extra.insert("type".to_owned(), Value::String("image".to_owned()));
             GenAiPart::NanogatewayUnknown {
                 content: Value::Object(extra),
@@ -621,7 +664,11 @@ fn tool_result_response(content: Option<Value>) -> Value {
     }
 }
 
-fn stop_reason_to_genai(reason: Option<&str>, errors: &mut Vec<ParseError>) -> GenAiFinishReason {
+fn stop_reason_to_genai(
+    reason: Option<&str>,
+    ctx: &Context,
+    errors: &mut Vec<ParseError>,
+) -> GenAiFinishReason {
     match reason {
         // `end_turn` is the model finishing of its own accord. `stop_sequence`
         // is when the caller's `stop_sequences` matched. Both → Stop.
@@ -633,10 +680,7 @@ fn stop_reason_to_genai(reason: Option<&str>, errors: &mut Vec<ParseError>) -> G
         // Stop on absent — not a partial response, just no explicit reason.
         None => GenAiKnownFinishReason::Stop.into(),
         Some(other) => {
-            errors.push(ParseError::with_context(
-                ParseErrorKind::UnknownFinishReason,
-                other.to_owned(),
-            ));
+            errors.push(ctx.error(ParseErrorKind::UnknownFinishReason, other.to_owned()));
             GenAiFinishReason::Custom(other.to_owned())
         }
     }
@@ -649,8 +693,21 @@ fn stop_reason_to_genai(reason: Option<&str>, errors: &mut Vec<ParseError>) -> G
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nanogateway_genai_types::GenAiKnownRole;
     use serde_json::json;
+
+    /// Test-only adapter: drive an [`IntoGenAi`] impl with a fresh
+    /// [`Context`] and an empty error sink, returning the result wrapped
+    /// in a [`Loose`] so existing assertions on `loose.value` /
+    /// `loose.errors` keep working.
+    #[allow(dead_code)] // not all anthropic tests reach for this helper
+    fn into_gen_ai_loose<S, T>(input: S) -> Loose<T>
+    where
+        S: IntoGenAi<T>,
+    {
+        let mut errors = Vec::new();
+        let value = input.into_gen_ai(&Context::new(), &mut errors);
+        Loose { value, errors }
+    }
 
     // ---- Request ----------------------------------------------------------
 

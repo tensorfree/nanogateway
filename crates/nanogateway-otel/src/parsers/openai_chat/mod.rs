@@ -2,10 +2,10 @@
 //!
 //! Two stages per §6 of the design:
 //!
-//! 1. [`LooseParseFromBytes`] on [`OpenAIChatCompletionsRequest`]: bytes →
-//!    typed Rust mirror. Provided by the blanket impl in
-//!    [`crate::extractor`] (two-pass `serde_json`: `InvalidJson` on
-//!    syntax-level failures, `UnexpectedShape` on shape mismatch).
+//! 1. [`loose_parse`] on [`OpenAIChatCompletionsRequest`]: bytes →
+//!    typed Rust mirror. Two-pass `serde_json` with field-path tracking:
+//!    `InvalidJson` on syntax-level failures, `UnexpectedShape` (with the
+//!    offending JSON path in `context`) on shape mismatch.
 //!
 //! 2. [`IntoGenAi<RequestParts>`] on the same mirror: typed Rust → OTel
 //!    [`RequestParts`]. System messages split into `system_instructions`;
@@ -19,12 +19,13 @@
 
 pub mod types;
 
-use crate::extractor::{IntoGenAi, LooseParseFromBytes};
+use crate::extractor::{IntoGenAi, loose_parse};
 use crate::loose::{Loose, ParseError, ParseErrorKind};
+use crate::parsers::shared::{Context, Fallible, FallibleOptionExt, role_to_genai};
 use crate::parts::{RequestParts, ResponseParts, SamplingParams, TokenUsage};
 use nanogateway_genai_types::{
     GenAiFinishReason, GenAiInputMessage, GenAiKnownFinishReason, GenAiKnownRole,
-    GenAiOutputMessage, GenAiPart, GenAiRole, GenAiToolDefinition,
+    GenAiOutputMessage, GenAiPart, GenAiToolDefinition,
 };
 use serde_json::{Value, json};
 pub use types::{
@@ -41,60 +42,99 @@ use std::collections::BTreeMap;
 
 // =============================================================================
 // Stage 2: typed mirror -> OTel RequestParts
-// (Stage 1 is the blanket impl in `crate::extractor`.)
+// (Stage 1 is `loose_parse` in `crate::extractor`.)
 // =============================================================================
 
 impl IntoGenAi<RequestParts> for OpenAIChatCompletionsRequest {
-    fn into_gen_ai(self) -> Loose<RequestParts> {
-        let mut errors = Vec::new();
-
+    fn into_gen_ai(self, ctx: &Context, errors: &mut Vec<ParseError>) -> RequestParts {
         let sampling = SamplingParams {
-            temperature: self.temperature,
-            top_p: self.top_p,
+            temperature: self
+                .temperature
+                .extract(&ctx.with_field("temperature"), errors),
+            top_p: self.top_p.extract(&ctx.with_field("top_p"), errors),
             // OpenAI Chat Completions has no top_k.
             top_k: None,
             // OpenAI deprecated `max_tokens` in favor of
             // `max_completion_tokens` — accept either, prefer the new name.
-            max_tokens: self.max_completion_tokens.or(self.max_tokens),
-            frequency_penalty: self.frequency_penalty,
-            presence_penalty: self.presence_penalty,
+            max_tokens: self
+                .max_completion_tokens
+                .extract(&ctx.with_field("max_completion_tokens"), errors)
+                .or(self
+                    .max_tokens
+                    .extract(&ctx.with_field("max_tokens"), errors)),
+            frequency_penalty: self
+                .frequency_penalty
+                .extract(&ctx.with_field("frequency_penalty"), errors),
+            presence_penalty: self
+                .presence_penalty
+                .extract(&ctx.with_field("presence_penalty"), errors),
         };
 
-        let stop_sequences = self.stop.map(|s| match s {
-            OpenAIStop::Single(s) => vec![s],
-            OpenAIStop::Multiple(vs) => vs,
-        });
+        let stop_sequences = self
+            .stop
+            .extract(&ctx.with_field("stop"), errors)
+            .map(|s| match s {
+                OpenAIStop::Single(s) => vec![s],
+                OpenAIStop::Multiple(vs) => vs,
+            });
 
         let output_type = self
             .response_format
-            .and_then(|f| f.r#type)
-            .map(|t| match t.as_str() {
-                "json_object" | "json_schema" => "json".to_owned(),
-                other => other.to_owned(),
+            .extract(&ctx.with_field("response_format"), errors)
+            .and_then(|f| {
+                let rf_ctx = ctx.with_field("response_format");
+                f.r#type
+                    .extract(&rf_ctx.with_field("type"), errors)
+                    .map(|t| match t.as_str() {
+                        "json_object" | "json_schema" => "json".to_owned(),
+                        other => other.to_owned(),
+                    })
             });
 
         let mut messages: Vec<GenAiInputMessage> = Vec::new();
         let mut system_parts: Vec<GenAiPart> = Vec::new();
-        for msg in self.messages {
-            classify_message(msg, &mut messages, &mut system_parts, &mut errors);
+        let raw_messages = self
+            .messages
+            .extract(&ctx.with_field("messages"), errors)
+            .unwrap_or_default();
+        let messages_ctx = ctx.with_field("messages");
+        for (i, msg) in raw_messages.into_iter().enumerate() {
+            classify_message(
+                msg,
+                &messages_ctx.with_index(i),
+                errors,
+                &mut messages,
+                &mut system_parts,
+            );
         }
 
         let tool_definitions = self
             .tools
-            .map(|tools| convert_tools(tools, &mut errors))
+            .extract(&ctx.with_field("tools"), errors)
+            .map(|tools| {
+                let tools_ctx = ctx.with_field("tools");
+                tools
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| t.into_gen_ai(&tools_ctx.with_index(i), errors))
+                    .collect::<Vec<_>>()
+            })
             .filter(|t| !t.is_empty());
 
-        let parts = RequestParts {
-            model: self.model,
+        RequestParts {
+            model: self.model.extract(&ctx.with_field("model"), errors),
             messages: Some(messages).filter(|m| !m.is_empty()),
             system_instructions: Some(system_parts).filter(|p| !p.is_empty()),
             tool_definitions,
             sampling,
-            stream: self.stream,
-            seed: self.seed,
+            stream: self.stream.extract(&ctx.with_field("stream"), errors),
+            seed: self.seed.extract(&ctx.with_field("seed"), errors),
             stop_sequences,
             // Per spec: only set when value is in the request and != 1.
-            choice_count: self.n.filter(|&n| n != 1),
+            choice_count: self
+                .n
+                .extract(&ctx.with_field("n"), errors)
+                .filter(|&n| n != 1),
             output_type,
             // The OpenAI request mirror doesn't yet model `tool_choice`,
             // `metadata.user`, or `reasoning`; left as None until those
@@ -102,11 +142,6 @@ impl IntoGenAi<RequestParts> for OpenAIChatCompletionsRequest {
             tool_choice: None,
             request_metadata: None,
             reasoning: None,
-        };
-
-        Loose {
-            value: parts,
-            errors,
         }
     }
 }
@@ -117,65 +152,87 @@ impl IntoGenAi<RequestParts> for OpenAIChatCompletionsRequest {
 
 /// Route a single message into either `system_instructions` (for
 /// `system`/`developer` roles) or `messages` (everything else).
+/// `msg_ctx` is already scoped to this message (e.g. `messages[0]`).
 fn classify_message(
     msg: OpenAIMessage,
+    msg_ctx: &Context,
+    errors: &mut Vec<ParseError>,
     messages: &mut Vec<GenAiInputMessage>,
     system_parts: &mut Vec<GenAiPart>,
-    errors: &mut Vec<ParseError>,
 ) {
-    let role_opt = msg.role.as_deref();
-    match role_opt.unwrap_or("") {
+    let role = msg.role.extract(&msg_ctx.with_field("role"), errors);
+    let content = msg.content.extract(&msg_ctx.with_field("content"), errors);
+    let name = msg.name.extract(&msg_ctx.with_field("name"), errors);
+    let tool_calls = msg
+        .tool_calls
+        .extract(&msg_ctx.with_field("tool_calls"), errors);
+    let tool_call_id = msg
+        .tool_call_id
+        .extract(&msg_ctx.with_field("tool_call_id"), errors);
+    let role_str = role.as_deref().unwrap_or("");
+    match role_str {
         "system" | "developer" => {
-            if let Some(content) = msg.content {
-                content_to_parts(content, system_parts, errors);
+            if let Some(content) = content {
+                content_to_parts(
+                    content,
+                    &msg_ctx.with_field("content"),
+                    errors,
+                    system_parts,
+                );
             }
         }
         "tool" => {
             // Tool result: synthesize a single ToolCallResponse part.
             // OpenAI's tool messages have `content` as the response value
             // and `tool_call_id` as the matching call id.
-            let response = msg.content.map(content_to_value).unwrap_or(Value::Null);
+            let response = content
+                .map(|c| content_to_value(c, &msg_ctx.with_field("content"), errors))
+                .unwrap_or(Value::Null);
             messages.push(GenAiInputMessage {
                 role: GenAiKnownRole::Tool.into(),
                 parts: vec![GenAiPart::ToolCallResponse {
-                    id: msg.tool_call_id,
+                    id: tool_call_id,
                     response,
                 }],
-                name: msg.name,
+                name,
             });
         }
         _ => {
-            let role = role_to_genai(role_opt, GenAiKnownRole::User, errors);
+            let role = role_to_genai(
+                role_str,
+                GenAiKnownRole::User,
+                &msg_ctx.with_field("role"),
+                errors,
+            );
             let mut parts: Vec<GenAiPart> = Vec::new();
-            if let Some(content) = msg.content {
-                content_to_parts(content, &mut parts, errors);
+            if let Some(content) = content {
+                content_to_parts(content, &msg_ctx.with_field("content"), errors, &mut parts);
             }
-            if let Some(tool_calls) = msg.tool_calls {
-                for tc in tool_calls {
-                    parts.push(convert_tool_call(tc, errors));
+            if let Some(tool_calls) = tool_calls {
+                let tc_ctx = msg_ctx.with_field("tool_calls");
+                for (i, tc) in tool_calls.into_iter().enumerate() {
+                    parts.push(tc.into_gen_ai(&tc_ctx.with_index(i), errors));
                 }
             }
-            messages.push(GenAiInputMessage {
-                role,
-                parts,
-                name: msg.name,
-            });
+            messages.push(GenAiInputMessage { role, parts, name });
         }
     }
 }
 
 /// Append converted parts to `out`. Single-string content becomes one
-/// `Text` part; array content becomes one part per entry.
+/// `Text` part; array content becomes one part per entry. `content_ctx`
+/// is the path to the `content` field itself.
 fn content_to_parts(
     content: OpenAIMessageContent,
-    out: &mut Vec<GenAiPart>,
+    content_ctx: &Context,
     errors: &mut Vec<ParseError>,
+    out: &mut Vec<GenAiPart>,
 ) {
     match content {
         OpenAIMessageContent::Text(s) => out.push(GenAiPart::Text { content: s }),
         OpenAIMessageContent::Parts(parts) => {
-            for part in parts {
-                out.push(convert_content_part(part, errors));
+            for (i, part) in parts.into_iter().enumerate() {
+                out.push(part.into_gen_ai(&content_ctx.with_index(i), errors));
             }
         }
     }
@@ -183,15 +240,21 @@ fn content_to_parts(
 
 /// Reduce `content` to a single JSON `Value` for use as a tool-call
 /// response. Strings stay strings; arrays serialize as JSON arrays.
-fn content_to_value(content: OpenAIMessageContent) -> Value {
+fn content_to_value(
+    content: OpenAIMessageContent,
+    content_ctx: &Context,
+    errors: &mut Vec<ParseError>,
+) -> Value {
     match content {
         OpenAIMessageContent::Text(s) => Value::String(s),
         OpenAIMessageContent::Parts(parts) => {
             let arr = parts
                 .into_iter()
-                .map(|p| {
+                .enumerate()
+                .map(|(i, p)| {
+                    let part_ctx = content_ctx.with_index(i);
                     let mut obj = p.extra;
-                    if let Some(t) = p.r#type {
+                    if let Some(t) = p.r#type.extract(&part_ctx.with_field("type"), errors) {
                         obj.insert("type".to_owned(), Value::String(t));
                     }
                     Value::Object(obj)
@@ -202,122 +265,134 @@ fn content_to_value(content: OpenAIMessageContent) -> Value {
     }
 }
 
-fn convert_content_part(part: OpenAIContentPart, errors: &mut Vec<ParseError>) -> GenAiPart {
-    let type_str = part.r#type.as_deref().unwrap_or("");
-    match type_str {
-        "text" => GenAiPart::Text {
-            content: part
-                .extra
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-        },
-        "image_url" => {
-            let uri = part
-                .extra
-                .get("image_url")
-                .and_then(|v| v.get("url"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            GenAiPart::Uri {
-                modality: nanogateway_genai_types::GenAiKnownModality::Image.into(),
-                mime_type: None,
-                uri,
+impl IntoGenAi<GenAiPart> for OpenAIContentPart {
+    fn into_gen_ai(self, ctx: &Context, errors: &mut Vec<ParseError>) -> GenAiPart {
+        let type_owned = self.r#type.extract(&ctx.with_field("type"), errors);
+        let type_str = type_owned.as_deref().unwrap_or("");
+        match type_str {
+            "text" => GenAiPart::Text {
+                content: self
+                    .extra
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned(),
+            },
+            "image_url" => {
+                let uri = self
+                    .extra
+                    .get("image_url")
+                    .and_then(|v| v.get("url"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                GenAiPart::Uri {
+                    modality: nanogateway_genai_types::GenAiKnownModality::Image.into(),
+                    mime_type: None,
+                    uri,
+                }
             }
-        }
-        other => {
-            errors.push(ParseError::with_context(
-                ParseErrorKind::UnknownContentBlock,
-                other.to_owned(),
-            ));
-            // Preserve the original shape (including the `type` tag) so
-            // downstream consumers can inspect it.
-            let mut obj = part.extra;
-            if !type_str.is_empty() {
-                obj.insert("type".to_owned(), Value::String(type_str.to_owned()));
-            }
-            GenAiPart::NanogatewayUnknown {
-                content: Value::Object(obj),
+            other => {
+                errors.push(ctx.error(ParseErrorKind::UnknownContentBlock, other.to_owned()));
+                // Preserve the original shape (including the `type` tag) so
+                // downstream consumers can inspect it.
+                let mut obj = self.extra;
+                if !type_str.is_empty() {
+                    obj.insert("type".to_owned(), Value::String(type_str.to_owned()));
+                }
+                GenAiPart::NanogatewayUnknown {
+                    content: Value::Object(obj),
+                }
             }
         }
     }
 }
 
-fn convert_tool_call(tc: OpenAIToolCall, errors: &mut Vec<ParseError>) -> GenAiPart {
-    let (name, arguments_str) = tc
-        .function
-        .map(|f| (f.name.unwrap_or_default(), f.arguments))
-        .unwrap_or_default();
-    let arguments = match arguments_str.as_deref() {
-        None | Some("") => Value::Null,
-        Some(s) => match serde_json::from_str::<Value>(s) {
-            Ok(v) => v,
-            Err(_) => {
-                errors.push(ParseError::with_context(
-                    ParseErrorKind::ToolCallArgumentsNotJson,
-                    s.to_owned(),
-                ));
-                Value::String(s.to_owned())
+impl IntoGenAi<GenAiPart> for OpenAIToolCall {
+    fn into_gen_ai(self, ctx: &Context, errors: &mut Vec<ParseError>) -> GenAiPart {
+        let id = self.id.extract(&ctx.with_field("id"), errors);
+        let function = self.function.extract(&ctx.with_field("function"), errors);
+        let (name, arguments_str) = match function {
+            Some(f) => {
+                let fn_ctx = ctx.with_field("function");
+                (
+                    f.name
+                        .extract(&fn_ctx.with_field("name"), errors)
+                        .unwrap_or_default(),
+                    f.arguments.extract(&fn_ctx.with_field("arguments"), errors),
+                )
             }
-        },
-    };
-    GenAiPart::ToolCall {
-        id: tc.id,
-        name,
-        arguments,
+            None => Default::default(),
+        };
+        let arguments = match arguments_str.as_deref() {
+            None | Some("") => Value::Null,
+            Some(s) => match serde_json::from_str::<Value>(s) {
+                Ok(v) => v,
+                Err(_) => {
+                    errors.push(
+                        ctx.with_field("function")
+                            .with_field("arguments")
+                            .error(ParseErrorKind::ToolCallArgumentsNotJson, s.to_owned()),
+                    );
+                    Value::String(s.to_owned())
+                }
+            },
+        };
+        GenAiPart::ToolCall {
+            id,
+            name,
+            arguments,
+        }
     }
 }
 
-fn convert_tools(tools: Vec<OpenAITool>, errors: &mut Vec<ParseError>) -> Vec<GenAiToolDefinition> {
-    tools
-        .into_iter()
-        .filter_map(|t| match t.r#type.as_deref() {
-            Some("function") | None => t.function.map(|f| GenAiToolDefinition::Function {
-                name: f.name.unwrap_or_default(),
-                description: f.description,
-                parameters: f.parameters,
-            }),
+impl IntoGenAi<Option<GenAiToolDefinition>> for OpenAITool {
+    fn into_gen_ai(
+        self,
+        ctx: &Context,
+        errors: &mut Vec<ParseError>,
+    ) -> Option<GenAiToolDefinition> {
+        let type_owned = self.r#type.extract(&ctx.with_field("type"), errors);
+        match type_owned.as_deref() {
+            Some("function") | None => self
+                .function
+                .extract(&ctx.with_field("function"), errors)
+                .map(|f| {
+                    let fn_ctx = ctx.with_field("function");
+                    GenAiToolDefinition::Function {
+                        name: f
+                            .name
+                            .extract(&fn_ctx.with_field("name"), errors)
+                            .unwrap_or_default(),
+                        description: f
+                            .description
+                            .extract(&fn_ctx.with_field("description"), errors),
+                        parameters: f
+                            .parameters
+                            .extract(&fn_ctx.with_field("parameters"), errors),
+                    }
+                }),
             Some(other) => {
-                errors.push(ParseError::with_context(
+                errors.push(ctx.error(
                     ParseErrorKind::UnknownContentBlock,
                     format!("unrecognized tool type `{other}`"),
                 ));
                 None
             }
-        })
-        .collect()
-}
-
-fn role_to_genai(
-    role: Option<&str>,
-    default: GenAiKnownRole,
-    errors: &mut Vec<ParseError>,
-) -> GenAiRole {
-    match role {
-        Some("user") => GenAiKnownRole::User.into(),
-        Some("assistant") => GenAiKnownRole::Assistant.into(),
-        Some("tool") => GenAiKnownRole::Tool.into(),
-        Some("system") => GenAiKnownRole::System.into(),
-        None | Some("") => {
-            errors.push(ParseError::kind(ParseErrorKind::MissingRequiredField));
-            default.into()
-        }
-        Some(other) => {
-            errors.push(ParseError::with_context(
-                ParseErrorKind::UnknownRole,
-                other.to_owned(),
-            ));
-            GenAiRole::Custom(other.to_owned())
         }
     }
 }
 
 /// Convenience for proxy.rs: parse bytes → mirror → RequestParts in one call.
-/// Composes the two stages via `Loose::and_then`.
+/// The stage-1 pass uses [`loose_parse`] so any `UnexpectedShape` error from
+/// a top-level shape mismatch carries a JSON path. Per-field stage-1
+/// failures are wrapped in `Fallible::Err` (no path attached) and stage 2
+/// recovers the path by walking the typed mirror with a [`Context`].
 pub fn parse_request(bytes: &[u8]) -> Loose<RequestParts> {
-    OpenAIChatCompletionsRequest::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai)
+    let stage1 = loose_parse::<OpenAIChatCompletionsRequest>(bytes);
+    let mut errors = stage1.errors;
+    let value = stage1.value.into_gen_ai(&Context::new(), &mut errors);
+    Loose { value, errors }
 }
 
 // =============================================================================
@@ -325,74 +400,128 @@ pub fn parse_request(bytes: &[u8]) -> Loose<RequestParts> {
 // =============================================================================
 
 impl IntoGenAi<ResponseParts> for OpenAIChatCompletionsResponse {
-    fn into_gen_ai(self) -> Loose<ResponseParts> {
-        let mut errors = Vec::new();
-
+    fn into_gen_ai(self, ctx: &Context, errors: &mut Vec<ParseError>) -> ResponseParts {
         let usage = self
             .usage
-            .map(|u| TokenUsage {
-                input: u.prompt_tokens,
-                output: u.completion_tokens,
-                cache_creation: None, // not separately reported by OpenAI
-                cache_read: u.prompt_tokens_details.and_then(|d| d.cached_tokens),
+            .extract(&ctx.with_field("usage"), errors)
+            .map(|u| {
+                let usage_ctx = ctx.with_field("usage");
+                TokenUsage {
+                    input: u
+                        .prompt_tokens
+                        .extract(&usage_ctx.with_field("prompt_tokens"), errors),
+                    output: u
+                        .completion_tokens
+                        .extract(&usage_ctx.with_field("completion_tokens"), errors),
+                    cache_creation: None, // not separately reported by OpenAI
+                    cache_read: u
+                        .prompt_tokens_details
+                        .extract(&usage_ctx.with_field("prompt_tokens_details"), errors)
+                        .and_then(|d| {
+                            d.cached_tokens.extract(
+                                &usage_ctx
+                                    .with_field("prompt_tokens_details")
+                                    .with_field("cached_tokens"),
+                                errors,
+                            )
+                        }),
+                }
             })
             .unwrap_or_default();
 
         let mut messages = Vec::new();
         let mut finish_reasons = Vec::new();
 
-        for choice in self.choices {
-            let finish_reason = match choice.finish_reason.as_deref() {
-                Some(s) => finish_reason_to_genai(s, &mut errors),
-                None => {
-                    // Mirror the missing-role handling: surface a parse signal
-                    // rather than fabricating a benign `Stop`. The default
-                    // remains `Stop` so the field stays populated.
-                    errors.push(ParseError::kind(ParseErrorKind::MissingRequiredField));
-                    GenAiKnownFinishReason::Stop.into()
-                }
-            };
-            finish_reasons.push(finish_reason.clone());
-
-            if let Some(msg) = choice.message {
-                let role =
-                    role_to_genai(msg.role.as_deref(), GenAiKnownRole::Assistant, &mut errors);
-                let mut parts: Vec<GenAiPart> = Vec::new();
-                if let Some(content) = msg.content {
-                    content_to_parts(content, &mut parts, &mut errors);
-                }
-                if let Some(tool_calls) = msg.tool_calls {
-                    for tc in tool_calls {
-                        parts.push(convert_tool_call(tc, &mut errors));
-                    }
-                }
-                messages.push(GenAiOutputMessage {
-                    role,
-                    parts,
-                    finish_reason,
-                    name: None,
-                });
+        let raw_choices = self
+            .choices
+            .extract(&ctx.with_field("choices"), errors)
+            .unwrap_or_default();
+        let choices_ctx = ctx.with_field("choices");
+        for (i, choice) in raw_choices.into_iter().enumerate() {
+            let choice_ctx = choices_ctx.with_index(i);
+            let (msg, finish_reason) = choice.into_gen_ai(&choice_ctx, errors);
+            finish_reasons.push(finish_reason);
+            if let Some(msg) = msg {
+                messages.push(msg);
             }
         }
 
-        let parts = ResponseParts {
+        ResponseParts {
             messages: Some(messages).filter(|m| !m.is_empty()),
-            response_id: self.id,
-            response_model: self.model,
+            response_id: self.id.extract(&ctx.with_field("id"), errors),
+            response_model: self.model.extract(&ctx.with_field("model"), errors),
             finish_reasons: Some(finish_reasons).filter(|f| !f.is_empty()),
             usage,
+        }
+    }
+}
+
+impl IntoGenAi<(Option<GenAiOutputMessage>, GenAiFinishReason)> for OpenAIChoice {
+    fn into_gen_ai(
+        self,
+        ctx: &Context,
+        errors: &mut Vec<ParseError>,
+    ) -> (Option<GenAiOutputMessage>, GenAiFinishReason) {
+        let finish_reason_str = self
+            .finish_reason
+            .extract(&ctx.with_field("finish_reason"), errors);
+        let finish_reason = match finish_reason_str.as_deref() {
+            Some(s) => finish_reason_to_genai(s, &ctx.with_field("finish_reason"), errors),
+            None => {
+                // Mirror the missing-role handling: surface a parse signal
+                // rather than fabricating a benign `Stop`. The default
+                // remains `Stop` so the field stays populated.
+                errors.push(
+                    ctx.with_field("finish_reason")
+                        .error_at_path(ParseErrorKind::MissingRequiredField),
+                );
+                GenAiKnownFinishReason::Stop.into()
+            }
         };
 
-        Loose {
-            value: parts,
-            errors,
-        }
+        let message = self
+            .message
+            .extract(&ctx.with_field("message"), errors)
+            .map(|msg| {
+                let msg_ctx = ctx.with_field("message");
+                let role_str = msg.role.extract(&msg_ctx.with_field("role"), errors);
+                let role = role_to_genai(
+                    role_str.as_deref().unwrap_or(""),
+                    GenAiKnownRole::Assistant,
+                    &msg_ctx.with_field("role"),
+                    errors,
+                );
+                let mut parts: Vec<GenAiPart> = Vec::new();
+                if let Some(content) = msg.content.extract(&msg_ctx.with_field("content"), errors) {
+                    content_to_parts(content, &msg_ctx.with_field("content"), errors, &mut parts);
+                }
+                if let Some(tool_calls) = msg
+                    .tool_calls
+                    .extract(&msg_ctx.with_field("tool_calls"), errors)
+                {
+                    let tc_ctx = msg_ctx.with_field("tool_calls");
+                    for (i, tc) in tool_calls.into_iter().enumerate() {
+                        parts.push(tc.into_gen_ai(&tc_ctx.with_index(i), errors));
+                    }
+                }
+                GenAiOutputMessage {
+                    role,
+                    parts,
+                    finish_reason: finish_reason.clone(),
+                    name: None,
+                }
+            });
+
+        (message, finish_reason)
     }
 }
 
 /// Two-stage response parse, for the dispatcher in `parsers/mod.rs`.
 pub fn parse_response(bytes: &[u8]) -> Loose<ResponseParts> {
-    OpenAIChatCompletionsResponse::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai)
+    let stage1 = loose_parse::<OpenAIChatCompletionsResponse>(bytes);
+    let mut errors = stage1.errors;
+    let value = stage1.value.into_gen_ai(&Context::new(), &mut errors);
+    Loose { value, errors }
 }
 
 // =============================================================================
@@ -400,10 +529,12 @@ pub fn parse_response(bytes: &[u8]) -> Loose<ResponseParts> {
 // =============================================================================
 
 /// Wrapper holding a parsed sequence of `chat.completion.chunk` events.
-/// Stage 1 (`LooseParseFromBytes`) tokenizes the SSE buffer and JSON-parses
-/// each `data:` payload. Stage 2 (`IntoGenAi<ResponseParts>`) aggregates
-/// the chunks (per-choice content concat + per-tool-call argument concat)
-/// then maps via the existing non-streaming `IntoGenAi` impl.
+/// Stage 1 (the inherent [`OpenAIChatCompletionsStream::loose_parse`])
+/// tokenizes the SSE buffer and JSON-parses each `data:` payload via
+/// [`loose_parse`]. Stage 2 (`IntoGenAi<ResponseParts>`)
+/// aggregates the chunks (per-choice content concat + per-tool-call
+/// argument concat) then maps via the existing non-streaming `IntoGenAi`
+/// impl.
 #[derive(Debug, Default)]
 pub struct OpenAIChatCompletionsStream {
     pub chunks: Vec<OpenAIChatCompletionChunk>,
@@ -413,8 +544,12 @@ pub struct OpenAIChatCompletionsStream {
     pub stage1_errors: Vec<ParseError>,
 }
 
-impl LooseParseFromBytes for OpenAIChatCompletionsStream {
-    fn loose_parse(bytes: &[u8]) -> Loose<Self> {
+impl OpenAIChatCompletionsStream {
+    /// Stage 1: tokenize the SSE buffer and JSON-parse each `data:` payload
+    /// into an [`OpenAIChatCompletionChunk`] via [`loose_parse`].
+    /// Per-payload failures are collected into `stage1_errors` rather than
+    /// failing the whole parse.
+    pub fn loose_parse(bytes: &[u8]) -> Loose<Self> {
         let events = sse::parse_events(bytes);
         let mut chunks = Vec::new();
         let mut errors = Vec::new();
@@ -431,12 +566,19 @@ impl LooseParseFromBytes for OpenAIChatCompletionsStream {
             if event.data.is_empty() {
                 continue;
             }
-            match serde_json::from_str::<OpenAIChatCompletionChunk>(&event.data) {
-                Ok(chunk) => chunks.push(chunk),
-                Err(e) => errors.push(ParseError::with_context(
-                    ParseErrorKind::InvalidJson,
-                    format!("openai chat completions chunk: {e}"),
-                )),
+            // Each `data:` payload is itself a top-level JSON parse, so route
+            // it through `loose_parse` for path-tagged errors.
+            let parsed = loose_parse::<OpenAIChatCompletionChunk>(event.data.as_bytes());
+            if parsed.is_ok() {
+                chunks.push(parsed.value);
+            } else {
+                errors.extend(parsed.errors.into_iter().map(|e| {
+                    let context = match e.context {
+                        Some(c) => format!("openai chat completions chunk: {c}"),
+                        None => "openai chat completions chunk".to_owned(),
+                    };
+                    ParseError::with_context(e.kind, context)
+                }));
             }
         }
 
@@ -451,23 +593,21 @@ impl LooseParseFromBytes for OpenAIChatCompletionsStream {
 }
 
 impl IntoGenAi<ResponseParts> for OpenAIChatCompletionsStream {
-    fn into_gen_ai(self) -> Loose<ResponseParts> {
-        let stage1_errors = self.stage1_errors;
-        let aggregated = aggregate_chunks(self.chunks);
-        let mut downstream = aggregated.into_gen_ai();
-        // Prepend stage-1 errors so failure-attribution preserves order.
-        let mut errors = stage1_errors;
-        errors.append(&mut downstream.errors);
-        Loose {
-            value: downstream.value,
-            errors,
-        }
+    fn into_gen_ai(self, ctx: &Context, errors: &mut Vec<ParseError>) -> ResponseParts {
+        // Prepend stage-1 errors so failure-attribution preserves order;
+        // aggregation errors land between stage-1 and stage-2.
+        errors.extend(self.stage1_errors);
+        let aggregated = aggregate_chunks(self.chunks, ctx, errors);
+        aggregated.into_gen_ai(ctx, errors)
     }
 }
 
 /// Two-stage streaming-response parse, for the dispatcher.
 pub fn parse_streaming_response(bytes: &[u8]) -> Loose<ResponseParts> {
-    OpenAIChatCompletionsStream::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai)
+    let stage1 = OpenAIChatCompletionsStream::loose_parse(bytes);
+    let mut errors = stage1.errors;
+    let value = stage1.value.into_gen_ai(&Context::new(), &mut errors);
+    Loose { value, errors }
 }
 
 /// Per-choice accumulator built up across delta chunks.
@@ -503,132 +643,179 @@ struct ToolCallAcc {
 /// fully-formed `OpenAIChatCompletionsResponse`. Reusing the response type
 /// means the existing `IntoGenAi<ResponseParts>` impl handles the actual
 /// OTel mapping — keeps the wire-shape↔OTel logic in one place.
-fn aggregate_chunks(chunks: Vec<OpenAIChatCompletionChunk>) -> OpenAIChatCompletionsResponse {
-    let mut id = None;
-    let mut model = None;
-    let mut created = None;
+fn aggregate_chunks(
+    chunks: Vec<OpenAIChatCompletionChunk>,
+    ctx: &Context,
+    errors: &mut Vec<ParseError>,
+) -> OpenAIChatCompletionsResponse {
+    let mut id: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut created: Option<i64> = None;
     let mut usage: Option<OpenAIUsage> = None;
     let mut choices: BTreeMap<u32, ChoiceAcc> = BTreeMap::new();
 
-    for chunk in chunks {
+    let chunks_ctx = ctx.with_field("chunks");
+    for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
+        let ck_ctx = chunks_ctx.with_index(chunk_idx);
         if id.is_none() {
-            id = chunk.id;
+            id = chunk.id.extract(&ck_ctx.with_field("id"), errors);
         }
         if model.is_none() {
-            model = chunk.model;
+            model = chunk.model.extract(&ck_ctx.with_field("model"), errors);
         }
         if created.is_none() {
-            created = chunk.created;
+            created = chunk.created.extract(&ck_ctx.with_field("created"), errors);
         }
         // Usage typically arrives only on the final chunk (and only if the
         // caller passed `stream_options.include_usage = true`). Last-write
         // wins in case the wire shape changes.
-        if chunk.usage.is_some() {
-            usage = chunk.usage;
+        if let Some(u) = chunk.usage.extract(&ck_ctx.with_field("usage"), errors) {
+            usage = Some(u);
         }
 
-        for chunk_choice in chunk.choices {
-            let idx = chunk_choice.index.unwrap_or(0);
+        let raw_choices = chunk
+            .choices
+            .extract(&ck_ctx.with_field("choices"), errors)
+            .unwrap_or_default();
+        let choices_ctx = ck_ctx.with_field("choices");
+        for (choice_idx, chunk_choice) in raw_choices.into_iter().enumerate() {
+            let cc_ctx = choices_ctx.with_index(choice_idx);
+            let idx = chunk_choice
+                .index
+                .extract(&cc_ctx.with_field("index"), errors)
+                .unwrap_or(0);
             let acc = choices.entry(idx).or_default();
-            if let Some(delta) = chunk_choice.delta {
-                if let Some(role) = delta.role {
+            if let Some(delta) = chunk_choice
+                .delta
+                .extract(&cc_ctx.with_field("delta"), errors)
+            {
+                let delta_ctx = cc_ctx.with_field("delta");
+                if let Some(role) = delta.role.extract(&delta_ctx.with_field("role"), errors) {
                     acc.role = Some(role);
                 }
-                if let Some(content) = delta.content {
+                if let Some(content) = delta
+                    .content
+                    .extract(&delta_ctx.with_field("content"), errors)
+                {
                     acc.content.push_str(&content);
                     acc.content_seen = true;
                 }
-                if let Some(refusal) = delta.refusal {
+                if let Some(refusal) = delta
+                    .refusal
+                    .extract(&delta_ctx.with_field("refusal"), errors)
+                {
                     acc.refusal.push_str(&refusal);
                     acc.refusal_seen = true;
                 }
-                if let Some(tool_calls) = delta.tool_calls {
-                    for tc in tool_calls {
-                        let tc_idx = tc.index.unwrap_or(0);
+                if let Some(tool_calls) = delta
+                    .tool_calls
+                    .extract(&delta_ctx.with_field("tool_calls"), errors)
+                {
+                    let tc_ctx = delta_ctx.with_field("tool_calls");
+                    for (tc_pos, tc) in tool_calls.into_iter().enumerate() {
+                        let this_tc_ctx = tc_ctx.with_index(tc_pos);
+                        let tc_idx = tc
+                            .index
+                            .extract(&this_tc_ctx.with_field("index"), errors)
+                            .unwrap_or(0);
                         let tc_acc = acc.tool_calls.entry(tc_idx).or_default();
-                        if let Some(id) = tc.id {
+                        if let Some(id) = tc.id.extract(&this_tc_ctx.with_field("id"), errors) {
                             tc_acc.id = Some(id);
                         }
-                        if let Some(t) = tc.r#type {
+                        if let Some(t) = tc.r#type.extract(&this_tc_ctx.with_field("type"), errors)
+                        {
                             tc_acc.type_ = Some(t);
                         }
-                        if let Some(f) = tc.function {
-                            if let Some(name) = f.name {
+                        if let Some(f) = tc
+                            .function
+                            .extract(&this_tc_ctx.with_field("function"), errors)
+                        {
+                            let fn_ctx = this_tc_ctx.with_field("function");
+                            if let Some(name) = f.name.extract(&fn_ctx.with_field("name"), errors) {
                                 tc_acc.name = Some(name);
                             }
-                            if let Some(args) = f.arguments {
+                            if let Some(args) =
+                                f.arguments.extract(&fn_ctx.with_field("arguments"), errors)
+                            {
                                 tc_acc.arguments.push_str(&args);
                             }
                         }
                     }
                 }
             }
-            if let Some(fr) = chunk_choice.finish_reason {
+            if let Some(fr) = chunk_choice
+                .finish_reason
+                .extract(&cc_ctx.with_field("finish_reason"), errors)
+            {
                 acc.finish_reason = Some(fr);
             }
         }
     }
 
-    let response_choices = choices
+    let response_choices: Vec<OpenAIChoice> = choices
         .into_iter()
         .map(|(idx, acc)| {
             let content = if acc.content_seen {
-                Some(OpenAIMessageContent::Text(acc.content))
+                Some(Fallible::Ok(OpenAIMessageContent::Text(acc.content)))
             } else {
                 None
             };
             let tool_calls = if acc.tool_calls.is_empty() {
                 None
             } else {
-                Some(
+                Some(Fallible::Ok(
                     acc.tool_calls
                         .into_values()
                         .map(|tc_acc| OpenAIToolCall {
-                            id: tc_acc.id,
-                            r#type: tc_acc.type_,
-                            function: Some(OpenAIToolCallFunction {
-                                name: tc_acc.name,
+                            id: tc_acc.id.map(Fallible::Ok),
+                            r#type: tc_acc.type_.map(Fallible::Ok),
+                            function: Some(Fallible::Ok(OpenAIToolCallFunction {
+                                name: tc_acc.name.map(Fallible::Ok),
                                 arguments: if tc_acc.arguments.is_empty() {
                                     None
                                 } else {
-                                    Some(tc_acc.arguments)
+                                    Some(Fallible::Ok(tc_acc.arguments))
                                 },
-                            }),
+                            })),
                         })
                         .collect(),
-                )
+                ))
             };
             let refusal = if acc.refusal_seen {
-                Some(acc.refusal)
+                Some(Fallible::Ok(acc.refusal))
             } else {
                 None
             };
             OpenAIChoice {
-                index: Some(idx),
-                finish_reason: acc.finish_reason,
-                message: Some(OpenAIChoiceMessage {
-                    role: acc.role,
+                index: Some(Fallible::Ok(idx)),
+                finish_reason: acc.finish_reason.map(Fallible::Ok),
+                message: Some(Fallible::Ok(OpenAIChoiceMessage {
+                    role: acc.role.map(Fallible::Ok),
                     content,
                     tool_calls,
                     refusal,
-                }),
+                })),
             }
         })
         .collect();
 
     OpenAIChatCompletionsResponse {
-        id,
-        object: Some("chat.completion".to_owned()),
-        created,
-        model,
-        choices: response_choices,
-        usage,
+        id: id.map(Fallible::Ok),
+        object: Some(Fallible::Ok("chat.completion".to_owned())),
+        created: created.map(Fallible::Ok),
+        model: model.map(Fallible::Ok),
+        choices: Some(Fallible::Ok(response_choices)),
+        usage: usage.map(Fallible::Ok),
         system_fingerprint: None,
     }
 }
 
 /// Map OpenAI's `finish_reason` strings to the OTel-blessed enum.
-fn finish_reason_to_genai(s: &str, errors: &mut Vec<ParseError>) -> GenAiFinishReason {
+fn finish_reason_to_genai(
+    s: &str,
+    ctx: &Context,
+    errors: &mut Vec<ParseError>,
+) -> GenAiFinishReason {
     match s {
         "stop" => GenAiKnownFinishReason::Stop.into(),
         "length" => GenAiKnownFinishReason::Length.into(),
@@ -637,10 +824,7 @@ fn finish_reason_to_genai(s: &str, errors: &mut Vec<ParseError>) -> GenAiFinishR
         // responses; treat as `tool_call` per intent.
         "tool_calls" | "function_call" => GenAiKnownFinishReason::ToolCall.into(),
         other => {
-            errors.push(ParseError::with_context(
-                ParseErrorKind::UnknownFinishReason,
-                other.to_owned(),
-            ));
+            errors.push(ctx.error(ParseErrorKind::UnknownFinishReason, other.to_owned()));
             GenAiFinishReason::Custom(other.to_owned())
         }
     }
@@ -661,15 +845,41 @@ mod tests {
     use super::*;
     use nanogateway_genai_types::{GenAiKnownRole, GenAiPart, GenAiRole};
 
-    // ---- Stage 1: byte-level (LooseParseFromBytes) -----------------------
+    /// Borrow the value inside an `Option<Fallible<T>>` for assertions.
+    fn ref_ok<T>(f: &Option<Fallible<T>>) -> Option<&T> {
+        f.as_ref().and_then(Fallible::as_ref_ok)
+    }
+
+    /// Length of a `Vec` carried inside `Option<Fallible<Vec<T>>>`, or 0 if missing.
+    fn vec_len<T>(f: &Option<Fallible<Vec<T>>>) -> usize {
+        ref_ok(f).map(Vec::len).unwrap_or(0)
+    }
+
+    /// Test-only adapter: drive an [`IntoGenAi`] impl with a fresh
+    /// [`Context`] and an empty error sink, returning the result wrapped
+    /// in a [`Loose`] so existing assertions on `loose.value` /
+    /// `loose.errors` keep working.
+    fn into_gen_ai_loose<S, T>(input: S) -> Loose<T>
+    where
+        S: IntoGenAi<T>,
+    {
+        let mut errors = Vec::new();
+        let value = input.into_gen_ai(&Context::new(), &mut errors);
+        Loose { value, errors }
+    }
+
+    // ---- Stage 1: byte-level (loose_parse) ----------------------
 
     #[test]
     fn stage1_minimal_request_parses() {
         let bytes = br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
-        let loose = OpenAIChatCompletionsRequest::loose_parse(bytes);
+        let loose = loose_parse::<OpenAIChatCompletionsRequest>(bytes);
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
-        assert_eq!(loose.value.model.as_deref(), Some("gpt-4o"));
-        assert_eq!(loose.value.messages.len(), 1);
+        assert_eq!(
+            ref_ok(&loose.value.model).map(String::as_str),
+            Some("gpt-4o")
+        );
+        assert_eq!(vec_len(&loose.value.messages), 1);
     }
 
     #[test]
@@ -681,48 +891,50 @@ mod tests {
             "user": "u-1",
             "service_tier": "default"
         }"#;
-        let loose = OpenAIChatCompletionsRequest::loose_parse(bytes);
+        let loose = loose_parse::<OpenAIChatCompletionsRequest>(bytes);
         assert!(loose.is_ok());
-        assert_eq!(loose.value.model.as_deref(), Some("gpt-4o"));
+        assert_eq!(
+            ref_ok(&loose.value.model).map(String::as_str),
+            Some("gpt-4o")
+        );
     }
 
     #[test]
     fn stage1_invalid_json_yields_default_with_error() {
-        let loose = OpenAIChatCompletionsRequest::loose_parse(b"not json at all");
+        let loose = loose_parse::<OpenAIChatCompletionsRequest>(b"not json at all");
         assert!(!loose.is_ok());
         assert_eq!(loose.errors.len(), 1);
         assert_eq!(loose.errors[0].kind, ParseErrorKind::InvalidJson);
         // Default value: empty messages, no model.
         assert!(loose.value.model.is_none());
-        assert!(loose.value.messages.is_empty());
+        assert_eq!(vec_len(&loose.value.messages), 0);
     }
 
     #[test]
     fn stage1_empty_body_invalid_json() {
-        let loose = OpenAIChatCompletionsRequest::loose_parse(b"");
+        let loose = loose_parse::<OpenAIChatCompletionsRequest>(b"");
         assert_eq!(loose.errors[0].kind, ParseErrorKind::InvalidJson);
     }
 
     #[test]
-    fn stage1_valid_json_wrong_shape_is_unexpected_shape() {
+    fn stage1_valid_json_wrong_shape_is_captured_per_field() {
         // `messages` must be an array, `stop` is a string|string[] untagged
         // enum, `temperature` is f64. Each of these is valid JSON but the
-        // wrong shape — they should be reported as UnexpectedShape, not
-        // InvalidJson, so parse telemetry can tell schema drift apart from
-        // genuinely malformed payloads.
-        for body in [
-            br#"{"messages":42}"#.as_slice(),
-            br#"{"stop":42}"#.as_slice(),
-            br#"{"temperature":"hot"}"#.as_slice(),
-        ] {
-            let loose = OpenAIChatCompletionsRequest::loose_parse(body);
-            assert_eq!(loose.errors.len(), 1, "body: {body:?}");
-            assert_eq!(
-                loose.errors[0].kind,
-                ParseErrorKind::UnexpectedShape,
-                "body: {body:?}"
-            );
-        }
+        // wrong shape. Per-field `Fallible` wrapping isolates the failure to
+        // the offending field — the rest of the struct still parses, and the
+        // bad field surfaces as `Fallible::Err` rather than poisoning the
+        // whole stage-1 parse.
+        let m = loose_parse::<OpenAIChatCompletionsRequest>(br#"{"messages":42}"#);
+        assert!(m.errors.is_empty());
+        assert!(matches!(m.value.messages, Some(Fallible::Err(_))));
+
+        let s = loose_parse::<OpenAIChatCompletionsRequest>(br#"{"stop":42}"#);
+        assert!(s.errors.is_empty());
+        assert!(matches!(s.value.stop, Some(Fallible::Err(_))));
+
+        let t = loose_parse::<OpenAIChatCompletionsRequest>(br#"{"temperature":"hot"}"#);
+        assert!(t.errors.is_empty());
+        assert!(matches!(t.value.temperature, Some(Fallible::Err(_))));
     }
 
     #[test]
@@ -733,27 +945,27 @@ mod tests {
                 {"role":"user","content":[{"type":"text","text":"part 1"}]}
             ]
         }"#;
-        let loose = OpenAIChatCompletionsRequest::loose_parse(bytes);
+        let loose = loose_parse::<OpenAIChatCompletionsRequest>(bytes);
         assert!(loose.is_ok());
-        assert_eq!(loose.value.messages.len(), 2);
+        assert_eq!(vec_len(&loose.value.messages), 2);
     }
 
     // ---- Stage 2: typed mapping (IntoGenAi) ------------------------------
 
     fn req(text: &str) -> OpenAIChatCompletionsRequest {
         OpenAIChatCompletionsRequest {
-            messages: vec![OpenAIMessage {
-                role: Some("user".into()),
-                content: Some(OpenAIMessageContent::Text(text.into())),
+            messages: Some(Fallible::Ok(vec![OpenAIMessage {
+                role: Some(Fallible::Ok("user".into())),
+                content: Some(Fallible::Ok(OpenAIMessageContent::Text(text.into()))),
                 ..Default::default()
-            }],
+            }])),
             ..Default::default()
         }
     }
 
     #[test]
     fn stage2_minimal_user_message() {
-        let loose = req("hi").into_gen_ai();
+        let loose = into_gen_ai_loose(req("hi"));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let msgs = loose.value.messages.expect("messages");
         assert_eq!(msgs.len(), 1);
@@ -770,15 +982,23 @@ mod tests {
     #[test]
     fn stage2_system_message_goes_to_system_instructions() {
         let mut request = req("user msg");
-        request.messages.insert(
+        let messages = match request.messages {
+            Some(Fallible::Ok(v)) => v,
+            _ => Vec::new(),
+        };
+        let mut messages = messages;
+        messages.insert(
             0,
             OpenAIMessage {
-                role: Some("system".into()),
-                content: Some(OpenAIMessageContent::Text("be helpful".into())),
+                role: Some(Fallible::Ok("system".into())),
+                content: Some(Fallible::Ok(OpenAIMessageContent::Text(
+                    "be helpful".into(),
+                ))),
                 ..Default::default()
             },
         );
-        let loose = request.into_gen_ai();
+        request.messages = Some(Fallible::Ok(messages));
+        let loose = into_gen_ai_loose(request);
         let sys = loose
             .value
             .system_instructions
@@ -798,14 +1018,16 @@ mod tests {
     #[test]
     fn stage2_developer_role_routes_to_system_instructions() {
         let request = OpenAIChatCompletionsRequest {
-            messages: vec![OpenAIMessage {
-                role: Some("developer".into()),
-                content: Some(OpenAIMessageContent::Text("dev guidance".into())),
+            messages: Some(Fallible::Ok(vec![OpenAIMessage {
+                role: Some(Fallible::Ok("developer".into())),
+                content: Some(Fallible::Ok(OpenAIMessageContent::Text(
+                    "dev guidance".into(),
+                ))),
                 ..Default::default()
-            }],
+            }])),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = into_gen_ai_loose(request);
         assert_eq!(loose.value.system_instructions.unwrap().len(), 1);
         assert!(loose.value.messages.is_none());
     }
@@ -813,21 +1035,21 @@ mod tests {
     #[test]
     fn stage2_assistant_tool_call_is_parsed() {
         let request = OpenAIChatCompletionsRequest {
-            messages: vec![OpenAIMessage {
-                role: Some("assistant".into()),
-                tool_calls: Some(vec![OpenAIToolCall {
-                    id: Some("call_1".into()),
-                    r#type: Some("function".into()),
-                    function: Some(OpenAIToolCallFunction {
-                        name: Some("get_weather".into()),
-                        arguments: Some(r#"{"city":"Paris"}"#.into()),
-                    }),
-                }]),
+            messages: Some(Fallible::Ok(vec![OpenAIMessage {
+                role: Some(Fallible::Ok("assistant".into())),
+                tool_calls: Some(Fallible::Ok(vec![OpenAIToolCall {
+                    id: Some(Fallible::Ok("call_1".into())),
+                    r#type: Some(Fallible::Ok("function".into())),
+                    function: Some(Fallible::Ok(OpenAIToolCallFunction {
+                        name: Some(Fallible::Ok("get_weather".into())),
+                        arguments: Some(Fallible::Ok(r#"{"city":"Paris"}"#.into())),
+                    })),
+                }])),
                 ..Default::default()
-            }],
+            }])),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = into_gen_ai_loose(request);
         let msgs = loose.value.messages.unwrap();
         assert_eq!(msgs[0].role, GenAiKnownRole::Assistant.into());
         match &msgs[0].parts[0] {
@@ -847,21 +1069,21 @@ mod tests {
     #[test]
     fn stage2_tool_call_arguments_not_json_falls_through_as_string() {
         let request = OpenAIChatCompletionsRequest {
-            messages: vec![OpenAIMessage {
-                role: Some("assistant".into()),
-                tool_calls: Some(vec![OpenAIToolCall {
+            messages: Some(Fallible::Ok(vec![OpenAIMessage {
+                role: Some(Fallible::Ok("assistant".into())),
+                tool_calls: Some(Fallible::Ok(vec![OpenAIToolCall {
                     id: None,
-                    r#type: Some("function".into()),
-                    function: Some(OpenAIToolCallFunction {
-                        name: Some("f".into()),
-                        arguments: Some("not-json {".into()),
-                    }),
-                }]),
+                    r#type: Some(Fallible::Ok("function".into())),
+                    function: Some(Fallible::Ok(OpenAIToolCallFunction {
+                        name: Some(Fallible::Ok("f".into())),
+                        arguments: Some(Fallible::Ok("not-json {".into())),
+                    })),
+                }])),
                 ..Default::default()
-            }],
+            }])),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = into_gen_ai_loose(request);
         assert_eq!(loose.errors.len(), 1);
         assert_eq!(
             loose.errors[0].kind,
@@ -878,15 +1100,15 @@ mod tests {
     #[test]
     fn stage2_tool_message_becomes_tool_call_response() {
         let request = OpenAIChatCompletionsRequest {
-            messages: vec![OpenAIMessage {
-                role: Some("tool".into()),
-                tool_call_id: Some("call_1".into()),
-                content: Some(OpenAIMessageContent::Text("57°F".into())),
+            messages: Some(Fallible::Ok(vec![OpenAIMessage {
+                role: Some(Fallible::Ok("tool".into())),
+                tool_call_id: Some(Fallible::Ok("call_1".into())),
+                content: Some(Fallible::Ok(OpenAIMessageContent::Text("57°F".into()))),
                 ..Default::default()
-            }],
+            }])),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = into_gen_ai_loose(request);
         let msgs = loose.value.messages.unwrap();
         assert_eq!(msgs[0].role, GenAiKnownRole::Tool.into());
         match &msgs[0].parts[0] {
@@ -906,17 +1128,19 @@ mod tests {
             json!({"url":"https://example.com/cat.png", "detail":"auto"}),
         );
         let request = OpenAIChatCompletionsRequest {
-            messages: vec![OpenAIMessage {
-                role: Some("user".into()),
-                content: Some(OpenAIMessageContent::Parts(vec![OpenAIContentPart {
-                    r#type: Some("image_url".into()),
-                    extra,
-                }])),
+            messages: Some(Fallible::Ok(vec![OpenAIMessage {
+                role: Some(Fallible::Ok("user".into())),
+                content: Some(Fallible::Ok(OpenAIMessageContent::Parts(vec![
+                    OpenAIContentPart {
+                        r#type: Some(Fallible::Ok("image_url".into())),
+                        extra,
+                    },
+                ]))),
                 ..Default::default()
-            }],
+            }])),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = into_gen_ai_loose(request);
         match &loose.value.messages.unwrap()[0].parts[0] {
             GenAiPart::Uri { modality, uri, .. } => {
                 assert_eq!(uri, "https://example.com/cat.png");
@@ -939,17 +1163,19 @@ mod tests {
             json!({"data":"...", "format":"mp3"}),
         );
         let request = OpenAIChatCompletionsRequest {
-            messages: vec![OpenAIMessage {
-                role: Some("user".into()),
-                content: Some(OpenAIMessageContent::Parts(vec![OpenAIContentPart {
-                    r#type: Some("input_audio".into()),
-                    extra,
-                }])),
+            messages: Some(Fallible::Ok(vec![OpenAIMessage {
+                role: Some(Fallible::Ok("user".into())),
+                content: Some(Fallible::Ok(OpenAIMessageContent::Parts(vec![
+                    OpenAIContentPart {
+                        r#type: Some(Fallible::Ok("input_audio".into())),
+                        extra,
+                    },
+                ]))),
                 ..Default::default()
-            }],
+            }])),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = into_gen_ai_loose(request);
         assert_eq!(loose.errors.len(), 1);
         assert_eq!(loose.errors[0].kind, ParseErrorKind::UnknownContentBlock);
         match &loose.value.messages.unwrap()[0].parts[0] {
@@ -963,14 +1189,14 @@ mod tests {
     #[test]
     fn stage2_unknown_role_uses_custom_with_error() {
         let request = OpenAIChatCompletionsRequest {
-            messages: vec![OpenAIMessage {
-                role: Some("dispatcher".into()),
-                content: Some(OpenAIMessageContent::Text("x".into())),
+            messages: Some(Fallible::Ok(vec![OpenAIMessage {
+                role: Some(Fallible::Ok("dispatcher".into())),
+                content: Some(Fallible::Ok(OpenAIMessageContent::Text("x".into()))),
                 ..Default::default()
-            }],
+            }])),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = into_gen_ai_loose(request);
         assert_eq!(loose.errors[0].kind, ParseErrorKind::UnknownRole);
         assert_eq!(
             loose.value.messages.unwrap()[0].role,
@@ -981,23 +1207,26 @@ mod tests {
     #[test]
     fn stage2_sampling_and_stop_and_response_format() {
         let request = OpenAIChatCompletionsRequest {
-            messages: vec![],
-            temperature: Some(0.7),
-            top_p: Some(0.9),
-            max_completion_tokens: Some(256),
-            max_tokens: Some(128),
-            frequency_penalty: Some(0.1),
-            presence_penalty: Some(0.2),
-            seed: Some(42),
-            n: Some(3),
-            stream: Some(true),
-            stop: Some(OpenAIStop::Multiple(vec!["A".into(), "B".into()])),
-            response_format: Some(OpenAIResponseFormat {
-                r#type: Some("json_object".into()),
-            }),
+            messages: Some(Fallible::Ok(vec![])),
+            temperature: Some(Fallible::Ok(0.7)),
+            top_p: Some(Fallible::Ok(0.9)),
+            max_completion_tokens: Some(Fallible::Ok(256)),
+            max_tokens: Some(Fallible::Ok(128)),
+            frequency_penalty: Some(Fallible::Ok(0.1)),
+            presence_penalty: Some(Fallible::Ok(0.2)),
+            seed: Some(Fallible::Ok(42)),
+            n: Some(Fallible::Ok(3)),
+            stream: Some(Fallible::Ok(true)),
+            stop: Some(Fallible::Ok(OpenAIStop::Multiple(vec![
+                "A".into(),
+                "B".into(),
+            ]))),
+            response_format: Some(Fallible::Ok(OpenAIResponseFormat {
+                r#type: Some(Fallible::Ok("json_object".into())),
+            })),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = into_gen_ai_loose(request);
         let r = loose.value;
         assert_eq!(r.sampling.temperature, Some(0.7));
         assert_eq!(r.sampling.top_p, Some(0.9));
@@ -1018,34 +1247,34 @@ mod tests {
     #[test]
     fn stage2_n_eq_1_is_omitted_per_spec() {
         let mut request = req("hi");
-        request.n = Some(1);
-        let loose = request.into_gen_ai();
+        request.n = Some(Fallible::Ok(1));
+        let loose = into_gen_ai_loose(request);
         assert!(loose.value.choice_count.is_none());
     }
 
     #[test]
     fn stage2_stop_single_string() {
         let mut request = req("hi");
-        request.stop = Some(OpenAIStop::Single("\n\n".into()));
-        let loose = request.into_gen_ai();
+        request.stop = Some(Fallible::Ok(OpenAIStop::Single("\n\n".into())));
+        let loose = into_gen_ai_loose(request);
         assert_eq!(loose.value.stop_sequences.unwrap(), vec!["\n\n".to_owned()]);
     }
 
     #[test]
     fn stage2_tools_become_function_definitions() {
         let request = OpenAIChatCompletionsRequest {
-            messages: vec![],
-            tools: Some(vec![OpenAITool {
-                r#type: Some("function".into()),
-                function: Some(OpenAIFunctionDef {
-                    name: Some("get_weather".into()),
-                    description: Some("Get the current weather".into()),
-                    parameters: Some(json!({"type":"object","properties":{}})),
-                }),
-            }]),
+            messages: Some(Fallible::Ok(vec![])),
+            tools: Some(Fallible::Ok(vec![OpenAITool {
+                r#type: Some(Fallible::Ok("function".into())),
+                function: Some(Fallible::Ok(OpenAIFunctionDef {
+                    name: Some(Fallible::Ok("get_weather".into())),
+                    description: Some(Fallible::Ok("Get the current weather".into())),
+                    parameters: Some(Fallible::Ok(json!({"type":"object","properties":{}}))),
+                })),
+            }])),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = into_gen_ai_loose(request);
         let tools = loose.value.tool_definitions.unwrap();
         assert_eq!(tools.len(), 1);
         match &tools[0] {
@@ -1524,12 +1753,14 @@ mod tests {
             "[DONE]",
         ]);
         let stream = OpenAIChatCompletionsStream::loose_parse(&bytes);
-        let aggregated = aggregate_chunks(stream.value.chunks);
-        let msg = aggregated.choices[0]
-            .message
-            .as_ref()
-            .expect("message present");
-        assert_eq!(msg.refusal.as_deref(), Some("I can't help with that."));
+        let mut errors = Vec::new();
+        let aggregated = aggregate_chunks(stream.value.chunks, &Context::new(), &mut errors);
+        let choices = ref_ok(&aggregated.choices).expect("choices present");
+        let msg = ref_ok(&choices[0].message).expect("message present");
+        assert_eq!(
+            ref_ok(&msg.refusal).map(String::as_str),
+            Some("I can't help with that.")
+        );
     }
 
     #[test]
@@ -1809,32 +2040,32 @@ mod tests {
     #[test]
     fn stage2_assistant_multiple_tool_calls_preserves_order() {
         let request = OpenAIChatCompletionsRequest {
-            messages: vec![OpenAIMessage {
-                role: Some("assistant".into()),
+            messages: Some(Fallible::Ok(vec![OpenAIMessage {
+                role: Some(Fallible::Ok("assistant".into())),
                 content: None,
-                tool_calls: Some(vec![
+                tool_calls: Some(Fallible::Ok(vec![
                     OpenAIToolCall {
-                        id: Some("call_1".into()),
-                        r#type: Some("function".into()),
-                        function: Some(OpenAIToolCallFunction {
-                            name: Some("a".into()),
-                            arguments: Some("{}".into()),
-                        }),
+                        id: Some(Fallible::Ok("call_1".into())),
+                        r#type: Some(Fallible::Ok("function".into())),
+                        function: Some(Fallible::Ok(OpenAIToolCallFunction {
+                            name: Some(Fallible::Ok("a".into())),
+                            arguments: Some(Fallible::Ok("{}".into())),
+                        })),
                     },
                     OpenAIToolCall {
-                        id: Some("call_2".into()),
-                        r#type: Some("function".into()),
-                        function: Some(OpenAIToolCallFunction {
-                            name: Some("b".into()),
-                            arguments: Some("{}".into()),
-                        }),
+                        id: Some(Fallible::Ok("call_2".into())),
+                        r#type: Some(Fallible::Ok("function".into())),
+                        function: Some(Fallible::Ok(OpenAIToolCallFunction {
+                            name: Some(Fallible::Ok("b".into())),
+                            arguments: Some(Fallible::Ok("{}".into())),
+                        })),
                     },
-                ]),
+                ])),
                 ..Default::default()
-            }],
+            }])),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = into_gen_ai_loose(request);
         let parts = &loose.value.messages.unwrap()[0].parts;
         assert_eq!(parts.len(), 2);
         match &parts[0] {
@@ -1859,22 +2090,24 @@ mod tests {
         // — all parts must be present, with text emitted before tool
         // calls.
         let request = OpenAIChatCompletionsRequest {
-            messages: vec![OpenAIMessage {
-                role: Some("assistant".into()),
-                content: Some(OpenAIMessageContent::Text("Calling now".into())),
-                tool_calls: Some(vec![OpenAIToolCall {
-                    id: Some("c".into()),
-                    r#type: Some("function".into()),
-                    function: Some(OpenAIToolCallFunction {
-                        name: Some("f".into()),
-                        arguments: Some("{}".into()),
-                    }),
-                }]),
+            messages: Some(Fallible::Ok(vec![OpenAIMessage {
+                role: Some(Fallible::Ok("assistant".into())),
+                content: Some(Fallible::Ok(OpenAIMessageContent::Text(
+                    "Calling now".into(),
+                ))),
+                tool_calls: Some(Fallible::Ok(vec![OpenAIToolCall {
+                    id: Some(Fallible::Ok("c".into())),
+                    r#type: Some(Fallible::Ok("function".into())),
+                    function: Some(Fallible::Ok(OpenAIToolCallFunction {
+                        name: Some(Fallible::Ok("f".into())),
+                        arguments: Some(Fallible::Ok("{}".into())),
+                    })),
+                }])),
                 ..Default::default()
-            }],
+            }])),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = into_gen_ai_loose(request);
         let parts = &loose.value.messages.unwrap()[0].parts;
         assert_eq!(parts.len(), 2);
         assert_eq!(
@@ -1892,18 +2125,18 @@ mod tests {
         // a ToolCall part; name defaults to empty, arguments to Null. No
         // parse error is raised because the loose schema accepts it.
         let request = OpenAIChatCompletionsRequest {
-            messages: vec![OpenAIMessage {
-                role: Some("assistant".into()),
-                tool_calls: Some(vec![OpenAIToolCall {
-                    id: Some("c".into()),
-                    r#type: Some("function".into()),
+            messages: Some(Fallible::Ok(vec![OpenAIMessage {
+                role: Some(Fallible::Ok("assistant".into())),
+                tool_calls: Some(Fallible::Ok(vec![OpenAIToolCall {
+                    id: Some(Fallible::Ok("c".into())),
+                    r#type: Some(Fallible::Ok("function".into())),
                     function: None,
-                }]),
+                }])),
                 ..Default::default()
-            }],
+            }])),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = into_gen_ai_loose(request);
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         match &loose.value.messages.unwrap()[0].parts[0] {
             GenAiPart::ToolCall {
@@ -1925,21 +2158,21 @@ mod tests {
         // omitting the field. This must map to `Value::Null` and must not
         // raise ToolCallArgumentsNotJson — empty is a valid no-arg signal.
         let request = OpenAIChatCompletionsRequest {
-            messages: vec![OpenAIMessage {
-                role: Some("assistant".into()),
-                tool_calls: Some(vec![OpenAIToolCall {
-                    id: Some("c".into()),
-                    r#type: Some("function".into()),
-                    function: Some(OpenAIToolCallFunction {
-                        name: Some("ping".into()),
-                        arguments: Some("".into()),
-                    }),
-                }]),
+            messages: Some(Fallible::Ok(vec![OpenAIMessage {
+                role: Some(Fallible::Ok("assistant".into())),
+                tool_calls: Some(Fallible::Ok(vec![OpenAIToolCall {
+                    id: Some(Fallible::Ok("c".into())),
+                    r#type: Some(Fallible::Ok("function".into())),
+                    function: Some(Fallible::Ok(OpenAIToolCallFunction {
+                        name: Some(Fallible::Ok("ping".into())),
+                        arguments: Some(Fallible::Ok("".into())),
+                    })),
+                }])),
                 ..Default::default()
-            }],
+            }])),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = into_gen_ai_loose(request);
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         match &loose.value.messages.unwrap()[0].parts[0] {
             GenAiPart::ToolCall { arguments, .. } => {
@@ -1959,24 +2192,24 @@ mod tests {
         let mut extra2 = serde_json::Map::new();
         extra2.insert("text".to_owned(), json!("second"));
         let request = OpenAIChatCompletionsRequest {
-            messages: vec![OpenAIMessage {
-                role: Some("tool".into()),
-                tool_call_id: Some("c1".into()),
-                content: Some(OpenAIMessageContent::Parts(vec![
+            messages: Some(Fallible::Ok(vec![OpenAIMessage {
+                role: Some(Fallible::Ok("tool".into())),
+                tool_call_id: Some(Fallible::Ok("c1".into())),
+                content: Some(Fallible::Ok(OpenAIMessageContent::Parts(vec![
                     OpenAIContentPart {
-                        r#type: Some("text".into()),
+                        r#type: Some(Fallible::Ok("text".into())),
                         extra: extra1,
                     },
                     OpenAIContentPart {
-                        r#type: Some("text".into()),
+                        r#type: Some(Fallible::Ok("text".into())),
                         extra: extra2,
                     },
-                ])),
+                ]))),
                 ..Default::default()
-            }],
+            }])),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = into_gen_ai_loose(request);
         match &loose.value.messages.unwrap()[0].parts[0] {
             GenAiPart::ToolCallResponse { id, response } => {
                 assert_eq!(id.as_deref(), Some("c1"));
@@ -1998,24 +2231,24 @@ mod tests {
         // is not yet supported. The unknown tool drops out and an error is
         // recorded, but other tools in the same request still survive.
         let request = OpenAIChatCompletionsRequest {
-            messages: vec![],
-            tools: Some(vec![
+            messages: Some(Fallible::Ok(vec![])),
+            tools: Some(Fallible::Ok(vec![
                 OpenAITool {
-                    r#type: Some("code_interpreter".into()),
+                    r#type: Some(Fallible::Ok("code_interpreter".into())),
                     function: None,
                 },
                 OpenAITool {
-                    r#type: Some("function".into()),
-                    function: Some(OpenAIFunctionDef {
-                        name: Some("ok".into()),
+                    r#type: Some(Fallible::Ok("function".into())),
+                    function: Some(Fallible::Ok(OpenAIFunctionDef {
+                        name: Some(Fallible::Ok("ok".into())),
                         description: None,
                         parameters: None,
-                    }),
+                    })),
                 },
-            ]),
+            ])),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = into_gen_ai_loose(request);
         assert_eq!(loose.errors.len(), 1);
         assert_eq!(loose.errors[0].kind, ParseErrorKind::UnknownContentBlock);
         let tools = loose.value.tool_definitions.unwrap();
@@ -2024,5 +2257,333 @@ mod tests {
             GenAiToolDefinition::Function { name, .. } => assert_eq!(name, "ok"),
             other => panic!("expected Function, got {other:?}"),
         }
+    }
+
+    // ---- End-to-end Fallible integration ---------------------------------
+    //
+    // These tests run the full `parse_request`/`parse_response` pipeline on
+    // bytes that contain ill-typed JSON values. The whole point of wrapping
+    // each field in `Fallible` is that one bad field must not poison the
+    // surrounding struct: stage 1 records the field-level failure as
+    // `Fallible::Err`, stage 2 surfaces it as an `UnexpectedShape` error and
+    // continues with the remaining fields. These tests pin that behavior
+    // end-to-end so a regression in either layer (the per-field deserializer
+    // or `FallibleOptionExt::extract`) gets caught here.
+
+    #[test]
+    fn request_invalid_temperature_isolated_to_sampling_field() {
+        // `temperature` must be a number. A string lands as `Fallible::Err`
+        // at stage 1, then `extract` surfaces it as `UnexpectedShape` at
+        // stage 2. Model and messages parse cleanly; only the sampling
+        // field that received the bad value is dropped.
+        let bytes = br#"{
+            "model":"gpt-4o",
+            "temperature":"hot",
+            "messages":[{"role":"user","content":"hi"}]
+        }"#;
+        let loose = parse_request(bytes);
+        assert_eq!(loose.value.model.as_deref(), Some("gpt-4o"));
+        assert!(loose.value.sampling.temperature.is_none());
+        let msgs = loose.value.messages.expect("messages preserved");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].role, GenAiKnownRole::User.into());
+        assert_eq!(loose.errors.len(), 1);
+        assert_eq!(loose.errors[0].kind, ParseErrorKind::UnexpectedShape);
+        assert_eq!(
+            loose.errors[0].context.as_deref(),
+            Some(r#"temperature: invalid type: string "hot", expected f64"#),
+        );
+    }
+
+    #[test]
+    fn request_invalid_messages_field_isolated_from_model() {
+        // `messages` should be an array. A number lands as `Fallible::Err`,
+        // so stage 2 sees no messages to iterate and the resulting
+        // `messages` field is None — but `model` still surfaces.
+        let bytes = br#"{"model":"gpt-4o","messages":42}"#;
+        let loose = parse_request(bytes);
+        assert_eq!(loose.value.model.as_deref(), Some("gpt-4o"));
+        assert!(loose.value.messages.is_none());
+        assert_eq!(loose.errors.len(), 1);
+        assert_eq!(loose.errors[0].kind, ParseErrorKind::UnexpectedShape);
+        assert_eq!(
+            loose.errors[0].context.as_deref(),
+            Some("messages: invalid type: integer `42`, expected a sequence"),
+        );
+    }
+
+    #[test]
+    fn request_invalid_nested_role_does_not_drop_sibling_message() {
+        // The first message's `role` is a number — Fallible isolates that
+        // field, so the sibling user message still parses normally and the
+        // bad-role message survives with role defaulted to User.
+        let bytes = br#"{
+            "messages":[
+                {"role":5,"content":"first"},
+                {"role":"user","content":"second"}
+            ]
+        }"#;
+        let loose = parse_request(bytes);
+        let msgs = loose.value.messages.expect("messages preserved");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].role, GenAiKnownRole::User.into());
+        assert_eq!(
+            msgs[0].parts[0],
+            GenAiPart::Text {
+                content: "first".into()
+            }
+        );
+        assert_eq!(msgs[1].role, GenAiKnownRole::User.into());
+        assert_eq!(
+            msgs[1].parts[0],
+            GenAiPart::Text {
+                content: "second".into()
+            }
+        );
+        // Two errors expected: the wrong-type role surfaces as
+        // `UnexpectedShape` (from `extract`) AND the resulting None role
+        // surfaces as `MissingRequiredField` from `role_to_genai`. Both
+        // signals matter — the first tells operators "schema drift on
+        // role", the second tells them "role missing on a message".
+        assert_eq!(loose.errors.len(), 2);
+        assert_eq!(loose.errors[0].kind, ParseErrorKind::UnexpectedShape);
+        assert_eq!(
+            loose.errors[0].context.as_deref(),
+            Some("messages[0].role: invalid type: integer `5`, expected a string"),
+        );
+        assert_eq!(loose.errors[1].kind, ParseErrorKind::MissingRequiredField);
+        // `MissingRequiredField` carries the path of the absent field so
+        // operators can locate it without grepping; the path-only context
+        // is set by `Context::error_at_path`.
+        assert_eq!(loose.errors[1].context.as_deref(), Some("messages[0].role"));
+    }
+
+    #[test]
+    fn request_multiple_invalid_fields_accumulate_distinct_errors() {
+        // Three top-level sampling fields are wrong-typed; each must
+        // produce its own `UnexpectedShape` error rather than the first
+        // one short-circuiting the rest. The remaining fields (`model`,
+        // `messages`) parse cleanly. The errors arrive in the order stage
+        // 2 calls `extract` on each sampling field — temperature, top_p,
+        // then seed (max_completion_tokens / max_tokens / penalties run
+        // between them but those fields are not present here).
+        let bytes = br#"{
+            "model":"gpt-4o",
+            "temperature":"hot",
+            "top_p":"high",
+            "seed":"deterministic",
+            "messages":[{"role":"user","content":"hi"}]
+        }"#;
+        let loose = parse_request(bytes);
+        assert_eq!(loose.value.model.as_deref(), Some("gpt-4o"));
+        assert!(loose.value.sampling.temperature.is_none());
+        assert!(loose.value.sampling.top_p.is_none());
+        assert!(loose.value.seed.is_none());
+        assert_eq!(loose.value.messages.unwrap().len(), 1);
+        let contexts: Vec<&str> = loose
+            .errors
+            .iter()
+            .map(|e| {
+                assert_eq!(e.kind, ParseErrorKind::UnexpectedShape);
+                e.context.as_deref().expect("error has context")
+            })
+            .collect();
+        assert_eq!(
+            contexts,
+            vec![
+                r#"temperature: invalid type: string "hot", expected f64"#,
+                r#"top_p: invalid type: string "high", expected f64"#,
+                r#"seed: invalid type: string "deterministic", expected i64"#,
+            ],
+        );
+    }
+
+    #[test]
+    fn request_invalid_tool_calls_field_does_not_drop_message_content() {
+        // `tool_calls` should be an array; a string lands as
+        // `Fallible::Err` and stage 2 simply emits no tool-call parts.
+        // The assistant's text content still flows through.
+        let bytes = br#"{
+            "messages":[{
+                "role":"assistant",
+                "content":"thinking...",
+                "tool_calls":"not-an-array"
+            }]
+        }"#;
+        let loose = parse_request(bytes);
+        let msgs = loose.value.messages.expect("messages preserved");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].role, GenAiKnownRole::Assistant.into());
+        assert_eq!(msgs[0].parts.len(), 1);
+        assert_eq!(
+            msgs[0].parts[0],
+            GenAiPart::Text {
+                content: "thinking...".into()
+            }
+        );
+        assert_eq!(loose.errors.len(), 1);
+        assert_eq!(loose.errors[0].kind, ParseErrorKind::UnexpectedShape);
+        assert_eq!(
+            loose.errors[0].context.as_deref(),
+            Some(
+                r#"messages[0].tool_calls: invalid type: string "not-an-array", expected a sequence"#
+            ),
+        );
+    }
+
+    #[test]
+    fn request_invalid_tool_call_id_keeps_call_with_function_intact() {
+        // The tool call's outer envelope parses, but its `id` is a number.
+        // The call still emits as a ToolCall part with `id = None` and the
+        // function name intact — the per-field error on `id` doesn't drop
+        // the surrounding tool call.
+        let bytes = br#"{
+            "messages":[{
+                "role":"assistant",
+                "tool_calls":[
+                    {"id":42,"type":"function","function":{"name":"get_weather","arguments":"{}"}}
+                ]
+            }]
+        }"#;
+        let loose = parse_request(bytes);
+        let msgs = loose.value.messages.expect("messages preserved");
+        let parts = &msgs[0].parts;
+        assert_eq!(parts.len(), 1);
+        match &parts[0] {
+            GenAiPart::ToolCall { id, name, .. } => {
+                assert!(id.is_none(), "id should be dropped on Fallible::Err");
+                assert_eq!(name, "get_weather");
+            }
+            other => panic!("expected ToolCall, got {other:?}"),
+        }
+        assert_eq!(loose.errors.len(), 1);
+        assert_eq!(loose.errors[0].kind, ParseErrorKind::UnexpectedShape);
+        assert_eq!(
+            loose.errors[0].context.as_deref(),
+            Some("messages[0].tool_calls[0].id: invalid type: integer `42`, expected a string"),
+        );
+    }
+
+    #[test]
+    fn response_invalid_usage_field_isolated_from_choices() {
+        // `usage` should be an object; a string lands as `Fallible::Err`,
+        // stage 2 records `UnexpectedShape` and falls back to the empty
+        // `TokenUsage`. Choices still parse and produce a message.
+        let bytes = br#"{
+            "id":"chatcmpl-1",
+            "model":"gpt-4o",
+            "usage":"oops",
+            "choices":[{
+                "finish_reason":"stop",
+                "message":{"role":"assistant","content":"hi"}
+            }]
+        }"#;
+        let loose = parse_response(bytes);
+        assert_eq!(loose.value.response_id.as_deref(), Some("chatcmpl-1"));
+        assert!(loose.value.usage.input.is_none());
+        assert!(loose.value.usage.output.is_none());
+        let msg = &loose.value.messages.expect("messages preserved")[0];
+        assert_eq!(msg.role, GenAiKnownRole::Assistant.into());
+        assert_eq!(
+            msg.parts[0],
+            GenAiPart::Text {
+                content: "hi".into()
+            }
+        );
+        assert_eq!(loose.errors.len(), 1);
+        assert_eq!(loose.errors[0].kind, ParseErrorKind::UnexpectedShape);
+        assert_eq!(
+            loose.errors[0].context.as_deref(),
+            Some(r#"usage: invalid type: string "oops", expected struct OpenAIUsage"#),
+        );
+    }
+
+    #[test]
+    fn response_invalid_finish_reason_keeps_choice_message() {
+        // Wrong-typed `finish_reason` on a choice doesn't drop the message.
+        // The Fallible::Err surfaces as `UnexpectedShape`, then the missing
+        // value triggers `MissingRequiredField` (matching the missing-role
+        // policy elsewhere). The message still flows through with the
+        // default `Stop` finish reason.
+        let bytes = br#"{
+            "id":"chatcmpl-1",
+            "model":"gpt-4o",
+            "choices":[{
+                "finish_reason":42,
+                "message":{"role":"assistant","content":"hi"}
+            }]
+        }"#;
+        let loose = parse_response(bytes);
+        let msgs = loose.value.messages.expect("messages preserved");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].finish_reason, GenAiKnownFinishReason::Stop.into());
+        assert_eq!(
+            msgs[0].parts[0],
+            GenAiPart::Text {
+                content: "hi".into()
+            }
+        );
+        assert_eq!(loose.errors.len(), 2);
+        assert_eq!(loose.errors[0].kind, ParseErrorKind::UnexpectedShape);
+        assert_eq!(
+            loose.errors[0].context.as_deref(),
+            Some("choices[0].finish_reason: invalid type: integer `42`, expected a string"),
+        );
+        assert_eq!(loose.errors[1].kind, ParseErrorKind::MissingRequiredField);
+        // `MissingRequiredField` now carries the path of the absent field
+        // (set by `Context::error_at_path`).
+        assert_eq!(
+            loose.errors[1].context.as_deref(),
+            Some("choices[0].finish_reason"),
+        );
+    }
+
+    #[test]
+    fn request_invalid_function_arguments_path_reaches_full_depth() {
+        // Five levels deep: request → messages → [0] → tool_calls → [0]
+        // → function → arguments. The path tracker must follow every step
+        // and produce the complete dotted/bracketed path so operators can
+        // jump directly to the offending field in a real payload.
+        let bytes = br#"{
+            "messages":[{
+                "role":"assistant",
+                "tool_calls":[
+                    {"id":"call_1","type":"function","function":{"name":"f","arguments":42}}
+                ]
+            }]
+        }"#;
+        let loose = parse_request(bytes);
+        assert_eq!(loose.errors.len(), 1);
+        assert_eq!(loose.errors[0].kind, ParseErrorKind::UnexpectedShape);
+        assert_eq!(
+            loose.errors[0].context.as_deref(),
+            Some(
+                "messages[0].tool_calls[0].function.arguments: \
+                 invalid type: integer `42`, expected a string"
+            ),
+        );
+    }
+
+    #[test]
+    fn request_invalid_field_in_second_message_uses_correct_index() {
+        // Confirm the SeqAccess wrapper increments its index across
+        // successful elements: a bad field on `messages[1]` must report
+        // `[1]`, not `[0]`.
+        let bytes = br#"{
+            "messages":[
+                {"role":"user","content":"first"},
+                {"role":42,"content":"second"}
+            ]
+        }"#;
+        let loose = parse_request(bytes);
+        let shape_err = loose
+            .errors
+            .iter()
+            .find(|e| e.kind == ParseErrorKind::UnexpectedShape)
+            .expect("UnexpectedShape error present");
+        assert_eq!(
+            shape_err.context.as_deref(),
+            Some("messages[1].role: invalid type: integer `42`, expected a string"),
+        );
     }
 }

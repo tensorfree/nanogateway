@@ -3,8 +3,8 @@
 //! Public surface (PR 3b of 12 — see `docs/otel-genai-exports.md` §16):
 //!
 //! - [`Loose<T>`](loose::Loose), [`ParseError`](loose::ParseError), and the
-//!   two parser stages [`LooseParseFromBytes`](extractor::LooseParseFromBytes)
-//!   and [`IntoGenAi`](extractor::IntoGenAi).
+//!   stage-1 helper [`loose_parse`](extractor::loose_parse)
+//!   plus the stage-2 trait [`IntoGenAi`](extractor::IntoGenAi).
 //! - [`LooseExtractor`](extractor::LooseExtractor) — the proxy-facing dispatch
 //!   trait, with [`TypedExtractor`](extractor::TypedExtractor) as the v1
 //!   built-in adapter.
@@ -36,7 +36,7 @@ pub use capture_content::{
     CAPTURE_CONTENT_HEADER, CaptureContentOptOut, INBOUND_HEADER_PREFIX, is_content_suppressed,
     is_content_suppressed_in,
 };
-pub use extractor::{IntoGenAi, LooseExtractor, LooseParseFromBytes, TypedExtractor};
+pub use extractor::{IntoGenAi, LooseExtractor, TypedExtractor, loose_parse};
 pub use genai_attrs::{
     UNKNOWN_OPERATION, inject_traceparent, inner_span_name, operation_name_for, provider_name_for,
     unmapped_span_name,

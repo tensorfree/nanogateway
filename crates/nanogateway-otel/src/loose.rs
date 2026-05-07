@@ -8,7 +8,7 @@
 //! to swallow errors.
 //!
 //! Two stages compose via [`Loose::and_then`]:
-//! 1. [`crate::extractor::LooseParseFromBytes`] — bytes → typed Rust mirror
+//! 1. [`crate::extractor::loose_parse`] — bytes → typed Rust mirror
 //! 2. [`crate::extractor::IntoGenAi`] — typed Rust mirror → OTel-shaped output
 
 use serde::{Deserialize, Serialize};
@@ -215,7 +215,7 @@ impl ParseErrorKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParseStage {
-    /// `LooseParseFromBytes` — bytes to typed Rust mirror.
+    /// `loose_parse` — bytes to typed Rust mirror.
     BytesToType,
     /// `IntoGenAi` — typed Rust mirror to OTel-shaped output.
     TypeToGenAi,
