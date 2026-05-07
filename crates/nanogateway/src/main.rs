@@ -1,4 +1,5 @@
 mod cli;
+mod metrics;
 mod routes;
 
 use axum::extract::DefaultBodyLimit;
@@ -66,6 +67,15 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    let metrics_handle = match metrics::setup_metrics() {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::error!("failed to set up metrics: {e}");
+            graceful_shutdown(handle).await;
+            return ExitCode::FAILURE;
+        }
+    };
+
     let state = match proxy::AppState::new(config, &user_specified_providers).await {
         Ok(s) => Arc::new(s),
         Err(errors) => {
@@ -82,7 +92,7 @@ async fn main() -> ExitCode {
     // so graceful shutdown waits for in-flight spans (§11.3, §9, §8.2).
     let trace_state: HttpTraceState = Arc::clone(&handle.shutdown_tracker);
 
-    let app = routes::router()
+    let app = routes::router(metrics_handle)
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
         // Accept encoded requests and transparently decompress them.
         // Supported encodings: gzip, br, zstd.

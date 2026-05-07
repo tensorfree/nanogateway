@@ -3,6 +3,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HeaderName};
+use metrics::counter;
 use nanogateway_aws::{ResolvedAwsCredential, sign_request};
 use nanogateway_config::{
     Config, Credential, CredentialError, ProviderConfig, ResolvedCredential, is_allowed,
@@ -412,6 +413,8 @@ pub async fn proxy_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<axum::response::Response, StatusCode> {
+    counter!("nanogateway_request_total").increment(1);
+
     // Parse provider from path.
     let Some((provider_name, path_without_provider)) = parse_provider_from_path(uri.path()) else {
         return Ok(error_response(

@@ -4,6 +4,7 @@
 mod credentials;
 mod helpers;
 mod in_process_otel;
+mod metrics;
 mod models;
 mod otel;
 mod providers;
