@@ -70,7 +70,7 @@ async fn test_anthropic_chat_completions_returns_tokyo() {
 // Edge Case: clients like the OpenAI Python SDK always send their own
 // `Authorization: Bearer <key>` (the SDK requires an `api_key`). Anthropic's
 // OpenAI-compatible `/v1/chat/completions` prefers `Authorization` over
-// `X-API-Key`, so the route's `credential` override emits `Authorization:
+// `X-API-Key`, so the route's `credential` must override `Authorization:
 // Bearer` to overwrite the client header (`HeaderMap::insert` replaces).
 #[tokio::test]
 async fn test_anthropic_chat_completions_overwrites_client_authorization() {
