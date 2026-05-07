@@ -253,11 +253,9 @@ fn convert_content_part(part: OpenAIContentPart, errors: &mut Vec<ParseError>) -
     let type_str = part
         .r#type
         .as_ref()
-        .and_then(Fallible::as_ok)
-        .map(String::as_str)
-        .unwrap_or("");
-    match type_str {
-        "text" => GenAiPart::Text {
+        .and_then(|m| m.into_ok_or_record("content_part.type", errors));
+    match type_str.as_deref() {
+        Some("text") => GenAiPart::Text {
             content: part
                 .extra
                 .get("text")
@@ -265,7 +263,7 @@ fn convert_content_part(part: OpenAIContentPart, errors: &mut Vec<ParseError>) -
                 .unwrap_or("")
                 .to_owned(),
         },
-        "image_url" => {
+        Some("image_url") => {
             let uri = part
                 .extra
                 .get("image_url")
@@ -282,12 +280,12 @@ fn convert_content_part(part: OpenAIContentPart, errors: &mut Vec<ParseError>) -
         other => {
             errors.push(ParseError::with_context(
                 ParseErrorKind::UnknownContentBlock,
-                other.to_owned(),
+                other.unwrap_or("").to_owned(),
             ));
             // Preserve the original shape (including the `type` tag) so
             // downstream consumers can inspect it.
             let mut obj = part.extra;
-            if !type_str.is_empty() {
+            if let Some(type_str) = type_str {
                 obj.insert("type".to_owned(), Value::String(type_str.to_owned()));
             }
             GenAiPart::NanogatewayUnknown {
