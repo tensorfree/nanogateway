@@ -1,0 +1,16 @@
+services:
+  gateway:
+    # TODO: update this entry
+    image: tensorzero/nanogateway:local
+    # TODO: remove once we're publishing it
+    build:
+      context: ../../../crates
+      dockerfile: Dockerfile.gateway
+    environment:
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:?ANTHROPIC_API_KEY must be set}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?OPENAI_API_KEY must be set}
+    ports:
+      - "3000:3000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # TODO: add healthcheck

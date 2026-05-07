@@ -1,0 +1,8 @@
+[project]
+name = "tensorzero-examples-integrations-openai-python"
+version = "0.0.0"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "openai>=2.33.0",
+]
