@@ -2,6 +2,7 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use bytes::Bytes;
+use http::header::{CONTENT_TYPE, HeaderName};
 use nanogateway_aws::{ResolvedAwsCredential, sign_request};
 use nanogateway_config::{
     Config, Credential, CredentialError, ProviderConfig, ResolvedCredential, is_allowed,
@@ -13,6 +14,7 @@ use nanogateway_otel::{
     parse_server_address, parse_server_port, provider_name_for, response_parser_for,
     streaming_response_parser_for, tee_stream, unmapped_span_name,
 };
+use tensorzero_http::{DEFAULT_HTTP_CLIENT_TIMEOUT, HttpClientError, TensorzeroHttpClient};
 
 use secrecy::ExposeSecret;
 use std::collections::HashMap;
@@ -23,7 +25,7 @@ use tracing::{Instrument, field};
 pub struct AppState {
     pub config: Config,
     pub resolved_credentials: HashMap<String, ResolvedProviderCredentials>,
-    pub http_client: reqwest::Client,
+    pub http_client: TensorzeroHttpClient,
 }
 
 /// A credential that has been resolved at startup: either a simple header-based
@@ -160,38 +162,17 @@ impl AppState {
     }
 }
 
-/// Builds the outbound reqwest client. Under the `e2e_tests` feature, honors
-/// `NANOGATEWAY_E2E_PROXY` to route provider HTTPS through a caching MITM
-/// proxy and accepts the proxy's self-signed cert. The proxy is bypassed for
-/// loopback / docker-internal hostnames so tests that point a provider at a
-/// local mock still go direct.
-fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
-    let builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .no_zstd();
-
-    #[cfg(feature = "e2e_tests")]
-    let builder = match std::env::var("NANOGATEWAY_E2E_PROXY") {
-        // Empty string is treated as unset so docker-compose can pass a
-        // passthrough default (`${NANOGATEWAY_E2E_PROXY:-}`) without forcing
-        // the gateway to attempt to use it.
-        Ok(proxy_url) if !proxy_url.is_empty() => {
-            tracing::info!("Using proxy URL from NANOGATEWAY_E2E_PROXY: {proxy_url}");
-            builder
-                .proxy(
-                    reqwest::Proxy::all(proxy_url)?.no_proxy(reqwest::NoProxy::from_string(
-                        "localhost,0.0.0.0,127.0.0.1,provider-proxy",
-                    )),
-                )
-                .danger_accept_invalid_certs(true)
-        }
-        _ => builder,
-    };
-
-    builder.build()
+/// Builds the outbound HTTP client used to forward requests to upstream
+/// providers. Routes through `tensorzero-http` so we get its OTel trace
+/// propagation and HTTP/2 connection pooling. Under the `e2e_tests`
+/// feature, `tensorzero-http` will read `NANOGATEWAY_E2E_PROXY` to route
+/// outbound traffic through the caching MITM proxy used in CI.
+fn build_http_client() -> Result<TensorzeroHttpClient, HttpClientError> {
+    TensorzeroHttpClient::new_with_proxy_env_var(
+        DEFAULT_HTTP_CLIENT_TIMEOUT,
+        None,
+        "NANOGATEWAY_E2E_PROXY",
+    )
 }
 
 /// Derive `server.port` for the inner CLIENT span: the explicit port if the
@@ -568,7 +549,7 @@ pub async fn proxy_handler(
         Some(ProviderCredential::Simple(resolved)) => {
             if let Some((header_name, header_value)) = credential_header(resolved) {
                 upstream_headers.insert(
-                    reqwest::header::HeaderName::from_bytes(header_name.as_bytes())
+                    HeaderName::from_bytes(header_name.as_bytes())
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
                     header_value
                         .parse()
@@ -588,7 +569,7 @@ pub async fn proxy_handler(
             // signature and the actual request agree.
             if !upstream_headers.contains_key("content-type") {
                 upstream_headers.insert(
-                    reqwest::header::CONTENT_TYPE,
+                    CONTENT_TYPE,
                     content_type
                         .parse()
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
@@ -615,7 +596,7 @@ pub async fn proxy_handler(
 
             for (header_name, header_value) in &signed.headers {
                 upstream_headers.insert(
-                    reqwest::header::HeaderName::from_bytes(header_name.as_bytes())
+                    HeaderName::from_bytes(header_name.as_bytes())
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
                     header_value
                         .parse()
@@ -632,7 +613,7 @@ pub async fn proxy_handler(
                 })?;
             for (header_name, header_value) in &headers {
                 upstream_headers.insert(
-                    reqwest::header::HeaderName::from_bytes(header_name.as_bytes())
+                    HeaderName::from_bytes(header_name.as_bytes())
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
                     header_value
                         .parse()
@@ -856,7 +837,7 @@ const PROXY_SKIP_HEADERS: &[&str] = &[
 
 /// Filters headers for proxying: removes hop-by-hop headers (RFC 7230 §6.1),
 /// `host`, `content-length`, and any headers listed in the `Connection` header.
-fn filter_proxy_headers(headers: &HeaderMap) -> reqwest::header::HeaderMap {
+fn filter_proxy_headers(headers: &HeaderMap) -> HeaderMap {
     // The `Connection` header may list additional per-connection headers to strip.
     let connection_headers: Vec<String> = headers
         .get_all("connection")
@@ -866,12 +847,12 @@ fn filter_proxy_headers(headers: &HeaderMap) -> reqwest::header::HeaderMap {
         .map(|s| s.trim().to_ascii_lowercase())
         .collect();
 
-    let mut filtered = reqwest::header::HeaderMap::new();
+    let mut filtered = HeaderMap::new();
     for (name, value) in headers {
         let name_str = name.as_str();
         if !PROXY_SKIP_HEADERS.contains(&name_str)
             && !connection_headers.iter().any(|h| h == name_str)
-            && let Ok(n) = reqwest::header::HeaderName::from_bytes(name_str.as_bytes())
+            && let Ok(n) = HeaderName::from_bytes(name_str.as_bytes())
         {
             filtered.append(n, value.clone());
         }

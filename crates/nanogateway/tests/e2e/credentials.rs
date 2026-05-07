@@ -27,7 +27,7 @@ async fn test_credential_bearer_injected() {
         vec![("NANOGATEWAY_TEST_SECRET", "test-token-12345")],
     );
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .get(gw.url("/mock/headers"))
         .send()
         .await
@@ -61,7 +61,7 @@ async fn test_credential_header_injected() {
         vec![("NANOGATEWAY_TEST_SECRET", "test-header-token-99")],
     );
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .get(gw.url("/mock/headers"))
         .send()
         .await
@@ -79,7 +79,7 @@ async fn test_credential_none_no_auth_header() {
 
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .get(gw.url("/mock/headers"))
         .send()
         .await
@@ -122,7 +122,7 @@ async fn test_special_route_credential_overrides_top_level() {
         ],
     );
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/headers"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
@@ -165,7 +165,7 @@ async fn test_special_route_without_credential_uses_top_level() {
         vec![("NANOGATEWAY_TOP_LEVEL_SECRET", "top-level-token")],
     );
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/headers"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
@@ -202,7 +202,7 @@ async fn test_builtin_provider_skipped_when_credential_missing() {
     // Env is clean by default (`OPENAI_API_KEY` is not set), so builtin `openai` is skipped.
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .get(gw.url("/mock/health"))
         .send()
         .await
@@ -210,7 +210,7 @@ async fn test_builtin_provider_skipped_when_credential_missing() {
     assert_eq!(resp.status(), 200);
 
     // `openai` should be gone — returns 404
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .get(gw.url("/openai/v1/models"))
         .send()
         .await
@@ -306,7 +306,7 @@ async fn test_credential_overrides_client_header() {
     );
 
     // Client sends its own Authorization header — gateway should override it.
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .get(gw.url("/mock/headers"))
         .header("Authorization", "Bearer client-token")
         .send()

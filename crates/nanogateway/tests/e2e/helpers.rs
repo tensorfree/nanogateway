@@ -10,7 +10,22 @@ use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use futures_util::stream;
+use tensorzero_http::{DEFAULT_HTTP_CLIENT_TIMEOUT, TensorzeroHttpClient};
 use tokio_stream::StreamExt;
+
+/// Returns a `TensorzeroHttpClient` configured for tests. Each test call
+/// builds a fresh client to mirror the previous `reqwest::Client::new()`
+/// pattern; the underlying `TensorzeroHttpClient` is cheap to construct
+/// (sub-clients are lazily initialized on first use). Honors
+/// `NANOGATEWAY_E2E_PROXY` to match the gateway binary under test.
+pub fn http_client() -> TensorzeroHttpClient {
+    TensorzeroHttpClient::new_with_proxy_env_var(
+        DEFAULT_HTTP_CLIENT_TIMEOUT,
+        None,
+        "NANOGATEWAY_E2E_PROXY",
+    )
+    .expect("build test HTTP client")
+}
 
 /// Returns all request headers as a JSON object.
 /// If a header appears multiple times, values are joined with `, ` (HTTP semantics).

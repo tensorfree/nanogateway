@@ -31,7 +31,7 @@ fn start_bedrock_gateway() -> GatewayProcess {
 async fn test_aws_bedrock_converse_returns_tokyo() {
     let gw = start_bedrock_gateway();
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url(&format!("/aws_bedrock/model/{BEDROCK_MODEL}/converse")))
         .header("Content-Type", "application/json")
         .json(&serde_json::json!({
@@ -61,7 +61,7 @@ async fn test_aws_bedrock_converse_returns_tokyo() {
 async fn test_aws_bedrock_converse_stream_returns_tokyo() {
     let gw = start_bedrock_gateway();
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url(&format!(
             "/aws_bedrock/model/{BEDROCK_MODEL}/converse-stream"
         )))
@@ -93,7 +93,7 @@ async fn test_aws_bedrock_converse_stream_returns_tokyo() {
 async fn test_aws_bedrock_invoke_model_returns_tokyo() {
     let gw = start_bedrock_gateway();
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url(&format!("/aws_bedrock/model/{BEDROCK_MODEL}/invoke")))
         .header("Content-Type", "application/json")
         .json(&serde_json::json!({
@@ -127,7 +127,7 @@ async fn test_aws_bedrock_invoke_model_returns_tokyo() {
 async fn test_aws_bedrock_invoke_model_with_response_stream_returns_ok() {
     let gw = start_bedrock_gateway();
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url(&format!(
             "/aws_bedrock/model/{BEDROCK_MODEL}/invoke-with-response-stream"
         )))

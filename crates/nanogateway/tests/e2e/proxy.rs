@@ -5,7 +5,7 @@ use futures_util::StreamExt;
 async fn test_unknown_provider_returns_404() {
     let gw = start_gateway(None, vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .get(gw.url("/unknown_provider/v1/chat/completions"))
         .send()
         .await
@@ -20,7 +20,7 @@ async fn test_unknown_provider_returns_404() {
 async fn test_empty_path_returns_400() {
     let gw = start_gateway(None, vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .get(gw.url("/"))
         .send()
         .await
@@ -34,7 +34,7 @@ async fn test_valid_provider_forwards_request() {
     let api_key = std::env::var("OPENAI_API_KEY").expect("`OPENAI_API_KEY` must be set");
     let gw = start_gateway(None, vec![("OPENAI_API_KEY", &api_key)]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .get(gw.url("/openai/v1/models"))
         .send()
         .await
@@ -50,7 +50,7 @@ async fn test_custom_provider_from_config() {
 
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .get(gw.url("/mock/health"))
         .send()
         .await
@@ -68,7 +68,7 @@ async fn test_query_string_preserved() {
 
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .get(gw.url("/mock/echo?foo=bar&baz=123"))
         .send()
         .await
@@ -87,7 +87,7 @@ async fn test_query_string_on_bare_provider_path() {
 
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .get(gw.url("/mock?foo=bar"))
         .send()
         .await
@@ -108,7 +108,7 @@ async fn test_response_is_streamed_not_buffered() {
     let tmp = write_mock_provider_config(mock_port);
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .get(gw.url("/mock/slow-stream"))
         .send()
         .await

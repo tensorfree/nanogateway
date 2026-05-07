@@ -135,7 +135,7 @@ async fn test_in_process_no_span_leak_after_clean_shutdown() {
         "temperature": 0.5,
         "max_tokens": 64,
     });
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(format!("http://{local_addr}/mock/v1/chat/completions"))
         .json(&req_body)
         .send()
