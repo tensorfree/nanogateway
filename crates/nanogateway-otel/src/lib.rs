@@ -52,8 +52,8 @@ pub use parsers::{
 pub use parts::{RequestParts, ResponseParts, SamplingParams, TokenUsage};
 pub use span_leak_detector::SpanLeakDetector;
 pub use subscriber::{
-    DelayedOtelEnable, InFlightOtelOnlySpan, LogFormat, ObservabilityError, ObservabilityHandle,
-    setup_observability,
+    DelayedOtelEnable, InFlightOtelOnlySpan, LogFormat, OVERHEAD_HISTOGRAM_NAME,
+    ObservabilityError, ObservabilityHandle, setup_observability,
 };
 pub use tee::{CapturedBody, TeeStream, tee_stream};
 pub use tracing_subscriber::layer::Identity;

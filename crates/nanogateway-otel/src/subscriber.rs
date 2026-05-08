@@ -46,6 +46,14 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter;
 use tracing_subscriber::layer::SubscriberExt;
 
+/// Histogram name passed to [`tensorzero_overhead::OverheadTimingLayer`]. The
+/// upstream crate is provider-neutral and now requires the recorder to choose
+/// the metric name; we override the default `tensorzero_…` prefix with
+/// `nanogateway_…` so the metric reads as a first-party gateway signal. The
+/// name is also referenced by `nanogateway::metrics` to set bucket overrides
+/// and the `# HELP` description, so both must stay in lockstep.
+pub const OVERHEAD_HISTOGRAM_NAME: &str = "nanogateway_inference_latency_overhead_seconds";
+
 // =============================================================================
 // LogFormat
 // =============================================================================
@@ -414,7 +422,9 @@ where
                     tracing_opentelemetry::layer().with_tracer(tracer),
                     filter::filter_fn(accept_for_otel),
                 ))
-                .with(tensorzero_overhead::OverheadTimingLayer::new());
+                .with(tensorzero_overhead::OverheadTimingLayer::new(
+                    OVERHEAD_HISTOGRAM_NAME,
+                ));
             tracing::subscriber::set_global_default(subscriber)
                 .map_err(|e| ObservabilityError::SubscriberInit(e.to_string()))
         }
@@ -429,7 +439,9 @@ where
                     tracing_opentelemetry::layer().with_tracer(tracer),
                     filter::filter_fn(accept_for_otel),
                 ))
-                .with(tensorzero_overhead::OverheadTimingLayer::new());
+                .with(tensorzero_overhead::OverheadTimingLayer::new(
+                    OVERHEAD_HISTOGRAM_NAME,
+                ));
             tracing::subscriber::set_global_default(subscriber)
                 .map_err(|e| ObservabilityError::SubscriberInit(e.to_string()))
         }

@@ -25,7 +25,7 @@ fn parse_request_total(scrape: &str) -> u64 {
 /// base name (e.g. `_count`, `_sum`). Returns `None` if no matching line
 /// exists in the scrape.
 fn find_histogram_value(scrape: &str, suffix: &str, label_match: &str) -> Option<f64> {
-    let prefix = format!("tensorzero_inference_latency_overhead_seconds{suffix}{{");
+    let prefix = format!("nanogateway_inference_latency_overhead_seconds{suffix}{{");
     for line in scrape.lines() {
         if !line.starts_with(&prefix) {
             continue;
@@ -100,7 +100,7 @@ async fn test_metrics_endpoint_exposes_request_counter() {
 }
 
 /// Drives a single proxy request through a deliberately slow mock upstream
-/// and verifies that the `tensorzero_inference_latency_overhead_seconds`
+/// and verifies that the `nanogateway_inference_latency_overhead_seconds`
 /// histogram (emitted by `tensorzero-overhead`) records the gateway-only
 /// portion of the latency — *not* the upstream wait.
 ///
@@ -159,11 +159,11 @@ async fn test_metrics_endpoint_exposes_overhead_histogram() {
         .expect("read metrics body");
 
     assert!(
-        scrape.contains("# HELP tensorzero_inference_latency_overhead_seconds"),
+        scrape.contains("# HELP nanogateway_inference_latency_overhead_seconds"),
         "missing HELP line: {scrape}"
     );
     assert!(
-        scrape.contains("# TYPE tensorzero_inference_latency_overhead_seconds histogram"),
+        scrape.contains("# TYPE nanogateway_inference_latency_overhead_seconds histogram"),
         "missing histogram TYPE line (likely defaulted to summary): {scrape}"
     );
 

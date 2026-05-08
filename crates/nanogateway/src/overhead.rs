@@ -1,6 +1,6 @@
 //! Gateway-overhead tracking middleware.
 //!
-//! Records `tensorzero_inference_latency_overhead_seconds` — total request
+//! Records `nanogateway_inference_latency_overhead_seconds` — total request
 //! wall time minus the union of all egress HTTP intervals — as a Prometheus
 //! histogram. The arithmetic is owned by `tensorzero_overhead::OverheadTimingLayer`,
 //! which is registered on the global tracing subscriber by `nanogateway-otel`.

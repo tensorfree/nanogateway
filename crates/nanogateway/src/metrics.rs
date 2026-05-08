@@ -1,10 +1,6 @@
 use metrics::{Unit, describe_counter, describe_histogram};
 use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, PrometheusHandle};
-
-/// Histogram name emitted by `tensorzero-overhead`. Hard-coded in the crate;
-/// replicated here so the bucket override and `# HELP` description stay in
-/// lockstep with the recorder.
-const OVERHEAD_HISTOGRAM: &str = "tensorzero_inference_latency_overhead_seconds";
+use nanogateway_otel::OVERHEAD_HISTOGRAM_NAME;
 
 /// Buckets (seconds) for the gateway-overhead histogram. Sized for typical
 /// gateway-internal latency: sub-millisecond floor, with headroom for slow
@@ -21,7 +17,7 @@ const OVERHEAD_BUCKETS: &[f64] = &[
 pub fn setup_metrics() -> Result<PrometheusHandle, BuildError> {
     let metrics_handle = PrometheusBuilder::new()
         .set_buckets_for_metric(
-            Matcher::Full(OVERHEAD_HISTOGRAM.to_owned()),
+            Matcher::Full(OVERHEAD_HISTOGRAM_NAME.to_owned()),
             OVERHEAD_BUCKETS,
         )?
         .install_recorder()?;
@@ -40,7 +36,7 @@ pub fn setup_metrics() -> Result<PrometheusHandle, BuildError> {
         "Requests handled by nanogateway",
     );
     describe_histogram!(
-        OVERHEAD_HISTOGRAM,
+        OVERHEAD_HISTOGRAM_NAME,
         Unit::Seconds,
         "Gateway-internal latency (request wall time minus union of egress HTTP intervals).",
     );
