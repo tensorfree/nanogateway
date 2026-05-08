@@ -376,13 +376,8 @@ async fn test_otel_openai_chat_inference_emits_gen_ai_attributes() {
     );
 }
 
-/// Per-field parse failures must surface on the inner CLIENT span: sibling
-/// fields keep recording their values, and the bad field is reported via
-/// the §13 parse-error attributes. The mistyped `temperature` (string
-/// where the parser expects an f64) lands as a `Fallible::Err` carrying
-/// the serde error message; that flows through `record_field` into both
-/// the bounded-cardinality `_parse_error_kind` set and the per-error
-/// detail `_parse_errors` JSON.
+/// A single mistyped field surfaces on the CLIENT span via the §13
+/// parse-error attributes; sibling fields still record normally.
 #[tokio::test]
 async fn test_otel_request_per_field_parse_failure_records_field_and_message() {
     let collector = OtlpTestCollector::start().await;
@@ -398,10 +393,6 @@ async fn test_otel_request_per_field_parse_failure_records_field_and_message() {
     ));
     let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
 
-    // `temperature` as a string (instead of a number) is the only mistyped
-    // field. The two-pass `Fallible` deserializer captures the failure
-    // without aborting the surrounding struct, so `model` and `max_tokens`
-    // must still parse.
     let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/chat/completions"))
         .json(&serde_json::json!({
@@ -424,7 +415,6 @@ async fn test_otel_request_per_field_parse_failure_records_field_and_message() {
     let client = first_client_span(&captured)
         .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
 
-    // Sibling fields landed despite the bad temperature.
     assert_eq!(
         string_attr(&client.attributes, "gen_ai.request.model"),
         Some("gpt-4o-mini"),
@@ -433,7 +423,6 @@ async fn test_otel_request_per_field_parse_failure_records_field_and_message() {
         int_attr(&client.attributes, "gen_ai.request.max_tokens"),
         Some(32),
     );
-    // The bad field did not record.
     assert!(
         client
             .attributes
@@ -442,12 +431,10 @@ async fn test_otel_request_per_field_parse_failure_records_field_and_message() {
         "temperature should not be recorded when it failed to parse: {client:#?}",
     );
 
-    // Some fields parsed → status is "partial", not "failed".
     assert_eq!(
         string_attr(&client.attributes, "nanogateway.otel.request_parse_status"),
         Some("partial"),
     );
-    // Bounded-cardinality kind set carries the unexpected_shape discriminant.
     let kind_set = string_attr(
         &client.attributes,
         "nanogateway.otel.request_parse_error_kind",
@@ -455,9 +442,6 @@ async fn test_otel_request_per_field_parse_failure_records_field_and_message() {
     .unwrap_or_else(|| panic!("no request_parse_error_kind on span: {client:#?}"));
     assert_eq!(kind_set, r#"["unexpected_shape"]"#);
 
-    // Per-error detail attribute carries the field name + exact serde
-    // error message. The kind/field/message tuple is the contract that
-    // `ParseErrorKind::UnexpectedShape { field }` is meant to surface.
     let errors_attr = string_attr(&client.attributes, "nanogateway.otel.request_parse_errors")
         .unwrap_or_else(|| panic!("no request_parse_errors on span: {client:#?}"));
     let parsed: serde_json::Value =

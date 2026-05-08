@@ -6,21 +6,10 @@
 //! mapping into OTel-shaped `RequestParts` happens in
 //! [`crate::parsers::openai_chat`] via [`IntoGenAi`](crate::IntoGenAi).
 //!
-//! Every field is wrapped in [`Fallible<T>`](crate::fallible::Fallible)
-//! (or `Option<Fallible<T>>` where the wire field was already optional), so
-//! a single field whose JSON value doesn't fit the expected type lands as
-//! `Fallible::Err(msg)` instead of failing the whole struct. The
-//! enclosing struct's `#[serde(default)]` handles missing fields.
-//!
-//! `Fallible::Err` instances are propagated to `RequestPart`s
-//! (and nested types). When we record OpenTelemetry attributes on
-//! our span, we use the `record_field` helper to process `Fallible::Err`,
-//! attaching error information to the span (and skipping the recording
-//! of a value for the normal field name).
-//! This lets us report useful errors to OTEL consumers by re-using
-//! the GenAI field names (e.g. `gen_ai.request.model`) for the error message,
-//! without needing to obtain the original location of the `Fallible::Err` instance
-//! within the original JSON payload (which is quite tricky to accomplish with Serde)
+//! Every field is wrapped in [`Fallible<T>`](crate::fallible::Fallible) so
+//! a per-field deserialization failure lands as `Fallible::Err(msg)`
+//! instead of failing the whole struct, and the error string is propagated
+//! to the OTel emission layer under the GenAI field name.
 
 use crate::fallible::Fallible;
 use serde::Deserialize;

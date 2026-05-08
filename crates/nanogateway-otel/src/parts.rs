@@ -5,11 +5,9 @@
 //! optional or has a sensible default; loose-parsing failures leave fields as
 //! `None` rather than raising an error.
 //!
-//! Fields that originate in the upstream wire payload are wrapped in
+//! Fields originating in the upstream wire payload are wrapped in
 //! [`Fallible<T>`](crate::fallible::Fallible) so per-field deserialization
-//! failures travel with the value into the OTel emission code, which then
-//! either records the value (`Fallible::Ok`) or appends to a single
-//! aggregated error attribute (`Fallible::Err`).
+//! failures travel through to the OTel emission code.
 
 use crate::fallible::Fallible;
 use nanogateway_genai_types::{

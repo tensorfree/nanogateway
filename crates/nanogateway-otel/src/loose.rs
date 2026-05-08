@@ -148,9 +148,8 @@ pub enum ParseErrorKind {
     /// Top-level JSON parse failed.
     InvalidJson,
     /// JSON parsed but the structural shape (object vs array, etc.) didn't
-    /// match what the typed mirror expected. `field` carries the OTel
-    /// attribute / mirror field name when the failure is tied to a single
-    /// named field; `None` indicates a top-level body deserialize failure.
+    /// match what the typed mirror expected. `field` is `Some` for a named
+    /// field failure, `None` for a top-level body deserialize failure.
     UnexpectedShape { field: Option<&'static str> },
     /// A required wire-level field was missing.
     MissingRequiredField,
@@ -195,11 +194,7 @@ impl ParseErrorKind {
     }
 
     /// The OTel attribute / mirror field name this error is tied to, when
-    /// known. Currently only [`Self::UnexpectedShape`] carries one;
-    /// other variants always return `None`. Surfaced in the
-    /// `nanogateway.otel.{request,response}_parse_errors` span attribute
-    /// alongside the per-error message so operators can pinpoint which
-    /// field's wire shape drifted.
+    /// known. Only [`Self::UnexpectedShape`] currently carries one.
     pub fn field(self) -> Option<&'static str> {
         match self {
             Self::UnexpectedShape { field } => field,

@@ -233,16 +233,11 @@ fn record_captured_response(
     record_response_parts(span, &mut loose);
 }
 
-/// Record an `Option<Fallible<T>>` onto `span` for any `T` that
-/// implements `tracing::field::Value`. On `Ok` the value is recorded
-/// with the matching typed visitor; on `Err` a
-/// [`ParseErrorKind::UnexpectedShape`] entry is appended to `errors`
-/// (carrying the field name in the kind and the underlying message as
-/// context). `None` is a no-op.
-///
-/// For non-`Value` types (vectors, structs), call
-/// `Fallible::and_then(serde_json::to_string)` first to land at
-/// `Fallible<String>`.
+/// Record an `Option<Fallible<T>>` onto `span`: `Ok` records the value,
+/// `Err` appends an [`ParseErrorKind::UnexpectedShape`] tagged with
+/// `field_name`, `None` is a no-op. For types that aren't
+/// `tracing::field::Value`, call `Fallible::and_then(serde_json::to_string)`
+/// first.
 fn record_field<T: tracing::field::Value>(
     span: &tracing::Span,
     field_name: &'static str,
@@ -265,13 +260,8 @@ fn record_field<T: tracing::field::Value>(
     }
 }
 
-/// Flatten the `Vec<ParseError>` into the JSON shape recorded on
-/// `nanogateway.otel.{request,response}_parse_errors`. Each entry has a
-/// stable `kind` discriminant, the OTel field name (when the kind carries
-/// one), and the per-error message. This is the unbounded-cardinality
-/// companion to the bounded `_parse_error_kind` list — operators read it
-/// to find which field's wire shape drifted, without it polluting metric
-/// dimensions.
+/// Flatten `errors` into the JSON shape recorded on the unbounded-cardinality
+/// `nanogateway.otel.{request,response}_parse_errors` span attribute.
 fn parse_errors_attr_value(errors: &[ParseError]) -> Option<String> {
     let details: Vec<serde_json::Value> = errors
         .iter()
@@ -434,8 +424,6 @@ fn record_request_parts(
     );
     record_field(span, "gen_ai.request.stream", parts.stream.as_ref(), errors);
     record_field(span, "gen_ai.request.seed", parts.seed.as_ref(), errors);
-    // OTel attribute values can be string arrays — JSON-encode for now;
-    // the e2e harness asserts the shape arrives intact.
     let stop_sequences_json = parts
         .stop_sequences
         .as_ref()

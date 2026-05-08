@@ -14,11 +14,9 @@
 //!    a `ToolCallArgumentsNotJson` error on failure); content arrays map to
 //!    `Text` / `Uri` (image_url) / `NanogatewayUnknown` (anything else).
 //!
-//! Wire-mirror fields are wrapped in [`Fallible<T>`](crate::Fallible) so
-//! per-field deserialization failures travel along instead of failing the
-//! whole struct. Where this parser propagates fields to `RequestParts` /
-//! `ResponseParts`, it preserves the `Fallible` wrapping so the error
-//! string surfaces in the OTel emission code.
+//! Wire-mirror fields are wrapped in [`Fallible<T>`](crate::Fallible). The
+//! conversion preserves the wrapper through to `RequestParts` /
+//! `ResponseParts` so per-field error strings surface in OTel emission.
 
 pub mod types;
 
@@ -57,12 +55,8 @@ impl IntoGenAi<RequestParts> for OpenAIChatCompletionsRequest {
             top_p: self.top_p,
             // OpenAI Chat Completions has no top_k.
             top_k: None,
-            // OpenAI deprecated `max_tokens` in favor of
-            // `max_completion_tokens` — accept either, prefer the new
-            // name. `Option::or` preserves any `Some(_)` from the new
-            // name (including `Fallible::Err`), so a bad payload on the
-            // new field surfaces to the operator instead of silently
-            // falling back to the legacy field.
+            // Prefer the newer `max_completion_tokens`; fall back to the
+            // deprecated `max_tokens` only if the newer field is absent.
             max_tokens: self.max_completion_tokens.or(self.max_tokens),
             frequency_penalty: self.frequency_penalty,
             presence_penalty: self.presence_penalty,
@@ -544,9 +538,6 @@ impl LooseParseFromBytes for OpenAIChatCompletionsStream {
 
 impl IntoGenAi<ResponseParts> for OpenAIChatCompletionsStream {
     fn into_gen_ai(self) -> Loose<ResponseParts> {
-        // Stage-1 errors come first; aggregation appends per-chunk
-        // shape failures next; the downstream IntoGenAi pass appends
-        // its own at the tail. Order = pipeline order.
         let mut errors = self.stage1_errors;
         let aggregated = aggregate_chunks(self.chunks, &mut errors);
         let mut downstream = aggregated.into_gen_ai();
@@ -563,23 +554,15 @@ pub fn parse_streaming_response(bytes: &[u8]) -> Loose<ResponseParts> {
     OpenAIChatCompletionsStream::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai)
 }
 
-/// Per-choice accumulator built up across delta chunks. Each field stays
-/// in `Option<Fallible<...>>` so per-field error info from individual
-/// chunks survives aggregation rather than being silently dropped — the
-/// alternative (round-tripping through plain `Option<T>`) was the source
-/// of the original bug this refactor fixes.
+/// Per-choice accumulator built up across delta chunks. Fields stay
+/// wrapped in `Option<Fallible<...>>` so per-chunk parse errors propagate
+/// to the rebuilt response rather than collapsing into `None`.
 #[derive(Debug, Default)]
 struct ChoiceAcc {
-    /// Last-write-wins on any non-`None` chunk value, preserving `Err`.
     role: Option<Fallible<String>>,
-    /// Concatenated text content. `None` distinguishes "no chunk carried
-    /// content" from "empty content was streamed" (the latter is
-    /// `Some(Fallible::Ok(""))`).
     content: Option<Fallible<String>>,
-    /// Tool calls keyed by `index` per OpenAI's streaming convention
-    /// (each chunk references a tool call by index; the index is stable).
+    /// Tool calls keyed by the stable `index` OpenAI assigns per call.
     tool_calls: BTreeMap<u32, ToolCallAcc>,
-    /// Same shape as `content`, for refusal text.
     refusal: Option<Fallible<String>>,
     finish_reason: Option<Fallible<String>>,
 }
@@ -592,10 +575,9 @@ struct ToolCallAcc {
     arguments: Option<Fallible<String>>,
 }
 
-/// Append an incoming string chunk onto a concat accumulator. Once any
-/// chunk lands as `Fallible::Err`, the accumulator stays in `Err` for the
-/// rest of the stream — the partial concat would lie about what actually
-/// arrived, so we surface the error instead.
+/// Append a chunk onto a concat accumulator. A single `Err` poisons the
+/// accumulator for the rest of the stream — a partial concat would
+/// misrepresent what actually arrived.
 fn concat_fallible(acc: &mut Option<Fallible<String>>, incoming: Fallible<String>) {
     let merged = match (acc.take(), incoming) {
         (None, x) => x,
@@ -609,10 +591,9 @@ fn concat_fallible(acc: &mut Option<Fallible<String>>, incoming: Fallible<String
 }
 
 /// Pull the index off a chunk choice / tool call, defaulting to 0 when
-/// missing or unparseable. Index is keying-only (an `Err` index that
-/// collapses to 0 may collide with a sibling that legitimately had
-/// `index = 0`), but the surfaced error tells the operator the wire
-/// shape drifted.
+/// missing or unparseable. A bad index may collide with a legitimate
+/// `index = 0`; the recorded error tells the operator the wire shape
+/// drifted.
 fn index_or_zero(
     idx: Option<Fallible<u32>>,
     field: &'static str,
@@ -621,18 +602,14 @@ fn index_or_zero(
     idx.into_ok_or_record(field, errors).unwrap_or(0)
 }
 
-/// Aggregate a sequence of `chat.completion.chunk` events into a
-/// fully-formed `OpenAIChatCompletionsResponse`. Reusing the response type
-/// means the existing `IntoGenAi<ResponseParts>` impl handles the actual
-/// OTel mapping — keeps the wire-shape↔OTel logic in one place.
+/// Aggregate `chat.completion.chunk` events into a fully-formed
+/// `OpenAIChatCompletionsResponse` so the existing
+/// `IntoGenAi<ResponseParts>` impl can do the OTel mapping.
 ///
-/// Per-field `Fallible::Err` values on payload fields (id, model, role,
-/// content, etc.) flow through the accumulators into the rebuilt response
-/// struct, so the downstream `IntoGenAi` pass surfaces them. Container-
-/// level fallibilities (a chunk's whole `choices` array, an entire delta,
-/// a tool_calls list, a tool call's `function`) can't propagate through
-/// aggregation because we'd need their inner shape to merge, so those are
-/// pushed onto `errors` directly here.
+/// Per-field `Fallible::Err` values on payload fields propagate via the
+/// accumulators. Container-level errors (whole `choices` array, an entire
+/// delta, a `tool_calls` list, a tool call's `function`) need the inner
+/// shape to merge, so they're recorded onto `errors` directly here.
 fn aggregate_chunks(
     chunks: Vec<OpenAIChatCompletionChunk>,
     errors: &mut Vec<ParseError>,
@@ -667,10 +644,6 @@ fn aggregate_chunks(
         for chunk_choice in chunk_choices {
             let idx = index_or_zero(chunk_choice.index, "choices.index", errors);
             let acc = choices.entry(idx).or_default();
-            // A delta itself can be `Fallible::Err`; in that case there's
-            // no inner shape to merge, so the error is recorded and the
-            // delta block is skipped. Sibling fields on the same
-            // `chunk_choice` (`finish_reason`) still apply.
             if let Some(delta) = chunk_choice
                 .delta
                 .into_ok_or_record("choices.delta", errors)
@@ -797,12 +770,10 @@ mod tests {
     use super::*;
     use nanogateway_genai_types::{GenAiKnownRole, GenAiPart, GenAiRole};
 
-    /// Build `Some(Fallible::Ok(v))` ergonomically inside test fixtures.
     fn ok<T>(v: T) -> Option<Fallible<T>> {
         Some(Fallible::Ok(v))
     }
 
-    /// Pull `&T` out of `Option<Fallible<T>>` for assertions.
     fn ok_val<T>(o: &Option<Fallible<T>>) -> Option<&T> {
         o.as_ref().and_then(Fallible::as_ok)
     }
@@ -858,12 +829,8 @@ mod tests {
 
     #[test]
     fn stage1_per_field_shape_failures_become_fallible_err() {
-        // Each of these fields has a wrong-shape value but the rest of the
-        // struct still parses. The per-field error lands in Fallible::Err
-        // rather than failing the whole parse.
         let bytes = br#"{"messages":42,"stop":42,"temperature":"hot"}"#;
         let loose = OpenAIChatCompletionsRequest::loose_parse(bytes);
-        // No struct-level shape failure — Fallible captured each one.
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         assert!(matches!(loose.value.messages, Fallible::Err(_)));
         assert!(matches!(loose.value.stop, Some(Fallible::Err(_))));

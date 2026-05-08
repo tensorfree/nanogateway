@@ -654,11 +654,9 @@ mod tests {
     use nanogateway_genai_types::GenAiKnownRole;
     use serde_json::json;
 
-    /// Pull `&str` out of `Option<Fallible<String>>` for assertions.
     fn ok_str(o: &Option<Fallible<String>>) -> Option<&str> {
         o.as_ok_value().map(String::as_str)
     }
-    /// Pull `T` out of `Option<Fallible<T>>` (Copy types).
     fn ok_copy<T: Copy>(o: &Option<Fallible<T>>) -> Option<T> {
         o.as_ok_value().copied()
     }
