@@ -20,6 +20,25 @@ fn parse_request_total(scrape: &str) -> u64 {
     0
 }
 
+/// Find a `<metric_suffix>{...}` line whose label set contains `label_match`,
+/// and return the parsed numeric value. Suffix is appended to the histogram
+/// base name (e.g. `_count`, `_sum`). Returns `None` if no matching line
+/// exists in the scrape.
+fn find_histogram_value(scrape: &str, suffix: &str, label_match: &str) -> Option<f64> {
+    let prefix = format!("tensorzero_inference_latency_overhead_seconds{suffix}{{");
+    for line in scrape.lines() {
+        if !line.starts_with(&prefix) {
+            continue;
+        }
+        if !line.contains(label_match) {
+            continue;
+        }
+        let value = line.rsplit_once(' ')?.1.trim();
+        return value.parse().ok();
+    }
+    None
+}
+
 #[tokio::test]
 async fn test_metrics_endpoint_exposes_request_counter() {
     let mock_port = start_mock_upstream();
@@ -78,4 +97,121 @@ async fn test_metrics_endpoint_exposes_request_counter() {
         "missing TYPE line: {scrape}"
     );
     assert_eq!(parse_request_total(&scrape), n_proxied + 1);
+}
+
+/// Drives a single proxy request through a deliberately slow mock upstream
+/// and verifies that the `tensorzero_inference_latency_overhead_seconds`
+/// histogram (emitted by `tensorzero-overhead`) records the gateway-only
+/// portion of the latency — *not* the upstream wait.
+///
+/// The mock's `/slow` route sleeps 1s before responding, so the request
+/// takes >=1s wall-clock from the client. The histogram's `_sum` must stay
+/// under 200ms, proving that the egress
+/// (`tensorzero.overhead.external_span`-tagged) interval was subtracted
+/// from the numerator by `OverheadTimingLayer`.
+///
+/// Also asserts:
+/// - `# HELP` and `# TYPE … histogram` lines are rendered (description
+///   registered in `setup_metrics`, bucket override turning the metric from
+///   summary into a histogram).
+/// - `_count` is exactly 1 — the polled-to-completion body fires
+///   `mark_finished` once.
+/// - The `gen_ai.provider.name` label (sanitized to `gen_ai_provider_name`
+///   by the Prometheus exporter) is present and equals the route's first
+///   path segment.
+/// - Scraping `/metrics` does NOT increment the histogram — the middleware
+///   is mounted on the proxy sub-router only.
+#[tokio::test]
+async fn test_metrics_endpoint_exposes_overhead_histogram() {
+    let mock_port = start_mock_upstream();
+    let tmp = write_mock_provider_config(mock_port);
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+    let client = http_client();
+
+    let upstream_latency = std::time::Duration::from_secs(1);
+
+    let drive_start = std::time::Instant::now();
+    let resp = client
+        .get(gw.url("/mock/slow"))
+        .send()
+        .await
+        .expect("mock request failed");
+    assert_eq!(resp.status(), 200);
+    // Read the body to completion so the OverheadBody wrapper observes
+    // `Poll::Ready(None)` and fires `set_inference_latency_and_record`.
+    let _ = resp.text().await.expect("read body");
+    let drive_elapsed = drive_start.elapsed();
+    // Sanity: the slow upstream actually slowed the request down. If this
+    // fails, the `/slow` sleep didn't take — the rest of the assertions
+    // would be meaningless.
+    assert!(
+        drive_elapsed >= upstream_latency,
+        "expected at least the upstream sleep ({upstream_latency:?}) of wall time, got {drive_elapsed:?}",
+    );
+
+    let scrape = client
+        .get(gw.url("/metrics"))
+        .send()
+        .await
+        .expect("metrics request failed")
+        .text()
+        .await
+        .expect("read metrics body");
+
+    assert!(
+        scrape.contains("# HELP tensorzero_inference_latency_overhead_seconds"),
+        "missing HELP line: {scrape}"
+    );
+    assert!(
+        scrape.contains("# TYPE tensorzero_inference_latency_overhead_seconds histogram"),
+        "missing histogram TYPE line (likely defaulted to summary): {scrape}"
+    );
+
+    // The Prometheus exporter sanitizes label names (`gen_ai.provider.name`
+    // → `gen_ai_provider_name`). The catch-all proxy route uses the first
+    // path segment as the provider, so this should be `mock`.
+    let label_match = "gen_ai_provider_name=\"mock\"";
+
+    let count = find_histogram_value(&scrape, "_count", label_match)
+        .unwrap_or_else(|| panic!("missing histogram _count line for {label_match}: {scrape}"));
+    assert_eq!(
+        count as u64, 1,
+        "histogram _count should be 1; scrape: {scrape}",
+    );
+
+    let sum = find_histogram_value(&scrape, "_sum", label_match)
+        .unwrap_or_else(|| panic!("missing histogram _sum line for {label_match}: {scrape}"));
+    assert!(
+        sum > 0.0,
+        "overhead _sum should be strictly positive (got {sum}); scrape: {scrape}",
+    );
+
+    // Hard cap: the upstream slept ~1s, but the gateway's own work
+    // (auth no-op, route match, span setup, frame forwarding) is on the
+    // order of milliseconds even on a loaded CI runner. 200ms is a wide
+    // margin against jitter, but tight enough that egress-subtraction
+    // regressions (which would push `_sum` past ~1s) fail loudly.
+    let overhead_budget_seconds = 0.2;
+    assert!(
+        sum < overhead_budget_seconds,
+        "overhead _sum ({sum}s) should be under {overhead_budget_seconds}s — \
+         egress subtraction may be broken; scrape: {scrape}",
+    );
+
+    // A second scrape must NOT increment the histogram — `/metrics` is on a
+    // sibling Router that the overhead middleware does not wrap.
+    let scrape2 = client
+        .get(gw.url("/metrics"))
+        .send()
+        .await
+        .expect("metrics request failed")
+        .text()
+        .await
+        .expect("read metrics body");
+    let count2 = find_histogram_value(&scrape2, "_count", label_match)
+        .expect("histogram _count should still be present");
+    assert_eq!(
+        count2 as u64, 1,
+        "scraping /metrics must not bump the overhead histogram; scrape: {scrape2}",
+    );
 }

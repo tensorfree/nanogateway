@@ -12,6 +12,7 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
 http = { workspace = true }
+http-body = { workspace = true }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 moka = { workspace = true }
@@ -23,6 +24,7 @@ secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tensorzero-http = { workspace = true }
+tensorzero-overhead = { workspace = true }
 sha2 = { workspace = true }
 sqlx = { workspace = true }
 subtle = { workspace = true }

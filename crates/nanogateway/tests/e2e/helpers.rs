@@ -214,6 +214,17 @@ pub fn start_mock_upstream() -> u16 {
                 Body::from_stream(stream).into_response()
             }),
         )
+        // Sleeps before returning the response head — exercises the
+        // overhead-tracking middleware's egress-subtraction path. Total
+        // upstream latency dominates request time, but the recorded
+        // overhead histogram should stay small.
+        .route(
+            "/slow",
+            get(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                Json(serde_json::json!({ "status": "ok" }))
+            }),
+        )
         // Catch-all: handles any path for GET (echoes query params) and POST (echoes body).
         .fallback(
             get(|Query(params): Query<HashMap<String, String>>| async move {

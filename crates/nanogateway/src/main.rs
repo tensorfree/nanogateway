@@ -2,6 +2,7 @@ mod admin;
 mod auth;
 mod cli;
 mod metrics;
+mod overhead;
 mod router;
 
 use axum::extract::DefaultBodyLimit;

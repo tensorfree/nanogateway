@@ -4,6 +4,8 @@
 unknown-git = "deny"
 allow-git = [
     "https://github.com/tensorzero/tensorzero",
+    "https://github.com/tensorzero/durable",
+    "https://github.com/hyperium/mime",
 ]
 
 [bans]

@@ -18,15 +18,23 @@ use crate::admin::{
     AdminState, admin_auth_middleware, admin_not_found, create_api_key, disable_api_key,
     get_api_key, list_api_keys, patch_api_key,
 };
+use crate::overhead::overhead_tracking_middleware;
 
 pub fn router(metrics_handle: PrometheusHandle) -> Router<Arc<proxy::AppState>> {
+    // Overhead tracking covers the proxy paths only; `/metrics` lives on a
+    // sibling Router merged in below so scrape latency stays out of the
+    // overhead histogram.
+    let proxy_routes = Router::new()
+        .route("/", any(proxy::proxy_handler))
+        .route("/{*path}", any(proxy::proxy_handler))
+        .layer(axum::middleware::from_fn(overhead_tracking_middleware));
+
     Router::new()
         .route(
             "/metrics",
             get(move || std::future::ready(metrics_handle.render())),
         )
-        .route("/", any(proxy::proxy_handler))
-        .route("/{*path}", any(proxy::proxy_handler))
+        .merge(proxy_routes)
 }
 
 /// Builds the admin REST API router. Returns a `Router<()>` ready to hand

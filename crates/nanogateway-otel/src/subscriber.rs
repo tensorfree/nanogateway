@@ -377,7 +377,11 @@ fn install_pretty(
         .with(apply_filter_fixing_tracing_bug(
             tracing_opentelemetry::layer().with_tracer(tracer),
             filter::filter_fn(accept_for_otel),
-        ));
+        ))
+        // The overhead layer needs to observe every span close so it can walk
+        // the parent chain on egress (`external_span`) closes; no per-layer
+        // filter.
+        .with(tensorzero_overhead::OverheadTimingLayer::new());
     tracing::subscriber::set_global_default(subscriber)
         .map_err(|e| ObservabilityError::SubscriberInit(e.to_string()))
 }
@@ -396,7 +400,8 @@ fn install_json(
         .with(apply_filter_fixing_tracing_bug(
             tracing_opentelemetry::layer().with_tracer(tracer),
             filter::filter_fn(accept_for_otel),
-        ));
+        ))
+        .with(tensorzero_overhead::OverheadTimingLayer::new());
     tracing::subscriber::set_global_default(subscriber)
         .map_err(|e| ObservabilityError::SubscriberInit(e.to_string()))
 }
@@ -468,7 +473,8 @@ where
         .with(apply_filter_fixing_tracing_bug(
             tracing_opentelemetry::layer().with_tracer(tracer),
             filter::filter_fn(accept_for_otel),
-        ));
+        ))
+        .with(tensorzero_overhead::OverheadTimingLayer::new());
     tracing::subscriber::set_global_default(subscriber)
         .map_err(|e| ObservabilityError::SubscriberInit(e.to_string()))
 }
@@ -491,7 +497,8 @@ where
         .with(apply_filter_fixing_tracing_bug(
             tracing_opentelemetry::layer().with_tracer(tracer),
             filter::filter_fn(accept_for_otel),
-        ));
+        ))
+        .with(tensorzero_overhead::OverheadTimingLayer::new());
     tracing::subscriber::set_global_default(subscriber)
         .map_err(|e| ObservabilityError::SubscriberInit(e.to_string()))
 }
