@@ -82,7 +82,7 @@ impl IntoGenAi<RequestParts> for OpenAIChatCompletionsRequest {
                 })
             });
 
-        let messages_field = match self.messages {
+        let (messages, system_instructions) = match self.messages {
             Fallible::Ok(raw_msgs) => {
                 let mut messages: Vec<GenAiInputMessage> = Vec::new();
                 let mut system_parts: Vec<GenAiPart> = Vec::new();
@@ -104,7 +104,6 @@ impl IntoGenAi<RequestParts> for OpenAIChatCompletionsRequest {
             }
             Fallible::Err(e) => (Some(Fallible::Err(e)), None),
         };
-        let (messages, system_instructions) = messages_field;
 
         let tool_definitions = self
             .tools
