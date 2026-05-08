@@ -9,13 +9,13 @@ pub struct Args {
     #[arg(long)]
     pub config: Option<PathBuf>,
 
-    /// Address to listen on for the public proxy (e.g. "0.0.0.0:3000")
-    #[arg(long, default_value = "0.0.0.0:3000")]
+    /// Address to listen on for the public proxy (e.g. "[::]:3000")
+    #[arg(long, default_value = "[::]:3000")]
     pub bind_address: SocketAddr,
 
-    /// Address to listen on for the admin REST API (e.g. "0.0.0.0:3001").
+    /// Address to listen on for the admin REST API (e.g. "[::]:3001").
     /// Only bound when `[auth] enabled = true` — otherwise the admin
     /// surface is not exposed at all.
-    #[arg(long, default_value = "0.0.0.0:3001")]
+    #[arg(long, default_value = "[::]:3001")]
     pub admin_bind_address: SocketAddr,
 }
