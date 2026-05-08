@@ -1,0 +1,89 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "theme": "mint",
+  "name": "TensorZero Docs",
+  "description": "TensorZero is an open-source stack for industrial-grade LLM applications that unifies an LLM gateway, observability, optimization, evaluation, and experimentation.",
+  "colors": {
+    "primary": "#FF4F00",
+    "light": "#FFB56D",
+    "dark": "#FF4F00"
+  },
+  "favicon": "/favicon.svg",
+  "contextual": {
+    "options": ["copy", "view", "chatgpt", "claude"]
+  },
+  "icons": {
+    "library": "lucide"
+  },
+  "banner": {
+    "content": "**TODO:** Write a message about the new gateway here."
+  },
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Guides",
+        "icon": "book-open",
+        "groups": [
+          {
+            "group": "Introduction",
+            "icon": "sparkles",
+            "pages": ["index"]
+          }
+        ]
+      },
+      {
+        "tab": "Reference",
+        "icon": "code",
+        "pages": [
+          "reference/index",
+          {
+            "group": "Configuration",
+            "icon": "wrench",
+            "pages": ["reference/configuration/index"]
+          },
+          {
+            "group": "API",
+            "icon": "braces",
+            "pages": [
+              "reference/api/index",
+              {
+                "group": "Gateway Endpoints",
+                "pages": ["reference/api/gateway-endpoints/index"]
+              },
+              {
+                "group": "Admin Endpoints",
+                "pages": ["reference/api/admin-endpoints/index"]
+              }
+            ]
+          },
+          {
+            "group": "CLI",
+            "icon": "terminal",
+            "pages": ["reference/cli/index"]
+          }
+        ]
+      }
+    ]
+  },
+  "logo": {
+    "light": "/logo/light.svg",
+    "dark": "/logo/dark.svg",
+    "href": "https://www.tensorzero.com/"
+  },
+  "navbar": {
+    "links": [],
+    "primary": {
+      "type": "github",
+      "href": "https://github.com/tensorzero/tensorzero"
+    }
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/tensorzero/tensorzero",
+      "x": "https://x.com/tensorzero",
+      "linkedin": "https://linkedin.com/company/tensorzero",
+      "slack": "https://www.tensorzero.com/slack",
+      "discord": "https://www.tensorzero.com/discord"
+    }
+  }
+}
