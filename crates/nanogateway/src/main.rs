@@ -10,7 +10,8 @@ use axum::middleware::from_fn_with_state;
 use clap::Parser;
 use nanogateway::proxy;
 use nanogateway_otel::{
-    HttpTraceState, LogFormat, ObservabilityHandle, http_trace_middleware, setup_observability,
+    HttpTraceState, Identity, LogFormat, ObservabilityHandle, http_trace_middleware,
+    setup_observability,
 };
 use std::collections::HashSet;
 use std::process::ExitCode;
@@ -27,7 +28,7 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let mut handle = match setup_observability(LogFormat::Pretty) {
+    let mut handle = match setup_observability(LogFormat::Pretty, Identity::new()) {
         Ok(h) => h,
         Err(e) => {
             // Bootstrap-only path: this runs before the subscriber is

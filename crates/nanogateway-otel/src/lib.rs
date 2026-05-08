@@ -51,10 +51,9 @@ pub use parsers::{
 };
 pub use parts::{RequestParts, ResponseParts, SamplingParams, TokenUsage};
 pub use span_leak_detector::SpanLeakDetector;
-#[cfg(feature = "e2e_tests")]
-pub use subscriber::setup_observability_with_layer;
 pub use subscriber::{
     DelayedOtelEnable, InFlightOtelOnlySpan, LogFormat, ObservabilityError, ObservabilityHandle,
     setup_observability,
 };
 pub use tee::{CapturedBody, TeeStream, tee_stream};
+pub use tracing_subscriber::layer::Identity;
