@@ -213,7 +213,9 @@ fn content_to_parts(
         OpenAIMessageContent::Text(s) => out.push(GenAiPart::Text { content: s }),
         OpenAIMessageContent::Parts(parts) => {
             for part in parts {
-                out.push(convert_content_part(part, errors));
+                if let Some(part) = part.into_ok_or_record("messages.content.parts", errors) {
+                    out.push(convert_content_part(part, errors));
+                }
             }
         }
     }
@@ -227,12 +229,10 @@ fn content_to_value(content: OpenAIMessageContent, errors: &mut Vec<ParseError>)
         OpenAIMessageContent::Parts(parts) => {
             let arr = parts
                 .into_iter()
+                .filter_map(|p| p.into_ok_or_record("messages.content.parts", errors))
                 .map(|p| {
                     let mut obj = p.extra;
-                    if let Some(t) = p
-                        .r#type
-                        .into_ok_or_record("messages.content.parts.type", errors)
-                    {
+                    if let Some(t) = p.r#type {
                         obj.insert("type".to_owned(), Value::String(t));
                     }
                     Value::Object(obj)
@@ -244,11 +244,7 @@ fn content_to_value(content: OpenAIMessageContent, errors: &mut Vec<ParseError>)
 }
 
 fn convert_content_part(part: OpenAIContentPart, errors: &mut Vec<ParseError>) -> GenAiPart {
-    let type_str = part
-        .r#type
-        .as_ref()
-        .and_then(|m| m.into_ok_or_record("content_part.type", errors));
-    match type_str.as_deref() {
+    match part.r#type.as_deref() {
         Some("text") => GenAiPart::Text {
             content: part
                 .extra
@@ -279,8 +275,8 @@ fn convert_content_part(part: OpenAIContentPart, errors: &mut Vec<ParseError>) -
             // Preserve the original shape (including the `type` tag) so
             // downstream consumers can inspect it.
             let mut obj = part.extra;
-            if let Some(type_str) = type_str {
-                obj.insert("type".to_owned(), Value::String(type_str.to_owned()));
+            if let Some(t) = part.r#type {
+                obj.insert("type".to_owned(), Value::String(t));
             }
             GenAiPart::NanogatewayUnknown {
                 content: Value::Object(obj),
@@ -1038,10 +1034,12 @@ mod tests {
         let request = OpenAIChatCompletionsRequest {
             messages: Fallible::Ok(vec![OpenAIMessage {
                 role: ok("user".into()),
-                content: ok(OpenAIMessageContent::Parts(vec![OpenAIContentPart {
-                    r#type: ok("image_url".into()),
-                    extra,
-                }])),
+                content: ok(OpenAIMessageContent::Parts(vec![Fallible::Ok(
+                    OpenAIContentPart {
+                        r#type: Some("image_url".into()),
+                        extra,
+                    },
+                )])),
                 ..Default::default()
             }]),
             ..Default::default()
@@ -1071,10 +1069,12 @@ mod tests {
         let request = OpenAIChatCompletionsRequest {
             messages: Fallible::Ok(vec![OpenAIMessage {
                 role: ok("user".into()),
-                content: ok(OpenAIMessageContent::Parts(vec![OpenAIContentPart {
-                    r#type: ok("input_audio".into()),
-                    extra,
-                }])),
+                content: ok(OpenAIMessageContent::Parts(vec![Fallible::Ok(
+                    OpenAIContentPart {
+                        r#type: Some("input_audio".into()),
+                        extra,
+                    },
+                )])),
                 ..Default::default()
             }]),
             ..Default::default()
@@ -2094,14 +2094,14 @@ mod tests {
                 role: ok("tool".into()),
                 tool_call_id: ok("c1".into()),
                 content: ok(OpenAIMessageContent::Parts(vec![
-                    OpenAIContentPart {
-                        r#type: ok("text".into()),
+                    Fallible::Ok(OpenAIContentPart {
+                        r#type: Some("text".into()),
                         extra: extra1,
-                    },
-                    OpenAIContentPart {
-                        r#type: ok("text".into()),
+                    }),
+                    Fallible::Ok(OpenAIContentPart {
+                        r#type: Some("text".into()),
                         extra: extra2,
-                    },
+                    }),
                 ])),
                 ..Default::default()
             }]),

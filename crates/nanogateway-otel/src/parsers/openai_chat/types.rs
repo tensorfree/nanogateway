@@ -57,7 +57,7 @@ pub enum OpenAIMessageContent {
     /// `"content": "hello"`
     Text(String),
     /// `"content": [{"type": "text", "text": "..."}, ...]`
-    Parts(Vec<OpenAIContentPart>),
+    Parts(Vec<Fallible<OpenAIContentPart>>),
 }
 
 /// One element of `content` when it's an array. We keep the type tag and
@@ -67,7 +67,7 @@ pub enum OpenAIMessageContent {
 #[serde(default)]
 pub struct OpenAIContentPart {
     #[serde(rename = "type")]
-    pub r#type: Option<Fallible<String>>,
+    pub r#type: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
