@@ -230,6 +230,9 @@ fn resolve_env(source: &CredentialSource) -> Result<String, Vec<CredentialError>
                 var_name: var_name.clone(),
             }]
         }),
+        CredentialSource::File(_) => Err(vec![CredentialError::FileSourceUnsupported {
+            service: "GCP",
+        }]),
     }
 }
 
