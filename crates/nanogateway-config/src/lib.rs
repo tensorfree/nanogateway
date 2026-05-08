@@ -1,8 +1,10 @@
+mod auth;
 mod credential;
 mod deep_merge;
 mod literal_or_regex;
 mod observability;
 
+pub use auth::{AuthCacheConfig, AuthConfig};
 pub use credential::{
     Credential, CredentialError, CredentialSource, GcpCredential, LiteralOrCredentialSource,
     ResolvedCredential,
@@ -28,6 +30,12 @@ pub struct Config {
     /// disabled unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set in the environment.
     #[serde(default)]
     pub observability: ObservabilityConfig,
+
+    /// `[auth]` section — API-key authentication for the proxy port plus the
+    /// admin REST API. Off by default; turning it on requires
+    /// `NANOGATEWAY_POSTGRES_URL` and `NANOGATEWAY_ADMIN_API_KEY`.
+    #[serde(default)]
+    pub auth: AuthConfig,
 }
 
 #[expect(

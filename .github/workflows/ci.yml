@@ -37,6 +37,7 @@ jobs:
         working-directory: crates
       - run: cargo deny check
         working-directory: crates
+      - run: ./ci/check-tensorzero-deps.sh
 
   build-gateway-container:
     uses: ./.github/workflows/build-gateway-container.yml

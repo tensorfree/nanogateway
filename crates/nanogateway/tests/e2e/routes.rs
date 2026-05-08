@@ -245,3 +245,64 @@ async fn test_route_regex_denylist() {
         .expect("request failed");
     assert_eq!(resp.status(), 200);
 }
+
+#[tokio::test]
+async fn test_workspace_denylist_ignored_when_auth_off() {
+    // The provider declares a `workspace_denylist`, but with `[auth]` off
+    // there's no authenticated workspace to check against, so the list is
+    // a no-op. Without enforcement skipping, the proxy would have no key
+    // to look up and would 401 instead.
+    let mock_port = start_mock_upstream();
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            workspace_denylist = ["any-workspace"]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/mock/health"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn test_workspace_allowlist_ignored_when_auth_off() {
+    // Same shape, but for the allowlist: with auth off, anonymous requests
+    // shouldn't be filtered by a list that names workspaces nobody can
+    // claim.
+    let mock_port = start_mock_upstream();
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            workspace_allowlist = ["never-matched"]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/mock/health"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+}

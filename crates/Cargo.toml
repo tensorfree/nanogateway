@@ -69,6 +69,22 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json",
 uuid = { version = "1", features = ["v7"] }
 toml = { version = "1", features = ["preserve_order"] }
 
+# Auth — keep `sqlx` feature set + `chrono` / `moka` versions in lockstep with
+# the upstream `tensorzero/tensorzero` workspace, since `tensorzero-auth` is
+# pulled in as a git dep and feature unification crosses workspaces.
+tensorzero-auth = { git = "https://github.com/tensorzero/tensorzero", rev = "b7d3922eecf6a882c0b951b42befea1745ed8d0b" }
+sqlx = { version = "0.9.0-alpha.1", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "postgres",
+    "migrate",
+    "chrono",
+] }
+chrono = { version = "0.4.43", features = ["serde"] }
+moka = { version = "0.12.15", features = ["sync"] }
+subtle = "2"
+sha2 = "0.11"
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

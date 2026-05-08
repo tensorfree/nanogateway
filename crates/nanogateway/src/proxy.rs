@@ -1,5 +1,5 @@
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HeaderName};
@@ -15,6 +15,7 @@ use nanogateway_otel::{
     parse_server_address, parse_server_port, provider_name_for, response_parser_for,
     streaming_response_parser_for, tee_stream, unmapped_span_name,
 };
+use tensorzero_auth::middleware::RequestApiKeyExtension;
 use tensorzero_http::{DEFAULT_HTTP_CLIENT_TIMEOUT, HttpClientError, TensorzeroHttpClient};
 
 use secrecy::ExposeSecret;
@@ -406,11 +407,17 @@ fn parse_provider_from_path(path: &str) -> Option<(&str, &str)> {
 
 /// The single Axum handler for all requests. Proxies to the upstream provider
 /// identified by the first path segment.
+///
+/// The `request_api_key` extractor is `Option`-wrapped because the auth
+/// middleware only inserts `RequestApiKeyExtension` when `[auth] enabled =
+/// true`. When auth is disabled the extension is absent and the workspace
+/// allowlist check is skipped.
 pub async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
+    request_api_key: Option<Extension<RequestApiKeyExtension>>,
     body: Bytes,
 ) -> Result<axum::response::Response, StatusCode> {
     counter!("nanogateway_request_total").increment(1);
@@ -439,6 +446,23 @@ pub async fn proxy_handler(
         return Ok(error_response(
             StatusCode::FORBIDDEN,
             &format!("route not allowed: {path_without_provider}\n"),
+        ));
+    }
+
+    // Workspace allowlist/denylist — only enforced when the request carried
+    // an authenticated key (i.e. when auth is enabled and the middleware
+    // accepted the request). With auth disabled, every key is anonymous so
+    // there's no workspace to check against.
+    if let Some(Extension(ref ext)) = request_api_key
+        && !is_allowed(
+            &ext.key_info.workspace,
+            provider.workspace_allowlist.as_deref(),
+            provider.workspace_denylist.as_deref(),
+        )
+    {
+        return Ok(error_response(
+            StatusCode::FORBIDDEN,
+            &format!("workspace not allowed: {}\n", ext.key_info.workspace),
         ));
     }
 
@@ -545,7 +569,7 @@ pub async fn proxy_handler(
     // and reqwest derives `Host` (HTTP/1.1) or `:authority` (HTTP/2) from the request URL.
     // Setting `host` explicitly conflicts with `:authority` over HTTP/2 and some upstreams
     // (notably Google's) respond with PROTOCOL_ERROR.
-    let mut upstream_headers = filter_proxy_headers(&headers);
+    let mut upstream_headers = filter_proxy_headers(&headers, state.config.auth.enabled);
 
     // Inject credential (insert overrides any matching downstream header).
     match credential {
@@ -807,7 +831,7 @@ pub async fn proxy_handler(
         None => Body::from_stream(resp_body),
     };
 
-    let filtered_resp_headers = filter_proxy_headers(&resp_headers);
+    let filtered_resp_headers = filter_proxy_headers(&resp_headers, false);
     let mut response = axum::response::Response::builder().status(status);
     for (name, value) in &filtered_resp_headers {
         response = response.header(name, value);
@@ -824,6 +848,8 @@ const RESPONSE_BODY_CAP_BYTES: usize = 4 * 1024 * 1024;
 
 /// Headers that a proxy must not forward (RFC 7230 §6.1 hop-by-hop headers,
 /// plus `host` and `content-length` which the proxy sets itself).
+///
+/// `authorization` is handled separately — see [`filter_proxy_headers`].
 const PROXY_SKIP_HEADERS: &[&str] = &[
     "host",
     "content-length",
@@ -840,7 +866,14 @@ const PROXY_SKIP_HEADERS: &[&str] = &[
 
 /// Filters headers for proxying: removes hop-by-hop headers (RFC 7230 §6.1),
 /// `host`, `content-length`, and any headers listed in the `Connection` header.
-fn filter_proxy_headers(headers: &HeaderMap) -> HeaderMap {
+///
+/// When `strip_authorization` is true the client's `authorization` header is
+/// also removed. Set this when auth is enabled, because that header carries
+/// the client's nanogateway key and would otherwise leak upstream for
+/// providers configured with `ResolvedCredential::None`. With auth disabled
+/// there is no gateway key, so the client's `authorization` is passed
+/// through to support local LLMs and BYO-key setups.
+fn filter_proxy_headers(headers: &HeaderMap, strip_authorization: bool) -> HeaderMap {
     // The `Connection` header may list additional per-connection headers to strip.
     let connection_headers: Vec<String> = headers
         .get_all("connection")
@@ -853,10 +886,10 @@ fn filter_proxy_headers(headers: &HeaderMap) -> HeaderMap {
     let mut filtered = HeaderMap::new();
     for (name, value) in headers {
         let name_str = name.as_str();
-        if !PROXY_SKIP_HEADERS.contains(&name_str)
-            && !connection_headers.iter().any(|h| h == name_str)
-            && let Ok(n) = HeaderName::from_bytes(name_str.as_bytes())
-        {
+        let skip = PROXY_SKIP_HEADERS.contains(&name_str)
+            || (strip_authorization && name_str == "authorization")
+            || connection_headers.iter().any(|h| h == name_str);
+        if !skip && let Ok(n) = HeaderName::from_bytes(name_str.as_bytes()) {
             filtered.append(n, value.clone());
         }
     }
@@ -917,7 +950,7 @@ mod tests {
             ("accept", "*/*"),
             ("x-custom", "value"),
         ]);
-        let filtered = filter_proxy_headers(&headers);
+        let filtered = filter_proxy_headers(&headers, true);
         assert_eq!(filtered.get("content-type").unwrap(), "application/json");
         assert_eq!(filtered.get("accept").unwrap(), "*/*");
         assert_eq!(filtered.get("x-custom").unwrap(), "value");
@@ -936,8 +969,37 @@ mod tests {
             ("proxy-authenticate", "Basic"),
             ("proxy-authorization", "Basic abc"),
         ]);
-        let filtered = filter_proxy_headers(&headers);
+        let filtered = filter_proxy_headers(&headers, true);
         assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered.get("content-type").unwrap(), "application/json");
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_strips_authorization_when_auth_enabled() {
+        // With auth enabled, the client's `authorization` is their nanogateway
+        // key and must not leak upstream for `ResolvedCredential::None`
+        // providers (the provider credential, if any, is injected by the
+        // caller after this filter runs).
+        let headers = header_map(&[
+            ("authorization", "Bearer sk-t0-secret"),
+            ("content-type", "application/json"),
+        ]);
+        let filtered = filter_proxy_headers(&headers, true);
+        assert!(filtered.get("authorization").is_none());
+        assert_eq!(filtered.get("content-type").unwrap(), "application/json");
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_passes_authorization_when_auth_disabled() {
+        // With auth disabled, there's no gateway key — the client's
+        // `authorization` header is meant for the upstream (e.g. local LLMs,
+        // BYO-key setups) and must be forwarded.
+        let headers = header_map(&[
+            ("authorization", "Bearer client-key"),
+            ("content-type", "application/json"),
+        ]);
+        let filtered = filter_proxy_headers(&headers, false);
+        assert_eq!(filtered.get("authorization").unwrap(), "Bearer client-key");
         assert_eq!(filtered.get("content-type").unwrap(), "application/json");
     }
 
@@ -948,7 +1010,7 @@ mod tests {
             ("content-length", "42"),
             ("accept", "*/*"),
         ]);
-        let filtered = filter_proxy_headers(&headers);
+        let filtered = filter_proxy_headers(&headers, true);
         assert!(filtered.get("host").is_none());
         assert!(filtered.get("content-length").is_none());
         assert_eq!(filtered.get("accept").unwrap(), "*/*");
@@ -961,7 +1023,7 @@ mod tests {
             ("x-custom-hop", "secret"),
             ("x-other", "keep"),
         ]);
-        let filtered = filter_proxy_headers(&headers);
+        let filtered = filter_proxy_headers(&headers, true);
         assert!(filtered.get("connection").is_none());
         assert!(filtered.get("x-custom-hop").is_none());
         assert_eq!(filtered.get("x-other").unwrap(), "keep");
@@ -975,7 +1037,7 @@ mod tests {
             ("set-cookie", "c=3"),
             ("x-single", "only-one"),
         ]);
-        let filtered = filter_proxy_headers(&headers);
+        let filtered = filter_proxy_headers(&headers, true);
         let cookies: Vec<&str> = filtered
             .get_all("set-cookie")
             .iter()
@@ -993,7 +1055,7 @@ mod tests {
             ("x-custom-hop", "secret"),
             ("x-other", "keep"),
         ]);
-        let filtered = filter_proxy_headers(&headers);
+        let filtered = filter_proxy_headers(&headers, true);
         assert!(filtered.get("connection").is_none());
         assert!(filtered.get("x-custom-hop").is_none());
         assert_eq!(filtered.get("x-other").unwrap(), "keep");
@@ -1002,7 +1064,7 @@ mod tests {
     #[test]
     fn test_filter_proxy_headers_empty() {
         let headers = HeaderMap::new();
-        let filtered = filter_proxy_headers(&headers);
+        let filtered = filter_proxy_headers(&headers, true);
         assert!(filtered.is_empty());
     }
 

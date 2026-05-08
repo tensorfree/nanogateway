@@ -93,6 +93,31 @@ async fn test_credential_none_no_auth_header() {
     );
 }
 
+/// With auth disabled and no provider credential, the client's `Authorization`
+/// header must be forwarded upstream — supports local LLMs and BYO-key setups
+/// (e.g. coding agent subscriptions where the client supplies its own token).
+#[tokio::test]
+async fn test_client_authorization_passes_through_when_auth_disabled() {
+    let mock_port = start_mock_upstream();
+    let tmp = write_mock_provider_config(mock_port);
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/mock/headers"))
+        .header("Authorization", "Bearer client-supplied-token")
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(
+        body["authorization"], "Bearer client-supplied-token",
+        "client Authorization should pass through when auth is disabled, got: {body}"
+    );
+}
+
 #[tokio::test]
 async fn test_special_route_credential_overrides_top_level() {
     let mock_port = start_mock_upstream();

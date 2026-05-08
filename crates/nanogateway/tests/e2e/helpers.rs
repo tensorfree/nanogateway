@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 
 use axum::Json;
 use axum::body::Body;
@@ -474,4 +475,144 @@ pub fn write_config(toml: &str) -> tempfile::NamedTempFile {
     let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
     tmp.write_all(toml.as_bytes()).expect("write temp file");
     tmp
+}
+
+/// Reads `NANOGATEWAY_POSTGRES_URL`, panicking if it's unset or empty.
+/// Auth tests require Postgres — run `docker compose up postgres -d`
+/// (or point `NANOGATEWAY_POSTGRES_URL` at any reachable Postgres) before
+/// running them.
+pub fn postgres_url() -> String {
+    let url = std::env::var("NANOGATEWAY_POSTGRES_URL").unwrap_or_default();
+    assert!(
+        !url.is_empty(),
+        "NANOGATEWAY_POSTGRES_URL must be set for auth e2e tests"
+    );
+    url
+}
+
+/// Auth-enabled gateway subprocess holding both the proxy port and the
+/// admin port the binary discovered at startup. Like [`GatewayProcess`],
+/// the child is killed on drop.
+pub struct AuthGateway {
+    child: Child,
+    proxy_port: u16,
+    admin_port: u16,
+    admin_api_key: String,
+}
+
+impl AuthGateway {
+    pub fn proxy_url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.proxy_port)
+    }
+
+    pub fn admin_url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.admin_port)
+    }
+
+    pub fn admin_api_key(&self) -> &str {
+        &self.admin_api_key
+    }
+}
+
+impl Drop for AuthGateway {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Spawns the gateway with auth enabled, on OS-assigned ports for both the
+/// proxy and the admin listener. Parses the two `proxy listening on ...` /
+/// `admin API listening on ...` log lines emitted by `main.rs` to discover
+/// the bound ports.
+///
+/// The caller supplies the proxy-side TOML config (which must enable auth
+/// and point providers at whatever mock upstream the test uses). Postgres
+/// URL and admin API key are wired through env vars.
+pub fn start_auth_gateway(
+    config_toml: &str,
+    postgres_url: &str,
+    admin_api_key: &str,
+) -> AuthGateway {
+    let config_file = write_config(config_toml);
+
+    let mut cmd = nanogateway_bin();
+    cmd.args([
+        "--bind-address",
+        "127.0.0.1:0",
+        "--admin-bind-address",
+        "127.0.0.1:0",
+        "--config",
+        config_file.path().to_str().expect("valid path"),
+    ]);
+    cmd.env("NANOGATEWAY_POSTGRES_URL", postgres_url);
+    cmd.env("NANOGATEWAY_ADMIN_API_KEY", admin_api_key);
+    cmd.env("RUST_LOG", "info");
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().expect("failed to spawn gateway");
+    let stdout = child.stdout.take().expect("stdout");
+    let stderr = child.stderr.take().expect("stderr");
+
+    // Drain stderr in a background thread so the gateway doesn't block on
+    // log writes once stderr's pipe buffer fills up.
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for _ in reader.lines() {}
+    });
+
+    let reader = BufReader::new(stdout);
+    let mut proxy_port = None;
+    let mut admin_port = None;
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in reader.lines() {
+            match line {
+                Ok(l) => {
+                    if line_tx.send(l).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline && (proxy_port.is_none() || admin_port.is_none()) {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match line_rx.recv_timeout(remaining) {
+            Ok(line) => {
+                if let Some(rest) = line.split_once("proxy listening on ") {
+                    proxy_port = parse_port_from_addr(rest.1);
+                } else if let Some(rest) = line.split_once("admin API listening on ") {
+                    admin_port = parse_port_from_addr(rest.1);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let proxy_port = proxy_port.expect("gateway did not log proxy listening address");
+    let admin_port = admin_port.expect("gateway did not log admin listening address");
+
+    AuthGateway {
+        child,
+        proxy_port,
+        admin_port,
+        admin_api_key: admin_api_key.to_owned(),
+    }
+}
+
+fn parse_port_from_addr(addr: &str) -> Option<u16> {
+    addr.trim().rsplit(':').next().and_then(|p| {
+        // Strip any trailing non-digit characters that might come from log
+        // timestamps or color codes.
+        p.chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .ok()
+    })
 }
