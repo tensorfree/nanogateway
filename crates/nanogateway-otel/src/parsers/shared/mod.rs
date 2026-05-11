@@ -7,9 +7,37 @@
 
 pub mod sse;
 
-use crate::loose::{ParseErr, ParseErrorKind};
+use crate::loose::{Fallible, ParseErr, ParseErrorKind};
 use nanogateway_genai_types::{GenAiKnownRole, GenAiRole};
 use std::sync::Arc;
+
+// =============================================================================
+// Helpers — unwrap / propagate Fallible
+// =============================================================================
+
+/// Drop `Fallible::Err` to `None`, keeping `Fallible::Ok` value of an
+/// `Option<Fallible<T>>`. Used by stage-2 mappers to extract a usable
+/// payload while letting the side-channel `ParseErrorScope` carry the error.
+pub fn opt_into_ok<T>(f: Option<Fallible<T>>) -> Option<T> {
+    f.and_then(Fallible::into_ok)
+}
+
+/// Wrap an `Option<T>` as `Option<Fallible<T>>` for output. Used when the
+/// downstream value is freshly constructed in stage-2 (no parse error to
+/// preserve).
+pub fn wrap_ok<T>(v: Option<T>) -> Option<Fallible<T>> {
+    v.map(Fallible::Ok)
+}
+
+/// `Some(Fallible::Ok(v))` if `v` is non-empty; `None` otherwise. Used for
+/// collection fields that drop entirely when the parser produced nothing.
+pub fn ok_nonempty<T>(v: Vec<T>) -> Option<Fallible<Vec<T>>> {
+    if v.is_empty() {
+        None
+    } else {
+        Some(Fallible::Ok(v))
+    }
+}
 
 /// Map a wire-format role string to a [`GenAiRole`]. Used by both the OpenAI
 /// and Anthropic parsers — the four canonical roles overlap exactly, and an
@@ -30,6 +58,30 @@ pub fn role_to_genai(role: &str, errors: &mut Vec<Arc<ParseErr>>) -> GenAiRole {
                 other.to_owned(),
             ));
             GenAiRole::Custom(other.to_owned())
+        }
+    }
+}
+
+// =============================================================================
+// Test helpers — Fallible unwrapping for assertions
+// =============================================================================
+
+#[cfg(test)]
+pub(crate) mod test_helpers {
+    use crate::loose::Fallible;
+
+    /// Extract `&T` from `Option<Fallible<T>>` or panic. Test-only convenience.
+    pub(crate) fn opt_ok<T>(f: &Option<Fallible<T>>) -> &T {
+        f.as_ref()
+            .and_then(Fallible::as_ok)
+            .expect("expected Some(Fallible::Ok(_))")
+    }
+
+    /// Unwrap `Fallible::Ok` for assertion purposes; panic on `Err`.
+    pub(crate) fn unwrap_ok<T>(f: Fallible<T>) -> T {
+        match f {
+            Fallible::Ok(v) => v,
+            Fallible::Err(e) => panic!("expected Ok, got Err: {e:?}"),
         }
     }
 }

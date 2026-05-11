@@ -15,9 +15,9 @@
 
 pub mod types;
 
-use crate::extractor::{IntoGenAi, LooseParseFromBytes};
+use crate::extractor::{IntoGenAi, LooseParseFromBytes, loose_extract};
 use crate::loose::{Fallible, Loose, ParseErr, ParseErrorKind};
-use crate::parsers::shared::{role_to_genai, sse};
+use crate::parsers::shared::{ok_nonempty, opt_into_ok, role_to_genai, sse, wrap_ok};
 use crate::parts::{RequestParts, ResponseParts, SamplingParams, TokenUsage};
 use nanogateway_genai_types::{
     GenAiFinishReason, GenAiInputMessage, GenAiKnownFinishReason, GenAiKnownModality,
@@ -44,68 +44,84 @@ impl IntoGenAi<RequestParts> for AnthropicMessagesRequest {
         let mut errors = Vec::new();
 
         let sampling = SamplingParams {
-            temperature: self.temperature.map(Fallible::Ok),
-            top_p: self.top_p.map(Fallible::Ok),
-            top_k: self.top_k.map(|k| Fallible::Ok(k as f64)),
-            max_tokens: self.max_tokens.map(Fallible::Ok),
+            temperature: self.temperature,
+            top_p: self.top_p,
+            top_k: self.top_k.map(|f| f.map(|k| k as f64)),
+            max_tokens: self.max_tokens,
             // Anthropic has no frequency/presence penalties.
             frequency_penalty: None,
             presence_penalty: None,
         };
 
-        let system_instructions: Option<Fallible<Vec<GenAiPart>>> = self
-            .system
-            .map(|s| match s {
-                AnthropicSystem::Text(t) => vec![GenAiPart::Text { content: t }],
-                AnthropicSystem::Blocks(blocks) => blocks
-                    .into_iter()
-                    .map(|b| convert_content_block(b, &mut errors))
-                    .collect(),
-            })
-            .filter(|p: &Vec<GenAiPart>| !p.is_empty())
-            .map(Fallible::Ok);
+        let system_instructions: Option<Fallible<Vec<GenAiPart>>> = match self.system {
+            Some(Fallible::Ok(s)) => {
+                let parts = match s {
+                    AnthropicSystem::Text(t) => vec![GenAiPart::Text { content: t }],
+                    AnthropicSystem::Blocks(blocks) => blocks
+                        .into_iter()
+                        .map(|b| convert_content_block(b, &mut errors))
+                        .collect(),
+                };
+                ok_nonempty(parts)
+            }
+            Some(Fallible::Err(e)) => Some(Fallible::Err(e)),
+            None => None,
+        };
 
-        let mut messages: Vec<GenAiInputMessage> = Vec::new();
-        for msg in self.messages {
-            let role = role_to_genai(msg.role.as_deref().unwrap_or(""), &mut errors);
-            let parts = match msg.content {
-                Some(AnthropicContent::Text(t)) => vec![GenAiPart::Text { content: t }],
-                Some(AnthropicContent::Blocks(blocks)) => blocks
-                    .into_iter()
-                    .map(|b| convert_content_block(b, &mut errors))
-                    .collect(),
-                None => Vec::new(),
-            };
-            messages.push(GenAiInputMessage {
-                role,
-                parts,
-                name: None,
-            });
-        }
+        // Split `messages` into the OTel-shaped list. If the wire value
+        // failed to deserialize as a Vec, propagate the single error onto
+        // `messages`.
+        let messages: Option<Fallible<Vec<GenAiInputMessage>>> = match self.messages {
+            Fallible::Ok(msgs) => {
+                let mut out: Vec<GenAiInputMessage> = Vec::new();
+                for msg in msgs {
+                    let role_str = opt_into_ok(msg.role).unwrap_or_default();
+                    let role = role_to_genai(role_str.as_str(), &mut errors);
+                    let parts = match opt_into_ok(msg.content) {
+                        Some(AnthropicContent::Text(t)) => vec![GenAiPart::Text { content: t }],
+                        Some(AnthropicContent::Blocks(blocks)) => blocks
+                            .into_iter()
+                            .map(|b| convert_content_block(b, &mut errors))
+                            .collect(),
+                        None => Vec::new(),
+                    };
+                    out.push(GenAiInputMessage {
+                        role,
+                        parts,
+                        name: None,
+                    });
+                }
+                ok_nonempty(out)
+            }
+            Fallible::Err(e) => Some(Fallible::Err(e)),
+        };
 
-        let tool_definitions: Option<Fallible<Vec<GenAiToolDefinition>>> = self
-            .tools
-            .map(|tools| Fallible::Ok(tools.into_iter().map(convert_tool).collect()));
-
-        let stop_sequences: Option<Fallible<Vec<String>>> = self.stop_sequences.map(Fallible::Ok);
+        let tool_definitions: Option<Fallible<Vec<GenAiToolDefinition>>> = match self.tools {
+            Some(Fallible::Ok(tools)) => {
+                let defs: Vec<GenAiToolDefinition> = tools.into_iter().map(convert_tool).collect();
+                ok_nonempty(defs)
+            }
+            Some(Fallible::Err(e)) => Some(Fallible::Err(e)),
+            None => None,
+        };
 
         let parts = RequestParts {
-            model: self.model.map(Fallible::Ok),
-            messages: Some(messages).filter(|m| !m.is_empty()).map(Fallible::Ok),
+            model: self.model,
+            messages,
             system_instructions,
             tool_definitions,
             sampling,
-            stream: self.stream.map(Fallible::Ok),
+            stream: self.stream,
             // Anthropic Messages doesn't expose a request-level seed.
             seed: None,
-            stop_sequences,
+            stop_sequences: self.stop_sequences,
             // Anthropic doesn't have an `n` choice-count parameter (always 1).
             choice_count: None,
             // Anthropic doesn't expose `response_format`.
             output_type: None,
-            tool_choice: self.tool_choice.map(Fallible::Ok),
-            request_metadata: self.metadata.map(Fallible::Ok),
-            reasoning: self.thinking.map(Fallible::Ok),
+            tool_choice: self.tool_choice,
+            request_metadata: self.metadata,
+            reasoning: self.thinking,
         };
 
         Loose {
@@ -119,24 +135,21 @@ impl IntoGenAi<ResponseParts> for AnthropicMessagesResponse {
     fn into_gen_ai(self) -> Loose<ResponseParts> {
         let mut errors = Vec::new();
 
-        let usage = self
-            .usage
-            .map(|u| TokenUsage {
-                input: u.input_tokens.map(Fallible::Ok),
-                output: u.output_tokens.map(Fallible::Ok),
-                cache_creation: u.cache_creation_input_tokens.map(Fallible::Ok),
-                cache_read: u.cache_read_input_tokens.map(Fallible::Ok),
-            })
-            .unwrap_or_default();
+        let usage: TokenUsage = match opt_into_ok(self.usage) {
+            Some(u) => TokenUsage {
+                input: u.input_tokens,
+                output: u.output_tokens,
+                cache_creation: u.cache_creation_input_tokens,
+                cache_read: u.cache_read_input_tokens,
+            },
+            None => TokenUsage::default(),
+        };
 
-        let role = role_to_genai(self.role.as_deref().unwrap_or("assistant"), &mut errors);
-        let parts: Vec<GenAiPart> = self
-            .content
-            .into_iter()
-            .map(|b| convert_content_block(b, &mut errors))
-            .collect();
+        let role_str = opt_into_ok(self.role).unwrap_or_else(|| "assistant".to_owned());
+        let role = role_to_genai(role_str.as_str(), &mut errors);
 
-        let finish_reason = stop_reason_to_genai(self.stop_reason.as_deref(), &mut errors);
+        let stop_reason_owned = opt_into_ok(self.stop_reason);
+        let finish_reason = stop_reason_to_genai(stop_reason_owned.as_deref(), &mut errors);
 
         // Anthropic returns one message per response (no `n`). Skip the
         // synthetic message if the response carries no id and no content —
@@ -146,24 +159,36 @@ impl IntoGenAi<ResponseParts> for AnthropicMessagesResponse {
         let (messages, finish_reasons): (
             Option<Fallible<Vec<GenAiOutputMessage>>>,
             Option<Fallible<Vec<GenAiFinishReason>>>,
-        ) = if parts.is_empty() && self.id.is_none() {
-            (None, None)
-        } else {
-            (
-                Some(Fallible::Ok(vec![GenAiOutputMessage {
-                    role,
-                    parts,
-                    finish_reason: finish_reason.clone(),
-                    name: None,
-                }])),
-                Some(Fallible::Ok(vec![finish_reason])),
-            )
+        ) = match self.content {
+            Fallible::Ok(content_blocks) => {
+                let parts: Vec<GenAiPart> = content_blocks
+                    .into_iter()
+                    .map(|b| convert_content_block(b, &mut errors))
+                    .collect();
+                let id_present = self.id.as_ref().and_then(Fallible::as_ok).is_some();
+                if parts.is_empty() && !id_present {
+                    (None, None)
+                } else {
+                    (
+                        Some(Fallible::Ok(vec![GenAiOutputMessage {
+                            role,
+                            parts,
+                            finish_reason: finish_reason.clone(),
+                            name: None,
+                        }])),
+                        Some(Fallible::Ok(vec![finish_reason])),
+                    )
+                }
+            }
+            // Whole-content shape failure: attach the error to `messages`;
+            // leave `finish_reasons` as `None` (matches the OpenAI parser).
+            Fallible::Err(e) => (Some(Fallible::Err(e)), None),
         };
 
         let parts = ResponseParts {
             messages,
-            response_id: self.id.map(Fallible::Ok),
-            response_model: self.model.map(Fallible::Ok),
+            response_id: self.id,
+            response_model: self.model,
             finish_reasons,
             usage,
         };
@@ -228,17 +253,19 @@ impl IntoGenAi<ResponseParts> for AnthropicMessagesStream {
     }
 }
 
-/// Two-stage convenience entry points used by `parsers/mod.rs`.
+/// Two-stage convenience entry points used by `parsers/mod.rs`. Delegate to
+/// [`loose_extract`], which wraps the two stages in a `ParseErrorScope` so
+/// per-field `Fallible` failures merge into `Loose<T>.errors`.
 pub fn parse_request(bytes: &[u8]) -> Loose<RequestParts> {
-    AnthropicMessagesRequest::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai)
+    loose_extract::<AnthropicMessagesRequest, RequestParts>(bytes)
 }
 
 pub fn parse_response(bytes: &[u8]) -> Loose<ResponseParts> {
-    AnthropicMessagesResponse::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai)
+    loose_extract::<AnthropicMessagesResponse, ResponseParts>(bytes)
 }
 
 pub fn parse_streaming_response(bytes: &[u8]) -> Loose<ResponseParts> {
-    AnthropicMessagesStream::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai)
+    loose_extract::<AnthropicMessagesStream, ResponseParts>(bytes)
 }
 
 // =============================================================================
@@ -265,11 +292,11 @@ fn aggregate_stream(
     events: Vec<AnthropicStreamEvent>,
     errors: &mut Vec<Arc<ParseErr>>,
 ) -> AnthropicMessagesResponse {
-    let mut id = None;
-    let mut model = None;
-    let mut role = None;
-    let mut stop_reason = None;
-    let mut stop_sequence = None;
+    let mut id: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut role: Option<String> = None;
+    let mut stop_reason: Option<String> = None;
+    let mut stop_sequence: Option<String> = None;
     // Usage may arrive partially in `message_start` (input_tokens) and
     // again in `message_delta` (output_tokens, cache_*). We merge fields
     // rather than last-write-wins.
@@ -281,35 +308,40 @@ fn aggregate_stream(
 
     for event in events {
         match event {
-            AnthropicStreamEvent::MessageStart(MessageStart { message: Some(m) }) => {
+            AnthropicStreamEvent::MessageStart(start) => {
+                let Some(m) = opt_into_ok(start.message) else {
+                    continue;
+                };
                 if id.is_none() {
-                    id = m.id;
+                    id = opt_into_ok(m.id);
                 }
                 if model.is_none() {
-                    model = m.model;
+                    model = opt_into_ok(m.model);
                 }
                 if role.is_none() {
-                    role = m.role;
+                    role = opt_into_ok(m.role);
                 }
-                if let Some(u) = m.usage {
-                    if u.input_tokens.is_some() {
-                        input_tokens = u.input_tokens;
+                if let Some(u) = opt_into_ok(m.usage) {
+                    if let Some(v) = opt_into_ok(u.input_tokens) {
+                        input_tokens = Some(v);
                     }
-                    if u.output_tokens.is_some() {
-                        output_tokens = u.output_tokens;
+                    if let Some(v) = opt_into_ok(u.output_tokens) {
+                        output_tokens = Some(v);
                     }
-                    if u.cache_creation_input_tokens.is_some() {
-                        cache_creation = u.cache_creation_input_tokens;
+                    if let Some(v) = opt_into_ok(u.cache_creation_input_tokens) {
+                        cache_creation = Some(v);
                     }
-                    if u.cache_read_input_tokens.is_some() {
-                        cache_read = u.cache_read_input_tokens;
+                    if let Some(v) = opt_into_ok(u.cache_read_input_tokens) {
+                        cache_read = Some(v);
                     }
                 }
             }
-            AnthropicStreamEvent::ContentBlockStart(ContentBlockStart {
-                index: Some(idx),
-                content_block: Some(cb),
-            }) => {
+            AnthropicStreamEvent::ContentBlockStart(start) => {
+                let (Some(idx), Some(cb)) =
+                    (opt_into_ok(start.index), opt_into_ok(start.content_block))
+                else {
+                    continue;
+                };
                 blocks.insert(
                     idx,
                     BlockAcc {
@@ -318,13 +350,13 @@ fn aggregate_stream(
                     },
                 );
             }
-            AnthropicStreamEvent::ContentBlockDelta(ContentBlockDelta {
-                index: Some(idx),
-                delta: Some(delta),
-            }) => {
+            AnthropicStreamEvent::ContentBlockDelta(d) => {
+                let (Some(idx), Some(delta)) = (opt_into_ok(d.index), opt_into_ok(d.delta)) else {
+                    continue;
+                };
                 let acc = blocks.entry(idx).or_default();
-                let dtype = delta.r#type.as_deref().unwrap_or("");
-                match dtype {
+                let dtype_owned = opt_into_ok(delta.r#type).unwrap_or_default();
+                match dtype_owned.as_str() {
                     "text_delta" => {
                         if let Some(s) = delta.extra.get("text").and_then(Value::as_str) {
                             acc.text.push_str(s);
@@ -347,29 +379,28 @@ fn aggregate_stream(
                 }
             }
             AnthropicStreamEvent::MessageDelta(MessageDelta { delta, usage }) => {
-                if let Some(d) = delta {
-                    if d.stop_reason.is_some() {
-                        stop_reason = d.stop_reason;
+                if let Some(d) = opt_into_ok(delta) {
+                    if let Some(v) = opt_into_ok(d.stop_reason) {
+                        stop_reason = Some(v);
                     }
-                    if d.stop_sequence.is_some() {
-                        stop_sequence = d.stop_sequence;
+                    if let Some(v) = opt_into_ok(d.stop_sequence) {
+                        stop_sequence = Some(v);
                     }
                 }
-                if let Some(u) = usage {
-                    if u.output_tokens.is_some() {
-                        output_tokens = u.output_tokens;
+                if let Some(u) = opt_into_ok(usage) {
+                    if let Some(v) = opt_into_ok(u.output_tokens) {
+                        output_tokens = Some(v);
                     }
-                    if u.cache_creation_input_tokens.is_some() {
-                        cache_creation = u.cache_creation_input_tokens;
+                    if let Some(v) = opt_into_ok(u.cache_creation_input_tokens) {
+                        cache_creation = Some(v);
                     }
-                    if u.cache_read_input_tokens.is_some() {
-                        cache_read = u.cache_read_input_tokens;
+                    if let Some(v) = opt_into_ok(u.cache_read_input_tokens) {
+                        cache_read = Some(v);
                     }
                 }
             }
             AnthropicStreamEvent::Error(e) => {
-                let ctx = e
-                    .error
+                let ctx = opt_into_ok(e.error)
                     .as_ref()
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "anthropic stream error".to_owned());
@@ -386,12 +417,12 @@ fn aggregate_stream(
         || cache_creation.is_some()
         || cache_read.is_some()
     {
-        Some(AnthropicUsage {
-            input_tokens,
-            output_tokens,
-            cache_creation_input_tokens: cache_creation,
-            cache_read_input_tokens: cache_read,
-        })
+        Some(Fallible::Ok(AnthropicUsage {
+            input_tokens: wrap_ok(input_tokens),
+            output_tokens: wrap_ok(output_tokens),
+            cache_creation_input_tokens: wrap_ok(cache_creation),
+            cache_read_input_tokens: wrap_ok(cache_read),
+        }))
     } else {
         None
     };
@@ -405,13 +436,13 @@ fn aggregate_stream(
         .collect();
 
     AnthropicMessagesResponse {
-        id,
-        r#type: Some("message".to_owned()),
-        role,
-        model,
-        content,
-        stop_reason,
-        stop_sequence,
+        id: wrap_ok(id),
+        r#type: Some(Fallible::Ok("message".to_owned())),
+        role: wrap_ok(role),
+        model: wrap_ok(model),
+        content: Fallible::Ok(content),
+        stop_reason: wrap_ok(stop_reason),
+        stop_sequence: wrap_ok(stop_sequence),
         usage,
     }
 }
@@ -423,7 +454,12 @@ fn aggregate_stream(
 /// will JSON-parse it during mapping).
 fn materialize_block(acc: BlockAcc, errors: &mut Vec<Arc<ParseErr>>) -> AnthropicContentBlock {
     let mut out = acc.seed;
-    let block_type = out.r#type.as_deref().unwrap_or("").to_owned();
+    let block_type = out
+        .r#type
+        .as_ref()
+        .and_then(Fallible::as_ok)
+        .cloned()
+        .unwrap_or_default();
     match block_type.as_str() {
         "text" => {
             // Replace the seed's `text` with the accumulated string. Seed
@@ -487,7 +523,10 @@ fn convert_tool(tool: AnthropicTool) -> GenAiToolDefinition {
         input_schema,
         mut extra,
     } = tool;
-    let name = name.unwrap_or_default();
+    let r#type = opt_into_ok(r#type);
+    let name = opt_into_ok(name).unwrap_or_default();
+    let description = opt_into_ok(description);
+    let input_schema = opt_into_ok(input_schema);
     let is_custom = matches!(r#type.as_deref(), None | Some("custom"));
     if is_custom {
         return GenAiToolDefinition::Function {
@@ -516,7 +555,7 @@ fn convert_content_block(
     block: AnthropicContentBlock,
     errors: &mut Vec<Arc<ParseErr>>,
 ) -> GenAiPart {
-    let block_type = block.r#type.as_deref().unwrap_or("").to_owned();
+    let block_type = opt_into_ok(block.r#type).unwrap_or_default();
     let mut extra = block.extra;
     match block_type.as_str() {
         "text" => GenAiPart::Text {
@@ -663,23 +702,9 @@ fn stop_reason_to_genai(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parsers::shared::test_helpers::{opt_ok, unwrap_ok as ok};
     use nanogateway_genai_types::GenAiKnownRole;
     use serde_json::json;
-
-    /// Unwrap `Fallible::Ok` for assertion purposes; panic on `Err`.
-    fn ok<T>(f: Fallible<T>) -> T {
-        match f {
-            Fallible::Ok(v) => v,
-            Fallible::Err(e) => panic!("expected Ok, got Err: {e:?}"),
-        }
-    }
-
-    /// `&T` from `Option<Fallible<T>>`.
-    fn opt_ok<T>(f: &Option<Fallible<T>>) -> &T {
-        f.as_ref()
-            .and_then(Fallible::as_ok)
-            .expect("expected Some(Fallible::Ok(_))")
-    }
 
     // ---- Request ----------------------------------------------------------
 

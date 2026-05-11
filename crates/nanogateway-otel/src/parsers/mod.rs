@@ -106,15 +106,8 @@ pub fn parse_streaming_response_for(route: &SpecialRoute, bytes: &[u8]) -> Loose
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::loose::Fallible;
+    use crate::parsers::shared::test_helpers::opt_ok;
     use nanogateway_config::LiteralOrRegex;
-
-    /// Extract `&T` from `Option<Fallible<T>>` for assertion purposes.
-    fn opt_ok<T>(f: &Option<Fallible<T>>) -> &T {
-        f.as_ref()
-            .and_then(Fallible::as_ok)
-            .expect("expected Some(Fallible::Ok(_))")
-    }
 
     fn lit(s: &str) -> LiteralOrRegex {
         LiteralOrRegex::Literal(s.into())

@@ -16,7 +16,13 @@
 //! `message_delta` / `message_stop`) with explicit content-block lifecycle
 //! — quite different from OpenAI's per-chunk `delta` shape. The mirror
 //! types here cover both wire formats.
+//!
+//! Every leaf field is wrapped with [`Fallible`]: `Option<T>` becomes
+//! `Option<Fallible<T>>`, and `Vec<T>` becomes `Fallible<Vec<T>>` — the
+//! `Fallible` lives outside the `Vec`, so a single bad value at one field
+//! never sinks the rest of the request.
 
+use crate::loose::Fallible;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -27,35 +33,35 @@ use serde_json::{Map, Value};
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct AnthropicMessagesRequest {
-    pub model: Option<String>,
-    pub messages: Vec<AnthropicMessage>,
+    pub model: Option<Fallible<String>>,
+    pub messages: Fallible<Vec<AnthropicMessage>>,
     /// Top-level system instructions. May be a string or a list of content
     /// blocks (all text-typed in practice; cache-control variants exist).
-    pub system: Option<AnthropicSystem>,
-    pub max_tokens: Option<i64>,
-    pub temperature: Option<f64>,
-    pub top_p: Option<f64>,
-    pub top_k: Option<i64>,
-    pub stop_sequences: Option<Vec<String>>,
-    pub stream: Option<bool>,
-    pub tools: Option<Vec<AnthropicTool>>,
+    pub system: Option<Fallible<AnthropicSystem>>,
+    pub max_tokens: Option<Fallible<i64>>,
+    pub temperature: Option<Fallible<f64>>,
+    pub top_p: Option<Fallible<f64>>,
+    pub top_k: Option<Fallible<i64>>,
+    pub stop_sequences: Option<Fallible<Vec<String>>>,
+    pub stream: Option<Fallible<bool>>,
+    pub tools: Option<Fallible<Vec<AnthropicTool>>>,
     /// Anthropic's `tool_choice` shape varies (`{type: "auto"|"any"|"tool"|"none"}`).
     /// Preserved verbatim; surfaced on `RequestParts::tool_choice`.
-    pub tool_choice: Option<Value>,
+    pub tool_choice: Option<Fallible<Value>>,
     /// Anthropic request metadata (e.g. `{"user_id": "..."}`). Preserved
     /// verbatim; surfaced on `RequestParts::request_metadata`.
-    pub metadata: Option<Value>,
+    pub metadata: Option<Fallible<Value>>,
     /// Extended-thinking config — `{"type":"enabled","budget_tokens":N}` or
     /// `{"type":"adaptive"}`. Preserved verbatim; surfaced on
     /// `RequestParts::reasoning`.
-    pub thinking: Option<Value>,
+    pub thinking: Option<Fallible<Value>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct AnthropicMessage {
-    pub role: Option<String>,
-    pub content: Option<AnthropicContent>,
+    pub role: Option<Fallible<String>>,
+    pub content: Option<Fallible<AnthropicContent>>,
 }
 
 /// `messages[*].content` — string OR list of content blocks.
@@ -74,7 +80,7 @@ pub enum AnthropicContent {
 #[derive(Debug, Default, Deserialize)]
 pub struct AnthropicContentBlock {
     #[serde(rename = "type", default)]
-    pub r#type: Option<String>,
+    pub r#type: Option<Fallible<String>>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -101,12 +107,12 @@ pub enum AnthropicSystem {
 #[serde(default)]
 pub struct AnthropicTool {
     #[serde(rename = "type")]
-    pub r#type: Option<String>,
-    pub name: Option<String>,
-    pub description: Option<String>,
+    pub r#type: Option<Fallible<String>>,
+    pub name: Option<Fallible<String>>,
+    pub description: Option<Fallible<String>>,
     /// JSON Schema describing the tool's parameters. Anthropic calls this
     /// `input_schema`; OTel `gen_ai.tool.definitions` calls it `parameters`.
-    pub input_schema: Option<Value>,
+    pub input_schema: Option<Fallible<Value>>,
     /// Catches `cache_control`, `strict`, and provider-tool-specific config
     /// (e.g. server-tool versioning, `web_search.max_uses`,
     /// `computer.display_width_px`).
@@ -121,26 +127,26 @@ pub struct AnthropicTool {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct AnthropicMessagesResponse {
-    pub id: Option<String>,
+    pub id: Option<Fallible<String>>,
     #[serde(rename = "type")]
-    pub r#type: Option<String>,
-    pub role: Option<String>,
-    pub model: Option<String>,
-    pub content: Vec<AnthropicContentBlock>,
-    pub stop_reason: Option<String>,
-    pub stop_sequence: Option<String>,
-    pub usage: Option<AnthropicUsage>,
+    pub r#type: Option<Fallible<String>>,
+    pub role: Option<Fallible<String>>,
+    pub model: Option<Fallible<String>>,
+    pub content: Fallible<Vec<AnthropicContentBlock>>,
+    pub stop_reason: Option<Fallible<String>>,
+    pub stop_sequence: Option<Fallible<String>>,
+    pub usage: Option<Fallible<AnthropicUsage>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct AnthropicUsage {
-    pub input_tokens: Option<i64>,
-    pub output_tokens: Option<i64>,
+    pub input_tokens: Option<Fallible<i64>>,
+    pub output_tokens: Option<Fallible<i64>>,
     /// Tokens written to Anthropic's prompt-cache during this request.
-    pub cache_creation_input_tokens: Option<i64>,
+    pub cache_creation_input_tokens: Option<Fallible<i64>>,
     /// Tokens served from cache for this request.
-    pub cache_read_input_tokens: Option<i64>,
+    pub cache_read_input_tokens: Option<Fallible<i64>>,
 }
 
 // =============================================================================
@@ -176,7 +182,7 @@ pub enum AnthropicStreamEvent {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct MessageStart {
-    pub message: Option<MessageStartPayload>,
+    pub message: Option<Fallible<MessageStartPayload>>,
 }
 
 /// Payload of `message_start`. `content` is always `[]` on `message_start`,
@@ -185,24 +191,24 @@ pub struct MessageStart {
 #[serde(default)]
 #[non_exhaustive]
 pub struct MessageStartPayload {
-    pub id: Option<String>,
-    pub role: Option<String>,
-    pub model: Option<String>,
-    pub usage: Option<AnthropicUsage>,
+    pub id: Option<Fallible<String>>,
+    pub role: Option<Fallible<String>>,
+    pub model: Option<Fallible<String>>,
+    pub usage: Option<Fallible<AnthropicUsage>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct ContentBlockStart {
-    pub index: Option<u32>,
-    pub content_block: Option<AnthropicContentBlock>,
+    pub index: Option<Fallible<u32>>,
+    pub content_block: Option<Fallible<AnthropicContentBlock>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct ContentBlockDelta {
-    pub index: Option<u32>,
-    pub delta: Option<ContentBlockDeltaInner>,
+    pub index: Option<Fallible<u32>>,
+    pub delta: Option<Fallible<ContentBlockDeltaInner>>,
 }
 
 /// Shape of `content_block_delta.delta`. We dispatch on `type`:
@@ -214,7 +220,7 @@ pub struct ContentBlockDelta {
 #[derive(Debug, Default, Deserialize)]
 pub struct ContentBlockDeltaInner {
     #[serde(rename = "type", default)]
-    pub r#type: Option<String>,
+    pub r#type: Option<Fallible<String>>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -222,25 +228,25 @@ pub struct ContentBlockDeltaInner {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct ContentBlockStop {
-    pub index: Option<u32>,
+    pub index: Option<Fallible<u32>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct MessageDelta {
-    pub delta: Option<MessageDeltaInner>,
-    pub usage: Option<AnthropicUsage>,
+    pub delta: Option<Fallible<MessageDeltaInner>>,
+    pub usage: Option<Fallible<AnthropicUsage>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct MessageDeltaInner {
-    pub stop_reason: Option<String>,
-    pub stop_sequence: Option<String>,
+    pub stop_reason: Option<Fallible<String>>,
+    pub stop_sequence: Option<Fallible<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct StreamError {
-    pub error: Option<Value>,
+    pub error: Option<Fallible<Value>>,
 }

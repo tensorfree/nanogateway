@@ -39,36 +39,9 @@ pub use types::{
     OpenAIUsage,
 };
 
-use crate::parsers::shared::sse;
+use crate::parsers::shared::{ok_nonempty, opt_into_ok, sse, wrap_ok};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-
-// =============================================================================
-// Helpers — unwrap / propagate Fallible
-// =============================================================================
-
-/// Drop `Fallible::Err` to `None`, keeping `Fallible::Ok` value of an
-/// `Option<Fallible<T>>`.
-fn opt_into_ok<T>(f: Option<Fallible<T>>) -> Option<T> {
-    f.and_then(Fallible::into_ok)
-}
-
-/// Wrap an `Option<T>` as `Option<Fallible<T>>` for output. Used when the
-/// downstream value is freshly constructed in stage-2 (no parse error to
-/// preserve).
-fn wrap_ok<T>(v: Option<T>) -> Option<Fallible<T>> {
-    v.map(Fallible::Ok)
-}
-
-/// `Some(Fallible::Ok(v))` if `v` is non-empty; `None` otherwise. Used for
-/// collection fields that drop entirely when the parser produced nothing.
-fn ok_nonempty<T>(v: Vec<T>) -> Option<Fallible<Vec<T>>> {
-    if v.is_empty() {
-        None
-    } else {
-        Some(Fallible::Ok(v))
-    }
-}
 
 // =============================================================================
 // Stage 2: typed mirror -> OTel RequestParts
@@ -784,22 +757,8 @@ fn _import_anchor_for_json_macro() -> Value {
 mod tests {
     use super::*;
     use crate::loose::ParseErrorScope;
+    use crate::parsers::shared::test_helpers::{opt_ok, unwrap_ok};
     use nanogateway_genai_types::{GenAiKnownRole, GenAiPart, GenAiRole};
-
-    /// Helper: extract the `Ok` value of a `Fallible` for assertion purposes.
-    fn unwrap_ok<T>(f: Fallible<T>) -> T {
-        match f {
-            Fallible::Ok(v) => v,
-            Fallible::Err(e) => panic!("expected Ok, got Err: {e:?}"),
-        }
-    }
-
-    /// Helper: extract `&T` from `Option<Fallible<T>>` or panic.
-    fn opt_ok<T>(f: &Option<Fallible<T>>) -> &T {
-        f.as_ref()
-            .and_then(Fallible::as_ok)
-            .expect("expected Some(Fallible::Ok(_))")
-    }
 
     /// Build `Some(Fallible::Ok(v))` ergonomically inside test fixtures.
     fn ok<T>(v: T) -> Option<Fallible<T>> {
