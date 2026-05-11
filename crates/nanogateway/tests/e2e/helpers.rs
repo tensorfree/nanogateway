@@ -532,6 +532,42 @@ impl Drop for AuthGateway {
     }
 }
 
+/// Auth-enabled gateway subprocess started without `NANOGATEWAY_ADMIN_API_KEY`.
+/// Only the proxy port is bound; the admin listener is skipped.
+pub struct AuthGatewayNoAdmin {
+    child: Child,
+    proxy_port: u16,
+    /// Captured `admin API listening on ...` line, if one was ever logged.
+    /// Tests assert this stays `None` to confirm the admin listener never
+    /// bound.
+    admin_listen_line: Option<String>,
+    /// Captured `NANOGATEWAY_ADMIN_API_KEY not set, admin API disabled`
+    /// line. Tests assert this is `Some` to confirm the gateway took the
+    /// disabled path explicitly rather than silently skipping the bind.
+    admin_disabled_line: Option<String>,
+}
+
+impl AuthGatewayNoAdmin {
+    pub fn proxy_url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.proxy_port)
+    }
+
+    pub fn admin_listen_line(&self) -> Option<&str> {
+        self.admin_listen_line.as_deref()
+    }
+
+    pub fn admin_disabled_line(&self) -> Option<&str> {
+        self.admin_disabled_line.as_deref()
+    }
+}
+
+impl Drop for AuthGatewayNoAdmin {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// Spawns the gateway with auth enabled, on OS-assigned ports for both the
 /// proxy and the admin listener. Parses the two `proxy listening on ...` /
 /// `admin API listening on ...` log lines emitted by `main.rs` to discover
@@ -613,6 +649,104 @@ pub fn start_auth_gateway(
         proxy_port,
         admin_port,
         admin_api_key: admin_api_key.to_owned(),
+    }
+}
+
+/// Spawns the gateway with auth enabled but without `NANOGATEWAY_ADMIN_API_KEY`,
+/// expecting the gateway to start up with only the proxy listener bound.
+/// Waits for the proxy `listening on ...` line and then briefly drains
+/// stdout to confirm no `admin API listening on ...` line follows.
+/// Also captures the `NANOGATEWAY_ADMIN_API_KEY not set, admin API
+/// disabled` line as positive evidence that the gateway took the
+/// disabled path on purpose.
+pub fn start_auth_gateway_no_admin(config_toml: &str, postgres_url: &str) -> AuthGatewayNoAdmin {
+    let config_file = write_config(config_toml);
+
+    let mut cmd = nanogateway_bin();
+    cmd.args([
+        "--bind-address",
+        "127.0.0.1:0",
+        "--admin-bind-address",
+        "127.0.0.1:0",
+        "--config",
+        config_file.path().to_str().expect("valid path"),
+    ]);
+    cmd.env("NANOGATEWAY_POSTGRES_URL", postgres_url);
+    cmd.env("RUST_LOG", "info");
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().expect("failed to spawn gateway");
+    let stdout = child.stdout.take().expect("stdout");
+    let stderr = child.stderr.take().expect("stderr");
+
+    // Drain stderr in a background thread so the gateway doesn't block on
+    // log writes once stderr's pipe buffer fills up.
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for _ in reader.lines() {}
+    });
+
+    let reader = BufReader::new(stdout);
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in reader.lines() {
+            match line {
+                Ok(l) => {
+                    if line_tx.send(l).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    });
+
+    let mut proxy_port = None;
+    let mut admin_listen_line = None;
+    let mut admin_disabled_line = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline && proxy_port.is_none() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match line_rx.recv_timeout(remaining) {
+            Ok(line) => {
+                if let Some(rest) = line.split_once("proxy listening on ") {
+                    proxy_port = parse_port_from_addr(rest.1);
+                } else if line.contains("admin API listening on ") {
+                    admin_listen_line = Some(line);
+                } else if line.contains("NANOGATEWAY_ADMIN_API_KEY not set, admin API disabled") {
+                    admin_disabled_line = Some(line);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let proxy_port = proxy_port.expect("gateway did not log proxy listening address");
+
+    // Drain a short grace window after the proxy is up to catch any late
+    // admin-listening line. The admin bind happens immediately after the
+    // proxy bind in main.rs, so 250 ms is plenty.
+    let grace = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    while std::time::Instant::now() < grace {
+        let remaining = grace.saturating_duration_since(std::time::Instant::now());
+        match line_rx.recv_timeout(remaining) {
+            Ok(line) => {
+                if line.contains("admin API listening on ") {
+                    admin_listen_line = Some(line);
+                } else if line.contains("NANOGATEWAY_ADMIN_API_KEY not set, admin API disabled") {
+                    admin_disabled_line = Some(line);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    AuthGatewayNoAdmin {
+        child,
+        proxy_port,
+        admin_listen_line,
+        admin_disabled_line,
     }
 }
 

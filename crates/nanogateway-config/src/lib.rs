@@ -38,7 +38,9 @@ pub struct Config {
 
     /// `[auth]` section — API-key authentication for the proxy port plus the
     /// admin REST API. Off by default; turning it on requires
-    /// `NANOGATEWAY_POSTGRES_URL` and `NANOGATEWAY_ADMIN_API_KEY`.
+    /// `NANOGATEWAY_POSTGRES_URL`. Setting `NANOGATEWAY_ADMIN_API_KEY`
+    /// additionally enables the admin REST API listener; without it the
+    /// proxy still authenticates but the admin port is not bound.
     #[serde(default)]
     pub auth: AuthConfig,
 

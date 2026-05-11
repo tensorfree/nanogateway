@@ -6,6 +6,10 @@
 //! `tensorzero-auth` migrations, and constructs the moka cache that the
 //! middleware will use.
 //!
+//! `NANOGATEWAY_ADMIN_API_KEY` is optional: when it is unset the admin
+//! REST API is disabled and the caller skips binding the admin listener,
+//! but the proxy-side authentication path still runs against Postgres.
+//!
 //! When `[auth] enabled = false` (the default) [`init`] returns
 //! `Ok(None)` without touching Postgres or the env vars — this commit
 //! keeps the gateway's runtime behavior unchanged for the off path.
@@ -30,10 +34,13 @@ const DEFAULT_POOL_SIZE: u32 = 10;
 /// The `pool` is shared with the auth middleware and the admin router
 /// (cloned into each), the `cache` is moved into the auth middleware's
 /// state, and the `admin_api_key` is moved into the admin router's state.
+/// `admin_api_key` is `None` when `NANOGATEWAY_ADMIN_API_KEY` is unset —
+/// callers skip building the admin router and binding its listener in
+/// that case.
 pub struct AuthRuntime {
     pub pool: sqlx::PgPool,
     pub cache: Option<Cache<String, AuthResult>>,
-    pub admin_api_key: SecretString,
+    pub admin_api_key: Option<SecretString>,
 }
 
 #[derive(Debug, Error)]
@@ -60,7 +67,10 @@ pub async fn init(config: &AuthConfig) -> Result<Option<AuthRuntime>, AuthInitEr
         Ok(s) if !s.is_empty() => s,
         _ => postgres_url.clone(),
     };
-    let admin_api_key = SecretString::from(read_required_env(ENV_ADMIN_API_KEY)?);
+    let admin_api_key = match std::env::var(ENV_ADMIN_API_KEY) {
+        Ok(s) if !s.is_empty() => Some(SecretString::from(s)),
+        _ => None,
+    };
     let pool_size = match std::env::var(ENV_POOL_SIZE) {
         Ok(s) if !s.is_empty() => s.parse().map_err(AuthInitError::InvalidPoolSize)?,
         _ => DEFAULT_POOL_SIZE,

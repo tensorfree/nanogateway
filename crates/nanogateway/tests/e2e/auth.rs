@@ -19,7 +19,8 @@ use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 
 use super::helpers::{
-    AuthGateway, http_client, postgres_url, start_auth_gateway, start_mock_upstream,
+    AuthGateway, http_client, postgres_url, start_auth_gateway, start_auth_gateway_no_admin,
+    start_mock_upstream,
 };
 
 /// Build a per-test workspace name. Combines a process-wide atomic counter
@@ -93,6 +94,36 @@ async fn proxy_get_health(gw: &AuthGateway, bearer: Option<&str>) -> StatusCode 
     }
     let resp = req.send().await.expect("proxy GET");
     resp.status()
+}
+
+/// When `[auth] enabled = true` but `NANOGATEWAY_ADMIN_API_KEY` is unset,
+/// the gateway should still start: the proxy listener binds and enforces
+/// auth, but the admin listener is skipped entirely.
+#[tokio::test]
+async fn test_starts_without_admin_api_key_and_skips_admin_listener() {
+    let postgres_url = postgres_url();
+    let mock_port = start_mock_upstream();
+    let config_toml = base_config(mock_port, "");
+    let gw = start_auth_gateway_no_admin(&config_toml, &postgres_url);
+
+    assert!(
+        gw.admin_listen_line().is_none(),
+        "expected no admin listener log line, got: {:?}",
+        gw.admin_listen_line(),
+    );
+    assert!(
+        gw.admin_disabled_line().is_some(),
+        "expected `NANOGATEWAY_ADMIN_API_KEY not set, admin API disabled` log line",
+    );
+
+    // Proxy is up and still enforces auth — an unauthenticated request
+    // must be rejected with 401, same as the admin-enabled config.
+    let resp = http_client()
+        .get(gw.proxy_url("/mock/health"))
+        .send()
+        .await
+        .expect("proxy GET");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]

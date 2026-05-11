@@ -146,18 +146,25 @@ async fn main() -> ExitCode {
     // the proxy middleware above is fine — moka and PgPool are both
     // reference-counted internally — so consuming `runtime` here just
     // moves the remaining handles into the admin state.
-    let admin_app = auth_runtime.map(|runtime| {
-        router::admin_router(Arc::new(admin::AdminState::new(
-            runtime.pool,
-            &runtime.admin_api_key,
-        )))
-        // Accept encoded requests and transparently decompress them.
-        // Supported encodings: gzip, br, zstd.
-        .layer(RequestDecompressionLayer::new())
-        .layer(from_fn_with_state(
-            trace_state.clone(),
-            http_trace_middleware,
-        ))
+    //
+    // Skip the admin app entirely when `NANOGATEWAY_ADMIN_API_KEY` is
+    // unset — without it the admin listener would have no usable
+    // credential, so we don't expose it.
+    let auth_enabled = auth_runtime.is_some();
+    let admin_app = auth_runtime.and_then(|runtime| {
+        runtime.admin_api_key.map(|admin_api_key| {
+            router::admin_router(Arc::new(admin::AdminState::new(
+                runtime.pool,
+                &admin_api_key,
+            )))
+            // Accept encoded requests and transparently decompress them.
+            // Supported encodings: gzip, br, zstd.
+            .layer(RequestDecompressionLayer::new())
+            .layer(from_fn_with_state(
+                trace_state.clone(),
+                http_trace_middleware,
+            ))
+        })
     });
 
     let bind_address = args.bind_address.to_string();
@@ -177,9 +184,10 @@ async fn main() -> ExitCode {
         Err(_) => tracing::info!("proxy listening on {bind_address}"),
     }
 
-    // Bind the admin listener only when auth is enabled. The `--admin-bind-address`
-    // CLI flag still parses regardless, but we don't expose the admin surface
-    // when there's nothing to manage.
+    // Bind the admin listener only when auth is enabled and an admin API
+    // key was provided. The `--admin-bind-address` CLI flag still parses
+    // regardless, but we don't expose the admin surface when there's
+    // nothing to manage or no credential to gate it.
     let admin_listener = if admin_app.is_some() {
         let admin_address = args.admin_bind_address.to_string();
         match tokio::net::TcpListener::bind(&admin_address).await {
@@ -197,6 +205,9 @@ async fn main() -> ExitCode {
             }
         }
     } else {
+        if auth_enabled {
+            tracing::info!("NANOGATEWAY_ADMIN_API_KEY not set, admin API disabled");
+        }
         None
     };
 

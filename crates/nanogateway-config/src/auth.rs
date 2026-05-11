@@ -9,7 +9,8 @@
 //!
 //! When `[auth] enabled = false` (the default) the gateway runs without any
 //! Postgres connection or admin port. Operators opt in with `enabled = true`
-//! plus `NANOGATEWAY_POSTGRES_URL` and `NANOGATEWAY_ADMIN_API_KEY`.
+//! plus `NANOGATEWAY_POSTGRES_URL`. Setting `NANOGATEWAY_ADMIN_API_KEY`
+//! additionally enables the admin REST API listener.
 
 use serde::{Deserialize, Serialize};
 
@@ -23,8 +24,10 @@ const DEFAULT_CACHE_MAX_ENTRIES: u64 = 10_000;
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     /// Master switch. Off by default — turning it on requires
-    /// `NANOGATEWAY_POSTGRES_URL` and `NANOGATEWAY_ADMIN_API_KEY` to be set
-    /// at startup, otherwise the gateway fails to start.
+    /// `NANOGATEWAY_POSTGRES_URL` to be set at startup, otherwise the
+    /// gateway fails to start. `NANOGATEWAY_ADMIN_API_KEY` is optional:
+    /// when set, the admin REST API listener is bound; when unset, the
+    /// admin port is skipped and only the proxy auth path runs.
     #[serde(default)]
     pub enabled: bool,
 
