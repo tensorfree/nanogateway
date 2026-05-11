@@ -3,6 +3,7 @@ mod credential;
 mod deep_merge;
 mod literal_or_regex;
 mod observability;
+mod rate_limiting;
 
 pub use auth::{AuthCacheConfig, AuthConfig};
 pub use credential::{
@@ -13,6 +14,10 @@ pub use literal_or_regex::{LiteralOrRegex, is_allowed};
 pub use observability::{
     EnvSource, ObservabilityConfig, ObservabilityError, OtlpConfig, OtlpProtocol, OtlpTracesConfig,
     ResolvedOtlpTracesConfig, StdEnvSource,
+};
+pub use rate_limiting::{
+    ApiKeyValue, Bucket, BucketSpec, ExpandedBucket, Interval, RateLimitingConfig,
+    RateLimitingRule, RateLimitingScope, Resource, RuleBucket, ScopeKind, TagValue, WorkspaceValue,
 };
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +41,12 @@ pub struct Config {
     /// `NANOGATEWAY_POSTGRES_URL` and `NANOGATEWAY_ADMIN_API_KEY`.
     #[serde(default)]
     pub auth: AuthConfig,
+
+    /// `[rate_limiting]` section — per-rule request and token quotas. Off by
+    /// default; turning it on requires `NANOGATEWAY_VALKEY_URL` to be set
+    /// at startup.
+    #[serde(default)]
+    pub rate_limiting: RateLimitingConfig,
 }
 
 #[expect(
@@ -99,6 +110,26 @@ pub struct ProviderConfig {
     pub workspace_allowlist: Option<Vec<LiteralOrRegex>>,
     #[serde(default)]
     pub workspace_denylist: Option<Vec<LiteralOrRegex>>,
+}
+
+/// Identifier mirror of [`SpecialRoute`] for use as a rate-limiting scope
+/// selector. Variant string spellings must stay in lockstep with
+/// `SpecialRoute`'s `tag = "type"`; [`tests::special_route_kind_strings`]
+/// pins this.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecialRouteKind {
+    AnthropicV1Messages,
+    AwsBedrockConverse,
+    AwsBedrockConverseStream,
+    AwsBedrockInvokeModel,
+    AwsBedrockInvokeModelWithResponseStream,
+    GcpVertexV1ModelsGenerateContent,
+    GcpVertexV1ModelsStreamGenerateContent,
+    GoogleV1betaModelsGenerateContent,
+    GoogleV1betaModelsStreamGenerateContent,
+    OpenaiV1ChatCompletions,
+    OpenaiV1Responses,
 }
 
 /// A special route that triggers model extraction and allowlist/denylist checking.
@@ -317,6 +348,10 @@ impl Config {
         let config: Config = base
             .try_into()
             .map_err(|e| ConfigError::ParseToml(path.to_path_buf(), e))?;
+        config
+            .rate_limiting
+            .validate()
+            .map_err(|e| ConfigError::RateLimiting(path.to_path_buf(), e))?;
         Ok(LoadedConfig {
             config,
             user_specified_providers,
@@ -330,6 +365,8 @@ pub enum ConfigError {
     ReadFile(std::path::PathBuf, std::io::Error),
     #[error("failed to parse config file {0}: {1}")]
     ParseToml(std::path::PathBuf, toml::de::Error),
+    #[error("invalid `[rate_limiting]` in config file {0}: {1}")]
+    RateLimiting(std::path::PathBuf, String),
 }
 
 #[cfg(test)]
@@ -807,5 +844,62 @@ mod tests {
             .collect();
         assert!(kinds.contains(&"generate"), "kinds: {kinds:?}");
         assert!(kinds.contains(&"stream"), "kinds: {kinds:?}");
+    }
+
+    /// Pins the snake_case spelling of `SpecialRouteKind` to the same set of
+    /// strings used by the `SpecialRoute` enum. If a new special-route variant
+    /// is added, this test must be updated in both places.
+    #[test]
+    fn special_route_kind_strings() {
+        let kinds = [
+            (
+                "anthropic_v1_messages",
+                SpecialRouteKind::AnthropicV1Messages,
+            ),
+            ("aws_bedrock_converse", SpecialRouteKind::AwsBedrockConverse),
+            (
+                "aws_bedrock_converse_stream",
+                SpecialRouteKind::AwsBedrockConverseStream,
+            ),
+            (
+                "aws_bedrock_invoke_model",
+                SpecialRouteKind::AwsBedrockInvokeModel,
+            ),
+            (
+                "aws_bedrock_invoke_model_with_response_stream",
+                SpecialRouteKind::AwsBedrockInvokeModelWithResponseStream,
+            ),
+            (
+                "gcp_vertex_v1_models_generate_content",
+                SpecialRouteKind::GcpVertexV1ModelsGenerateContent,
+            ),
+            (
+                "gcp_vertex_v1_models_stream_generate_content",
+                SpecialRouteKind::GcpVertexV1ModelsStreamGenerateContent,
+            ),
+            (
+                "google_v1beta_models_generate_content",
+                SpecialRouteKind::GoogleV1betaModelsGenerateContent,
+            ),
+            (
+                "google_v1beta_models_stream_generate_content",
+                SpecialRouteKind::GoogleV1betaModelsStreamGenerateContent,
+            ),
+            (
+                "openai_v1_chat_completions",
+                SpecialRouteKind::OpenaiV1ChatCompletions,
+            ),
+            ("openai_v1_responses", SpecialRouteKind::OpenaiV1Responses),
+        ];
+        #[derive(Deserialize)]
+        struct KindWrapper {
+            k: SpecialRouteKind,
+        }
+        for (s, expected) in kinds {
+            let parsed: SpecialRouteKind = toml::from_str(&format!(r#"k = "{s}""#))
+                .map(|w: KindWrapper| w.k)
+                .expect("parse");
+            assert_eq!(parsed, expected, "string {s}");
+        }
     }
 }
