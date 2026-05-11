@@ -3,6 +3,7 @@ mod auth;
 mod cli;
 mod metrics;
 mod overhead;
+mod plugins;
 mod router;
 
 use axum::extract::DefaultBodyLimit;
@@ -13,13 +14,11 @@ use nanogateway_otel::{
     HttpTraceState, Identity, LogFormat, ObservabilityHandle, http_trace_middleware,
     setup_observability,
 };
+use nanogateway_plugin::plugin_chain_middleware;
 use std::collections::HashSet;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
-use tensorzero_auth::middleware::{
-    TensorzeroAuthMiddlewareState, TensorzeroAuthMiddlewareStateInner, tensorzero_auth_middleware,
-};
 use tower_http::decompression::RequestDecompressionLayer;
 
 /// How long `shutdown` waits for in-flight spans before flushing the OTLP
@@ -47,8 +46,8 @@ async fn main() -> ExitCode {
 
     let args = cli::Args::parse();
 
-    let (config, user_specified_providers) = match args.config {
-        Some(path) => match nanogateway_config::Config::from_file(&path) {
+    let (config, user_specified_providers) = match args.config.as_ref() {
+        Some(path) => match nanogateway_config::Config::from_file(path) {
             Ok(loaded) => (loaded.config, loaded.user_specified_providers),
             Err(e) => {
                 tracing::error!("{e}");
@@ -96,6 +95,41 @@ async fn main() -> ExitCode {
         }
     };
 
+    // When auth is enabled, build the bearer-auth plugin from the live
+    // `AuthRuntime` (Postgres pool + moka cache) and prepend it to the
+    // chain. This is the **plugin** form of what used to live as a
+    // tower middleware; running auth inside the chain means downstream
+    // plugins (rate-limit, VCR, pricing) see a populated `ctx.identity`
+    // without a separate identity-injection layer.
+    let bearer_auth_plugin: Option<Arc<dyn nanogateway_plugin::Plugin>> =
+        auth_runtime.as_ref().map(|runtime| {
+            Arc::new(nanogateway_plugin_auth_bearer::BearerAuthPlugin::new(
+                "auth.bearer",
+                runtime.pool.clone(),
+                runtime.cache.clone(),
+            )) as Arc<dyn nanogateway_plugin::Plugin>
+        });
+    let mut chain_prepend: Vec<Arc<dyn nanogateway_plugin::Plugin>> = Vec::new();
+    if let Some(plugin) = bearer_auth_plugin {
+        chain_prepend.push(plugin);
+    }
+
+    // Build the plugin chain from `[plugins.*]` config sections + the
+    // binary-built `chain_prepend` plugins. `Ok(None)` means no plugins
+    // are configured at all (no TOML sections AND no auth) — we skip
+    // the middleware mount entirely so the empty-chain path doesn't
+    // cost a hash lookup per request.
+    let built_plugins = match plugins::build_chain(&config, chain_prepend).await {
+        Ok(state) => state,
+        Err(e) => {
+            tracing::error!("failed to initialize plugin chain: {e}");
+            graceful_shutdown(handle).await;
+            return ExitCode::FAILURE;
+        }
+    };
+    let plugin_chain_state = built_plugins.as_ref().map(|b| b.chain.clone());
+    let vcr_store_for_admin = built_plugins.as_ref().and_then(|b| b.vcr_store.clone());
+
     let state = match proxy::AppState::new(config, &user_specified_providers).await {
         Ok(s) => Arc::new(s),
         Err(errors) => {
@@ -112,25 +146,22 @@ async fn main() -> ExitCode {
     // so graceful shutdown waits for in-flight spans (§11.3, §9, §8.2).
     let trace_state: HttpTraceState = Arc::clone(&handle.shutdown_tracker);
 
-    // Build the proxy router. The auth middleware lands between request
-    // decompression and the body-size limit so it sits inside the trace
-    // span (its child `tensorzero_auth` span attaches to that parent) but
-    // skips the body-decompression / size-limit cost when auth fails.
+    // Build the proxy router. Auth runs as the first plugin in the
+    // chain (`auth.bearer`) when `[auth] enabled = true`; there's no
+    // separate tower middleware for auth anymore. See the
+    // `chain_prepend` block above.
     let mut proxy_router =
         router::router(metrics_handle).layer(DefaultBodyLimit::max(100 * 1024 * 1024));
-    if let Some(ref runtime) = auth_runtime {
-        let auth_state = TensorzeroAuthMiddlewareState::new(TensorzeroAuthMiddlewareStateInner {
-            // Empty list — every route on the proxy port (3000) requires
-            // a valid API key when auth is enabled. Admin routes live on a
-            // separate listener.
-            unauthenticated_routes: &[],
-            auth_cache: runtime.cache.clone(),
-            pool: Some(runtime.pool.clone()),
-            error_json: false,
-            base_path: None,
-        });
-        proxy_router =
-            proxy_router.layer(from_fn_with_state(auth_state, tensorzero_auth_middleware));
+
+    // Plugin chain layer. axum applies layers in reverse of order added,
+    // so the chain runs *before* the body-limit + handler. Auth is the
+    // first plugin in the chain; subsequent plugins see populated
+    // identity + extensions.
+    if let Some(ref chain_state) = plugin_chain_state {
+        proxy_router = proxy_router.layer(from_fn_with_state(
+            chain_state.clone(),
+            plugin_chain_middleware,
+        ));
     }
     let app = proxy_router
         // Accept encoded requests and transparently decompress them.
@@ -142,23 +173,24 @@ async fn main() -> ExitCode {
         ))
         .with_state(state);
 
-    // Build the admin app from the consumed runtime. Cloning pool/cache for
-    // the proxy middleware above is fine — moka and PgPool are both
-    // reference-counted internally — so consuming `runtime` here just
-    // moves the remaining handles into the admin state.
-    let admin_app = auth_runtime.map(|runtime| {
-        router::admin_router(Arc::new(admin::AdminState::new(
-            runtime.pool,
-            &runtime.admin_api_key,
-        )))
-        // Accept encoded requests and transparently decompress them.
-        // Supported encodings: gzip, br, zstd.
-        .layer(RequestDecompressionLayer::new())
-        .layer(from_fn_with_state(
-            trace_state.clone(),
-            http_trace_middleware,
-        ))
-    });
+    // Admin port: decoupled from auth_runtime. Spins up whenever
+    // `NANOGATEWAY_ADMIN_API_KEY` is set, with or without Postgres.
+    // Routes that NEED Postgres (`/v1/api_keys/*`) return 503 when the
+    // pool isn't wired. See `admin::build_admin_app` for the assembly.
+    let admin_app = match admin::build_admin_app(admin::AdminAppDeps {
+        auth_pool: auth_runtime.as_ref().map(|r| r.pool.clone()),
+        vcr_store: vcr_store_for_admin,
+        chain_state: plugin_chain_state.clone(),
+        config_path: args.config.clone(),
+        trace_state: trace_state.clone(),
+    }) {
+        Ok(app) => app,
+        Err(e) => {
+            tracing::error!("failed to build admin app: {e}");
+            graceful_shutdown(handle).await;
+            return ExitCode::FAILURE;
+        }
+    };
 
     let bind_address = args.bind_address.to_string();
     let listener = match tokio::net::TcpListener::bind(&bind_address).await {

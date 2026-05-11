@@ -20,6 +20,15 @@ nanogateway-aws = { path = "../nanogateway-aws" }
 nanogateway-config = { path = "../nanogateway-config" }
 nanogateway-gcp = { path = "../nanogateway-gcp" }
 nanogateway-otel = { path = "../nanogateway-otel" }
+nanogateway-plugin = { path = "../nanogateway-plugin" }
+nanogateway-plugin-auth-admin-key = { path = "../nanogateway-plugin-auth-admin-key" }
+nanogateway-plugin-auth-bearer = { path = "../nanogateway-plugin-auth-bearer" }
+nanogateway-plugin-dyn = { path = "../nanogateway-plugin-dyn" }
+nanogateway-plugin-pricing = { path = "../nanogateway-plugin-pricing" }
+nanogateway-plugin-ratelimit = { path = "../nanogateway-plugin-ratelimit" }
+nanogateway-plugin-state-redis = { path = "../nanogateway-plugin-state-redis" }
+nanogateway-plugin-vcr = { path = "../nanogateway-plugin-vcr" }
+nanogateway-plugin-wasm = { path = "../nanogateway-plugin-wasm" }
 secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -31,6 +40,7 @@ subtle = { workspace = true }
 tensorzero-auth = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+toml = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 
@@ -46,6 +56,9 @@ opentelemetry-proto = { workspace = true }
 prost = { workspace = true }
 tempfile = { workspace = true }
 tokio-stream = { workspace = true }
+# v7 UUIDs name per-test rate-limit rules so the Redis-backed e2e tests
+# never collide on storage keys across runs (counters persist in Redis).
+uuid = { workspace = true }
 
 [features]
 # Cascades into `nanogateway-otel/e2e_tests`, which gates the in-process

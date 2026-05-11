@@ -3,6 +3,7 @@ mod credential;
 mod deep_merge;
 mod literal_or_regex;
 mod observability;
+mod state_backend;
 
 pub use auth::{AuthCacheConfig, AuthConfig};
 pub use credential::{
@@ -14,6 +15,7 @@ pub use observability::{
     EnvSource, ObservabilityConfig, ObservabilityError, OtlpConfig, OtlpProtocol, OtlpTracesConfig,
     ResolvedOtlpTracesConfig, StdEnvSource,
 };
+pub use state_backend::StateBackendConfig;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -36,6 +38,21 @@ pub struct Config {
     /// `NANOGATEWAY_POSTGRES_URL` and `NANOGATEWAY_ADMIN_API_KEY`.
     #[serde(default)]
     pub auth: AuthConfig,
+
+    /// `[plugins.*]` sections — declarative plugin configuration. Each key
+    /// is a plugin id (e.g. `ratelimit_standard`); the value is the raw
+    /// TOML the plugin parses. Kept as `toml::Value` here so this crate
+    /// stays free of plugin-specific deps; the binary instantiates each
+    /// plugin against its strongly-typed config.
+    #[serde(default)]
+    pub plugins: HashMap<String, toml::Value>,
+
+    /// `[state_backend]` — chooses between in-memory and Redis for the
+    /// shared counter / KV capability handed to plugins. Defaults to
+    /// in-memory; opt into Redis for multi-pod or restart-durable
+    /// deployments.
+    #[serde(default)]
+    pub state_backend: StateBackendConfig,
 }
 
 #[expect(

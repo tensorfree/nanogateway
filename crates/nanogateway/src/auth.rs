@@ -14,7 +14,6 @@ use std::time::Duration;
 
 use moka::sync::Cache;
 use nanogateway_config::AuthConfig;
-use secrecy::SecretString;
 use sqlx::postgres::PgPoolOptions;
 use tensorzero_auth::postgres::AuthResult;
 use thiserror::Error;
@@ -27,13 +26,14 @@ const DEFAULT_POOL_SIZE: u32 = 10;
 
 /// Live auth state held by the gateway after a successful [`init`].
 ///
-/// The `pool` is shared with the auth middleware and the admin router
-/// (cloned into each), the `cache` is moved into the auth middleware's
-/// state, and the `admin_api_key` is moved into the admin router's state.
+/// The `pool` is shared with the proxy-port auth middleware and the
+/// admin router (cloned into each); the `cache` is moved into the proxy
+/// middleware. The admin API key is no longer carried here — main.rs
+/// reads `NANOGATEWAY_ADMIN_API_KEY` directly so the admin port can
+/// spin up without a Postgres-backed auth runtime.
 pub struct AuthRuntime {
     pub pool: sqlx::PgPool,
     pub cache: Option<Cache<String, AuthResult>>,
-    pub admin_api_key: SecretString,
 }
 
 #[derive(Debug, Error)]
@@ -60,7 +60,13 @@ pub async fn init(config: &AuthConfig) -> Result<Option<AuthRuntime>, AuthInitEr
         Ok(s) if !s.is_empty() => s,
         _ => postgres_url.clone(),
     };
-    let admin_api_key = SecretString::from(read_required_env(ENV_ADMIN_API_KEY)?);
+    // We still require `NANOGATEWAY_ADMIN_API_KEY` when auth is enabled
+    // — admin-key auth is what gates the admin port and it'd be
+    // surprising for a user to opt into proxy-side auth without also
+    // setting the admin port up. The value isn't *stored* here anymore
+    // (main.rs reads it directly to build the admin-key plugin), but
+    // this validates the env var early to fail-fast.
+    let _ = read_required_env(ENV_ADMIN_API_KEY)?;
     let pool_size = match std::env::var(ENV_POOL_SIZE) {
         Ok(s) if !s.is_empty() => s.parse().map_err(AuthInitError::InvalidPoolSize)?,
         _ => DEFAULT_POOL_SIZE,
@@ -90,11 +96,7 @@ pub async fn init(config: &AuthConfig) -> Result<Option<AuthRuntime>, AuthInitEr
     } else {
         None
     };
-    Ok(Some(AuthRuntime {
-        pool,
-        cache,
-        admin_api_key,
-    }))
+    Ok(Some(AuthRuntime { pool, cache }))
 }
 
 fn read_required_env(name: &'static str) -> Result<String, AuthInitError> {

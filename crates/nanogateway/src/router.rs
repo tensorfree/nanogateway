@@ -12,11 +12,12 @@ use axum::middleware::from_fn_with_state;
 use axum::routing::{any, get, post};
 use metrics_exporter_prometheus::PrometheusHandle;
 use nanogateway::proxy;
+use nanogateway_plugin::{PluginChainState, plugin_chain_middleware};
 use std::sync::Arc;
 
 use crate::admin::{
-    AdminState, admin_auth_middleware, admin_not_found, create_api_key, disable_api_key,
-    get_api_key, list_api_keys, patch_api_key,
+    AdminState, admin_not_found, create_api_key, delete_cassette, disable_api_key, get_api_key,
+    list_api_keys, patch_api_key, reload_config,
 };
 use crate::overhead::overhead_tracking_middleware;
 
@@ -37,10 +38,14 @@ pub fn router(metrics_handle: PrometheusHandle) -> Router<Arc<proxy::AppState>> 
         .merge(proxy_routes)
 }
 
-/// Builds the admin REST API router. Returns a `Router<()>` ready to hand
-/// to `axum::serve`. Every request passes through `admin_auth_middleware`
-/// before reaching any handler.
-pub fn admin_router(state: Arc<AdminState>) -> Router {
+/// Builds the admin REST API router. Auth is delivered as a plugin
+/// (`nanogateway-plugin-auth-admin-key`) running in `chain_state`; the
+/// PluginChain middleware short-circuits with 401 before any handler
+/// runs when the bearer doesn't match the admin key. Routes that
+/// require Postgres (`/v1/api_keys/*`) return 503 when the AdminState
+/// pool is `None`, so the admin port can serve `/v1/cassettes/*`
+/// without an auth-DB configured.
+pub fn admin_router(state: Arc<AdminState>, chain_state: PluginChainState) -> Router {
     Router::new()
         .route("/v1/api_keys", post(create_api_key).get(list_api_keys))
         .route(
@@ -48,10 +53,12 @@ pub fn admin_router(state: Arc<AdminState>) -> Router {
             get(get_api_key).patch(patch_api_key),
         )
         .route("/v1/api_keys/{public_id}/disable", post(disable_api_key))
+        .route(
+            "/v1/cassettes/{run_id}/{label}",
+            axum::routing::delete(delete_cassette),
+        )
+        .route("/v1/reload", post(reload_config))
         .fallback(admin_not_found)
-        .layer(from_fn_with_state(
-            Arc::clone(&state),
-            admin_auth_middleware,
-        ))
+        .layer(from_fn_with_state(chain_state, plugin_chain_middleware))
         .with_state(state)
 }

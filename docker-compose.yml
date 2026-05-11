@@ -23,6 +23,11 @@ services:
       # URL. The auth tests skip themselves when the var is unset, so this
       # only matters when the postgres service is up.
       NANOGATEWAY_POSTGRES_URL: ${NANOGATEWAY_POSTGRES_URL:-postgres://nanogateway:nanogateway@postgres:5432/nanogateway}
+      # Redis-backed state e2e tests connect to the redis service below via
+      # this URL. Same skip-when-unset pattern as Postgres — running `cargo
+      # test` locally without Redis is fine; only the redis-backed test
+      # cases are gated on it.
+      NANOGATEWAY_REDIS_URL: ${NANOGATEWAY_REDIS_URL:-redis://redis:6379}
     volumes:
       # Bind the host SA-key file into the container at a fixed path. When the
       # host var is unset (local dev without GCP creds), the default points at a
@@ -39,6 +44,8 @@ services:
         required: false
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_healthy
 
   postgres:
     image: postgres:18-alpine
@@ -50,6 +57,20 @@ services:
       - "5432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U nanogateway -d nanogateway"]
+      interval: 1s
+      timeout: 1s
+      retries: 30
+
+  # Optional Redis used as the multi-pod state backend for rate limiting,
+  # budgets, and other stateful plugins. Single-pod dev workflows are fine
+  # against the in-memory backend; tests that explicitly exercise the Redis
+  # backend skip themselves when `NANOGATEWAY_REDIS_URL` is unset.
+  redis:
+    image: redis:8-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
       interval: 1s
       timeout: 1s
       retries: 30

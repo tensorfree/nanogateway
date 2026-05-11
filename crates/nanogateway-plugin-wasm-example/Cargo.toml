@@ -1,0 +1,17 @@
+[package]
+name = "nanogateway-plugin-wasm-example"
+version = "0.0.0"
+edition = "2024"
+license = "UNLICENSED"
+publish = false
+rust-version = "1.93.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+# Excluded from the main workspace (see `crates/Cargo.toml`) because it
+# only builds against `wasm32-unknown-unknown`. Use:
+#   cargo build --target wasm32-unknown-unknown -p nanogateway-plugin-wasm-example
+# The resulting `.wasm` lands at
+#   target/wasm32-unknown-unknown/debug/nanogateway_plugin_wasm_example.wasm
+# and is loaded by the gateway via `[plugins.wasm]` in TOML.

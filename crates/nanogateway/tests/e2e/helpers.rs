@@ -143,13 +143,40 @@ pub fn start_gateway(
 
     let mut child = cmd.spawn().expect("failed to spawn gateway");
     let stdout = child.stdout.take().expect("stdout");
+    let stderr = child.stderr.take().expect("stderr");
     let reader = BufReader::new(stdout);
+
+    // Drain stderr to a Vec on a background thread so we can include it
+    // in panic messages when stdout parsing fails (the gateway uses
+    // tracing's pretty subscriber which writes to *stderr* by default;
+    // historically the helper only watched stdout, which broke startup-
+    // failure diagnosis the moment any plugin started emitting before
+    // the bind line).
+    let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    {
+        let buf = std::sync::Arc::clone(&stderr_buf);
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            while let Ok(n) = reader.read_line(&mut line) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut g) = buf.lock() {
+                    g.push_str(&line);
+                }
+                line.clear();
+            }
+        });
+    }
 
     // Parse the port from the "listening on 127.0.0.1:<port>" log line.
     let mut port = None;
     let mut lines = reader.lines();
+    let mut all_lines: Vec<String> = Vec::new();
     for line in &mut lines {
         let line = line.expect("read line");
+        all_lines.push(line.clone());
         if line.contains("listening on ")
             && let Some(p) = line.rsplit(':').next().and_then(|p| p.parse::<u16>().ok())
         {
@@ -158,7 +185,16 @@ pub fn start_gateway(
         }
     }
 
-    let port = port.expect("gateway did not log listening address");
+    let port = match port {
+        Some(p) => p,
+        None => {
+            let stderr = stderr_buf.lock().map(|s| s.clone()).unwrap_or_default();
+            panic!(
+                "gateway did not log listening address.\nstdout lines seen:\n{}\nstderr:\n{stderr}",
+                all_lines.join("\n")
+            );
+        }
+    };
 
     // Drain remaining stdout in a background thread to prevent the gateway
     // from blocking on stdout writes when the pipe buffer fills up.

@@ -6,6 +6,22 @@ members = [
     "nanogateway-gcp",
     "nanogateway-genai-types",
     "nanogateway-otel",
+    "nanogateway-plugin",
+    "nanogateway-plugin-ratelimit",
+    "nanogateway-plugin-state-redis",
+    "nanogateway-plugin-vcr",
+    "nanogateway-plugin-dyn",
+    "nanogateway-plugin-dyn-example",
+    "nanogateway-plugin-wasm",
+    "nanogateway-plugin-auth-admin-key",
+    "nanogateway-plugin-auth-bearer",
+    "nanogateway-plugin-pricing",
+]
+exclude = [
+    # The WASM example is built for `wasm32-unknown-unknown` only; excluding
+    # it from the workspace keeps `cargo build --workspace` clean. Build it
+    # via the explicit command in `nanogateway-plugin-wasm-example/README.md`.
+    "nanogateway-plugin-wasm-example",
 ]
 resolver = "2"
 
@@ -63,6 +79,7 @@ futures-util = "0.3"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["rt"] }
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["decompression-full"] }
 thiserror = "2"
 tracing = { version = "0.1", features = ["log"] }
@@ -86,6 +103,32 @@ chrono = { version = "0.4.43", features = ["serde"] }
 moka = { version = "0.12.15", features = ["sync"] }
 subtle = "2"
 sha2 = "0.11"
+
+# Plugin system: tower::Layer composition + CEL policy + state backends.
+# `async-trait` lets us hand out `dyn Plugin` / `dyn StateBackend` trait objects;
+# native async-fn-in-trait isn't dyn-compatible without the macro shim yet.
+async-trait = "0.1"
+arc-swap = "1.7"
+cel-interpreter = "0.10"
+dashmap = "6"
+libloading = "0.8"
+abi_stable = "0.11"
+wasmtime = { version = "27", default-features = false, features = [
+    "cranelift",
+    "runtime",
+] }
+# `tokio-comp` enables the async `MultiplexedConnection` we need for
+# concurrent use; `connection-manager` adds the auto-reconnecting wrapper
+# so transient outages don't take the gateway offline; `script` gives us
+# cached `EVALSHA` for the atomic incr-with-TTL-on-create. Other defaults
+# (`acl`, `streams`, `geospatial`, `num-bigint`) we don't use — opt out
+# to keep the dep slim.
+redis = { version = "1", default-features = false, features = [
+    "tokio-comp",
+    "tokio-rustls-comp",
+    "connection-manager",
+    "script",
+] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

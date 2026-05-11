@@ -1,0 +1,39 @@
+[package]
+name = "nanogateway-plugin"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Exposes `test_support` — an in-process gateway harness for plugin tests.
+# Off by default so production builds don't pull in `tower::util`.
+test-support = ["dep:tower"]
+
+[dependencies]
+arc-swap = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+cel-interpreter = { workspace = true, features = ["json"] }
+dashmap = { workspace = true }
+futures-util = { workspace = true }
+http = { workspace = true }
+http-body = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+toml = { workspace = true }
+tower = { workspace = true, optional = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+tower = { workspace = true }
+
+[lints]
+workspace = true

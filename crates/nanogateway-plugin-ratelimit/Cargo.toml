@@ -1,0 +1,26 @@
+[package]
+name = "nanogateway-plugin-ratelimit"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+nanogateway-plugin = { path = "../nanogateway-plugin" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+http = { workspace = true }
+nanogateway-plugin = { path = "../nanogateway-plugin", features = ["test-support"] }
+tokio = { workspace = true }
+toml = { workspace = true }
+
+[lints]
+workspace = true
