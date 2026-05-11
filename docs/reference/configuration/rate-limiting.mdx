@@ -1,0 +1,141 @@
+---
+title: "Rate Limiting"
+sidebarTitle: "Rate Limiting"
+description: "Per-rule request and token quotas against a Valkey/Redis backend."
+---
+
+Rate limiting protects upstream provider quotas and lets you set per-tenant budgets. The gateway evaluates every configured rule against each request; rules that match contribute to an all-or-nothing atomic consume across the backend.
+
+The feature is **disabled by default**. Turn it on with `rate_limiting.enabled = true` and set the Valkey environment variables below. With the feature off, the gateway behaves exactly as it did before — no Valkey dependency, no extra latency.
+
+## Quick start
+
+```toml title="nanogateway.toml" icon="wrench"
+[rate_limiting]
+enabled = true
+
+[rate_limiting.rules.openai_per_workspace]
+requests_per_minute = 100
+tokens_per_hour = { capacity = 1_000_000, refill_rate = 100_000 }
+scope = [
+  { workspace = "tensorzero::each" },
+  { provider = "openai" },
+]
+```
+
+```bash title="env" icon="terminal"
+export NANOGATEWAY_VALKEY_URL=redis://localhost:6379
+# Optional:
+export NANOGATEWAY_VALKEY_CONNECTION_POOL_SIZE=10    # default
+export NANOGATEWAY_VALKEY_COMMAND_TIMEOUT_MS=250     # default
+```
+
+If `enabled = true` and `NANOGATEWAY_VALKEY_URL` is not set, or the initial connection fails, the gateway exits at startup.
+
+When a rule blocks a request, the gateway returns `429 Too Many Requests` with a JSON body and a `Retry-After` header:
+
+```json
+{
+  "error": "rate_limit_exceeded",
+  "rule": "openai_per_workspace",
+  "resource": "requests_per_minute",
+  "limit": 100,
+  "remaining": 0,
+  "retry_after_seconds": 12
+}
+```
+
+If the Valkey backend is unreachable mid-flight, the gateway **fails closed** and returns `503 Service Unavailable` so a flaky backend cannot be used to circumvent quotas.
+
+## Resources
+
+Two resources, in the shape `<resource>_per_<interval>`:
+
+- **`requests_per_X`** — debited by 1 _before_ the upstream call. A request that would push the bucket below zero is rejected with 429.
+- **`tokens_per_X`** — checked _before_ the upstream call (balance must be strictly positive) and debited by the actual `input + output` token count once the response is parsed. A request whose actual usage exceeds the remaining balance is allowed to proceed (so we don't reject a request mid-flight after we've already incurred the upstream cost), but the bucket goes negative. **The next request that would otherwise match this bucket is rejected with 429** and stays rejected until the bucket refills above zero.
+
+Cost-based rules (`cost_per_X`) are not yet supported.
+
+## Intervals
+
+`second`, `minute`, `hour`, `day`, `week`, `month`. All windows are aligned to UTC clock boundaries:
+
+| Interval | Boundary                   |
+| -------- | -------------------------- |
+| `second` | start of each clock second |
+| `minute` | `HH:MM:00`                 |
+| `hour`   | `HH:00`                    |
+| `day`    | `00:00:00`                 |
+| `week`   | Monday `00:00:00`          |
+| `month`  | 1st of month `00:00:00`    |
+
+## Shorthand vs expanded bucket spec
+
+The shorthand form treats `capacity` and `refill_rate` as equal — the bucket fills back to the cap once per interval:
+
+```toml
+requests_per_minute = 100
+```
+
+The expanded form decouples burst capacity from steady-state refill, smoothing usage across the window:
+
+```toml
+tokens_per_minute = { capacity = 100_000, refill_rate = 10_000 }
+```
+
+In the expanded form, `capacity` is the maximum balance the bucket holds and `refill_rate` is the number of tickets added at each aligned interval.
+
+## Scopes
+
+Each rule has an optional `scope` array. A rule applies to a request only when **every** scope entry matches. Each entry uses exactly one of the following keys:
+
+- `{ tag_key = "user_id", tag_value = "alice" | "tensorzero::each" | "tensorzero::total" }`
+- `{ workspace = "prod" | "tensorzero::each" }`
+- `{ api_key_public_id = "pk_abc..." | "tensorzero::each" }`
+- `{ provider = "openai" }` &mdash; optionally with `model = "gpt-4"` (no `tensorzero::each` for these)
+- `{ special_route = "openai_v1_chat_completions" }`
+- `{ custom_route = "/v1/embeddings" | "regex::^/v1/admin/.*" }`
+
+`tensorzero::each` means _each distinct value gets its own bucket_. `tensorzero::total` (tags only) means _the rule applies when the tag is present, and all values share a single bucket_.
+
+Each scope kind may appear at most once per rule, except `tag_key`/`tag_value` which can repeat with different `tag_key` values.
+
+When `auth.required = false`, the gateway has no API key to bucket against and treats every request as belonging to the synthetic workspace `tensorzero::unauthenticated`. Workspace-scoped rules still match (they just collapse onto that one bucket); tag-scoped rules still match against request-supplied tags.
+
+## Authentication
+
+Any rule whose scope can only be evaluated for an authenticated request requires `auth.required = true`. Today this means **`api_key_public_id`** &mdash; a config containing a rule like
+
+```toml
+[rate_limiting.rules.per_key]
+requests_per_minute = 60
+scope = [{ api_key_public_id = "tensorzero::each" }]
+```
+
+is rejected at startup unless `auth.required = true`:
+
+```
+rate-limiting rule `per_key` has scope entries that require an authenticated
+request (`api_key_public_id`), but `auth.required` is false; set
+`auth.required = true` or remove those scope entries
+```
+
+The runtime carries a matching fail-closed guard: if a request with no API key somehow reaches a rule that needs one, the gateway returns `503` with `{"error":"rate_limit_auth_required","rule":"<name>"}` and increments `nanogateway_rate_limit_decisions_total{outcome="missing_api_key_for_scope"}`. The startup check is meant to make this unreachable in practice; a non-zero rate on that metric means the invariant was bypassed and is worth alerting on.
+
+## Edit semantics
+
+Configuration is loaded once at startup. Editing a rule requires a restart. The bucket storage key includes `(rule_name, resource, interval, resolved scope values)` — but **not** `capacity` or `refill_rate` — so:
+
+- **Changing `capacity` or `refill_rate`**: balance carries over; the new cap applies on the next aligned refill.
+- **Renaming a rule, changing its interval, or changing its scope shape**: a new storage key is produced and the bucket starts fresh at full capacity. Old keys expire on their own (TTL is roughly `2 × refill_interval`, never less than 48h).
+
+## Metrics
+
+Rate-limit activity is reported via the existing Prometheus endpoint:
+
+- `nanogateway_rate_limit_decisions_total{outcome="allowed"}` &mdash; pre-checks that passed.
+- `nanogateway_rate_limit_decisions_total{outcome="exceeded"}` &mdash; pre-checks that returned 429.
+- `nanogateway_rate_limit_decisions_total{outcome="backend_error"}` &mdash; backend failures (returned 503).
+- `nanogateway_rate_limit_decisions_total{outcome="missing_api_key_for_scope"}` &mdash; runtime fail-closed guard tripped: a request without an API key reached a rule scoped on `api_key_public_id` (returned 503). Should be zero in practice because startup validation rejects such configs &mdash; a non-zero rate means the invariant was bypassed.
+- `nanogateway_rate_limit_decisions_total{outcome="post_consume_error"}` &mdash; backend errored while debiting actual token usage (logged, not surfaced to the client).
+- `nanogateway_rate_limit_decisions_total{outcome="post_consume_skipped_no_usage"}` &mdash; a token-bucketed request finished without parseable usage in the response (over-cap body, mid-stream disconnect, unknown response shape, upstream error envelope). The bucket was **not** debited. **Alert on a non-zero rate**: a spike usually means a provider response shape changed, but a steady rate can also indicate adversarial requests trying to bypass `tokens_per_X`.

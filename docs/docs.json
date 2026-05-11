@@ -41,7 +41,6 @@
         "icon": "code",
         "pages": [
           "reference/index",
-
           {
             "group": "API",
             "icon": "braces",
@@ -82,7 +81,10 @@
           {
             "group": "Configuration",
             "icon": "wrench",
-            "pages": ["reference/configuration/index"]
+            "pages": [
+              "reference/configuration/index",
+              "reference/configuration/rate-limiting"
+            ]
           }
         ]
       }

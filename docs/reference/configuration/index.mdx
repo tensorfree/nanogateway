@@ -9,9 +9,9 @@ TODO: `--config` and so on.
 
 <ResponseField name="auth" type="object">
 
-    Configures authentication (API keys) for the gateway and the admin REST API (disabled by default).
+    Configures API-key authentication on the proxy listener (off by default).
 
-    When enabled, the admin REST API is exposed on the `--admin-bind-address` port; otherwise the admin surface is not bound at all.
+    `auth.required` controls only the proxy listener &mdash; it is independent of the admin surface. The admin listener always binds on `--admin-bind-address` and always serves `/metrics` unauthenticated. The admin REST API (`/v1/api_keys`) mounts whenever both `NANOGATEWAY_POSTGRES_URL` and `NANOGATEWAY_ADMIN_API_KEY` are set, regardless of `auth.required`.
 
     TODO: link to an authentication guide
 
@@ -74,15 +74,15 @@ TODO: `--config` and so on.
 
       </ResponseField>
 
-      <ResponseField name="enabled" type="boolean" default="false">
+      <ResponseField name="required" type="boolean" default="false">
 
-        Specifies whether API key authentication is enabled. When `true`, the gateway requires the `NANOGATEWAY_POSTGRES_URL` environment variable to be set at startup. `NANOGATEWAY_ADMIN_API_KEY` is optional: when set, the admin REST API is exposed on the `--admin-bind-address` port; when unset, proxy authentication still runs but the admin REST API is disabled.
+        Specifies whether the proxy listener enforces a valid API key on every request. When `true`, the gateway requires the `NANOGATEWAY_POSTGRES_URL` environment variable to be set at startup. `NANOGATEWAY_ADMIN_API_KEY` is optional: when set, the admin REST API is exposed on the `--admin-bind-address` port; when unset, proxy authentication still runs but the admin REST API is disabled.
 
         <Expandable title="example">
 
         ```toml title="nanogateway.toml" icon="wrench"
         [auth]
-        enabled = true
+        required = true
         ```
 
         </Expandable>
@@ -772,6 +772,289 @@ TODO: `--config` and so on.
             workspace_denylist = ["ci"]
             # ...
             ```
+
+            </Expandable>
+
+          </ResponseField>
+
+        </Expandable>
+
+      </ResponseField>
+
+    </Expandable>
+
+</ResponseField>
+
+<ResponseField name="rate_limiting" type="object">
+
+    Configures per-rule request and token quotas backed by a Valkey/Redis instance. The gateway evaluates every configured rule against each request; rules whose `scope` matches contribute to an atomic all-or-nothing consume on the backend. The rule name appears in the `429` response body and on the `nanogateway_rate_limit_decisions_total` metric.
+
+    See the [Rate Limiting](/reference/configuration/rate-limiting) page for the bucket algorithm, fail-closed behavior on backend errors, edit semantics (which bucket state survives a config change), and exported metrics.
+
+    <Expandable title="properties" defaultOpen={true}>
+
+      <ResponseField name="enabled" type="boolean">
+
+        Specifies whether rate limiting is active. When `true`, the gateway requires `NANOGATEWAY_VALKEY_URL` (e.g. `redis://localhost:6379`) at startup and exits if the variable is missing or the initial connection fails. The optional `NANOGATEWAY_VALKEY_CONNECTION_POOL_SIZE` (default `10`) and `NANOGATEWAY_VALKEY_COMMAND_TIMEOUT_MS` (default `250`) tune the connection. Connection settings live only in env so they're easy to wire from a secrets store; the TOML carries the policy.
+
+        If not set, defaults to `false`. When `false`, any `rules` present in the file are accepted but inert, and the gateway never touches Valkey.
+
+        <Expandable title="example">
+
+        ```toml title="nanogateway.toml" icon="wrench"
+        [rate_limiting]
+        enabled = true
+        ```
+
+        </Expandable>
+
+      </ResponseField>
+
+      <ResponseField name="rules" type="object">
+
+        Specifies named rate-limiting rules. Each entry under `[rate_limiting.rules.{name}]` defines one rule. The `{name}` is the rule identifier surfaced in `429` response bodies and in the `nanogateway_rate_limit_decisions_total` metric, so prefer short, descriptive keys (e.g. `openai_per_workspace`, `tight_global`).
+
+        Every matching rule is evaluated together at request time. Each rule must declare at least one `requests_per_<interval>` or `tokens_per_<interval>` field when `enabled = true`; rules with no resource limits are rejected at startup.
+
+        If not set, defaults to an empty map.
+
+        <Expandable title="properties" defaultOpen={true}>
+
+          <ResponseField name="{name}" type="object">
+
+            Each entry under `[rate_limiting.rules.{name}]` describes one rule.
+
+            <Expandable title="properties" defaultOpen={true}>
+
+              <ResponseField name="requests_per_<interval>" type="integer | object">
+
+                Specifies a per-request quota. The full field name is one of `requests_per_second`, `requests_per_minute`, `requests_per_hour`, `requests_per_day`, `requests_per_week`, or `requests_per_month`; a rule may set any combination of these. Each interval is aligned to UTC wall-clock boundaries (e.g. minute at `HH:MM:00`, week at Monday `00:00:00`).
+
+                Each `requests_per_*` field debits 1 ticket from its bucket *before* the upstream call. A request that would push the bucket below zero is rejected with `429 Too Many Requests` and a `Retry-After` header.
+
+                The value is either a positive integer (shorthand) or a table with `capacity` and `refill_rate`. The shorthand `requests_per_minute = 100` is exactly equivalent to `{ capacity = 100, refill_rate = 100 }` &mdash; i.e. the bucket fills back to the cap once per interval. The expanded form decouples burst capacity from steady-state refill, so e.g. `{ capacity = 100, refill_rate = 10 }` lets a tenant burst to 100 but recover only 10 tickets per minute.
+
+                Cost-based quotas (`cost_per_<interval>`) are not yet supported.
+
+                <Expandable title="example">
+
+                ```toml title="nanogateway.toml" icon="wrench"
+                [rate_limiting.rules.shorthand]
+                requests_per_minute = 100
+
+                [rate_limiting.rules.smoothed]
+                requests_per_minute = { capacity = 100, refill_rate = 10 }
+                ```
+
+                </Expandable>
+
+              </ResponseField>
+
+              <ResponseField name="tokens_per_<interval>" type="integer | object">
+
+                Specifies a per-token quota. Field names and value shapes mirror `requests_per_<interval>` (shorthand integer or `{ capacity, refill_rate }` table), and the same six intervals apply.
+
+                Token semantics differ from request semantics: the gateway pre-checks that the bucket balance is strictly positive *before* the upstream call, then debits by the actual `input + output` token count parsed from the response. A request whose actual usage exceeds the remaining balance is allowed to complete (so we don't reject a request mid-flight after incurring the upstream cost), but the bucket goes negative. **The next request that would otherwise match this bucket is rejected with `429`** and stays rejected until the bucket refills above zero.
+
+                See the [Rate Limiting → Resources](/reference/configuration/rate-limiting#resources) section for the full pre-check / post-consume sequence, and the `post_consume_skipped_no_usage` metric for the case where a response provides no parseable usage.
+
+                <Expandable title="example">
+
+                ```toml title="nanogateway.toml" icon="wrench"
+                [rate_limiting.rules.token_budget]
+                tokens_per_hour = { capacity = 1_000_000, refill_rate = 100_000 }
+                ```
+
+                </Expandable>
+
+              </ResponseField>
+
+              <ResponseField name="scope" type="object[]">
+
+                Specifies the requests this rule applies to. A rule matches a request only when **every** entry in the `scope` array matches; an omitted or empty `scope` means the rule applies to all requests.
+
+                Each entry uses exactly one of the keys listed below &mdash; mixing two of them in a single entry (e.g. `{ workspace = ..., provider = ... }`) is rejected at startup. To require multiple conditions, write multiple entries:
+
+                ```toml
+                scope = [
+                  { workspace = "tensorzero::each" },
+                  { provider = "openai" },
+                ]
+                ```
+
+                Within a single rule, each non-tag scope kind (`workspace`, `api_key_public_id`, `provider`, `special_route`, `custom_route`) may appear **at most once**. Tag entries (`tag_key` / `tag_value`) may repeat with **different** `tag_key` values; duplicate `tag_key`s in the same rule are rejected.
+
+                The sentinel `"tensorzero::each"` on `tag_value`, `workspace`, or `api_key_public_id` means *each distinct value gets its own bucket*. The sentinel `"tensorzero::total"` on `tag_value` (tags only) means *the rule applies whenever the tag is present, and all values share a single bucket*.
+
+                Any rule whose scope can only be evaluated for an authenticated request (today, any entry with `api_key_public_id`) requires `auth.required = true`. The gateway refuses to start otherwise. When `auth.required = false`, the gateway treats every request as belonging to the synthetic workspace `tensorzero::unauthenticated`, so `workspace`-scoped rules still match but collapse onto one bucket.
+
+                If not set, defaults to an empty array.
+
+                <Expandable title='properties for { tag_key, tag_value }' defaultOpen={true}>
+
+                  <ResponseField name="tag_key" type="string" required>
+
+                    Specifies the request-tag name to match against. Must be non-empty. Each `tag_key` may appear at most once per rule.
+
+                    <Expandable title="example">
+
+                    ```toml title="nanogateway.toml" icon="wrench"
+                    [rate_limiting.rules.per_user]
+                    requests_per_minute = 60
+                    scope = [{ tag_key = "user_id", tag_value = "tensorzero::each" }]
+                    ```
+
+                    </Expandable>
+
+                  </ResponseField>
+
+                  <ResponseField name="tag_value" type="string" required>
+
+                    Specifies the tag value to match. One of:
+
+                    - A concrete string &mdash; match this exact tag value.
+                    - `"tensorzero::each"` &mdash; match any value present; each distinct value gets its own bucket.
+                    - `"tensorzero::total"` &mdash; match any value present; all values share one bucket (tags only).
+
+                    <Expandable title="example">
+
+                    ```toml title="nanogateway.toml" icon="wrench"
+                    [rate_limiting.rules.alpha_feature]
+                    requests_per_minute = 10
+                    scope = [{ tag_key = "feature", tag_value = "alpha" }]
+                    ```
+
+                    </Expandable>
+
+                  </ResponseField>
+
+                </Expandable>
+
+                <Expandable title='properties for { workspace }' defaultOpen={true}>
+
+                  <ResponseField name="workspace" type="string" required>
+
+                    Specifies the workspace to match. Either a non-empty concrete workspace identifier or `"tensorzero::each"` (each workspace gets its own bucket). Empty strings and `"tensorzero::total"` are rejected &mdash; to apply a rule across all workspaces, omit the `workspace` scope entry entirely.
+
+                    <Expandable title="example">
+
+                    ```toml title="nanogateway.toml" icon="wrench"
+                    [rate_limiting.rules.per_workspace]
+                    requests_per_minute = 1000
+                    scope = [{ workspace = "tensorzero::each" }]
+                    ```
+
+                    </Expandable>
+
+                  </ResponseField>
+
+                </Expandable>
+
+                <Expandable title='properties for { api_key_public_id }' defaultOpen={true}>
+
+                  <ResponseField name="api_key_public_id" type="string" required>
+
+                    Specifies the API key public identifier to match. Either a non-empty concrete public ID or `"tensorzero::each"` (each API key gets its own bucket). Empty strings and `"tensorzero::total"` are rejected.
+
+                    Rules containing this scope entry require `auth.required = true`; the gateway refuses to start otherwise (there is no API key to bucket against without auth).
+
+                    <Expandable title="example">
+
+                    ```toml title="nanogateway.toml" icon="wrench"
+                    [rate_limiting.rules.per_api_key]
+                    requests_per_minute = 60
+                    scope = [{ api_key_public_id = "tensorzero::each" }]
+                    ```
+
+                    </Expandable>
+
+                  </ResponseField>
+
+                </Expandable>
+
+                <Expandable title='properties for { provider, model }' defaultOpen={true}>
+
+                  <ResponseField name="provider" type="string" required>
+
+                    Specifies the upstream provider name (matching the `[providers.{name}]` key, e.g. `openai`, `anthropic`). Must be non-empty. No `"tensorzero::each"` sentinel &mdash; to apply across all providers, omit this scope entry.
+
+                    <Expandable title="example">
+
+                    ```toml title="nanogateway.toml" icon="wrench"
+                    [rate_limiting.rules.openai_budget]
+                    tokens_per_hour = 1_000_000
+                    scope = [{ provider = "openai" }]
+                    ```
+
+                    </Expandable>
+
+                  </ResponseField>
+
+                  <ResponseField name="model" type="string">
+
+                    Specifies a model name to narrow the scope further. Must be non-empty and may only appear in a scope entry that also sets `provider`. The model is taken from the request body or URL according to the matched route &mdash; see `providers.{name}.special_routes` for how each route extracts the model.
+
+                    If not set, the scope matches every model on the named provider.
+
+                    <Expandable title="example">
+
+                    ```toml title="nanogateway.toml" icon="wrench"
+                    [rate_limiting.rules.gpt5_budget]
+                    tokens_per_hour = 200_000
+                    scope = [{ provider = "openai", model = "gpt-5" }]
+                    ```
+
+                    </Expandable>
+
+                  </ResponseField>
+
+                </Expandable>
+
+                <Expandable title='properties for { special_route }' defaultOpen={true}>
+
+                  <ResponseField name="special_route" type="string" required>
+
+                    Specifies a special-route kind to match. Accepts the same enum values as `providers.{name}.special_routes.type` (e.g. `openai_v1_chat_completions`, `anthropic_v1_messages`, `aws_bedrock_converse`, `gcp_vertex_v1_models_generate_content`, `google_v1beta_models_generate_content`, and their streaming counterparts).
+
+                    <Expandable title="example">
+
+                    ```toml title="nanogateway.toml" icon="wrench"
+                    [rate_limiting.rules.chat_completions_only]
+                    requests_per_minute = 60
+                    scope = [{ special_route = "openai_v1_chat_completions" }]
+                    ```
+
+                    </Expandable>
+
+                  </ResponseField>
+
+                </Expandable>
+
+                <Expandable title='properties for { custom_route }' defaultOpen={true}>
+
+                  <ResponseField name="custom_route" type="string" required>
+
+                    Specifies the URL path to match (the segment after the provider name). Either a literal path or a regex prefixed with `regex::` (e.g. `"regex::^/v1/admin/.*"`). Regexes use substring matching; anchor with `^` and `$` for full-match semantics.
+
+                    <Expandable title="example">
+
+                    ```toml title="nanogateway.toml" icon="wrench"
+                    [rate_limiting.rules.embeddings_quota]
+                    requests_per_minute = 30
+                    scope = [{ custom_route = "/v1/embeddings" }]
+
+                    [rate_limiting.rules.admin_quota]
+                    requests_per_minute = 10
+                    scope = [{ custom_route = "regex::^/v1/admin/.*" }]
+                    ```
+
+                    </Expandable>
+
+                  </ResponseField>
+
+                </Expandable>
+
+              </ResponseField>
 
             </Expandable>
 
