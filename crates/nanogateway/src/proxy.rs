@@ -10,10 +10,11 @@ use nanogateway_config::{
 };
 use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_otel::{
-    CapturedBody, ResponseParser, UNKNOWN_OPERATION, has_request_parser, inject_traceparent,
-    inner_span_name, is_content_suppressed, operation_name_for, parse_request_for,
-    parse_server_address, parse_server_port, provider_name_for, response_parser_for,
-    streaming_response_parser_for, tee_stream, unmapped_span_name,
+    CapturedBody, ParseSide, ResponseParser, UNKNOWN_OPERATION, finish_parse_errors,
+    has_request_parser, inject_traceparent, inner_span_name, is_content_suppressed,
+    operation_name_for, parse_request_for, parse_server_address, parse_server_port,
+    provider_name_for, report_fallible, response_parser_for, streaming_response_parser_for,
+    tee_stream, unmapped_span_name,
 };
 use tensorzero_auth::middleware::RequestApiKeyExtension;
 use tensorzero_http::{DEFAULT_HTTP_CLIENT_TIMEOUT, HttpClientError, TensorzeroHttpClient};
@@ -241,36 +242,29 @@ fn record_response_parts(
 ) {
     let parts = &loose.value;
 
-    if let Some(id) = parts.response_id.as_deref() {
-        span.record("gen_ai.response.id", id);
-    }
-    if let Some(model) = parts.response_model.as_deref() {
-        span.record("gen_ai.response.model", model);
-    }
-    if let Some(reasons) = parts.finish_reasons.as_ref()
-        && let Ok(s) = serde_json::to_string(reasons)
-    {
-        span.record("gen_ai.response.finish_reasons", s.as_str());
-    }
-    if let Some(input) = parts.usage.input {
-        span.record("gen_ai.usage.input_tokens", input);
-    }
-    if let Some(output) = parts.usage.output {
-        span.record("gen_ai.usage.output_tokens", output);
-    }
-    if let Some(cache_read) = parts.usage.cache_read {
-        span.record("gen_ai.usage.cache_read.input_tokens", cache_read);
-    }
-    if let Some(cache_creation) = parts.usage.cache_creation {
-        span.record("gen_ai.usage.cache_creation.input_tokens", cache_creation);
-    }
+    report_fallible(span, "gen_ai.response.id", &parts.response_id);
+    report_fallible(span, "gen_ai.response.model", &parts.response_model);
+    report_fallible(
+        span,
+        "gen_ai.response.finish_reasons",
+        &parts.finish_reasons,
+    );
+    report_fallible(span, "gen_ai.usage.input_tokens", &parts.usage.input);
+    report_fallible(span, "gen_ai.usage.output_tokens", &parts.usage.output);
+    report_fallible(
+        span,
+        "gen_ai.usage.cache_read.input_tokens",
+        &parts.usage.cache_read,
+    );
+    report_fallible(
+        span,
+        "gen_ai.usage.cache_creation.input_tokens",
+        &parts.usage.cache_creation,
+    );
 
     // Content field — gated on the §10.1 opt-out marker.
-    if !is_content_suppressed()
-        && let Some(messages) = parts.messages.as_ref()
-        && let Ok(s) = serde_json::to_string(messages)
-    {
-        span.record("gen_ai.output.messages", s.as_str());
+    if !is_content_suppressed() {
+        report_fallible(span, "gen_ai.output.messages", &parts.messages);
     }
 
     // Parse-error summary (§13). Held in `response_parse_*` fields so the
@@ -291,6 +285,11 @@ fn record_response_parts(
             span.record("nanogateway.otel.response_parse_error_kind", s.as_str());
         }
     }
+
+    // Structured payload with lazily-attached field names. Emitted last so
+    // any field-name updates from the per-field recorders above land in
+    // each error's `Arc<Mutex<...>>` slot before serialization.
+    finish_parse_errors(span, &loose.errors, ParseSide::Response);
 }
 
 /// Drain a parsed `Loose<RequestParts>` onto the inner CLIENT span:
@@ -299,7 +298,9 @@ fn record_response_parts(
 /// `gen_ai.tool.definitions`) are gated on the §10.1 capture-content
 /// opt-out marker. Parse failures get summarized in
 /// `nanogateway.otel.request_parse_status` /
-/// `nanogateway.otel.request_parse_error_kind`.
+/// `nanogateway.otel.request_parse_error_kind`, and a structured payload
+/// with lazily-attached field names lands in
+/// `nanogateway.otel.request_parse_errors`.
 fn record_request_parts(
     span: &tracing::Span,
     loose: &nanogateway_otel::Loose<nanogateway_otel::RequestParts>,
@@ -308,65 +309,47 @@ fn record_request_parts(
 
     // Body-extracted model wins over the URL-extracted model recorded earlier:
     // for OpenAI/Anthropic the model is in the body, never in the URL.
-    if let Some(model) = parts.model.as_deref() {
-        span.record("gen_ai.request.model", model);
-    }
-    if let Some(temperature) = parts.sampling.temperature {
-        span.record("gen_ai.request.temperature", temperature);
-    }
-    if let Some(top_p) = parts.sampling.top_p {
-        span.record("gen_ai.request.top_p", top_p);
-    }
-    if let Some(top_k) = parts.sampling.top_k {
-        span.record("gen_ai.request.top_k", top_k);
-    }
-    if let Some(max_tokens) = parts.sampling.max_tokens {
-        span.record("gen_ai.request.max_tokens", max_tokens);
-    }
-    if let Some(freq) = parts.sampling.frequency_penalty {
-        span.record("gen_ai.request.frequency_penalty", freq);
-    }
-    if let Some(pres) = parts.sampling.presence_penalty {
-        span.record("gen_ai.request.presence_penalty", pres);
-    }
-    if let Some(stream) = parts.stream {
-        span.record("gen_ai.request.stream", stream);
-    }
-    if let Some(seed) = parts.seed {
-        span.record("gen_ai.request.seed", seed);
-    }
-    if let Some(stops) = parts.stop_sequences.as_deref() {
-        // OTel attribute values can be string arrays — JSON-encode for now;
-        // PR 12's e2e harness will assert the shape arrives intact.
-        if let Ok(s) = serde_json::to_string(stops) {
-            span.record("gen_ai.request.stop_sequences", s.as_str());
-        }
-    }
-    if let Some(n) = parts.choice_count {
-        span.record("gen_ai.request.choice.count", n);
-    }
-    if let Some(otype) = parts.output_type.as_deref() {
-        span.record("gen_ai.output.type", otype);
-    }
+    report_fallible(span, "gen_ai.request.model", &parts.model);
+    report_fallible(
+        span,
+        "gen_ai.request.temperature",
+        &parts.sampling.temperature,
+    );
+    report_fallible(span, "gen_ai.request.top_p", &parts.sampling.top_p);
+    report_fallible(span, "gen_ai.request.top_k", &parts.sampling.top_k);
+    report_fallible(
+        span,
+        "gen_ai.request.max_tokens",
+        &parts.sampling.max_tokens,
+    );
+    report_fallible(
+        span,
+        "gen_ai.request.frequency_penalty",
+        &parts.sampling.frequency_penalty,
+    );
+    report_fallible(
+        span,
+        "gen_ai.request.presence_penalty",
+        &parts.sampling.presence_penalty,
+    );
+    report_fallible(span, "gen_ai.request.stream", &parts.stream);
+    report_fallible(span, "gen_ai.request.seed", &parts.seed);
+    // OTel attribute values can be string arrays — JSON-encode for now;
+    // PR 12's e2e harness will assert the shape arrives intact.
+    report_fallible(span, "gen_ai.request.stop_sequences", &parts.stop_sequences);
+    report_fallible(span, "gen_ai.request.choice.count", &parts.choice_count);
+    report_fallible(span, "gen_ai.output.type", &parts.output_type);
 
     // Content fields — gated on the §10.1 opt-out marker.
     let suppressed = is_content_suppressed();
     if !suppressed {
-        if let Some(messages) = parts.messages.as_ref()
-            && let Ok(s) = serde_json::to_string(messages)
-        {
-            span.record("gen_ai.input.messages", s.as_str());
-        }
-        if let Some(sys) = parts.system_instructions.as_ref()
-            && let Ok(s) = serde_json::to_string(sys)
-        {
-            span.record("gen_ai.system_instructions", s.as_str());
-        }
-        if let Some(tools) = parts.tool_definitions.as_ref()
-            && let Ok(s) = serde_json::to_string(tools)
-        {
-            span.record("gen_ai.tool.definitions", s.as_str());
-        }
+        report_fallible(span, "gen_ai.input.messages", &parts.messages);
+        report_fallible(
+            span,
+            "gen_ai.system_instructions",
+            &parts.system_instructions,
+        );
+        report_fallible(span, "gen_ai.tool.definitions", &parts.tool_definitions);
     }
 
     // Parse-error summary attributes (§13).
@@ -391,6 +374,11 @@ fn record_request_parts(
             span.record("nanogateway.otel.request_parse_error_kind", s.as_str());
         }
     }
+
+    // Structured payload with lazily-attached field names. Emitted last so
+    // any field-name updates from the per-field recorders above land in
+    // each error's `Arc<Mutex<...>>` slot before serialization.
+    finish_parse_errors(span, &loose.errors, ParseSide::Request);
 }
 
 fn parse_provider_from_path(path: &str) -> Option<(&str, &str)> {
@@ -712,8 +700,10 @@ pub async fn proxy_handler(
         gen_ai.usage.cache_read.input_tokens = field::Empty,
         nanogateway.otel.request_parse_status = field::Empty,
         nanogateway.otel.request_parse_error_kind = field::Empty,
+        nanogateway.otel.request_parse_errors = field::Empty,
         nanogateway.otel.response_parse_status = field::Empty,
         nanogateway.otel.response_parse_error_kind = field::Empty,
+        nanogateway.otel.response_parse_errors = field::Empty,
         nanogateway.otel.body_dropped = field::Empty,
         nanogateway.otel.client_disconnected = field::Empty,
         nanogateway.otel.response_stream_error = field::Empty,

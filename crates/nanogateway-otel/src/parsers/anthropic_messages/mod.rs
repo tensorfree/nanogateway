@@ -16,7 +16,7 @@
 pub mod types;
 
 use crate::extractor::{IntoGenAi, LooseParseFromBytes};
-use crate::loose::{Loose, ParseError, ParseErrorKind};
+use crate::loose::{Fallible, Loose, ParseErr, ParseErrorKind};
 use crate::parsers::shared::{role_to_genai, sse};
 use crate::parts::{RequestParts, ResponseParts, SamplingParams, TokenUsage};
 use nanogateway_genai_types::{
@@ -25,6 +25,7 @@ use nanogateway_genai_types::{
 };
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub use types::{
     AnthropicContent, AnthropicContentBlock, AnthropicMessage, AnthropicMessagesRequest,
@@ -43,16 +44,16 @@ impl IntoGenAi<RequestParts> for AnthropicMessagesRequest {
         let mut errors = Vec::new();
 
         let sampling = SamplingParams {
-            temperature: self.temperature,
-            top_p: self.top_p,
-            top_k: self.top_k.map(|k| k as f64),
-            max_tokens: self.max_tokens,
+            temperature: self.temperature.map(Fallible::Ok),
+            top_p: self.top_p.map(Fallible::Ok),
+            top_k: self.top_k.map(|k| Fallible::Ok(k as f64)),
+            max_tokens: self.max_tokens.map(Fallible::Ok),
             // Anthropic has no frequency/presence penalties.
             frequency_penalty: None,
             presence_penalty: None,
         };
 
-        let system_instructions = self
+        let system_instructions: Option<Fallible<Vec<GenAiPart>>> = self
             .system
             .map(|s| match s {
                 AnthropicSystem::Text(t) => vec![GenAiPart::Text { content: t }],
@@ -61,7 +62,8 @@ impl IntoGenAi<RequestParts> for AnthropicMessagesRequest {
                     .map(|b| convert_content_block(b, &mut errors))
                     .collect(),
             })
-            .filter(|p: &Vec<GenAiPart>| !p.is_empty());
+            .filter(|p: &Vec<GenAiPart>| !p.is_empty())
+            .map(Fallible::Ok);
 
         let mut messages: Vec<GenAiInputMessage> = Vec::new();
         for msg in self.messages {
@@ -81,27 +83,29 @@ impl IntoGenAi<RequestParts> for AnthropicMessagesRequest {
             });
         }
 
-        let tool_definitions = self
+        let tool_definitions: Option<Fallible<Vec<GenAiToolDefinition>>> = self
             .tools
-            .map(|tools| tools.into_iter().map(convert_tool).collect());
+            .map(|tools| Fallible::Ok(tools.into_iter().map(convert_tool).collect()));
+
+        let stop_sequences: Option<Fallible<Vec<String>>> = self.stop_sequences.map(Fallible::Ok);
 
         let parts = RequestParts {
-            model: self.model,
-            messages: Some(messages).filter(|m| !m.is_empty()),
+            model: self.model.map(Fallible::Ok),
+            messages: Some(messages).filter(|m| !m.is_empty()).map(Fallible::Ok),
             system_instructions,
             tool_definitions,
             sampling,
-            stream: self.stream,
+            stream: self.stream.map(Fallible::Ok),
             // Anthropic Messages doesn't expose a request-level seed.
             seed: None,
-            stop_sequences: self.stop_sequences,
+            stop_sequences,
             // Anthropic doesn't have an `n` choice-count parameter (always 1).
             choice_count: None,
             // Anthropic doesn't expose `response_format`.
             output_type: None,
-            tool_choice: self.tool_choice,
-            request_metadata: self.metadata,
-            reasoning: self.thinking,
+            tool_choice: self.tool_choice.map(Fallible::Ok),
+            request_metadata: self.metadata.map(Fallible::Ok),
+            reasoning: self.thinking.map(Fallible::Ok),
         };
 
         Loose {
@@ -118,10 +122,10 @@ impl IntoGenAi<ResponseParts> for AnthropicMessagesResponse {
         let usage = self
             .usage
             .map(|u| TokenUsage {
-                input: u.input_tokens,
-                output: u.output_tokens,
-                cache_creation: u.cache_creation_input_tokens,
-                cache_read: u.cache_read_input_tokens,
+                input: u.input_tokens.map(Fallible::Ok),
+                output: u.output_tokens.map(Fallible::Ok),
+                cache_creation: u.cache_creation_input_tokens.map(Fallible::Ok),
+                cache_read: u.cache_read_input_tokens.map(Fallible::Ok),
             })
             .unwrap_or_default();
 
@@ -138,24 +142,28 @@ impl IntoGenAi<ResponseParts> for AnthropicMessagesResponse {
         // synthetic message if the response carries no id and no content —
         // typical of a stage-1 JSON failure or an empty stream — so a
         // failed parse stays failed instead of looking like a partial.
-        let (messages, finish_reasons) = if parts.is_empty() && self.id.is_none() {
+        #[expect(clippy::type_complexity)]
+        let (messages, finish_reasons): (
+            Option<Fallible<Vec<GenAiOutputMessage>>>,
+            Option<Fallible<Vec<GenAiFinishReason>>>,
+        ) = if parts.is_empty() && self.id.is_none() {
             (None, None)
         } else {
             (
-                Some(vec![GenAiOutputMessage {
+                Some(Fallible::Ok(vec![GenAiOutputMessage {
                     role,
                     parts,
                     finish_reason: finish_reason.clone(),
                     name: None,
-                }]),
-                Some(vec![finish_reason]),
+                }])),
+                Some(Fallible::Ok(vec![finish_reason])),
             )
         };
 
         let parts = ResponseParts {
             messages,
-            response_id: self.id,
-            response_model: self.model,
+            response_id: self.id.map(Fallible::Ok),
+            response_model: self.model.map(Fallible::Ok),
             finish_reasons,
             usage,
         };
@@ -175,7 +183,7 @@ impl IntoGenAi<ResponseParts> for AnthropicMessagesResponse {
 pub struct AnthropicMessagesStream {
     pub events: Vec<AnthropicStreamEvent>,
     /// Stage-1 errors from `data:` payloads that didn't deserialize.
-    pub stage1_errors: Vec<ParseError>,
+    pub stage1_errors: Vec<Arc<ParseErr>>,
 }
 
 impl LooseParseFromBytes for AnthropicMessagesStream {
@@ -190,7 +198,7 @@ impl LooseParseFromBytes for AnthropicMessagesStream {
             }
             match serde_json::from_str::<AnthropicStreamEvent>(&sse_event.data) {
                 Ok(ev) => events.push(ev),
-                Err(e) => errors.push(ParseError::with_context(
+                Err(e) => errors.push(ParseErr::with_context(
                     ParseErrorKind::InvalidJson,
                     format!("anthropic stream event: {e}"),
                 )),
@@ -255,7 +263,7 @@ struct BlockAcc {
 /// `IntoGenAi<ResponseParts>` impl handles the actual OTel mapping.
 fn aggregate_stream(
     events: Vec<AnthropicStreamEvent>,
-    errors: &mut Vec<ParseError>,
+    errors: &mut Vec<Arc<ParseErr>>,
 ) -> AnthropicMessagesResponse {
     let mut id = None;
     let mut model = None;
@@ -365,7 +373,7 @@ fn aggregate_stream(
                     .as_ref()
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "anthropic stream error".to_owned());
-                errors.push(ParseError::with_context(ParseErrorKind::Other, ctx));
+                errors.push(ParseErr::with_context(ParseErrorKind::Other, ctx));
             }
             // `content_block_stop`, `message_stop`, `ping`, and `Unknown`
             // carry no information we need to record.
@@ -413,7 +421,7 @@ fn aggregate_stream(
 /// content field to the accumulated string; for tool_use we install the
 /// concatenated arguments string into `input` (the non-streaming parser
 /// will JSON-parse it during mapping).
-fn materialize_block(acc: BlockAcc, errors: &mut Vec<ParseError>) -> AnthropicContentBlock {
+fn materialize_block(acc: BlockAcc, errors: &mut Vec<Arc<ParseErr>>) -> AnthropicContentBlock {
     let mut out = acc.seed;
     let block_type = out.r#type.as_deref().unwrap_or("").to_owned();
     match block_type.as_str() {
@@ -439,7 +447,7 @@ fn materialize_block(acc: BlockAcc, errors: &mut Vec<ParseError>) -> AnthropicCo
                         // chunks that don't form valid JSON. Surface this the
                         // same way the OpenAI parser does, so downstream
                         // parse-status logic doesn't treat the partial as clean.
-                        errors.push(ParseError::with_context(
+                        errors.push(ParseErr::with_context(
                             ParseErrorKind::ToolCallArgumentsNotJson,
                             acc.tool_use_args.clone(),
                         ));
@@ -504,7 +512,10 @@ fn convert_tool(tool: AnthropicTool) -> GenAiToolDefinition {
     }
 }
 
-fn convert_content_block(block: AnthropicContentBlock, errors: &mut Vec<ParseError>) -> GenAiPart {
+fn convert_content_block(
+    block: AnthropicContentBlock,
+    errors: &mut Vec<Arc<ParseErr>>,
+) -> GenAiPart {
     let block_type = block.r#type.as_deref().unwrap_or("").to_owned();
     let mut extra = block.extra;
     match block_type.as_str() {
@@ -540,7 +551,7 @@ fn convert_content_block(block: AnthropicContentBlock, errors: &mut Vec<ParseErr
                 .to_owned(),
         },
         other => {
-            errors.push(ParseError::with_context(
+            errors.push(ParseErr::with_context(
                 ParseErrorKind::UnknownContentBlock,
                 other.to_owned(),
             ));
@@ -556,7 +567,7 @@ fn convert_content_block(block: AnthropicContentBlock, errors: &mut Vec<ParseErr
 }
 
 /// Anthropic image: `{type:"image", source:{type:"base64",media_type:"...",data:"..."} | {type:"url",url:"..."}}`.
-fn convert_image(mut extra: Map<String, Value>, errors: &mut Vec<ParseError>) -> GenAiPart {
+fn convert_image(mut extra: Map<String, Value>, errors: &mut Vec<Arc<ParseErr>>) -> GenAiPart {
     let source = extra.remove("source");
     match source {
         Some(Value::Object(mut src)) => {
@@ -589,7 +600,7 @@ fn convert_image(mut extra: Map<String, Value>, errors: &mut Vec<ParseError>) ->
                         .to_owned(),
                 },
                 other => {
-                    errors.push(ParseError::with_context(
+                    errors.push(ParseErr::with_context(
                         ParseErrorKind::UnknownContentBlock,
                         format!("anthropic image source type `{other}`"),
                     ));
@@ -603,7 +614,7 @@ fn convert_image(mut extra: Map<String, Value>, errors: &mut Vec<ParseError>) ->
             }
         }
         _ => {
-            errors.push(ParseError::kind(ParseErrorKind::MissingRequiredField));
+            errors.push(ParseErr::kind(ParseErrorKind::MissingRequiredField));
             extra.insert("type".to_owned(), Value::String("image".to_owned()));
             GenAiPart::NanogatewayUnknown {
                 content: Value::Object(extra),
@@ -621,7 +632,10 @@ fn tool_result_response(content: Option<Value>) -> Value {
     }
 }
 
-fn stop_reason_to_genai(reason: Option<&str>, errors: &mut Vec<ParseError>) -> GenAiFinishReason {
+fn stop_reason_to_genai(
+    reason: Option<&str>,
+    errors: &mut Vec<Arc<ParseErr>>,
+) -> GenAiFinishReason {
     match reason {
         // `end_turn` is the model finishing of its own accord. `stop_sequence`
         // is when the caller's `stop_sequences` matched. Both → Stop.
@@ -633,7 +647,7 @@ fn stop_reason_to_genai(reason: Option<&str>, errors: &mut Vec<ParseError>) -> G
         // Stop on absent — not a partial response, just no explicit reason.
         None => GenAiKnownFinishReason::Stop.into(),
         Some(other) => {
-            errors.push(ParseError::with_context(
+            errors.push(ParseErr::with_context(
                 ParseErrorKind::UnknownFinishReason,
                 other.to_owned(),
             ));
@@ -652,6 +666,21 @@ mod tests {
     use nanogateway_genai_types::GenAiKnownRole;
     use serde_json::json;
 
+    /// Unwrap `Fallible::Ok` for assertion purposes; panic on `Err`.
+    fn ok<T>(f: Fallible<T>) -> T {
+        match f {
+            Fallible::Ok(v) => v,
+            Fallible::Err(e) => panic!("expected Ok, got Err: {e:?}"),
+        }
+    }
+
+    /// `&T` from `Option<Fallible<T>>`.
+    fn opt_ok<T>(f: &Option<Fallible<T>>) -> &T {
+        f.as_ref()
+            .and_then(Fallible::as_ok)
+            .expect("expected Some(Fallible::Ok(_))")
+    }
+
     // ---- Request ----------------------------------------------------------
 
     #[test]
@@ -664,9 +693,9 @@ mod tests {
         let loose = parse_request(bytes);
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let r = loose.value;
-        assert_eq!(r.model.as_deref(), Some("claude-3-5-sonnet-20241022"));
-        assert_eq!(r.sampling.max_tokens, Some(1024));
-        let msgs = r.messages.unwrap();
+        assert_eq!(opt_ok(&r.model), "claude-3-5-sonnet-20241022");
+        assert_eq!(opt_ok(&r.sampling.max_tokens), &1024i64);
+        let msgs = ok(r.messages.unwrap());
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].role, GenAiKnownRole::User.into());
         assert_eq!(
@@ -681,7 +710,7 @@ mod tests {
     fn request_system_string() {
         let bytes = br#"{"model":"x","max_tokens":1,"system":"be terse","messages":[]}"#;
         let loose = parse_request(bytes);
-        let sys = loose.value.system_instructions.unwrap();
+        let sys = ok(loose.value.system_instructions.unwrap());
         assert_eq!(sys.len(), 1);
         assert_eq!(
             sys[0],
@@ -702,7 +731,7 @@ mod tests {
             "messages":[]
         }"#;
         let loose = parse_request(bytes);
-        let sys = loose.value.system_instructions.unwrap();
+        let sys = ok(loose.value.system_instructions.unwrap());
         assert_eq!(sys.len(), 2);
     }
 
@@ -719,9 +748,10 @@ mod tests {
             }]
         }"#;
         let loose = parse_request(bytes);
-        let msgs = loose.value.messages.unwrap();
-        assert_eq!(msgs[0].parts.len(), 2);
-        match &msgs[0].parts[1] {
+        let msgs = ok(loose.value.messages.unwrap());
+        let m0 = &msgs[0];
+        assert_eq!(m0.parts.len(), 2);
+        match &m0.parts[1] {
             GenAiPart::ToolCall {
                 id,
                 name,
@@ -747,7 +777,8 @@ mod tests {
             }]
         }"#;
         let loose = parse_request(bytes);
-        let parts = &loose.value.messages.unwrap()[0].parts;
+        let msgs = ok(loose.value.messages.unwrap());
+        let parts = &msgs[0].parts;
         match &parts[0] {
             GenAiPart::ToolCallResponse { id, response } => {
                 assert_eq!(id.as_deref(), Some("toolu_1"));
@@ -770,7 +801,8 @@ mod tests {
             }]
         }"#;
         let loose = parse_request(bytes);
-        let parts = &loose.value.messages.unwrap()[0].parts;
+        let msgs = ok(loose.value.messages.unwrap());
+        let parts = &msgs[0].parts;
         match &parts[0] {
             GenAiPart::Blob {
                 modality,
@@ -801,7 +833,8 @@ mod tests {
             }]
         }"#;
         let loose = parse_request(bytes);
-        let parts = &loose.value.messages.unwrap()[0].parts;
+        let msgs = ok(loose.value.messages.unwrap());
+        let parts = &msgs[0].parts;
         match &parts[0] {
             GenAiPart::Uri { uri, .. } => assert_eq!(uri, "https://example.com/cat.png"),
             other => panic!("expected Uri, got {other:?}"),
@@ -818,7 +851,7 @@ mod tests {
             ]
         }"#;
         let loose = parse_request(bytes);
-        let tools = loose.value.tool_definitions.unwrap();
+        let tools = ok(loose.value.tool_definitions.unwrap());
         assert_eq!(tools.len(), 1);
         match &tools[0] {
             GenAiToolDefinition::Function {
@@ -852,7 +885,7 @@ mod tests {
             ]
         }"#;
         let loose = parse_request(bytes);
-        let tools = loose.value.tool_definitions.unwrap();
+        let tools = ok(loose.value.tool_definitions.unwrap());
         assert_eq!(tools.len(), 1);
         match &tools[0] {
             GenAiToolDefinition::Generic {
@@ -884,7 +917,8 @@ mod tests {
             ]
         }"#;
         let loose = parse_request(bytes);
-        match &loose.value.tool_definitions.unwrap()[0] {
+        let tools = ok(loose.value.tool_definitions.unwrap());
+        match &tools[0] {
             GenAiToolDefinition::Function { name, .. } => assert_eq!(name, "f"),
             other => panic!("expected Function, got {other:?}"),
         }
@@ -902,13 +936,13 @@ mod tests {
         let loose = parse_request(bytes);
         let r = loose.value;
         assert_eq!(
-            r.reasoning,
-            Some(json!({"type":"enabled","budget_tokens":8192})),
+            opt_ok(&r.reasoning),
+            &json!({"type":"enabled","budget_tokens":8192}),
         );
-        assert_eq!(r.request_metadata, Some(json!({"user_id":"abc-123"})));
+        assert_eq!(opt_ok(&r.request_metadata), &json!({"user_id":"abc-123"}));
         assert_eq!(
-            r.tool_choice,
-            Some(json!({"type":"tool","name":"get_weather"})),
+            opt_ok(&r.tool_choice),
+            &json!({"type":"tool","name":"get_weather"}),
         );
     }
 
@@ -916,7 +950,7 @@ mod tests {
     fn request_top_k_promotes_to_f64() {
         let bytes = br#"{"model":"x","max_tokens":1,"top_k":40,"messages":[]}"#;
         let loose = parse_request(bytes);
-        assert_eq!(loose.value.sampling.top_k, Some(40.0));
+        assert_eq!(opt_ok(&loose.value.sampling.top_k), &40.0f64);
     }
 
     #[test]
@@ -960,11 +994,12 @@ mod tests {
         let loose = parse_response(bytes);
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let r = loose.value;
-        assert_eq!(r.response_id.as_deref(), Some("msg_1"));
-        assert_eq!(r.response_model.as_deref(), Some("claude-3-5"));
-        assert_eq!(r.usage.input, Some(12));
-        assert_eq!(r.usage.output, Some(3));
-        let msg = &r.messages.unwrap()[0];
+        assert_eq!(opt_ok(&r.response_id), "msg_1");
+        assert_eq!(opt_ok(&r.response_model), "claude-3-5");
+        assert_eq!(opt_ok(&r.usage.input), &12i64);
+        assert_eq!(opt_ok(&r.usage.output), &3i64);
+        let msgs = ok(r.messages.unwrap());
+        let msg = &msgs[0];
         assert_eq!(msg.role, GenAiKnownRole::Assistant.into());
         assert_eq!(msg.finish_reason, GenAiKnownFinishReason::Stop.into());
         assert_eq!(
@@ -983,7 +1018,8 @@ mod tests {
             "stop_reason":"tool_use"
         }"#;
         let loose = parse_response(bytes);
-        let msg = &loose.value.messages.unwrap()[0];
+        let msgs = ok(loose.value.messages.unwrap());
+        let msg = &msgs[0];
         assert_eq!(msg.finish_reason, GenAiKnownFinishReason::ToolCall.into());
         match &msg.parts[0] {
             GenAiPart::ToolCall {
@@ -1004,10 +1040,8 @@ mod tests {
             "stop_reason":"max_tokens"
         }"#;
         let loose = parse_response(bytes);
-        assert_eq!(
-            loose.value.messages.unwrap()[0].finish_reason,
-            GenAiKnownFinishReason::Length.into()
-        );
+        let msgs = ok(loose.value.messages.unwrap());
+        assert_eq!(msgs[0].finish_reason, GenAiKnownFinishReason::Length.into());
     }
 
     #[test]
@@ -1024,8 +1058,9 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == ParseErrorKind::UnknownFinishReason)
         );
+        let msgs = ok(loose.value.messages.unwrap());
         assert_eq!(
-            loose.value.messages.unwrap()[0].finish_reason,
+            msgs[0].finish_reason,
             GenAiFinishReason::Custom("something_new".into())
         );
     }
@@ -1045,10 +1080,10 @@ mod tests {
         }"#;
         let loose = parse_response(bytes);
         let u = &loose.value.usage;
-        assert_eq!(u.input, Some(100));
-        assert_eq!(u.output, Some(20));
-        assert_eq!(u.cache_creation, Some(15));
-        assert_eq!(u.cache_read, Some(50));
+        assert_eq!(opt_ok(&u.input), &100i64);
+        assert_eq!(opt_ok(&u.output), &20i64);
+        assert_eq!(opt_ok(&u.cache_creation), &15i64);
+        assert_eq!(opt_ok(&u.cache_read), &50i64);
     }
 
     // ---- Streaming --------------------------------------------------------
@@ -1092,11 +1127,12 @@ mod tests {
         let loose = parse_streaming_response(s.as_bytes());
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let r = loose.value;
-        assert_eq!(r.response_id.as_deref(), Some("msg_1"));
-        assert_eq!(r.response_model.as_deref(), Some("claude-3-5"));
-        assert_eq!(r.usage.input, Some(5));
-        assert_eq!(r.usage.output, Some(7));
-        let msg = &r.messages.unwrap()[0];
+        assert_eq!(opt_ok(&r.response_id), "msg_1");
+        assert_eq!(opt_ok(&r.response_model), "claude-3-5");
+        assert_eq!(opt_ok(&r.usage.input), &5i64);
+        assert_eq!(opt_ok(&r.usage.output), &7i64);
+        let msgs = ok(r.messages.unwrap());
+        let msg = &msgs[0];
         assert_eq!(msg.role, GenAiKnownRole::Assistant.into());
         assert_eq!(msg.finish_reason, GenAiKnownFinishReason::Stop.into());
         assert_eq!(
@@ -1140,7 +1176,8 @@ mod tests {
         ));
 
         let loose = parse_streaming_response(s.as_bytes());
-        let msg = &loose.value.messages.unwrap()[0];
+        let msgs = ok(loose.value.messages.unwrap());
+        let msg = &msgs[0];
         assert_eq!(msg.finish_reason, GenAiKnownFinishReason::ToolCall.into());
         match &msg.parts[0] {
             GenAiPart::ToolCall {
@@ -1181,7 +1218,8 @@ mod tests {
         ));
 
         let loose = parse_streaming_response(s.as_bytes());
-        let msg = &loose.value.messages.unwrap()[0];
+        let msgs = ok(loose.value.messages.unwrap());
+        let msg = &msgs[0];
         match &msg.parts[0] {
             GenAiPart::Reasoning { content } => {
                 assert_eq!(content, "Let me think...");
@@ -1214,7 +1252,8 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == ParseErrorKind::InvalidJson)
         );
-        let parts = &loose.value.messages.unwrap()[0].parts;
+        let msgs = ok(loose.value.messages.unwrap());
+        let parts = &msgs[0].parts;
         assert_eq!(
             parts[0],
             GenAiPart::Text {
@@ -1241,7 +1280,8 @@ mod tests {
         // Client disconnects before content_block_stop / message_delta.
 
         let loose = parse_streaming_response(s.as_bytes());
-        let msg = &loose.value.messages.unwrap()[0];
+        let msgs = ok(loose.value.messages.unwrap());
+        let msg = &msgs[0];
         assert_eq!(
             msg.parts[0],
             GenAiPart::Text {
@@ -1260,9 +1300,9 @@ mod tests {
         );
         let loose = parse_streaming_response(s.as_bytes());
         let u = &loose.value.usage;
-        assert_eq!(u.input, Some(100));
-        assert_eq!(u.cache_creation, Some(15));
-        assert_eq!(u.cache_read, Some(50));
+        assert_eq!(opt_ok(&u.input), &100i64);
+        assert_eq!(opt_ok(&u.cache_creation), &15i64);
+        assert_eq!(opt_ok(&u.cache_read), &50i64);
     }
 
     #[test]
@@ -1290,7 +1330,8 @@ mod tests {
         ));
 
         let loose = parse_streaming_response(s.as_bytes());
-        let parts = &loose.value.messages.unwrap()[0].parts;
+        let msgs = ok(loose.value.messages.unwrap());
+        let parts = &msgs[0].parts;
         assert_eq!(parts.len(), 2);
         assert_eq!(
             parts[0],
@@ -1344,7 +1385,8 @@ mod tests {
         }"#;
         let loose = parse_request(bytes);
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
-        let parts = &loose.value.messages.unwrap()[0].parts;
+        let msgs = ok(loose.value.messages.unwrap());
+        let parts = &msgs[0].parts;
         match &parts[0] {
             GenAiPart::ToolCallResponse { id, response } => {
                 assert_eq!(id.as_deref(), Some("toolu_1"));
@@ -1383,7 +1425,8 @@ mod tests {
 
         let loose = parse_streaming_response(s.as_bytes());
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
-        let parts = &loose.value.messages.unwrap()[0].parts;
+        let msgs = ok(loose.value.messages.unwrap());
+        let parts = &msgs[0].parts;
         assert_eq!(parts.len(), 2);
         assert_eq!(
             parts[0],
@@ -1427,7 +1470,8 @@ mod tests {
 
         let loose = parse_streaming_response(s.as_bytes());
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
-        let parts = &loose.value.messages.unwrap()[0].parts;
+        let msgs = ok(loose.value.messages.unwrap());
+        let parts = &msgs[0].parts;
         assert_eq!(parts.len(), 2);
         assert_eq!(
             parts[0],
@@ -1473,7 +1517,8 @@ mod tests {
 
         let loose = parse_streaming_response(s.as_bytes());
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
-        let parts = &loose.value.messages.unwrap()[0].parts;
+        let msgs = ok(loose.value.messages.unwrap());
+        let parts = &msgs[0].parts;
         assert_eq!(parts.len(), 2);
         assert_eq!(
             parts[0],
@@ -1532,7 +1577,8 @@ mod tests {
             loose.errors,
         );
         // Arguments fall back to the raw string (matches OpenAI behavior).
-        match &loose.value.messages.unwrap()[0].parts[0] {
+        let msgs = ok(loose.value.messages.unwrap());
+        match &msgs[0].parts[0] {
             GenAiPart::ToolCall { arguments, .. } => {
                 assert_eq!(arguments, &Value::String("{\"city\":".to_owned()));
             }

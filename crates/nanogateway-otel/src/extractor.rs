@@ -20,8 +20,14 @@
 //! The [`LooseExtractor`] trait is the forward-compatibility point for §6.8
 //! of the design doc: a future Rhai-style scripted extractor would implement
 //! this trait directly without going through `TypedExtractor`.
+//!
+//! Field-level resilience: when a field is wrapped in [`crate::Fallible`],
+//! deserialization failures are captured per-field rather than collapsing
+//! the whole mirror. The dispatch entry points install a
+//! [`crate::ParseErrorScope`] so those captured errors merge into the
+//! returned `Loose<T>.errors` alongside any top-level / stage-2 errors.
 
-use crate::loose::{Loose, ParseError, ParseErrorKind};
+use crate::loose::{Loose, ParseErr, ParseErrorKind, ParseErrorScope};
 use crate::parts::{RequestParts, ResponseParts};
 use core::marker::PhantomData;
 use serde::de::DeserializeOwned;
@@ -63,7 +69,7 @@ where
         let value: serde_json::Value = match serde_json::from_slice(bytes) {
             Ok(v) => v,
             Err(e) => {
-                return Loose::empty_with_error(ParseError::with_context(
+                return Loose::empty_with_error(ParseErr::with_context(
                     ParseErrorKind::InvalidJson,
                     e.to_string(),
                 ));
@@ -71,7 +77,7 @@ where
         };
         match serde_json::from_value::<Self>(value) {
             Ok(v) => Loose::ok(v),
-            Err(e) => Loose::empty_with_error(ParseError::with_context(
+            Err(e) => Loose::empty_with_error(ParseErr::with_context(
                 ParseErrorKind::UnexpectedShape,
                 e.to_string(),
             )),
@@ -157,6 +163,40 @@ impl<Req, Resp, Stream> core::fmt::Debug for TypedExtractor<Req, Resp, Stream> {
     }
 }
 
+/// Wrap a parse pipeline in a [`ParseErrorScope`] so per-field
+/// [`crate::Fallible`] failures (and any explicit `push_parse_err` calls
+/// from stage-2 mapping) merge into the returned `Loose<T>.errors`.
+///
+/// Public so per-provider modules can reuse the scope-management plumbing
+/// for non-standard pipelines (Anthropic's streaming aggregator, etc.).
+pub fn with_scope<T: Default>(f: impl FnOnce() -> Loose<T>) -> Loose<T> {
+    let scope = ParseErrorScope::enter();
+    let mut out = f();
+    let mut errors = scope.drain();
+    errors.append(&mut out.errors);
+    Loose {
+        value: out.value,
+        errors,
+    }
+}
+
+/// Run the full bytes → wire mirror → OTel-shaped pipeline inside a
+/// [`ParseErrorScope`].
+///
+/// Equivalent to `with_scope(|| Wire::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai))`,
+/// but lifts the boilerplate the per-provider `parse_request` /
+/// `parse_response` / `parse_streaming_response` entry points would
+/// otherwise repeat. The dispatch in [`TypedExtractor`] uses this; so do
+/// the convenience entry points each provider module exposes for direct
+/// callers.
+pub fn loose_extract<Wire, Out>(bytes: &[u8]) -> Loose<Out>
+where
+    Wire: LooseParseFromBytes + IntoGenAi<Out>,
+    Out: Default,
+{
+    with_scope(|| Wire::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai))
+}
+
 impl<Req, Resp, Stream> LooseExtractor for TypedExtractor<Req, Resp, Stream>
 where
     Req: LooseParseFromBytes + IntoGenAi<RequestParts> + Send + Sync + 'static,
@@ -164,15 +204,15 @@ where
     Stream: LooseParseFromBytes + IntoGenAi<ResponseParts> + Send + Sync + 'static,
 {
     fn extract_request(&self, bytes: &[u8]) -> Loose<RequestParts> {
-        Req::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai)
+        loose_extract::<Req, RequestParts>(bytes)
     }
 
     fn extract_response(&self, bytes: &[u8]) -> Loose<ResponseParts> {
-        Resp::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai)
+        loose_extract::<Resp, ResponseParts>(bytes)
     }
 
     fn extract_streaming_response(&self, bytes: &[u8]) -> Loose<ResponseParts> {
-        Stream::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai)
+        loose_extract::<Stream, ResponseParts>(bytes)
     }
 }
 
@@ -183,7 +223,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::loose::{ParseError, ParseErrorKind};
+    use crate::loose::{Fallible, ParseErr, ParseErrorKind};
     use std::sync::Arc;
 
     // Synthetic mirror types so we can exercise the TypedExtractor blanket
@@ -199,7 +239,7 @@ mod tests {
     impl LooseParseFromBytes for DummyReq {
         fn loose_parse(bytes: &[u8]) -> Loose<Self> {
             if bytes.is_empty() {
-                Loose::empty_with_error(ParseError::kind(ParseErrorKind::InvalidJson))
+                Loose::empty_with_error(ParseErr::kind(ParseErrorKind::InvalidJson))
             } else {
                 Loose::ok(Self)
             }
@@ -208,7 +248,7 @@ mod tests {
     impl IntoGenAi<RequestParts> for DummyReq {
         fn into_gen_ai(self) -> Loose<RequestParts> {
             Loose::ok(RequestParts {
-                model: Some("dummy-1".into()),
+                model: Some(Fallible::Ok("dummy-1".into())),
                 ..RequestParts::default()
             })
         }
@@ -222,7 +262,7 @@ mod tests {
     impl IntoGenAi<ResponseParts> for DummyResp {
         fn into_gen_ai(self) -> Loose<ResponseParts> {
             Loose::ok(ResponseParts {
-                response_id: Some("resp_1".into()),
+                response_id: Some(Fallible::Ok("resp_1".into())),
                 ..ResponseParts::default()
             })
         }
@@ -237,10 +277,10 @@ mod tests {
         fn into_gen_ai(self) -> Loose<ResponseParts> {
             Loose::with_error(
                 ResponseParts {
-                    response_id: Some("stream_1".into()),
+                    response_id: Some(Fallible::Ok("stream_1".into())),
                     ..ResponseParts::default()
                 },
-                ParseError::kind(ParseErrorKind::StreamingAggregationFailed),
+                ParseErr::kind(ParseErrorKind::StreamingAggregationFailed),
             )
         }
     }
@@ -252,18 +292,28 @@ mod tests {
         let ext = DummyExtractor::new();
         let out = ext.extract_request(b"non-empty");
         assert!(out.is_ok());
-        assert_eq!(out.value.model.as_deref(), Some("dummy-1"));
+        assert_eq!(
+            out.value
+                .model
+                .as_ref()
+                .and_then(Fallible::as_ok)
+                .map(String::as_str),
+            Some("dummy-1")
+        );
     }
 
     #[test]
     fn typed_extractor_request_propagates_stage_one_errors() {
         let ext = DummyExtractor::new();
         let out = ext.extract_request(b"");
-        // Stage 1 produced an InvalidJson error; stage 2 still ran on the
-        // default value and left model = None (because DummyReq's mapping
-        // always sets it, but DummyReq::default()'s mapping does too — so
-        // confirm errors are preserved AND value was overwritten).
-        assert_eq!(out.value.model.as_deref(), Some("dummy-1"));
+        assert_eq!(
+            out.value
+                .model
+                .as_ref()
+                .and_then(Fallible::as_ok)
+                .map(String::as_str),
+            Some("dummy-1")
+        );
         assert_eq!(out.errors.len(), 1);
         assert_eq!(out.errors[0].kind, ParseErrorKind::InvalidJson);
     }
@@ -273,14 +323,28 @@ mod tests {
         let ext = DummyExtractor::new();
         let out = ext.extract_response(b"any");
         assert!(out.is_ok());
-        assert_eq!(out.value.response_id.as_deref(), Some("resp_1"));
+        assert_eq!(
+            out.value
+                .response_id
+                .as_ref()
+                .and_then(Fallible::as_ok)
+                .map(String::as_str),
+            Some("resp_1")
+        );
     }
 
     #[test]
     fn typed_extractor_streaming_carries_aggregation_error() {
         let ext = DummyExtractor::new();
         let out = ext.extract_streaming_response(b"any");
-        assert_eq!(out.value.response_id.as_deref(), Some("stream_1"));
+        assert_eq!(
+            out.value
+                .response_id
+                .as_ref()
+                .and_then(Fallible::as_ok)
+                .map(String::as_str),
+            Some("stream_1")
+        );
         assert_eq!(out.errors.len(), 1);
         assert_eq!(
             out.errors[0].kind,
@@ -290,8 +354,6 @@ mod tests {
 
     #[test]
     fn dyn_loose_extractor_object_safe() {
-        // Confirm LooseExtractor is dyn-compatible — required for the future
-        // dispatch table `HashMap<RouteKey, Arc<dyn LooseExtractor>>` in §6.4.
         let ext: Arc<dyn LooseExtractor> = Arc::new(DummyExtractor::new());
         let out = ext.extract_response(b"x");
         assert!(out.is_ok());

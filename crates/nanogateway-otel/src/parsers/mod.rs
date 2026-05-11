@@ -106,7 +106,15 @@ pub fn parse_streaming_response_for(route: &SpecialRoute, bytes: &[u8]) -> Loose
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::loose::Fallible;
     use nanogateway_config::LiteralOrRegex;
+
+    /// Extract `&T` from `Option<Fallible<T>>` for assertion purposes.
+    fn opt_ok<T>(f: &Option<Fallible<T>>) -> &T {
+        f.as_ref()
+            .and_then(Fallible::as_ok)
+            .expect("expected Some(Fallible::Ok(_))")
+    }
 
     fn lit(s: &str) -> LiteralOrRegex {
         LiteralOrRegex::Literal(s.into())
@@ -139,7 +147,7 @@ mod tests {
         let bytes = br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
         let loose = parse_request_for(&route, bytes);
         assert!(loose.is_ok());
-        assert_eq!(loose.value.model.as_deref(), Some("gpt-4o"));
+        assert_eq!(opt_ok(&loose.value.model), "gpt-4o");
     }
 
     #[test]
@@ -151,7 +159,7 @@ mod tests {
         let bytes = br#"{"model":"claude-3-5-sonnet","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#;
         let loose = parse_request_for(&route, bytes);
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
-        assert_eq!(loose.value.model.as_deref(), Some("claude-3-5-sonnet"));
+        assert_eq!(opt_ok(&loose.value.model), "claude-3-5-sonnet");
     }
 
     #[test]
@@ -193,7 +201,7 @@ mod tests {
         }"#;
         let loose = parse_response_for(&route, bytes);
         assert!(loose.is_ok());
-        assert_eq!(loose.value.response_id.as_deref(), Some("chatcmpl-1"));
+        assert_eq!(opt_ok(&loose.value.response_id), "chatcmpl-1");
     }
 
     #[test]
@@ -212,7 +220,7 @@ mod tests {
         }"#;
         let loose = parse_response_for(&route, bytes);
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
-        assert_eq!(loose.value.response_id.as_deref(), Some("msg_1"));
+        assert_eq!(opt_ok(&loose.value.response_id), "msg_1");
     }
 
     #[test]
@@ -243,7 +251,7 @@ mod tests {
         let parser = streaming_response_parser_for(&route).expect("parser exists");
         let loose = parser(bytes);
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
-        assert_eq!(loose.value.response_id.as_deref(), Some("chatcmpl-1"));
+        assert_eq!(opt_ok(&loose.value.response_id), "chatcmpl-1");
     }
 
     #[test]
@@ -255,6 +263,6 @@ mod tests {
         let bytes = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"claude-3-5-sonnet\"}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
         let loose = parse_streaming_response_for(&route, bytes);
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
-        assert_eq!(loose.value.response_id.as_deref(), Some("msg_1"));
+        assert_eq!(opt_ok(&loose.value.response_id), "msg_1");
     }
 }
