@@ -9,15 +9,27 @@ publish.workspace = true
 [dependencies]
 axum = { workspace = true }
 bytes = { workspace = true }
+chrono = { workspace = true }
 clap = { workspace = true }
 http = { workspace = true }
+http-body = { workspace = true }
+metrics = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
+moka = { workspace = true }
 nanogateway-aws = { path = "../nanogateway-aws" }
 nanogateway-config = { path = "../nanogateway-config" }
 nanogateway-gcp = { path = "../nanogateway-gcp" }
 nanogateway-otel = { path = "../nanogateway-otel" }
-reqwest = { workspace = true }
 secrecy = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
+tensorzero-http = { workspace = true }
+tensorzero-overhead = { workspace = true }
+sha2 = { workspace = true }
+sqlx = { workspace = true }
+subtle = { workspace = true }
+tensorzero-auth = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
@@ -37,8 +49,11 @@ tokio-stream = { workspace = true }
 
 [features]
 # Cascades into `nanogateway-otel/e2e_tests`, which gates the in-process
-# `OtlpTestCollector` used by `tests/e2e/otel.rs`.
-e2e_tests = ["nanogateway-otel/e2e_tests"]
+# `OtlpTestCollector` used by `tests/e2e/otel.rs`. Also cascades into
+# `tensorzero-http/e2e_tests` so the outbound HTTP client honors the
+# `NANOGATEWAY_E2E_PROXY` env var (proxying upstream provider traffic
+# through the caching MITM proxy in CI).
+e2e_tests = ["nanogateway-otel/e2e_tests", "tensorzero-http/e2e_tests"]
 
 [lints]
 workspace = true

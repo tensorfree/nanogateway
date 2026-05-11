@@ -47,7 +47,7 @@ async fn test_otel_collector_self_check() {
     let mut buf = Vec::new();
     req.encode(&mut buf).expect("encode protobuf");
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(collector.traces_url())
         .header("content-type", "application/x-protobuf")
         .body(buf)
@@ -123,7 +123,7 @@ async fn test_otel_server_span_exported_with_http_attributes() {
     // 4. Drive a request through. /mock/health hits the catch-all on the
     //    mock upstream, returning 200. The gateway opens a SERVER span,
     //    proxies, closes it.
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .get(gw.url("/mock/health"))
         .send()
         .await
@@ -201,7 +201,7 @@ async fn test_otel_traceparent_propagated_to_upstream() {
 
     // W3C traceparent format: `00-<32 hex trace>-<16 hex span>-01`.
     let inbound_traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .get(gw.url("/mock/headers"))
         .header("traceparent", inbound_traceparent)
         .send()
@@ -299,7 +299,7 @@ async fn test_otel_openai_chat_inference_emits_gen_ai_attributes() {
         "temperature": 0.5,
         "max_tokens": 64,
     });
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/chat/completions"))
         .json(&req_body)
         .send()
@@ -394,7 +394,7 @@ async fn test_otel_openai_chat_streaming_aggregates_into_gen_ai_attributes() {
     ));
     let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/chat/completions/stream"))
         .json(&serde_json::json!({
             "model": "gpt-4o-mini",
@@ -461,7 +461,7 @@ async fn test_otel_anthropic_messages_inference_emits_gen_ai_attributes() {
     ));
     let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/messages"))
         .json(&serde_json::json!({
             "model": "claude-3-5-sonnet",
@@ -554,7 +554,7 @@ async fn test_otel_upstream_response_stream_error_records_on_span() {
     ));
     let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/chat/completions"))
         .json(&serde_json::json!({
             "model": "gpt-4o-mini",
@@ -622,7 +622,7 @@ async fn test_otel_anthropic_messages_streaming_aggregates_into_gen_ai_attribute
     ));
     let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/messages"))
         .json(&serde_json::json!({
             "model": "claude-3-5-sonnet",

@@ -34,7 +34,7 @@ async fn test_gcp_vertex_generate_content_returns_tokyo() {
     let path = format!(
         "/gcp_vertex/v1/projects/{project}/locations/global/publishers/google/models/{VERTEX_MODEL}:generateContent"
     );
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url(&path))
         .header("Content-Type", "application/json")
         .json(&serde_json::json!({
@@ -67,7 +67,7 @@ async fn test_gcp_vertex_stream_generate_content_returns_tokyo() {
     let path = format!(
         "/gcp_vertex/v1/projects/{project}/locations/global/publishers/google/models/{VERTEX_MODEL}:streamGenerateContent"
     );
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url(&path))
         .header("Content-Type", "application/json")
         .json(&serde_json::json!({

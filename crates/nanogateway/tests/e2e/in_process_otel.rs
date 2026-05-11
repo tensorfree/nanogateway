@@ -31,8 +31,7 @@ use nanogateway::proxy;
 use nanogateway_config::{Config, OtlpProtocol, ResolvedOtlpTracesConfig};
 use nanogateway_otel::test_collector::OtlpTestCollector;
 use nanogateway_otel::{
-    HttpTraceState, LogFormat, SpanLeakDetector, http_trace_middleware,
-    setup_observability_with_layer,
+    HttpTraceState, LogFormat, SpanLeakDetector, http_trace_middleware, setup_observability,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -61,8 +60,8 @@ fn build_app(state: Arc<proxy::AppState>, trace_state: HttpTraceState) -> axum::
 async fn test_in_process_no_span_leak_after_clean_shutdown() {
     // ---- Wire observability with the leak detector layer ------------------
     let detector = SpanLeakDetector::new();
-    let mut handle = setup_observability_with_layer(LogFormat::Pretty, detector.clone())
-        .expect("install subscriber");
+    let mut handle =
+        setup_observability(LogFormat::Pretty, detector.clone()).expect("install subscriber");
 
     // ---- Point OTel at the in-process collector ---------------------------
     // Enabling OTel matters for two reasons:
@@ -135,7 +134,7 @@ async fn test_in_process_no_span_leak_after_clean_shutdown() {
         "temperature": 0.5,
         "max_tokens": 64,
     });
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(format!("http://{local_addr}/mock/v1/chat/completions"))
         .json(&req_body)
         .send()

@@ -1,0 +1,39 @@
+---
+title: "CLI Reference"
+sidebarTitle: "Overview"
+description: "TODO"
+---
+
+TODO: By default, ...
+
+## CLI Flags
+
+Optionally, you can provide the following CLI flags.
+
+<ParamField path="--bind-address">
+
+Specifies the socket address (including port) to bind the TensorZero Gateway to.
+
+TODO: By default...
+
+You can bind the gateway to IPv4 and/or IPv6 addresses.
+To bind to an IPv6 address, you can set this field to a value like `[::]:3000`.
+Depending on the operating system, this value binds only to IPv6 (e.g. Windows) or to both (e.g. Linux by default).
+
+TODO: You can also set the bind address using the `todo_configuration` or the `TENSORZERO_GATEWAY_BIND_ADDRESS` environment variable. Only one of these methods can be used at a time. See Customize the bind address and port for more details.
+
+**Example:** `--bind-address 0.0.0.0:3000` (IPv4), `--bind-address [::]:3000` (IPv6)
+
+</ParamField>
+
+<ParamField path="--config">
+
+Specifies the path to the gateway's configuration file.
+
+TODO: explain that this is optional and what defaults are loosely.
+
+See the [Configuration Reference](/reference/configuration) for more details.
+
+**Example:** `--config path/to/config.toml`
+
+</ParamField>

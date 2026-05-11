@@ -11,7 +11,7 @@ fn start_google_ai_studio_gateway() -> GatewayProcess {
 async fn test_google_ai_studio_generate_content_returns_tokyo() {
     let gw = start_google_ai_studio_gateway();
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url(&format!(
             "/google_ai_studio/v1beta/models/{GOOGLE_AI_STUDIO_MODEL}:generateContent"
         )))
@@ -43,7 +43,7 @@ async fn test_google_ai_studio_generate_content_returns_tokyo() {
 async fn test_google_ai_studio_stream_generate_content_returns_tokyo() {
     let gw = start_google_ai_studio_gateway();
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url(&format!(
             "/google_ai_studio/v1beta/models/{GOOGLE_AI_STUDIO_MODEL}:streamGenerateContent?alt=sse"
         )))
@@ -76,7 +76,7 @@ async fn test_google_ai_studio_stream_generate_content_returns_tokyo() {
 async fn test_google_ai_studio_openai_chat_completions_returns_tokyo() {
     let gw = start_google_ai_studio_gateway();
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/google_ai_studio/v1beta/openai/chat/completions"))
         .json(&serde_json::json!({
             "model": GOOGLE_AI_STUDIO_MODEL,

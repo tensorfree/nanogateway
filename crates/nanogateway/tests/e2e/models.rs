@@ -15,7 +15,7 @@ async fn test_chat_completions_model_allowed_by_default() {
     ));
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
@@ -39,7 +39,7 @@ async fn test_chat_completions_model_denied_by_denylist() {
     ));
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-6"}"#)
@@ -65,7 +65,7 @@ async fn test_chat_completions_model_allowed_when_not_in_denylist() {
     ));
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
@@ -89,7 +89,7 @@ async fn test_chat_completions_model_restricted_by_allowlist() {
     ));
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
@@ -98,7 +98,7 @@ async fn test_chat_completions_model_restricted_by_allowlist() {
         .expect("request failed");
     assert_eq!(resp.status(), 200);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-3.5-turbo"}"#)
@@ -122,7 +122,7 @@ async fn test_chat_completions_model_regex_denylist() {
     ));
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-5-preview"}"#)
@@ -131,7 +131,7 @@ async fn test_chat_completions_model_regex_denylist() {
         .expect("request failed");
     assert_eq!(resp.status(), 403);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
@@ -155,7 +155,7 @@ async fn test_chat_completions_missing_model() {
     ));
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"messages": []}"#)
@@ -179,7 +179,7 @@ async fn test_chat_completions_invalid_json() {
     ));
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body("not json")
@@ -204,7 +204,7 @@ async fn test_chat_completions_skipped_for_non_special_route() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     // `/health` is not a special route — model check should NOT apply
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .get(gw.url("/mock/health"))
         .send()
         .await
@@ -227,7 +227,7 @@ async fn test_chat_completions_denylist_overrides_allowlist() {
     ));
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-6"}"#)
@@ -236,7 +236,7 @@ async fn test_chat_completions_denylist_overrides_allowlist() {
         .expect("request failed");
     assert_eq!(resp.status(), 403);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
@@ -260,7 +260,7 @@ async fn test_chat_completions_regex_allowlist() {
     ));
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
@@ -269,7 +269,7 @@ async fn test_chat_completions_regex_allowlist() {
         .expect("request failed");
     assert_eq!(resp.status(), 200);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-3.5-turbo"}"#)
@@ -293,7 +293,7 @@ async fn test_chat_completions_empty_allowlist_denies_all() {
     ));
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
@@ -319,7 +319,7 @@ async fn test_responses_model_denylist() {
     ));
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/responses"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-6"}"#)
@@ -328,7 +328,7 @@ async fn test_responses_model_denylist() {
         .expect("request failed");
     assert_eq!(resp.status(), 403);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/responses"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
@@ -354,7 +354,7 @@ async fn test_messages_model_denylist() {
     ));
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/messages"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "claude-opus-4-6"}"#)
@@ -363,7 +363,7 @@ async fn test_messages_model_denylist() {
         .expect("request failed");
     assert_eq!(resp.status(), 403);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1/messages"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "claude-sonnet-4-20250514"}"#)
@@ -389,7 +389,7 @@ async fn test_google_generate_content_model_denied() {
     ));
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1beta/models/gemini-2.5-flash:generateContent"))
         .header("Content-Type", "application/json")
         .body(r#"{"contents": []}"#)
@@ -398,7 +398,7 @@ async fn test_google_generate_content_model_denied() {
         .expect("request failed");
     assert_eq!(resp.status(), 403);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1beta/models/gemini-2.5-pro:generateContent"))
         .header("Content-Type", "application/json")
         .body(r#"{"contents": []}"#)
@@ -422,7 +422,7 @@ async fn test_google_generate_content_model_allowlist() {
     ));
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1beta/models/gemini-2.5-pro:generateContent"))
         .header("Content-Type", "application/json")
         .body(r#"{"contents": []}"#)
@@ -431,7 +431,7 @@ async fn test_google_generate_content_model_allowlist() {
         .expect("request failed");
     assert_eq!(resp.status(), 200);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1beta/models/gemini-2.5-flash:generateContent"))
         .header("Content-Type", "application/json")
         .body(r#"{"contents": []}"#)
@@ -457,7 +457,7 @@ async fn test_google_stream_generate_content_model_denied() {
     ));
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1beta/models/gemini-2.5-flash:streamGenerateContent"))
         .header("Content-Type", "application/json")
         .body(r#"{"contents": []}"#)
@@ -466,7 +466,7 @@ async fn test_google_stream_generate_content_model_denied() {
         .expect("request failed");
     assert_eq!(resp.status(), 403);
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1beta/models/gemini-2.5-pro:streamGenerateContent"))
         .header("Content-Type", "application/json")
         .body(r#"{"contents": []}"#)
@@ -492,7 +492,7 @@ async fn test_google_no_body_buffering_needed() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     // Allowed model with non-JSON body — should pass through (no body parsing needed).
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/mock/v1beta/models/gemini-2.5-pro:generateContent"))
         .body("not json at all")
         .send()

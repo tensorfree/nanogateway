@@ -9,7 +9,7 @@ fn start_openai_gateway() -> GatewayProcess {
 async fn test_openai_chat_completions_returns_tokyo() {
     let gw = start_openai_gateway();
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/openai/v1/chat/completions"))
         .json(&serde_json::json!({
             "model": "gpt-5-nano",
@@ -36,7 +36,7 @@ async fn test_openai_chat_completions_returns_tokyo() {
 async fn test_openai_responses_returns_tokyo() {
     let gw = start_openai_gateway();
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/openai/v1/responses"))
         .json(&serde_json::json!({
             "model": "gpt-5-nano",

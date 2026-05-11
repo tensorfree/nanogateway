@@ -46,6 +46,14 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter;
 use tracing_subscriber::layer::SubscriberExt;
 
+/// Histogram name passed to [`tensorzero_overhead::OverheadTimingLayer`]. The
+/// upstream crate is provider-neutral and now requires the recorder to choose
+/// the metric name; we override the default `tensorzero_…` prefix with
+/// `nanogateway_…` so the metric reads as a first-party gateway signal. The
+/// name is also referenced by `nanogateway::metrics` to set bucket overrides
+/// and the `# HELP` description, so both must stay in lockstep.
+pub const OVERHEAD_HISTOGRAM_NAME: &str = "nanogateway_inference_latency_overhead_seconds";
+
 // =============================================================================
 // LogFormat
 // =============================================================================
@@ -317,9 +325,24 @@ fn accept_for_otel(metadata: &Metadata<'_>) -> bool {
 ///    until then the gate keeps the filter rejecting everything anyway.
 /// 4. Return an [`ObservabilityHandle`] with the delayed-enable callback,
 ///    the [`TaskTracker`], and the (initially placeholder) tracer provider.
-pub fn setup_observability(
+///
+/// The `extra` layer is threaded onto the subscriber stack underneath the
+/// production fmt + OTel layers. Production passes
+/// [`tracing_subscriber::layer::Identity`] (a no-op); tests pass e.g. a
+/// [`crate::SpanLeakDetector`] for the in-process span-leak verification at
+/// `tests/e2e/in_process_otel.rs`. The extra layer sits *closest* to the
+/// registry (innermost), so the fmt and OTel layers continue to see spans in
+/// the same order they would in production. Any layer that implements
+/// `Layer<Registry>` works — the constraint is `Layer<Registry>` rather than
+/// `Layer<S>` for a generic `S` because that's the simplest bound that lets
+/// the chain compose.
+pub fn setup_observability<L>(
     log_format: LogFormat,
-) -> Result<ObservabilityHandle, ObservabilityError> {
+    extra: L,
+) -> Result<ObservabilityHandle, ObservabilityError>
+where
+    L: tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync + 'static,
+{
     // ---- Placeholder tracer provider --------------------------------------
     // Has no exporter and no resource; nothing reaches it before
     // `enable_otel` (the `OTEL_ENABLED` gate keeps the filter rejecting),
@@ -339,10 +362,7 @@ pub fn setup_observability(
     // unify with whatever the per-arm Layered chain ends up being.
     let fmt_env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    match log_format {
-        LogFormat::Pretty => install_pretty(fmt_env_filter, swappable)?,
-        LogFormat::Json => install_json(fmt_env_filter, swappable)?,
-    }
+    install(log_format, fmt_env_filter, swappable, extra)?;
 
     Ok(ObservabilityHandle {
         delayed_enable: Some(DelayedOtelEnable { real_tracer }),
@@ -352,12 +372,22 @@ pub fn setup_observability(
 }
 
 // =============================================================================
-// Per-format install paths (separated to avoid cross-arm type-inference)
+// Subscriber install
 // =============================================================================
 
-/// Install a [`LogFormat::Pretty`] subscriber. Both filters route through
-/// [`apply_filter_fixing_tracing_bug`] so the §18.1 workaround for
-/// tokio-rs/tracing#2519 stays centralized in one helper.
+/// Install the global subscriber for the given log format, threading an
+/// optional `extra` layer underneath the production fmt + OTel + overhead
+/// layers. Both filters route through [`apply_filter_fixing_tracing_bug`] so
+/// the §18.1 workaround for tokio-rs/tracing#2519 stays centralized in one
+/// helper.
+///
+/// Production callers pass [`tracing_subscriber::layer::Identity`] for `extra`
+/// (no-op); tests pass e.g. a `SpanLeakDetector`. The layer is innermost so
+/// fmt/OTel see spans in the same order as production.
+///
+/// The match arms each build a fully-determined `Layered<...>` chain — the
+/// arms don't unify with each other, only with `set_global_default`'s
+/// `Subscriber` bound, so per-arm type inference resolves cleanly.
 ///
 /// Note: routing `EnvFilter` through `dynamic_filter_fn` (inside the helper)
 /// only forwards the `Filter::enabled` hook; span-aware `RUST_LOG` directives
@@ -365,135 +395,57 @@ pub fn setup_observability(
 /// will behave too permissively. Plain level+target directives (`RUST_LOG=info`,
 /// `RUST_LOG=nanogateway=debug`) work as expected. This is a structural
 /// consequence of the workaround, not a per-call-site bug.
-fn install_pretty(
-    fmt_env_filter: EnvFilter,
-    tracer: SwappableTracer,
-) -> Result<(), ObservabilityError> {
-    let subscriber = tracing_subscriber::registry()
-        .with(apply_filter_fixing_tracing_bug(
-            tracing_subscriber::fmt::layer(),
-            fmt_env_filter,
-        ))
-        .with(apply_filter_fixing_tracing_bug(
-            tracing_opentelemetry::layer().with_tracer(tracer),
-            filter::filter_fn(accept_for_otel),
-        ));
-    tracing::subscriber::set_global_default(subscriber)
-        .map_err(|e| ObservabilityError::SubscriberInit(e.to_string()))
-}
-
-/// Install a [`LogFormat::Json`] subscriber. See [`install_pretty`] for the
-/// workaround rationale and the span-aware-filter caveat.
-fn install_json(
-    fmt_env_filter: EnvFilter,
-    tracer: SwappableTracer,
-) -> Result<(), ObservabilityError> {
-    let subscriber = tracing_subscriber::registry()
-        .with(apply_filter_fixing_tracing_bug(
-            tracing_subscriber::fmt::layer().json(),
-            fmt_env_filter,
-        ))
-        .with(apply_filter_fixing_tracing_bug(
-            tracing_opentelemetry::layer().with_tracer(tracer),
-            filter::filter_fn(accept_for_otel),
-        ));
-    tracing::subscriber::set_global_default(subscriber)
-        .map_err(|e| ObservabilityError::SubscriberInit(e.to_string()))
-}
-
-// =============================================================================
-// Test-only: subscriber install with an extra `Layer` (e.g. `SpanLeakDetector`)
-// =============================================================================
-
-/// Same as [`setup_observability`], but threads a caller-supplied
-/// [`tracing_subscriber::Layer`] onto the subscriber stack underneath the
-/// production fmt + OTel layers. Intended for the in-process span-leak
-/// verification at `tests/e2e/in_process_otel.rs`: the caller installs a
-/// [`crate::SpanLeakDetector`] alongside the real production layers, drives
-/// a request through the gateway router, calls
-/// [`ObservabilityHandle::shutdown`], and then asserts no spans were left
-/// open.
-///
-/// The extra layer sits *closest* to the registry (innermost), so the fmt
-/// and OTel layers continue to see spans in the same order they would in
-/// production. Any layer that implements `Layer<Registry>` works — the
-/// constraint is `Layer<Registry>` rather than `Layer<S>` for a generic
-/// `S` because that's the simplest bound that lets the chain compose.
-#[cfg(feature = "e2e_tests")]
-pub fn setup_observability_with_layer<L>(
+fn install<L>(
     log_format: LogFormat,
+    fmt_env_filter: EnvFilter,
+    tracer: SwappableTracer,
     extra: L,
-) -> Result<ObservabilityHandle, ObservabilityError>
+) -> Result<(), ObservabilityError>
 where
     L: tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync + 'static,
 {
-    let placeholder_provider = Arc::new(SdkTracerProvider::builder().build());
-    let placeholder_tracer = placeholder_provider.tracer("nanogateway-otel");
-
-    let real_tracer: Arc<OnceLock<SdkTracer>> = Arc::new(OnceLock::new());
-    let swappable = SwappableTracer {
-        real: Arc::clone(&real_tracer),
-        placeholder: placeholder_tracer,
-    };
-
-    let fmt_env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // OTel and overhead layers are constructed inside each arm because their
+    // generic `S` parameter must unify with the per-arm `Layered<...>` chain;
+    // hoisting them out forces a single `S` that can't satisfy both arms.
+    // The overhead layer needs to observe every span close so it can walk
+    // the parent chain on egress (`external_span`) closes; no per-layer
+    // filter.
     match log_format {
-        LogFormat::Pretty => install_pretty_with_layer(fmt_env_filter, swappable, extra)?,
-        LogFormat::Json => install_json_with_layer(fmt_env_filter, swappable, extra)?,
+        LogFormat::Pretty => {
+            let subscriber = tracing_subscriber::registry()
+                .with(extra)
+                .with(apply_filter_fixing_tracing_bug(
+                    tracing_subscriber::fmt::layer(),
+                    fmt_env_filter,
+                ))
+                .with(apply_filter_fixing_tracing_bug(
+                    tracing_opentelemetry::layer().with_tracer(tracer),
+                    filter::filter_fn(accept_for_otel),
+                ))
+                .with(tensorzero_overhead::OverheadTimingLayer::new(
+                    OVERHEAD_HISTOGRAM_NAME,
+                ));
+            tracing::subscriber::set_global_default(subscriber)
+                .map_err(|e| ObservabilityError::SubscriberInit(e.to_string()))
+        }
+        LogFormat::Json => {
+            let subscriber = tracing_subscriber::registry()
+                .with(extra)
+                .with(apply_filter_fixing_tracing_bug(
+                    tracing_subscriber::fmt::layer().json(),
+                    fmt_env_filter,
+                ))
+                .with(apply_filter_fixing_tracing_bug(
+                    tracing_opentelemetry::layer().with_tracer(tracer),
+                    filter::filter_fn(accept_for_otel),
+                ))
+                .with(tensorzero_overhead::OverheadTimingLayer::new(
+                    OVERHEAD_HISTOGRAM_NAME,
+                ));
+            tracing::subscriber::set_global_default(subscriber)
+                .map_err(|e| ObservabilityError::SubscriberInit(e.to_string()))
+        }
     }
-
-    Ok(ObservabilityHandle {
-        delayed_enable: Some(DelayedOtelEnable { real_tracer }),
-        shutdown_tracker: Arc::new(TaskTracker::new()),
-        tracer_provider: placeholder_provider,
-    })
-}
-
-#[cfg(feature = "e2e_tests")]
-fn install_pretty_with_layer<L>(
-    fmt_env_filter: EnvFilter,
-    tracer: SwappableTracer,
-    extra: L,
-) -> Result<(), ObservabilityError>
-where
-    L: tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync + 'static,
-{
-    let subscriber = tracing_subscriber::registry()
-        .with(extra)
-        .with(apply_filter_fixing_tracing_bug(
-            tracing_subscriber::fmt::layer(),
-            fmt_env_filter,
-        ))
-        .with(apply_filter_fixing_tracing_bug(
-            tracing_opentelemetry::layer().with_tracer(tracer),
-            filter::filter_fn(accept_for_otel),
-        ));
-    tracing::subscriber::set_global_default(subscriber)
-        .map_err(|e| ObservabilityError::SubscriberInit(e.to_string()))
-}
-
-#[cfg(feature = "e2e_tests")]
-fn install_json_with_layer<L>(
-    fmt_env_filter: EnvFilter,
-    tracer: SwappableTracer,
-    extra: L,
-) -> Result<(), ObservabilityError>
-where
-    L: tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync + 'static,
-{
-    let subscriber = tracing_subscriber::registry()
-        .with(extra)
-        .with(apply_filter_fixing_tracing_bug(
-            tracing_subscriber::fmt::layer().json(),
-            fmt_env_filter,
-        ))
-        .with(apply_filter_fixing_tracing_bug(
-            tracing_opentelemetry::layer().with_tracer(tracer),
-            filter::filter_fn(accept_for_otel),
-        ));
-    tracing::subscriber::set_global_default(subscriber)
-        .map_err(|e| ObservabilityError::SubscriberInit(e.to_string()))
 }
 
 // =============================================================================

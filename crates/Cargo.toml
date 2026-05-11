@@ -27,7 +27,10 @@ bytes = "1"
 google-cloud-auth = "1"
 clap = { version = "4", features = ["derive"] }
 http = "1"
+http-body = "1"
 jsonschema = { version = "0.46", default-features = false }
+metrics = "0.24"
+metrics-exporter-prometheus = { version = "0.18", default-features = false }
 opentelemetry = "0.31"
 opentelemetry-otlp = { version = "0.31", features = [
     "grpc-tonic",
@@ -51,6 +54,8 @@ regex = "1"
 secrecy = "0.10"
 axum = "0.8"
 reqwest = { version = "0.13", features = ["json", "stream"] }
+tensorzero-http = { git = "https://github.com/tensorzero/tensorzero", rev = "fdac28cb635685f7afca5af0b5fa662fdaa42c98" }
+tensorzero-overhead = { git = "https://github.com/tensorzero/tensorzero", rev = "6e20b54f00872e19f8d4e8bf56f721ab9f73f117" }
 serde_json = "1"
 socket2 = { version = "0.5", features = ["all"] }
 tempfile = "3"
@@ -65,6 +70,22 @@ tracing-opentelemetry = "0.32"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json", "registry", "tracing-log"] }
 uuid = { version = "1", features = ["v7"] }
 toml = { version = "1", features = ["preserve_order"] }
+
+# Auth — keep `sqlx` feature set + `chrono` / `moka` versions in lockstep with
+# the upstream `tensorzero/tensorzero` workspace, since `tensorzero-auth` is
+# pulled in as a git dep and feature unification crosses workspaces.
+tensorzero-auth = { git = "https://github.com/tensorzero/tensorzero", rev = "b7d3922eecf6a882c0b951b42befea1745ed8d0b" }
+sqlx = { version = "0.9.0-alpha.1", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "postgres",
+    "migrate",
+    "chrono",
+] }
+chrono = { version = "0.4.43", features = ["serde"] }
+moka = { version = "0.12.15", features = ["sync"] }
+subtle = "2"
+sha2 = "0.11"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

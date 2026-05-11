@@ -12,7 +12,7 @@ fn start_anthropic_gateway() -> GatewayProcess {
 async fn test_anthropic_messages_returns_tokyo() {
     let gw = start_anthropic_gateway();
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/anthropic/v1/messages"))
         .header("anthropic-version", ANTHROPIC_VERSION)
         .json(&serde_json::json!({
@@ -42,7 +42,7 @@ async fn test_anthropic_messages_returns_tokyo() {
 async fn test_anthropic_chat_completions_returns_tokyo() {
     let gw = start_anthropic_gateway();
 
-    let resp = reqwest::Client::new()
+    let resp = crate::helpers::http_client()
         .post(gw.url("/anthropic/v1/chat/completions"))
         .json(&serde_json::json!({
             "model": ANTHROPIC_MODEL,

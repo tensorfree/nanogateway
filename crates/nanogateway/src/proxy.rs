@@ -1,18 +1,23 @@
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use bytes::Bytes;
+use http::header::{CONTENT_TYPE, HeaderName};
+use metrics::counter;
 use nanogateway_aws::{ResolvedAwsCredential, sign_request};
 use nanogateway_config::{
     Config, Credential, CredentialError, ProviderConfig, ResolvedCredential, is_allowed,
 };
 use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_otel::{
-    CapturedBody, ResponseParser, UNKNOWN_OPERATION, has_request_parser, inject_traceparent,
-    inner_span_name, is_content_suppressed, operation_name_for, parse_request_for,
-    parse_server_address, parse_server_port, provider_name_for, response_parser_for,
-    streaming_response_parser_for, tee_stream, unmapped_span_name,
+    CapturedBody, ParseSide, ResponseParser, UNKNOWN_OPERATION, finish_parse_errors,
+    has_request_parser, inject_traceparent, inner_span_name, is_content_suppressed,
+    operation_name_for, parse_request_for, parse_server_address, parse_server_port,
+    provider_name_for, report_fallible, response_parser_for, streaming_response_parser_for,
+    tee_stream, unmapped_span_name,
 };
+use tensorzero_auth::middleware::RequestApiKeyExtension;
+use tensorzero_http::{DEFAULT_HTTP_CLIENT_TIMEOUT, HttpClientError, TensorzeroHttpClient};
 
 use secrecy::ExposeSecret;
 use std::collections::HashMap;
@@ -23,7 +28,7 @@ use tracing::{Instrument, field};
 pub struct AppState {
     pub config: Config,
     pub resolved_credentials: HashMap<String, ResolvedProviderCredentials>,
-    pub http_client: reqwest::Client,
+    pub http_client: TensorzeroHttpClient,
 }
 
 /// A credential that has been resolved at startup: either a simple header-based
@@ -160,38 +165,17 @@ impl AppState {
     }
 }
 
-/// Builds the outbound reqwest client. Under the `e2e_tests` feature, honors
-/// `NANOGATEWAY_E2E_PROXY` to route provider HTTPS through a caching MITM
-/// proxy and accepts the proxy's self-signed cert. The proxy is bypassed for
-/// loopback / docker-internal hostnames so tests that point a provider at a
-/// local mock still go direct.
-fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
-    let builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .no_zstd();
-
-    #[cfg(feature = "e2e_tests")]
-    let builder = match std::env::var("NANOGATEWAY_E2E_PROXY") {
-        // Empty string is treated as unset so docker-compose can pass a
-        // passthrough default (`${NANOGATEWAY_E2E_PROXY:-}`) without forcing
-        // the gateway to attempt to use it.
-        Ok(proxy_url) if !proxy_url.is_empty() => {
-            tracing::info!("Using proxy URL from NANOGATEWAY_E2E_PROXY: {proxy_url}");
-            builder
-                .proxy(
-                    reqwest::Proxy::all(proxy_url)?.no_proxy(reqwest::NoProxy::from_string(
-                        "localhost,0.0.0.0,127.0.0.1,provider-proxy",
-                    )),
-                )
-                .danger_accept_invalid_certs(true)
-        }
-        _ => builder,
-    };
-
-    builder.build()
+/// Builds the outbound HTTP client used to forward requests to upstream
+/// providers. Routes through `tensorzero-http` so we get its OTel trace
+/// propagation and HTTP/2 connection pooling. Under the `e2e_tests`
+/// feature, `tensorzero-http` will read `NANOGATEWAY_E2E_PROXY` to route
+/// outbound traffic through the caching MITM proxy used in CI.
+fn build_http_client() -> Result<TensorzeroHttpClient, HttpClientError> {
+    TensorzeroHttpClient::new_with_proxy_env_var(
+        DEFAULT_HTTP_CLIENT_TIMEOUT,
+        None,
+        "NANOGATEWAY_E2E_PROXY",
+    )
 }
 
 /// Derive `server.port` for the inner CLIENT span: the explicit port if the
@@ -258,36 +242,29 @@ fn record_response_parts(
 ) {
     let parts = &loose.value;
 
-    if let Some(id) = parts.response_id.as_deref() {
-        span.record("gen_ai.response.id", id);
-    }
-    if let Some(model) = parts.response_model.as_deref() {
-        span.record("gen_ai.response.model", model);
-    }
-    if let Some(reasons) = parts.finish_reasons.as_ref()
-        && let Ok(s) = serde_json::to_string(reasons)
-    {
-        span.record("gen_ai.response.finish_reasons", s.as_str());
-    }
-    if let Some(input) = parts.usage.input {
-        span.record("gen_ai.usage.input_tokens", input);
-    }
-    if let Some(output) = parts.usage.output {
-        span.record("gen_ai.usage.output_tokens", output);
-    }
-    if let Some(cache_read) = parts.usage.cache_read {
-        span.record("gen_ai.usage.cache_read.input_tokens", cache_read);
-    }
-    if let Some(cache_creation) = parts.usage.cache_creation {
-        span.record("gen_ai.usage.cache_creation.input_tokens", cache_creation);
-    }
+    report_fallible(span, "gen_ai.response.id", &parts.response_id);
+    report_fallible(span, "gen_ai.response.model", &parts.response_model);
+    report_fallible(
+        span,
+        "gen_ai.response.finish_reasons",
+        &parts.finish_reasons,
+    );
+    report_fallible(span, "gen_ai.usage.input_tokens", &parts.usage.input);
+    report_fallible(span, "gen_ai.usage.output_tokens", &parts.usage.output);
+    report_fallible(
+        span,
+        "gen_ai.usage.cache_read.input_tokens",
+        &parts.usage.cache_read,
+    );
+    report_fallible(
+        span,
+        "gen_ai.usage.cache_creation.input_tokens",
+        &parts.usage.cache_creation,
+    );
 
     // Content field — gated on the §10.1 opt-out marker.
-    if !is_content_suppressed()
-        && let Some(messages) = parts.messages.as_ref()
-        && let Ok(s) = serde_json::to_string(messages)
-    {
-        span.record("gen_ai.output.messages", s.as_str());
+    if !is_content_suppressed() {
+        report_fallible(span, "gen_ai.output.messages", &parts.messages);
     }
 
     // Parse-error summary (§13). Held in `response_parse_*` fields so the
@@ -308,6 +285,11 @@ fn record_response_parts(
             span.record("nanogateway.otel.response_parse_error_kind", s.as_str());
         }
     }
+
+    // Structured payload with lazily-attached field names. Emitted last so
+    // any field-name updates from the per-field recorders above land in
+    // each error's `Arc<Mutex<...>>` slot before serialization.
+    finish_parse_errors(span, &loose.errors, ParseSide::Response);
 }
 
 /// Drain a parsed `Loose<RequestParts>` onto the inner CLIENT span:
@@ -316,7 +298,9 @@ fn record_response_parts(
 /// `gen_ai.tool.definitions`) are gated on the §10.1 capture-content
 /// opt-out marker. Parse failures get summarized in
 /// `nanogateway.otel.request_parse_status` /
-/// `nanogateway.otel.request_parse_error_kind`.
+/// `nanogateway.otel.request_parse_error_kind`, and a structured payload
+/// with lazily-attached field names lands in
+/// `nanogateway.otel.request_parse_errors`.
 fn record_request_parts(
     span: &tracing::Span,
     loose: &nanogateway_otel::Loose<nanogateway_otel::RequestParts>,
@@ -325,65 +309,47 @@ fn record_request_parts(
 
     // Body-extracted model wins over the URL-extracted model recorded earlier:
     // for OpenAI/Anthropic the model is in the body, never in the URL.
-    if let Some(model) = parts.model.as_deref() {
-        span.record("gen_ai.request.model", model);
-    }
-    if let Some(temperature) = parts.sampling.temperature {
-        span.record("gen_ai.request.temperature", temperature);
-    }
-    if let Some(top_p) = parts.sampling.top_p {
-        span.record("gen_ai.request.top_p", top_p);
-    }
-    if let Some(top_k) = parts.sampling.top_k {
-        span.record("gen_ai.request.top_k", top_k);
-    }
-    if let Some(max_tokens) = parts.sampling.max_tokens {
-        span.record("gen_ai.request.max_tokens", max_tokens);
-    }
-    if let Some(freq) = parts.sampling.frequency_penalty {
-        span.record("gen_ai.request.frequency_penalty", freq);
-    }
-    if let Some(pres) = parts.sampling.presence_penalty {
-        span.record("gen_ai.request.presence_penalty", pres);
-    }
-    if let Some(stream) = parts.stream {
-        span.record("gen_ai.request.stream", stream);
-    }
-    if let Some(seed) = parts.seed {
-        span.record("gen_ai.request.seed", seed);
-    }
-    if let Some(stops) = parts.stop_sequences.as_deref() {
-        // OTel attribute values can be string arrays — JSON-encode for now;
-        // PR 12's e2e harness will assert the shape arrives intact.
-        if let Ok(s) = serde_json::to_string(stops) {
-            span.record("gen_ai.request.stop_sequences", s.as_str());
-        }
-    }
-    if let Some(n) = parts.choice_count {
-        span.record("gen_ai.request.choice.count", n);
-    }
-    if let Some(otype) = parts.output_type.as_deref() {
-        span.record("gen_ai.output.type", otype);
-    }
+    report_fallible(span, "gen_ai.request.model", &parts.model);
+    report_fallible(
+        span,
+        "gen_ai.request.temperature",
+        &parts.sampling.temperature,
+    );
+    report_fallible(span, "gen_ai.request.top_p", &parts.sampling.top_p);
+    report_fallible(span, "gen_ai.request.top_k", &parts.sampling.top_k);
+    report_fallible(
+        span,
+        "gen_ai.request.max_tokens",
+        &parts.sampling.max_tokens,
+    );
+    report_fallible(
+        span,
+        "gen_ai.request.frequency_penalty",
+        &parts.sampling.frequency_penalty,
+    );
+    report_fallible(
+        span,
+        "gen_ai.request.presence_penalty",
+        &parts.sampling.presence_penalty,
+    );
+    report_fallible(span, "gen_ai.request.stream", &parts.stream);
+    report_fallible(span, "gen_ai.request.seed", &parts.seed);
+    // OTel attribute values can be string arrays — JSON-encode for now;
+    // PR 12's e2e harness will assert the shape arrives intact.
+    report_fallible(span, "gen_ai.request.stop_sequences", &parts.stop_sequences);
+    report_fallible(span, "gen_ai.request.choice.count", &parts.choice_count);
+    report_fallible(span, "gen_ai.output.type", &parts.output_type);
 
     // Content fields — gated on the §10.1 opt-out marker.
     let suppressed = is_content_suppressed();
     if !suppressed {
-        if let Some(messages) = parts.messages.as_ref()
-            && let Ok(s) = serde_json::to_string(messages)
-        {
-            span.record("gen_ai.input.messages", s.as_str());
-        }
-        if let Some(sys) = parts.system_instructions.as_ref()
-            && let Ok(s) = serde_json::to_string(sys)
-        {
-            span.record("gen_ai.system_instructions", s.as_str());
-        }
-        if let Some(tools) = parts.tool_definitions.as_ref()
-            && let Ok(s) = serde_json::to_string(tools)
-        {
-            span.record("gen_ai.tool.definitions", s.as_str());
-        }
+        report_fallible(span, "gen_ai.input.messages", &parts.messages);
+        report_fallible(
+            span,
+            "gen_ai.system_instructions",
+            &parts.system_instructions,
+        );
+        report_fallible(span, "gen_ai.tool.definitions", &parts.tool_definitions);
     }
 
     // Parse-error summary attributes (§13).
@@ -408,6 +374,11 @@ fn record_request_parts(
             span.record("nanogateway.otel.request_parse_error_kind", s.as_str());
         }
     }
+
+    // Structured payload with lazily-attached field names. Emitted last so
+    // any field-name updates from the per-field recorders above land in
+    // each error's `Arc<Mutex<...>>` slot before serialization.
+    finish_parse_errors(span, &loose.errors, ParseSide::Request);
 }
 
 fn parse_provider_from_path(path: &str) -> Option<(&str, &str)> {
@@ -424,13 +395,21 @@ fn parse_provider_from_path(path: &str) -> Option<(&str, &str)> {
 
 /// The single Axum handler for all requests. Proxies to the upstream provider
 /// identified by the first path segment.
+///
+/// The `request_api_key` extractor is `Option`-wrapped because the auth
+/// middleware only inserts `RequestApiKeyExtension` when `[auth] enabled =
+/// true`. When auth is disabled the extension is absent and the workspace
+/// allowlist check is skipped.
 pub async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
+    request_api_key: Option<Extension<RequestApiKeyExtension>>,
     body: Bytes,
 ) -> Result<axum::response::Response, StatusCode> {
+    counter!("nanogateway_request_total").increment(1);
+
     // Parse provider from path.
     let Some((provider_name, path_without_provider)) = parse_provider_from_path(uri.path()) else {
         return Ok(error_response(
@@ -455,6 +434,23 @@ pub async fn proxy_handler(
         return Ok(error_response(
             StatusCode::FORBIDDEN,
             &format!("route not allowed: {path_without_provider}\n"),
+        ));
+    }
+
+    // Workspace allowlist/denylist — only enforced when the request carried
+    // an authenticated key (i.e. when auth is enabled and the middleware
+    // accepted the request). With auth disabled, every key is anonymous so
+    // there's no workspace to check against.
+    if let Some(Extension(ref ext)) = request_api_key
+        && !is_allowed(
+            &ext.key_info.workspace,
+            provider.workspace_allowlist.as_deref(),
+            provider.workspace_denylist.as_deref(),
+        )
+    {
+        return Ok(error_response(
+            StatusCode::FORBIDDEN,
+            &format!("workspace not allowed: {}\n", ext.key_info.workspace),
         ));
     }
 
@@ -561,14 +557,14 @@ pub async fn proxy_handler(
     // and reqwest derives `Host` (HTTP/1.1) or `:authority` (HTTP/2) from the request URL.
     // Setting `host` explicitly conflicts with `:authority` over HTTP/2 and some upstreams
     // (notably Google's) respond with PROTOCOL_ERROR.
-    let mut upstream_headers = filter_proxy_headers(&headers);
+    let mut upstream_headers = filter_proxy_headers(&headers, state.config.auth.enabled);
 
     // Inject credential (insert overrides any matching downstream header).
     match credential {
         Some(ProviderCredential::Simple(resolved)) => {
             if let Some((header_name, header_value)) = credential_header(resolved) {
                 upstream_headers.insert(
-                    reqwest::header::HeaderName::from_bytes(header_name.as_bytes())
+                    HeaderName::from_bytes(header_name.as_bytes())
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
                     header_value
                         .parse()
@@ -588,7 +584,7 @@ pub async fn proxy_handler(
             // signature and the actual request agree.
             if !upstream_headers.contains_key("content-type") {
                 upstream_headers.insert(
-                    reqwest::header::CONTENT_TYPE,
+                    CONTENT_TYPE,
                     content_type
                         .parse()
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
@@ -615,7 +611,7 @@ pub async fn proxy_handler(
 
             for (header_name, header_value) in &signed.headers {
                 upstream_headers.insert(
-                    reqwest::header::HeaderName::from_bytes(header_name.as_bytes())
+                    HeaderName::from_bytes(header_name.as_bytes())
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
                     header_value
                         .parse()
@@ -632,7 +628,7 @@ pub async fn proxy_handler(
                 })?;
             for (header_name, header_value) in &headers {
                 upstream_headers.insert(
-                    reqwest::header::HeaderName::from_bytes(header_name.as_bytes())
+                    HeaderName::from_bytes(header_name.as_bytes())
                         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
                     header_value
                         .parse()
@@ -704,8 +700,10 @@ pub async fn proxy_handler(
         gen_ai.usage.cache_read.input_tokens = field::Empty,
         nanogateway.otel.request_parse_status = field::Empty,
         nanogateway.otel.request_parse_error_kind = field::Empty,
+        nanogateway.otel.request_parse_errors = field::Empty,
         nanogateway.otel.response_parse_status = field::Empty,
         nanogateway.otel.response_parse_error_kind = field::Empty,
+        nanogateway.otel.response_parse_errors = field::Empty,
         nanogateway.otel.body_dropped = field::Empty,
         nanogateway.otel.client_disconnected = field::Empty,
         nanogateway.otel.response_stream_error = field::Empty,
@@ -823,7 +821,7 @@ pub async fn proxy_handler(
         None => Body::from_stream(resp_body),
     };
 
-    let filtered_resp_headers = filter_proxy_headers(&resp_headers);
+    let filtered_resp_headers = filter_proxy_headers(&resp_headers, false);
     let mut response = axum::response::Response::builder().status(status);
     for (name, value) in &filtered_resp_headers {
         response = response.header(name, value);
@@ -840,6 +838,8 @@ const RESPONSE_BODY_CAP_BYTES: usize = 4 * 1024 * 1024;
 
 /// Headers that a proxy must not forward (RFC 7230 §6.1 hop-by-hop headers,
 /// plus `host` and `content-length` which the proxy sets itself).
+///
+/// `authorization` is handled separately — see [`filter_proxy_headers`].
 const PROXY_SKIP_HEADERS: &[&str] = &[
     "host",
     "content-length",
@@ -856,7 +856,14 @@ const PROXY_SKIP_HEADERS: &[&str] = &[
 
 /// Filters headers for proxying: removes hop-by-hop headers (RFC 7230 §6.1),
 /// `host`, `content-length`, and any headers listed in the `Connection` header.
-fn filter_proxy_headers(headers: &HeaderMap) -> reqwest::header::HeaderMap {
+///
+/// When `strip_authorization` is true the client's `authorization` header is
+/// also removed. Set this when auth is enabled, because that header carries
+/// the client's nanogateway key and would otherwise leak upstream for
+/// providers configured with `ResolvedCredential::None`. With auth disabled
+/// there is no gateway key, so the client's `authorization` is passed
+/// through to support local LLMs and BYO-key setups.
+fn filter_proxy_headers(headers: &HeaderMap, strip_authorization: bool) -> HeaderMap {
     // The `Connection` header may list additional per-connection headers to strip.
     let connection_headers: Vec<String> = headers
         .get_all("connection")
@@ -866,13 +873,13 @@ fn filter_proxy_headers(headers: &HeaderMap) -> reqwest::header::HeaderMap {
         .map(|s| s.trim().to_ascii_lowercase())
         .collect();
 
-    let mut filtered = reqwest::header::HeaderMap::new();
+    let mut filtered = HeaderMap::new();
     for (name, value) in headers {
         let name_str = name.as_str();
-        if !PROXY_SKIP_HEADERS.contains(&name_str)
-            && !connection_headers.iter().any(|h| h == name_str)
-            && let Ok(n) = reqwest::header::HeaderName::from_bytes(name_str.as_bytes())
-        {
+        let skip = PROXY_SKIP_HEADERS.contains(&name_str)
+            || (strip_authorization && name_str == "authorization")
+            || connection_headers.iter().any(|h| h == name_str);
+        if !skip && let Ok(n) = HeaderName::from_bytes(name_str.as_bytes()) {
             filtered.append(n, value.clone());
         }
     }
@@ -933,7 +940,7 @@ mod tests {
             ("accept", "*/*"),
             ("x-custom", "value"),
         ]);
-        let filtered = filter_proxy_headers(&headers);
+        let filtered = filter_proxy_headers(&headers, true);
         assert_eq!(filtered.get("content-type").unwrap(), "application/json");
         assert_eq!(filtered.get("accept").unwrap(), "*/*");
         assert_eq!(filtered.get("x-custom").unwrap(), "value");
@@ -952,8 +959,37 @@ mod tests {
             ("proxy-authenticate", "Basic"),
             ("proxy-authorization", "Basic abc"),
         ]);
-        let filtered = filter_proxy_headers(&headers);
+        let filtered = filter_proxy_headers(&headers, true);
         assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered.get("content-type").unwrap(), "application/json");
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_strips_authorization_when_auth_enabled() {
+        // With auth enabled, the client's `authorization` is their nanogateway
+        // key and must not leak upstream for `ResolvedCredential::None`
+        // providers (the provider credential, if any, is injected by the
+        // caller after this filter runs).
+        let headers = header_map(&[
+            ("authorization", "Bearer sk-t0-secret"),
+            ("content-type", "application/json"),
+        ]);
+        let filtered = filter_proxy_headers(&headers, true);
+        assert!(filtered.get("authorization").is_none());
+        assert_eq!(filtered.get("content-type").unwrap(), "application/json");
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_passes_authorization_when_auth_disabled() {
+        // With auth disabled, there's no gateway key — the client's
+        // `authorization` header is meant for the upstream (e.g. local LLMs,
+        // BYO-key setups) and must be forwarded.
+        let headers = header_map(&[
+            ("authorization", "Bearer client-key"),
+            ("content-type", "application/json"),
+        ]);
+        let filtered = filter_proxy_headers(&headers, false);
+        assert_eq!(filtered.get("authorization").unwrap(), "Bearer client-key");
         assert_eq!(filtered.get("content-type").unwrap(), "application/json");
     }
 
@@ -964,7 +1000,7 @@ mod tests {
             ("content-length", "42"),
             ("accept", "*/*"),
         ]);
-        let filtered = filter_proxy_headers(&headers);
+        let filtered = filter_proxy_headers(&headers, true);
         assert!(filtered.get("host").is_none());
         assert!(filtered.get("content-length").is_none());
         assert_eq!(filtered.get("accept").unwrap(), "*/*");
@@ -977,7 +1013,7 @@ mod tests {
             ("x-custom-hop", "secret"),
             ("x-other", "keep"),
         ]);
-        let filtered = filter_proxy_headers(&headers);
+        let filtered = filter_proxy_headers(&headers, true);
         assert!(filtered.get("connection").is_none());
         assert!(filtered.get("x-custom-hop").is_none());
         assert_eq!(filtered.get("x-other").unwrap(), "keep");
@@ -991,7 +1027,7 @@ mod tests {
             ("set-cookie", "c=3"),
             ("x-single", "only-one"),
         ]);
-        let filtered = filter_proxy_headers(&headers);
+        let filtered = filter_proxy_headers(&headers, true);
         let cookies: Vec<&str> = filtered
             .get_all("set-cookie")
             .iter()
@@ -1009,7 +1045,7 @@ mod tests {
             ("x-custom-hop", "secret"),
             ("x-other", "keep"),
         ]);
-        let filtered = filter_proxy_headers(&headers);
+        let filtered = filter_proxy_headers(&headers, true);
         assert!(filtered.get("connection").is_none());
         assert!(filtered.get("x-custom-hop").is_none());
         assert_eq!(filtered.get("x-other").unwrap(), "keep");
@@ -1018,7 +1054,7 @@ mod tests {
     #[test]
     fn test_filter_proxy_headers_empty() {
         let headers = HeaderMap::new();
-        let filtered = filter_proxy_headers(&headers);
+        let filtered = filter_proxy_headers(&headers, true);
         assert!(filtered.is_empty());
     }
 

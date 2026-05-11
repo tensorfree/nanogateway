@@ -173,6 +173,14 @@ fn resolve_source(source: &CredentialSource) -> Result<String, CredentialError> 
                 var_name: var_name.clone(),
             })
         }
+        CredentialSource::File(path) => {
+            let contents =
+                std::fs::read_to_string(path).map_err(|err| CredentialError::FileReadFailed {
+                    path: path.clone(),
+                    reason: err.to_string(),
+                })?;
+            Ok(contents.trim_end().to_owned())
+        }
     }
 }
 
@@ -180,6 +188,10 @@ fn resolve_source(source: &CredentialSource) -> Result<String, CredentialError> 
 pub enum CredentialError {
     #[error("environment variable `{var_name}` not found")]
     EnvVarNotFound { var_name: String },
+    #[error("failed to read credential from `{}`: {reason}", path.display())]
+    FileReadFailed { path: PathBuf, reason: String },
+    #[error("`file::` credential source is not yet supported for {service}")]
+    FileSourceUnsupported { service: &'static str },
     #[error("invalid HTTP header name: `{header}`")]
     InvalidHeaderName { header: String },
     #[error("invalid AWS credential configuration: {0}")]
@@ -196,12 +208,16 @@ pub enum CredentialError {
 ///
 /// Uses a `prefix::value` string format:
 /// - `"env::MY_API_KEY"` → read from the `MY_API_KEY` environment variable
+/// - `"file::/etc/secrets/api_key"` → read the credential from a file on disk
+///   (trailing whitespace/newline is stripped)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialSource {
     Env(String),
+    File(PathBuf),
 }
 
 const ENV_PREFIX: &str = "env::";
+const FILE_PREFIX: &str = "file::";
 
 impl CredentialSource {
     fn parse(s: &str) -> Result<Self, String> {
@@ -210,6 +226,11 @@ impl CredentialSource {
                 return Err("`env::` source requires a variable name".to_owned());
             }
             Ok(CredentialSource::Env(var_name.to_owned()))
+        } else if let Some(path) = s.strip_prefix(FILE_PREFIX) {
+            if path.is_empty() {
+                return Err("`file::` source requires a path".to_owned());
+            }
+            Ok(CredentialSource::File(PathBuf::from(path)))
         } else {
             Err(format!("unknown credential source: `{s}`"))
         }
@@ -220,6 +241,7 @@ impl fmt::Display for CredentialSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CredentialSource::Env(var) => write!(f, "{ENV_PREFIX}{var}"),
+            CredentialSource::File(path) => write!(f, "{FILE_PREFIX}{}", path.display()),
         }
     }
 }
@@ -313,7 +335,7 @@ mod tests {
 
     #[test]
     fn test_parse_unknown_prefix() {
-        assert!(CredentialSource::parse("file::key.pem").is_err());
+        assert!(CredentialSource::parse("http::foo").is_err());
     }
 
     #[test]
@@ -322,11 +344,71 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_file_source() {
+        let source = CredentialSource::parse("file::/etc/secrets/api_key").expect("valid");
+        assert_eq!(
+            source,
+            CredentialSource::File(PathBuf::from("/etc/secrets/api_key"))
+        );
+    }
+
+    #[test]
+    fn test_parse_file_source_empty_path() {
+        assert!(CredentialSource::parse("file::").is_err());
+    }
+
+    #[test]
     fn test_display_env() {
         assert_eq!(
             CredentialSource::Env("MY_KEY".into()).to_string(),
             "env::MY_KEY"
         );
+    }
+
+    #[test]
+    fn test_display_file() {
+        assert_eq!(
+            CredentialSource::File(PathBuf::from("/etc/secrets/api_key")).to_string(),
+            "file::/etc/secrets/api_key"
+        );
+    }
+
+    #[test]
+    fn test_serde_roundtrip_file() {
+        #[derive(Debug, Serialize, Deserialize, PartialEq)]
+        struct Wrapper {
+            source: CredentialSource,
+        }
+
+        let w = Wrapper {
+            source: CredentialSource::File(PathBuf::from("/etc/secrets/api_key")),
+        };
+        let serialized = toml::to_string(&w).expect("serialize");
+        let deserialized: Wrapper = toml::from_str(&serialized).expect("deserialize");
+        assert_eq!(w, deserialized);
+    }
+
+    #[test]
+    fn test_resolve_file_reads_and_trims() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+        tmp.write_all(b"my-secret\n\n").expect("write secret");
+        let source = CredentialSource::File(tmp.path().to_path_buf());
+        let resolved = resolve_source(&source).expect("resolve");
+        assert_eq!(resolved, "my-secret");
+    }
+
+    #[test]
+    fn test_resolve_file_missing() {
+        let missing = PathBuf::from("/nonexistent/path/that/should/not/exist/credential");
+        let source = CredentialSource::File(missing.clone());
+        let err = resolve_source(&source).expect_err("should fail");
+        match err {
+            CredentialError::FileReadFailed { path, .. } => {
+                assert_eq!(path, missing);
+            }
+            other => panic!("expected FileReadFailed, got {other:?}"),
+        }
     }
 
     #[test]

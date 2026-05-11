@@ -25,6 +25,7 @@ pub mod loose;
 pub mod middleware;
 pub mod parsers;
 pub mod parts;
+pub mod report;
 pub mod span_leak_detector;
 pub mod subscriber;
 pub mod tee;
@@ -36,12 +37,17 @@ pub use capture_content::{
     CAPTURE_CONTENT_HEADER, CaptureContentOptOut, INBOUND_HEADER_PREFIX, is_content_suppressed,
     is_content_suppressed_in,
 };
-pub use extractor::{IntoGenAi, LooseExtractor, LooseParseFromBytes, TypedExtractor};
+pub use extractor::{
+    IntoGenAi, LooseExtractor, LooseParseFromBytes, TypedExtractor, loose_extract, with_scope,
+};
 pub use genai_attrs::{
     UNKNOWN_OPERATION, inject_traceparent, inner_span_name, operation_name_for, provider_name_for,
     unmapped_span_name,
 };
-pub use loose::{Loose, ParseError, ParseErrorKind, ParseStage};
+pub use loose::{
+    Fallible, Loose, ParseErr, ParseError, ParseErrorKind, ParseErrorScope, ParseStage,
+    push_parse_err,
+};
 pub use middleware::{
     HttpTraceState, http_trace_middleware, parse_server_address, parse_server_port,
 };
@@ -50,11 +56,11 @@ pub use parsers::{
     parse_response_for, request_parser_for, response_parser_for, streaming_response_parser_for,
 };
 pub use parts::{RequestParts, ResponseParts, SamplingParams, TokenUsage};
+pub use report::{ParseSide, finish_parse_errors, report_fallible};
 pub use span_leak_detector::SpanLeakDetector;
-#[cfg(feature = "e2e_tests")]
-pub use subscriber::setup_observability_with_layer;
 pub use subscriber::{
-    DelayedOtelEnable, InFlightOtelOnlySpan, LogFormat, ObservabilityError, ObservabilityHandle,
-    setup_observability,
+    DelayedOtelEnable, InFlightOtelOnlySpan, LogFormat, OVERHEAD_HISTOGRAM_NAME,
+    ObservabilityError, ObservabilityHandle, setup_observability,
 };
 pub use tee::{CapturedBody, TeeStream, tee_stream};
+pub use tracing_subscriber::layer::Identity;

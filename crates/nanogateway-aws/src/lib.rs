@@ -166,6 +166,11 @@ fn resolve_source(
                 }]
             })
         }
+        nanogateway_config::CredentialSource::File(_) => {
+            Err(vec![CredentialError::FileSourceUnsupported {
+                service: "AWS",
+            }])
+        }
     }
 }
 
