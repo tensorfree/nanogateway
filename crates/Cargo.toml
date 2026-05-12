@@ -6,6 +6,7 @@ members = [
     "nanogateway-gcp",
     "nanogateway-genai-types",
     "nanogateway-otel",
+    "nanogateway-rate-limiting",
 ]
 resolver = "2"
 
@@ -75,6 +76,7 @@ toml = { version = "1", features = ["preserve_order"] }
 # the upstream `tensorzero/tensorzero` workspace, since `tensorzero-auth` is
 # pulled in as a git dep and feature unification crosses workspaces.
 tensorzero-auth = { git = "https://github.com/tensorzero/tensorzero", rev = "b7d3922eecf6a882c0b951b42befea1745ed8d0b" }
+redis = { version = "1.2", default-features = false, features = ["tokio-comp", "script", "aio"] }
 sqlx = { version = "0.9.0-alpha.1", default-features = false, features = [
     "runtime-tokio",
     "tls-rustls",

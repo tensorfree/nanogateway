@@ -23,6 +23,11 @@ services:
       # URL. The auth tests skip themselves when the var is unset, so this
       # only matters when the postgres service is up.
       NANOGATEWAY_POSTGRES_URL: ${NANOGATEWAY_POSTGRES_URL:-postgres://nanogateway:nanogateway@postgres:5432/nanogateway}
+      # Rate-limiting integration tests connect to the valkey service below
+      # via this URL. Tests skip themselves when unset; the rate-limiting
+      # crate's tests pin themselves to specific logical DBs (11–15), so the
+      # base URL here intentionally has no `/<db>` suffix.
+      NANOGATEWAY_VALKEY_URL: ${NANOGATEWAY_VALKEY_URL:-redis://valkey:6379}
     volumes:
       # Bind the host SA-key file into the container at a fixed path. When the
       # host var is unset (local dev without GCP creds), the default points at a
@@ -39,6 +44,8 @@ services:
         required: false
       postgres:
         condition: service_healthy
+      valkey:
+        condition: service_healthy
 
   postgres:
     image: postgres:18-alpine
@@ -50,6 +57,16 @@ services:
       - "5432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U nanogateway -d nanogateway"]
+      interval: 1s
+      timeout: 1s
+      retries: 30
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
       interval: 1s
       timeout: 1s
       retries: 30
