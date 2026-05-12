@@ -254,6 +254,209 @@ Drawn from `tensorzero-v2-plan.md §4.2` plus operator-level scenarios that surf
 
 ---
 
+## 2b. How addressing actually works — concrete mechanics
+
+Before the patterns section, it's worth showing what the data flow looks like in code, because the abstract description ("plugin A publishes, plugin B consumes") is less informative than the actual addressing mechanics.
+
+Three mechanisms in the framework today, each at a different scope:
+
+### Mechanism 1: Same-request, string-keyed — `ctx.tags`
+
+Stringly-typed map. Plugin A writes by key; plugin B reads by the same key. Closest analog: Go's `context.WithValue` / `ctx.Value`, but with string keys instead of typed.
+
+```rust
+// Plugin A (pricing) writes:
+ctx.tags.insert("cost.usd".to_owned(), cost.to_string());
+
+// Plugin B (budget) reads:
+let Some(cost) = ctx.tags.get("cost.usd").and_then(|s| s.parse::<f64>().ok())
+else { return };
+```
+
+Pros: simple, OTel-attribution-compatible, FOCUS-spec aligned, easy to read in logs.
+Cons: stringly-typed; parsing on every read; typos in key names = silent data loss.
+
+### Mechanism 2: Same-request, type-keyed — proposed `ctx.shared`
+
+The Rust idiomatic equivalent of Go's `ctx.Value` for typed data. `http::Extensions` is the underlying type — same shape tower / axum use for "request-scoped typed data."
+
+```rust
+// Plugin A (pricing) publishes a typed struct:
+#[derive(Clone, Debug)]
+pub struct CostInfo {
+    pub usd: f64,
+    pub model: String,
+    pub tokens_in: u32,
+    pub tokens_out: u32,
+}
+ctx.shared.insert(CostInfo { usd: 0.042, model: "claude-opus-4-7".into(), ... });
+
+// Plugin B (budget) pulls by type — no string keys, no parsing:
+let Some(cost) = ctx.shared.get::<CostInfo>() else { return };
+self.add_to_spend(&ctx.identity.workspace, cost.usd).await;
+```
+
+For Go programmers: this is the Rust analog of:
+```go
+type costInfoKey struct{}
+ctx = context.WithValue(ctx, costInfoKey{}, &CostInfo{...})
+cost, _ := ctx.Value(costInfoKey{}).(*CostInfo)
+```
+
+`http::Extensions` keys by `TypeId` rather than a private key struct, which is slightly more ergonomic but otherwise the same pattern.
+
+Pros: type-safe; no parsing; compiler catches mismatches; matches proxy-wasm "filter state."
+Cons: harder to inspect from logs / metrics (TypeId lookups, not string keys); not portable to Tier 3 WASM plugins (which would need a flattened-to-bytes projection).
+
+**Status:** the demo branch has `ctx.pending_extensions: http::Extensions` but it's intended to flow to the downstream proxy handler, not for in-chain cross-plugin coordination. Adding a separate `ctx.shared` field (same type, different semantics) is one of the proposed v0.2 primitives.
+
+### Mechanism 3: Cross-request, key-value — `StateBackend`
+
+For state that outlives one request. The plugin captures `Arc<dyn StateBackend>` at construction time and uses it inside its methods.
+
+```rust
+pub struct BudgetPlugin {
+    state: Arc<dyn StateBackend>,    // captured at construction
+    rules: Vec<CompiledRule>,
+}
+
+impl BudgetPlugin {
+    pub fn new(state: Arc<dyn StateBackend>, config: BudgetConfig) -> Self {
+        Self { state, rules: compile(config) }
+    }
+}
+
+#[async_trait]
+impl Plugin for BudgetPlugin {
+    async fn on_request(&self, ctx: &mut RequestCtx, _phase: Phase) -> Decision {
+        let key = format!("spend:workspace:{}:day:{}",
+            ctx.identity.workspace.as_deref().unwrap_or("default"),
+            today_epoch_day());
+        // self.state, not ctx.state_backend — the dependency is owned by the plugin.
+        let spend_milli: i64 = self.state.get(&key).await.ok().flatten()
+            .and_then(|b| std::str::from_utf8(&b).ok()?.parse().ok())
+            .unwrap_or(0);
+        let spend_usd = spend_milli as f64 / 1000.0;
+        if spend_usd > self.limit_usd {
+            return Decision::Respond { /* 402 */ };
+        }
+        Decision::Continue
+    }
+}
+```
+
+Pros: works across pods (Redis backend); persistent across restarts; atomic increments via `incr_by`.
+Cons: I/O on every request (mitigate by caching inside the plugin where appropriate); key-naming is by convention (no schema enforcement); not type-safe (values are `Vec<u8>`).
+
+For data shapes that don't fit key-value (cassettes, multi-MB blobs), the framework also provides `BlobStore` — same trait shape, different storage semantics. The VCR plugin uses it.
+
+For analytical workloads (spend over time series, anomaly detection feeds) — the framework doesn't abstract analytical storage today. Pragmatic answer: plugins write to `StateBackend` AND to an analytical store (Postgres / ClickHouse / Snowflake) via their own captured client. The framework doesn't have to abstract every storage shape; plugins can hold their own database connections.
+
+### Putting all three together — session-scoped enforcement worked example
+
+This is §2.1 from earlier, now with actual code showing how the addressing works.
+
+```rust
+// ============================================================
+// Plugin 1: session-identify (PostAuth, runs first)
+// ============================================================
+pub struct SessionIdentifyPlugin;
+
+#[derive(Clone, Debug)]
+pub struct SessionInfo {
+    pub id: String,
+    pub started_at: SystemTime,
+}
+
+impl Plugin for SessionIdentifyPlugin {
+    async fn on_request(&self, ctx: &mut RequestCtx, _phase: Phase) -> Decision {
+        let session_id = ctx.request.headers
+            .get("x-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_owned())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+        // Mechanism 1 (tags) — for OTel attribution / FOCUS-spec alignment:
+        ctx.tags.insert("session.id".to_owned(), session_id.clone());
+
+        // Mechanism 2 (shared) — for typed cross-plugin coordination:
+        ctx.shared.insert(SessionInfo {
+            id: session_id,
+            started_at: SystemTime::now(),
+        });
+        Decision::Continue
+    }
+}
+
+// ============================================================
+// Plugin 2: session-budget (PostAuth, runs after session-identify)
+// ============================================================
+pub struct SessionBudgetPlugin {
+    state: Arc<dyn StateBackend>,    // captured at construction
+    max_cost_usd: f64,
+    max_duration: Duration,
+}
+
+impl Plugin for SessionBudgetPlugin {
+    async fn on_request(&self, ctx: &mut RequestCtx, _phase: Phase) -> Decision {
+        // Mechanism 2: read SessionInfo by type from the upstream plugin.
+        let Some(session) = ctx.shared.get::<SessionInfo>() else {
+            return Decision::Continue;  // no session header → pass through
+        };
+
+        // Mechanism 3: cross-request state via StateBackend.
+        let spend_key = format!("session:{}:spend_milliusd", session.id);
+        let spend_milli: i64 = self.state.get(&spend_key).await.ok().flatten()
+            .and_then(|b| std::str::from_utf8(&b).ok()?.parse().ok())
+            .unwrap_or(0);
+        let spend_usd = spend_milli as f64 / 1000.0;
+        if spend_usd > self.max_cost_usd {
+            return Decision::Respond { /* 402 + helpful body */ };
+        }
+        Decision::Continue
+    }
+}
+
+// ============================================================
+// Plugin 3: pricing (OnResponseEnd, last in the chain)
+// ============================================================
+impl Plugin for PricingPlugin {
+    async fn on_response_end(&self, ctx: &mut RequestCtx, summary: &ResponseSummary) {
+        let Some(cost_usd) = self.compute_cost(ctx, summary) else { return };
+
+        // Mechanism 1: publish to tags for downstream plugins / OTel.
+        ctx.tags.insert("cost.usd".to_owned(), format!("{:.6}", cost_usd));
+
+        // Mechanism 3: increment the session accumulator in StateBackend.
+        if let Some(session) = ctx.shared.get::<SessionInfo>() {
+            let key = format!("session:{}:spend_milliusd", session.id);
+            let _ = self.state.incr_by(
+                &key,
+                (cost_usd * 1000.0) as i64,
+                Duration::from_secs(86400 * 7),
+            ).await;
+        }
+    }
+}
+```
+
+**Data flow trace:**
+
+1. Request arrives with `X-Session-ID: agent-run-42`.
+2. `session-identify` reads the header, writes `SessionInfo` to `ctx.shared` and the id string to `ctx.tags`.
+3. `session-budget` reads `SessionInfo` by type from `ctx.shared` (zero parsing), queries `StateBackend` for accumulated spend, decides allow / reject.
+4. Request proceeds upstream; response returns with usage metadata.
+5. `pricing` reads `SessionInfo` from `ctx.shared`, computes cost, increments the per-session `StateBackend` key with a 7-day TTL.
+6. On the next request for the same session, `session-budget` sees the updated accumulated spend.
+
+All four coordination patterns from §3 below are exercised:
+- Pattern A (same-request publish/consume) — via `ctx.shared` for `SessionInfo`.
+- Pattern B (cross-request accumulation) — via `StateBackend` for spend.
+- Pattern C (request mutation) — none in this example, but `session-identify` writes to `ctx.tags`/`ctx.shared` which is mutation in a sense.
+- Pattern D (ordered chain) — `session-identify` MUST run before `session-budget` MUST run before pricing's writes.
+
+---
+
 ## 3. Patterns that emerge
 
 Looking across these 15 cases, four patterns dominate:
