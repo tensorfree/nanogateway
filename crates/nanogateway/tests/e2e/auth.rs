@@ -535,6 +535,82 @@ async fn test_admin_get_nonexistent_returns_404() {
 }
 
 #[tokio::test]
+async fn test_admin_disable_is_idempotent_on_disabled_at() {
+    // Disabling a key that is already disabled must preserve the original
+    // `disabled_at` timestamp. The underlying UPDATE always writes `NOW()`,
+    // so the handler has to short-circuit when the key is already disabled.
+    let gw = start_with("", "admin-secret-disable-idempotent");
+    let workspace = unique_workspace("disable-idempotent");
+
+    let (status, _) = create_key(&gw, json!({"workspace": workspace})).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let listed = list_keys_in_workspace(&gw, &workspace).await;
+    let public_id = listed
+        .get("keys")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|e| e.get("public_id"))
+        .and_then(|v| v.as_str())
+        .expect("public_id")
+        .to_owned();
+
+    let disable_url = gw.admin_url(&format!("/v1/api_keys/{public_id}/disable"));
+
+    // First disable: records a fresh `disabled_at`.
+    let resp = http_client()
+        .post(&disable_url)
+        .bearer_auth(gw.admin_api_key())
+        .send()
+        .await
+        .expect("admin POST disable");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let first: serde_json::Value = resp.json().await.expect("parse json");
+    let first_disabled_at = first
+        .get("disabled_at")
+        .and_then(|v| v.as_str())
+        .expect("disabled_at on first disable")
+        .to_owned();
+
+    // Wait long enough that a re-issued UPDATE with NOW() would produce a
+    // strictly later timestamp than the first call.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Second disable: must return the original timestamp unchanged.
+    let resp = http_client()
+        .post(&disable_url)
+        .bearer_auth(gw.admin_api_key())
+        .send()
+        .await
+        .expect("admin POST disable (second)");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let second: serde_json::Value = resp.json().await.expect("parse json");
+    let second_disabled_at = second
+        .get("disabled_at")
+        .and_then(|v| v.as_str())
+        .expect("disabled_at on second disable");
+    assert_eq!(
+        second_disabled_at, first_disabled_at,
+        "second disable must not overwrite disabled_at"
+    );
+
+    // GET should also still show the original timestamp.
+    let resp = http_client()
+        .get(gw.admin_url(&format!("/v1/api_keys/{public_id}")))
+        .bearer_auth(gw.admin_api_key())
+        .send()
+        .await
+        .expect("admin GET id");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let fetched: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(
+        fetched.get("disabled_at").and_then(|v| v.as_str()),
+        Some(&*first_disabled_at),
+        "GET after second disable must reflect the original disabled_at"
+    );
+}
+
+#[tokio::test]
 async fn test_admin_disable_nonexistent_returns_404() {
     let gw = start_with("", "admin-secret-disable-not-found");
     let resp = http_client()

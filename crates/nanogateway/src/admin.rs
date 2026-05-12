@@ -201,9 +201,15 @@ pub(crate) async fn disable_api_key(
 ) -> Response {
     // `disable_key` issues an UPDATE that returns Ok(timestamp) regardless of
     // whether any row matched, so we have to look the key up first to give
-    // the client a 404 instead of a misleading 200.
+    // the client a 404 instead of a misleading 200. The same lookup also lets
+    // us short-circuit when the key is already disabled — re-running the
+    // UPDATE would clobber the original `disabled_at` with a fresher one.
     match get_key_info(&public_id, &state.pool).await {
-        Ok(Some(_)) => {}
+        Ok(Some(key)) => {
+            if let Some(disabled_at) = key.disabled_at {
+                return (StatusCode::OK, Json(json!({"disabled_at": disabled_at}))).into_response();
+            }
+        }
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "api key not found"),
         Err(e) => return auth_error_response(e),
     }
