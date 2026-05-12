@@ -196,43 +196,107 @@ pub enum Phase {
 
 ## Request context
 
-The shape every plugin reads from and (sometimes) writes to.
+**`RequestCtx` carries request-scoped data only. Framework dependencies belong in the plugin's constructor, not the request context.**
+
+Earlier drafts of this doc put `state_backend`, `cel`, `audit`, `telemetry`, `spend_ledger`, and `pricing` as fields on `RequestCtx`. That was wrong, for two reasons that surfaced during review:
+
+1. **Several of those are themselves plugins.** Audit, telemetry, pricing, spend-ledger are all cross-cutting concerns of exactly the kind the plugin system is meant to deliver. Putting them on the request context as framework-supplied capabilities is the v1 hardcoded-middleware shape with a side door labeled "plugin." Either everything is a plugin or nothing is — a half-and-half model has the worst of both.
+2. **Even the legitimate framework substrates (`state_backend`, `cel`) don't belong on the request context.** A plugin like rate-limit needs a state backend, but it should receive that at construction (dependency injection), not on every request via an ambient bag. Otherwise every plugin has access to every framework dependency whether it uses it or not, and the request context becomes a god-object.
+
+The corrected shape:
 
 ```rust
-pub struct RequestCtx<'a> {
-    // ---- Authoritative identity (auth_source) ----
+pub struct RequestCtx {
+    // ---- Authoritative identity (set by an auth plugin running earlier in the chain) ----
     pub identity: Identity,
 
     // ---- Request data ----
     pub request: RequestData,
 
-    // ---- Tag layer (mix of auth_source, request_source, gateway_source) ----
+    // ---- Tag layer — the primary cross-plugin coordination surface ----
     pub tags: TagMap,
 
-    // ---- Plugin-shared state ----
-    /// Plugins can write here for downstream plugins to read.
-    /// Example: budget plugin writes `budget.reserved` for on_error and on_response.
-    pub plugin_state: PluginStateMap,
-
-    // ---- Routing decisions (populated by routing plugin) ----
-    pub routing: Option<RoutingDecision>,
-
-    // ---- Framework capabilities ----
-    pub state_backend: &'a Arc<dyn StateBackend>,
-    pub cel: &'a Arc<CelEvaluator>,
-    pub audit: &'a Arc<dyn AuditEmitter>,
-    pub telemetry: &'a Arc<dyn TelemetryEmitter>,
-    pub spend_ledger: &'a Arc<dyn SpendLedger>,
-    pub pricing: &'a Arc<dyn PricingProvider>,
+    // ---- Plugin-published extensions (merged into the downstream request) ----
+    pub pending_extensions: http::Extensions,
 
     // ---- Metadata ----
     pub request_id: RequestId,
     pub trace_id: TraceId,
     pub timestamp: SystemTime,
-
-    // ---- Helpers ----
-    // (methods for common operations: build eval_context for CEL, look up tags by source, etc.)
 }
+
+pub struct Identity {
+    pub tenant_id: TenantId,
+    pub org_id: OrgId,
+    pub team_id: Option<TeamId>,
+    pub user_id: Option<UserId>,
+    pub app_id: Option<AppId>,
+    pub virtual_key_id: VirtualKeyId,
+    pub auth_method: AuthMethod,
+}
+
+pub struct RequestData {
+    pub method: HttpMethod,
+    pub path: String,
+    pub headers: HeaderMap,
+    pub body: RequestBody,
+    pub remote_addr: SocketAddr,
+}
+```
+
+### What belongs where
+
+| Belongs on `RequestCtx` | Belongs on the plugin itself (captured at construction) |
+|---|---|
+| Request method, path, headers, body | `Arc<dyn StateBackend>` (the plugin's storage substrate) |
+| Resolved identity (set by an auth plugin upstream in the chain) | Compiled `CelProgram`s (compiled at config-load, evaluated at request time without needing the evaluator) |
+| Cross-plugin tags (`ctx.tags.insert("cost.usd", ...)`) | Plugin's own config (rules, thresholds, schemas) |
+| Pending extensions to merge into the downstream `http::Extensions` | Plugin's own logger / metrics handle / client connections |
+| Request metadata (request_id, trace_id, timestamp) | Anything else the plugin needs that isn't request-shaped |
+
+### How plugins consume framework dependencies
+
+At construction time, via `PluginFactory::build`:
+
+```rust
+#[async_trait]
+impl PluginFactory for RateLimitFactory {
+    async fn build(
+        &self,
+        cx: PluginBuildContext<'_>,   // ← framework dependencies live here
+        raw: toml::Value,
+    ) -> Result<BuiltPlugin, PluginBuildError> {
+        let cfg: RateLimitConfig = raw.try_into()?;
+        let plugin = RateLimitPlugin::from_config(
+            "ratelimit.standard",
+            cfg,
+            cx.cel,                       // used to COMPILE rules at construction
+            Arc::clone(cx.state_backend), // captured for runtime use
+        )?;
+        Ok(BuiltPlugin::new(Arc::new(plugin)))
+    }
+}
+
+pub struct RateLimitPlugin {
+    id: String,
+    rules: Vec<CompiledRule>,            // CEL programs, already compiled
+    state_backend: Arc<dyn StateBackend>,// captured at construction
+    fail_mode: FailMode,
+}
+
+#[async_trait]
+impl Plugin for RateLimitPlugin {
+    async fn on_request(&self, ctx: &mut RequestCtx, _phase: Phase) -> Decision {
+        // Read identity from ctx, but the *backend* is self.state_backend,
+        // not ctx.state_backend:
+        let key = self.scope_key(&ctx.identity, &ctx.tags);
+        let current = self.state_backend.incr_by(&key, 1, self.window).await?;
+        // ...
+    }
+}
+```
+
+This pattern — plugin owns its dependencies, request context is request-only — is how every other gateway plugin system works (see the Prior Art section below). It also keeps the request context tiny, which is useful for FFI / WASM boundaries (Tier 3a/3b).
 
 pub struct Identity {
     pub tenant_id: TenantId,
@@ -685,11 +749,113 @@ The deeper commitment: **the trait must remain stable across the v2.x line.** Cu
 
 ---
 
+## Prior art — how other systems have shaped this trait
+
+A design doc proposing a plugin trait should reference what others have done. Four canonical shapes from production gateways and middleware frameworks make the design space visible.
+
+### Tower's `Service` trait (Rust)
+
+The Rust ecosystem's most-used HTTP-middleware abstraction. Used as the substrate of axum, hyper, tonic.
+
+```rust
+pub trait Service<Request> {
+    type Response;
+    type Error;
+    type Future: Future<Output = Result<Self::Response, Self::Error>>;
+    fn poll_ready(&mut self, cx: &mut Context) -> Poll<Result<(), Self::Error>>;
+    fn call(&mut self, req: Request) -> Self::Future;
+}
+```
+
+Source: [docs.rs/tower-service](https://docs.rs/tower-service/latest/tower_service/trait.Service.html). The Tokio team's [Inventing the Service trait](https://tokio.rs/blog/2021-05-14-inventing-the-service-trait) walks through the design reasoning.
+
+- **What it has that we don't:** `poll_ready` for explicit backpressure signaling. The caller asks "are you ready to take work?" before calling. Adding this to our trait is non-breaking if a use case surfaces.
+- **What we have that it doesn't:** named phases for multi-point lifecycle observation. Tower is "one call per request"; we let plugins subscribe to `PostAuth`, `OnResponseChunk`, `OnResponseEnd`.
+
+### proxy-wasm `HttpContext` trait (Rust SDK)
+
+The WASM-filter shape adopted by Envoy, Istio, Kuma, MOSN, Apache APISIX, and Cloudflare AI Gateway.
+
+```rust
+pub trait HttpContext: Context {
+    fn on_http_request_headers(&mut self, n: usize, end_of_stream: bool) -> Action;
+    fn on_http_request_body(&mut self, body_size: usize, end_of_stream: bool) -> Action;
+    fn on_http_request_trailers(&mut self, n: usize) -> Action;
+    fn on_http_response_headers(&mut self, n: usize, end_of_stream: bool) -> Action;
+    fn on_http_response_body(&mut self, body_size: usize, end_of_stream: bool) -> Action;
+    fn on_http_response_trailers(&mut self, n: usize) -> Action;
+}
+```
+
+Source: [proxy-wasm/proxy-wasm-rust-sdk](https://github.com/proxy-wasm/proxy-wasm-rust-sdk); [spec](https://github.com/proxy-wasm/spec).
+
+- **What it has that we don't:** separate header / body / trailer hooks on both request and response sides. Useful for streaming request bodies (large uploads) and progressive response inspection.
+- **What we have that it doesn't:** an explicit `Decision::Respond` variant for short-circuiting. proxy-wasm uses `Action::Pause` + a side-channel `send_http_response` callback, which is awkward.
+
+If we ever need finer-grained request-side splits, adding `Phase::OnRequestHeaders` / `OnRequestBody` / `OnRequestTrailers` is non-breaking.
+
+### Kong's plugin handler (Lua)
+
+The most widely-deployed API-gateway plugin shape in production.
+
+```lua
+local Plugin = {}
+function Plugin:access(conf)            -- request-side, before upstream
+function Plugin:header_filter(conf)     -- response headers
+function Plugin:body_filter(conf, chunk, eof)  -- response body chunks
+function Plugin:log(conf)               -- after response sent (async-safe)
+return Plugin
+```
+
+Source: [Kong key-auth handler.lua](https://github.com/Kong/kong/blob/master/kong/plugins/key-auth/handler.lua); [schema.lua](https://github.com/Kong/kong/blob/master/kong/plugins/key-auth/schema.lua); [Kong custom plugin template](https://github.com/Kong/kong-plugin).
+
+- **What it has that we don't:** `log` as a distinct phase, explicitly intended for async work that shouldn't block the response. We currently fold this into `OnResponseEnd`; the property is the same (spawn async work, don't block the client) but the separation isn't enforced at the trait level.
+- **What we have that it doesn't:** typed Rust returns (`Decision`) instead of side-effect-only method calls.
+
+### LiteLLM `CustomLogger` (Python)
+
+The LLM-specific shape, used by LiteLLM's 50+ shipped integrations.
+
+```python
+class CustomLogger:
+    def log_pre_api_call(self, model, messages, kwargs): ...
+    def log_post_api_call(self, kwargs, response_obj, start_time, end_time): ...
+    def log_success_event(self, kwargs, response_obj, start_time, end_time): ...
+    def log_failure_event(self, kwargs, response_obj, start_time, end_time): ...
+    async def async_log_success_event(...): ...
+    async def async_log_failure_event(...): ...
+```
+
+Source: [BerriAI/litellm custom_callback.md](https://github.com/BerriAI/litellm/blob/main/docs/my-website/docs/observability/custom_callback.md); [`litellm/integrations/`](https://github.com/BerriAI/litellm/tree/main/litellm/integrations).
+
+- **What it has that we don't:** explicit success/failure split. The `log_success_event` / `log_failure_event` separation makes branching trivial for callbacks that need it.
+- **What we have that it doesn't:** typed access to the request/response shape rather than untyped `kwargs` dicts.
+
+### Where this design sits in the landscape
+
+| Property | Ours | Tower | proxy-wasm | Kong | LiteLLM |
+|---|---|---|---|---|---|
+| Async-native | ✓ | ✓ | partial (sync host, async via callbacks) | ✓ (OpenResty) | ✓ |
+| Object-safe (dyn dispatch) | ✓ | ✓ | n/a (FFI) | n/a (Lua) | n/a (Python) |
+| Phases enumerated | ✓ | ✗ (single call) | ✓ (6+ hooks) | ✓ (~5 hooks) | ✓ (success/failure × sync/async) |
+| Typed decision enum | ✓ (Continue/Respond) | ✓ (via Result) | ✓ (Action) | ✗ (side effects) | ✗ (logging only) |
+| Customer plugins (Tier 3) | planned (`abi_stable` + WASM) | n/a | ✓ (WASM only) | ✓ (Lua + multi-lang via runner) | ✓ (Python only) |
+| Cross-plugin state | `tags` map + `pending_extensions` | shared types via Service composition | filter state (typed key-value) | per-plugin Lua globals | `kwargs` dict |
+| Backpressure signal | ✗ | ✓ (`poll_ready`) | ✗ | ✗ | n/a |
+
+### What this comparison tells us
+
+- **The general shape is convergent.** Every system has a request-side callback, a response-side callback (often split), an action enum, and access to shared state. Our proposal sits comfortably in this family.
+- **Where we diverge is intentional.** Phases-not-methods keeps the trait small; tags as the primary cross-plugin surface keeps the framework type-light; plugin-owned dependencies (not a request-context bag) matches how every other system in this table does it.
+- **Where other systems have things we don't, name it and decide later.** No backpressure signal (Tower has one), no separate body/trailer hooks on request side (proxy-wasm has six), no explicit `log` phase (Kong has one). Each could be added non-breakingly if a use case surfaces.
+
+---
+
 ## TL;DR
 
 - The `Plugin` trait is small (~10 methods, most with defaults), object-safe, async, `Send + Sync + 'static`.
 - Phases enumerate the lifecycle points; plugins declare which phases they participate in.
-- `RequestCtx` carries identity, request data, three-sourced tags, plugin-shared state, and framework capabilities.
+- `RequestCtx` carries **request-scoped data only** — identity, request, tags, pending extensions, metadata. Framework dependencies (state backend, CEL evaluator, etc.) belong on the plugin itself, captured at construction.
 - `Decision` returns: Continue, Reject, Modify, or Fail.
 - Plugins are loaded by a `PluginRegistry`; the chain is built per config order, sorted by phase.
 - Hot reload via atomic swap of `Arc<PluginChain>`.

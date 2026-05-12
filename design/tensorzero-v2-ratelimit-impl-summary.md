@@ -489,6 +489,79 @@ Each of these is a separate plugin or framework concern. C-RATE's job is "atomic
 
 ---
 
+## Prior art — how other systems do rate limiting
+
+Rate limiting is well-trodden ground. The design below should sit comfortably in the landscape of how production gateways do this. Five reference implementations worth comparing against:
+
+### Envoy — `envoy.filters.http.ratelimit`
+
+Distributed rate limiting via a separate gRPC service (the Envoy Ratelimit Service / `ratelimit/ratelimit`). Filter sends per-request descriptors to the service; service applies the policy and returns OK / OVER_LIMIT.
+
+- **Policy expression**: descriptor matchers in YAML, plus optional Lua hooks for custom keys.
+- **Storage**: Redis (in the reference implementation).
+- **Source**: [Envoy ratelimit filter docs](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/rate_limit_filter); [envoyproxy/ratelimit](https://github.com/envoyproxy/ratelimit).
+
+**Where we differ:** Envoy externalizes rate-limit decisions to a separate process; we keep them in-process behind the plugin trait. The descriptor matching is comparable to our CEL `scope_key` (Envoy's matchers are pattern-based; CEL is more general).
+
+### Kong — `rate-limiting` plugin (Lua)
+
+Per-policy options (`local`, `cluster`, `redis`). Time-window-based; supports second/minute/hour/day/month windows simultaneously.
+
+- **Policy expression**: hardcoded options per plugin instance (`limit_by = "consumer" | "credential" | "ip" | "service" | "header" | "path"`).
+- **Storage**: local in-process, Cassandra cluster, or Redis.
+- **Source**: [Kong rate-limiting plugin in kong/kong](https://github.com/Kong/kong/tree/master/kong/plugins/rate-limiting).
+
+**Where we differ:** Kong's `limit_by` is an enum of pre-defined options. Our CEL `scope_key` is open-ended ("identity.user_id + ':' + tags.feature"), which costs some simplicity but handles compound and tag-derived scopes without code changes.
+
+### APISIX — `limit-req`, `limit-count`, `limit-conn` plugins (Lua)
+
+APISIX splits "rate limiting" into three plugins: `limit-req` (leaky-bucket, request rate), `limit-count` (counter over a window), and `limit-conn` (concurrency). Each is configurable per route or service.
+
+- **Policy expression**: `key` (variable name or expression), `key_type` (`var` / `var_combination` / `constant`), `rate` + `burst` (for `limit-req`), `count` + `time_window` (for `limit-count`).
+- **Storage**: local, Redis, or Redis cluster.
+- **Source**: [APISIX limit-req.lua](https://github.com/apache/apisix/blob/master/apisix/plugins/limit-req.lua); [APISIX limit-count.lua](https://github.com/apache/apisix/blob/master/apisix/plugins/limit-count.lua).
+
+**Where we differ:** APISIX fixes the algorithm per plugin (leaky-bucket vs. fixed window vs. concurrency). Our `C-RATE` is currently fixed-window-only; supporting leaky-bucket / token-bucket would be an additional rule shape or a separate plugin.
+
+### Nginx — `ngx_http_limit_req_module` (built-in)
+
+Leaky-bucket per request, configured via `limit_req_zone` (key + zone size + rate) and `limit_req` (zone + optional burst + nodelay).
+
+- **Policy expression**: key is an nginx variable (`$binary_remote_addr`, `$http_authorization`, etc.).
+- **Storage**: shared memory zone (single-process; cluster-wide rate limiting needs an external plugin).
+- **Source**: [nginx ngx_http_limit_req_module docs](https://nginx.org/en/docs/http/ngx_http_limit_req_module.html).
+
+**Where we differ:** Nginx ties the key directly to an nginx variable; we use CEL expressions. Nginx is single-process by design; we use a pluggable `StateBackend` to span pods.
+
+### HAProxy — stick-tables
+
+HAProxy's general-purpose state-tracking mechanism, used for rate limiting via `track-sc` + `sc_inc_gpc0` / `sc_http_req_rate` and friends.
+
+- **Policy expression**: ACL conditions on tracked counters (`http-request deny if { sc_http_req_rate(0) gt 100 }`).
+- **Storage**: in-memory stick table (with optional replication via `peers`).
+- **Source**: [HAProxy stick-tables documentation](https://www.haproxy.com/blog/introduction-to-haproxy-stick-tables).
+
+**Where we differ:** HAProxy's ACL language is highly compact but specific to HAProxy. CEL is general-purpose. HAProxy stick-tables are first-class HAProxy state; we abstract behind a `StateBackend` trait so plugins don't know whether they're hitting a hash map, Redis, or something else.
+
+### Where this design sits in the landscape
+
+| Property | Ours | Envoy | Kong | APISIX | Nginx | HAProxy |
+|---|---|---|---|---|---|---|
+| Policy DSL | CEL | descriptor matchers | enum (`limit_by`) | var expressions | nginx variables | ACL language |
+| Storage abstraction | trait (in-mem / Redis / future) | external gRPC service | local / Cassandra / Redis | local / Redis | shared memory | stick-tables |
+| Multi-pod by default | yes (Redis) | yes (external service) | optional | optional | no | optional (peers) |
+| Algorithms | fixed window | configurable | leaky-bucket + counter + conn | leaky-bucket per plugin | leaky-bucket | counter-based |
+| Custom keys / scopes | open (CEL) | descriptor list | enum + custom Lua | var + combination | nginx variables | track + ACL |
+| Cost expressions | open (CEL) | descriptor entries | static per route | rate parameter | rate parameter | counter increment |
+
+### What this comparison tells us
+
+- **CEL as policy DSL is a deliberate choice.** It costs simplicity vs. Kong's enum or nginx's variable-based shape, but it pays for compound keys (`identity.user_id + ':' + tags.feature`), tier-aware limits (`identity.tier == 'pro' ? 1000 : 100`), and cost functions (`request.body.token_count`) without code changes.
+- **`StateBackend` trait is in line with how everyone abstracts storage.** Every system listed has at least two storage modes (local + cluster); the trait shape just makes that pluggable rather than enum-based.
+- **Algorithm coverage is currently narrower than APISIX or Kong.** Fixed-window only. Leaky-bucket and token-bucket are tracked in the open-questions section; both fit the existing trait surface without breaking changes.
+
+---
+
 ## Open questions to resolve before locking the spec
 
 - Naming: `StateBackend` or `KVStore` or `StatefulStore`? (Probably `StateBackend`.)

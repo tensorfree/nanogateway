@@ -600,6 +600,71 @@ Same patterns as rate limiting, plus:
 
 ---
 
+## Prior art — how other systems track LLM spend and enforce budgets
+
+Budgets are less standardized than rate limits — but a handful of reference designs exist worth comparing against.
+
+### LiteLLM — built-in budget tracking
+
+LiteLLM's proxy supports per-key, per-user, per-team, and per-tag budgets with periods (`daily` / `weekly` / `monthly`) and soft/hard thresholds.
+
+- **Storage**: PostgreSQL (via the LiteLLM proxy DB).
+- **Enforcement point**: pre-request check against accumulated spend; rejection on hard-limit; soft-limit triggers alerts.
+- **Granularity**: keys, users, teams, tags, models — all first-class.
+- **Source**: [LiteLLM budgets docs](https://docs.litellm.ai/docs/proxy/users) and surrounding pages; [budget code in BerriAI/litellm](https://github.com/BerriAI/litellm) under `litellm/proxy/`.
+
+**Where we'd differ:** LiteLLM ties budgets directly to the proxy's user/team data model. Our budget plugin would derive scope from `ctx.identity` and `ctx.tags`, with no schema commitment about what "user" or "team" means — a customer can attribute by `tags.cost_center` or `tags.environment` just as easily as by `identity.workspace`.
+
+### AWS Budgets (and the FOCUS spec)
+
+AWS Budgets is the canonical "cloud cost budget" product. It supports cost budgets, usage budgets, RI/savings-plan budgets, with notifications at configurable thresholds and optional automated actions (IAM policy enforcement).
+
+- **Granularity**: any combination of dimensions in AWS billing data (service, account, linked account, region, tag).
+- **Enforcement**: notification-only by default; automated actions optional (IAM policy attach, SCP application).
+- **Source**: [AWS Budgets overview](https://aws.amazon.com/aws-cost-management/aws-budgets/); aligned with the [FOCUS specification](https://focus.finops.org/) for cloud cost data normalization.
+
+**Where we'd differ:** AWS Budgets is post-hoc (notifications on observed spend); our budget plugin is request-time (enforces before / during the API call). The FOCUS spec gives us the canonical tag taxonomy to align with — `cost_center`, `environment`, `application`, `owner` — so customer FinOps teams can use the same schema across cloud and LLM spend.
+
+### Two-phase commit / saga patterns
+
+The "reserve, commit-or-release" pattern this design uses is a standard distributed-systems building block:
+
+- **Two-phase commit (2PC)**: prepare → commit; classical database transaction protocol.
+- **Saga pattern**: forward action with a compensating action on failure; widely used in microservices.
+
+Our two-phase budget commit (reserve in `PostAuth`, commit in `OnResponseEnd`, release in `OnError`) is a saga, not a 2PC — there's no global coordinator and no "prepare" phase that locks. The reservation is optimistic; commit reconciles to actuals.
+
+- **References**: [Gregor Hohpe — Saga pattern overview](https://microservices.io/patterns/data/saga.html); [Pat Helland, "Life Beyond Distributed Transactions" (2007)](https://queue.acm.org/detail.cfm?id=3025012).
+
+### LangChain / LlamaIndex spend tracking
+
+Both frameworks track LLM spend at the application layer (in-process, per-call). Neither enforces budgets; they emit cost metrics for downstream monitoring (Helicone, Langfuse, etc.).
+
+- **Source**: [LangChain `callbacks` system](https://python.langchain.com/docs/concepts/callbacks/); [LlamaIndex token-counting handler](https://docs.llamaindex.ai/en/stable/examples/callbacks/TokenCountingHandler/).
+
+**Where we'd differ:** these are application-side trackers, not gateway-side enforcers. Customers running these alongside our gateway would get spend visibility twice (once at the app, once at the gateway); our plugin's value is enforcement, not visibility.
+
+### Where this design sits in the landscape
+
+| Property | Ours (proposed) | LiteLLM budgets | AWS Budgets | LangChain callbacks |
+|---|---|---|---|---|
+| Enforcement timing | request-time | request-time | post-hoc | observe-only |
+| Granularity | open (CEL over identity + tags) | fixed (key/user/team/tag) | dimensional (service/tag/account) | per-call |
+| Two-phase commit | yes (reserve → commit / release) | partial (atomic decrement) | n/a | n/a |
+| Hierarchy | yes (org → team → user, rollup) | yes (team rollup) | yes (linked account) | no |
+| Pluggable storage | yes (StateBackend trait) | fixed (Postgres) | AWS-internal | none |
+| Soft + hard thresholds | yes | yes | yes (notify only) | no |
+| Auto-downgrade actions | yes (proposed) | no | no | no |
+
+### What this comparison tells us
+
+- **Request-time enforcement is the load-bearing differentiator.** AWS Budgets is the canonical "budget product" but only notifies — by the time the budget signal fires, the spend has happened. LiteLLM does request-time enforcement; we'd do the same.
+- **CEL-driven scope is the differentiator vs. LiteLLM.** Same trade-off as rate limits: simplicity vs. flexibility. CEL lets a customer attribute and budget by arbitrary tag combinations without code changes; LiteLLM requires the dimension to be first-class in the schema.
+- **The two-phase commit pattern is standard.** The reserve / commit / release dance is a saga, well-understood, used in microservices for decades. Naming it as such (and not inventing a new term) helps anyone reading the design.
+- **Auto-downgrade is the most ambitious piece.** None of the references above implement "near budget? transparently rewrite Opus→Sonnet." This is a feature customers ask for but it's hard to do correctly (which model substitutions are safe? does the substitution change response quality enough to break the customer's app?). The proposal includes it; whether to ship in v2.0 vs v2.x is an open question.
+
+---
+
 ## Open questions to resolve before locking the spec
 
 - Is `SpendLedger` a Tier 2 plugin or a framework capability on the request context? Either works; recommend framework capability (it's used by too many plugins to be a regular plugin).
