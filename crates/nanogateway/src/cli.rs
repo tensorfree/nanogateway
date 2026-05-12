@@ -14,8 +14,10 @@ pub struct Args {
     pub bind_address: SocketAddr,
 
     /// Address to listen on for the admin REST API (e.g. "[::]:3001").
-    /// Only bound when `[auth] enabled = true` — otherwise the admin
-    /// surface is not exposed at all.
+    /// Always bound. Serves an unauthenticated `/metrics` regardless of
+    /// auth config, plus the auth-gated `/v1/api_keys/*` routes when
+    /// `NANOGATEWAY_ADMIN_API_KEY` and `NANOGATEWAY_POSTGRES_URL` are
+    /// both set (independent of `auth.required`).
     #[arg(long, default_value = "[::]:3001")]
     pub admin_bind_address: SocketAddr,
 }

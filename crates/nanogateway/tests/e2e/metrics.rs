@@ -51,7 +51,7 @@ async fn test_metrics_endpoint_exposes_request_counter() {
     // materializes a counter once it's been incremented). The endpoint
     // itself must still respond 200.
     let resp = client
-        .get(gw.url("/metrics"))
+        .get(gw.admin_url("/metrics"))
         .send()
         .await
         .expect("metrics request failed");
@@ -82,7 +82,7 @@ async fn test_metrics_endpoint_exposes_request_counter() {
     // counter is now materialized, so the HELP/TYPE description registered
     // in `setup_metrics` is rendered alongside the value.
     let resp = client
-        .get(gw.url("/metrics"))
+        .get(gw.admin_url("/metrics"))
         .send()
         .await
         .expect("metrics request failed");
@@ -150,7 +150,7 @@ async fn test_metrics_endpoint_exposes_overhead_histogram() {
     );
 
     let scrape = client
-        .get(gw.url("/metrics"))
+        .get(gw.admin_url("/metrics"))
         .send()
         .await
         .expect("metrics request failed")
@@ -201,7 +201,7 @@ async fn test_metrics_endpoint_exposes_overhead_histogram() {
     // A second scrape must NOT increment the histogram — `/metrics` is on a
     // sibling Router that the overhead middleware does not wrap.
     let scrape2 = client
-        .get(gw.url("/metrics"))
+        .get(gw.admin_url("/metrics"))
         .send()
         .await
         .expect("metrics request failed")

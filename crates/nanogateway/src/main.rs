@@ -90,10 +90,11 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
         }
     };
 
-    // When `[auth] enabled = true`, open a Postgres pool, run the
-    // `tensorzero-auth` migrations, and build the in-process key cache.
-    // When disabled this is a no-op that returns `None` and the gateway
-    // serves the public proxy without authentication.
+    // Open a Postgres pool, run the `tensorzero-auth` migrations, and
+    // build the in-process key cache when either `auth.required = true`
+    // (proxy enforces) or `NANOGATEWAY_ADMIN_API_KEY` is set (admin
+    // endpoints mount). When neither holds this is a no-op that returns
+    // `None` and only `/metrics` is served on the admin listener.
     let auth_runtime = match auth::init(&config.auth).await {
         Ok(rt) => rt,
         Err(e) => {
@@ -102,6 +103,7 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
         }
     };
 
+    let auth_required = config.auth.required;
     let state = match proxy::AppState::new(config, &user_specified_providers).await {
         Ok(s) => Arc::new(s),
         Err(errors) => {
@@ -121,9 +123,8 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
     // decompression and the body-size limit so it sits inside the trace
     // span (its child `tensorzero_auth` span attaches to that parent) but
     // skips the body-decompression / size-limit cost when auth fails.
-    let mut proxy_router =
-        router::router(metrics_handle).layer(DefaultBodyLimit::max(100 * 1024 * 1024));
-    if let Some(ref runtime) = auth_runtime {
+    let mut proxy_router = router::router().layer(DefaultBodyLimit::max(100 * 1024 * 1024));
+    if auth_required && let Some(ref runtime) = auth_runtime {
         let auth_state = TensorzeroAuthMiddlewareState::new(TensorzeroAuthMiddlewareStateInner {
             // Empty list — every route on the proxy port (3000) requires
             // a valid API key when auth is enabled. Admin routes live on a
@@ -147,30 +148,27 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
         ))
         .with_state(state);
 
-    // Build the admin app from the consumed runtime. Cloning pool/cache for
-    // the proxy middleware above is fine — moka and PgPool are both
-    // reference-counted internally — so consuming `runtime` here just
-    // moves the remaining handles into the admin state.
-    //
-    // Skip the admin app entirely when `NANOGATEWAY_ADMIN_API_KEY` is
-    // unset — without it the admin listener would have no usable
-    // credential, so we don't expose it.
-    let auth_enabled = auth_runtime.is_some();
-    let admin_app = auth_runtime.and_then(|runtime| {
-        runtime.admin_api_key.map(|admin_api_key| {
-            router::admin_router(Arc::new(admin::AdminState::new(
-                runtime.pool,
-                &admin_api_key,
-            )))
-            // Accept encoded requests and transparently decompress them.
-            // Supported encodings: gzip, br, zstd.
-            .layer(RequestDecompressionLayer::new())
-            .layer(from_fn_with_state(
-                trace_state.clone(),
-                http_trace_middleware,
-            ))
-        })
+    // Build the admin state independently from the proxy-side auth
+    // decision: the admin `/v1/api_keys` endpoints mount whenever the
+    // Postgres pool + admin Bearer key are both available, even when the
+    // proxy itself isn't enforcing auth. `PgPool::clone` is cheap (the
+    // pool is internally `Arc`-counted), so cloning here doesn't
+    // disturb the middleware borrow above.
+    let admin_state = auth_runtime.as_ref().and_then(|rt| {
+        rt.admin_api_key
+            .as_ref()
+            .map(|key| Arc::new(admin::AdminState::new(rt.pool.clone(), key)))
     });
+    let admin_routes_enabled = admin_state.is_some();
+    let admin_app = router::admin_router(metrics_handle, admin_state)
+        // Accept encoded requests and transparently decompress them.
+        // Supported encodings: gzip, br, zstd.
+        .layer(RequestDecompressionLayer::new())
+        .layer(from_fn_with_state(
+            trace_state.clone(),
+            http_trace_middleware,
+        ));
+    drop(auth_runtime);
 
     let bind_address = args.bind_address.to_string();
     let listener = match tokio::net::TcpListener::bind(&bind_address).await {
@@ -188,49 +186,42 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
         Err(_) => tracing::info!("proxy listening on {bind_address}"),
     }
 
-    // Bind the admin listener only when auth is enabled and an admin API
-    // key was provided. The `--admin-bind-address` CLI flag still parses
-    // regardless, but we don't expose the admin surface when there's
-    // nothing to manage or no credential to gate it.
-    let admin_listener = if admin_app.is_some() {
-        let admin_address = args.admin_bind_address.to_string();
-        match tokio::net::TcpListener::bind(&admin_address).await {
-            Ok(l) => {
-                match l.local_addr() {
-                    Ok(addr) => tracing::info!("admin API listening on {addr}"),
-                    Err(_) => tracing::info!("admin API listening on {admin_address}"),
-                }
-                Some(l)
+    // Bind the admin listener unconditionally. `/metrics` is always served
+    // there, and `/v1/api_keys` is added on top when both Postgres and an
+    // admin Bearer key are configured. Bind failure is always fatal.
+    let admin_address = args.admin_bind_address.to_string();
+    let admin_listener = match tokio::net::TcpListener::bind(&admin_address).await {
+        Ok(l) => {
+            match l.local_addr() {
+                Ok(addr) => tracing::info!("admin API listening on {addr}"),
+                Err(_) => tracing::info!("admin API listening on {admin_address}"),
             }
-            Err(e) => {
-                tracing::error!("failed to bind admin listener {admin_address}: {e}");
-                return ExitCode::FAILURE;
-            }
+            l
         }
-    } else {
-        if auth_enabled {
-            tracing::info!("NANOGATEWAY_ADMIN_API_KEY not set, admin API disabled");
+        Err(e) => {
+            tracing::error!("failed to bind admin listener {admin_address}: {e}");
+            return ExitCode::FAILURE;
         }
-        None
     };
+    if !admin_routes_enabled {
+        tracing::info!(
+            "admin /v1/api_keys routes disabled (NANOGATEWAY_ADMIN_API_KEY unset); \
+             /metrics served unauthenticated"
+        );
+    }
 
+    // Two listeners; both honor the same SIGINT/SIGTERM and drain
+    // independently. Each `shutdown_signal()` call sets up its own
+    // signal subscription, which Tokio multicasts so both servers see
+    // the same termination event.
     let proxy_serve = axum::serve(listener, app).with_graceful_shutdown(shutdown_signal());
-    let serve_result = match (admin_listener, admin_app) {
-        (Some(admin_listener), Some(admin_app)) => {
-            // Two listeners; both honor the same SIGINT/SIGTERM and drain
-            // independently. Each `shutdown_signal()` call sets up its own
-            // signal subscription, which Tokio multicasts so both servers
-            // see the same termination event.
-            let admin_serve =
-                axum::serve(admin_listener, admin_app).with_graceful_shutdown(shutdown_signal());
-            let (proxy_result, admin_result) = tokio::join!(proxy_serve, admin_serve);
-            if let Err(e) = admin_result {
-                tracing::error!("admin server error: {e}");
-            }
-            proxy_result
-        }
-        _ => proxy_serve.await,
-    };
+    let admin_serve =
+        axum::serve(admin_listener, admin_app).with_graceful_shutdown(shutdown_signal());
+    let (proxy_result, admin_result) = tokio::join!(proxy_serve, admin_serve);
+    if let Err(e) = admin_result {
+        tracing::error!("admin server error: {e}");
+    }
+    let serve_result = proxy_result;
     if let Err(e) = serve_result {
         tracing::error!("server error: {e}");
         return ExitCode::FAILURE;

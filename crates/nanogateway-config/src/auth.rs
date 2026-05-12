@@ -3,14 +3,16 @@
 //! Layout:
 //!
 //! ```text
-//! [auth]            # auth top-level (just `enabled` for now)
+//! [auth]            # auth top-level (just `required` for now)
 //! [auth.cache]      # in-process cache for key lookups
 //! ```
 //!
-//! When `[auth] enabled = false` (the default) the gateway runs without any
-//! Postgres connection or admin port. Operators opt in with `enabled = true`
-//! plus `NANOGATEWAY_POSTGRES_URL`. Setting `NANOGATEWAY_ADMIN_API_KEY`
-//! additionally enables the admin REST API listener.
+//! `auth.required` controls whether the **proxy listener** rejects requests
+//! without a valid API key. It is independent of the admin REST API: the
+//! admin `/v1/api_keys` endpoints mount on the admin listener whenever both
+//! `NANOGATEWAY_POSTGRES_URL` and `NANOGATEWAY_ADMIN_API_KEY` are set,
+//! regardless of `auth.required`. The admin listener always binds and
+//! always serves `/metrics` unauthenticated.
 
 use serde::{Deserialize, Serialize};
 
@@ -19,17 +21,18 @@ const DEFAULT_CACHE_TTL_MS: u64 = 1000;
 const DEFAULT_CACHE_MAX_ENTRIES: u64 = 10_000;
 
 /// TOML shape for the `[auth]` section. All fields are optional; absence of the
-/// section is equivalent to `enabled = false`.
+/// section is equivalent to `required = false`.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
-    /// Master switch. Off by default — turning it on requires
-    /// `NANOGATEWAY_POSTGRES_URL` to be set at startup, otherwise the
-    /// gateway fails to start. `NANOGATEWAY_ADMIN_API_KEY` is optional:
-    /// when set, the admin REST API listener is bound; when unset, the
-    /// admin port is skipped and only the proxy auth path runs.
+    /// When `true`, the proxy listener enforces a valid API key on every
+    /// request and the gateway fails to start without
+    /// `NANOGATEWAY_POSTGRES_URL`. When `false` (the default), the proxy
+    /// is open. Independent of the admin REST API, which mounts on the
+    /// admin listener whenever both `NANOGATEWAY_POSTGRES_URL` and
+    /// `NANOGATEWAY_ADMIN_API_KEY` are set.
     #[serde(default)]
-    pub enabled: bool,
+    pub required: bool,
 
     /// `[auth.cache]` — in-process moka cache for resolved API keys.
     #[serde(default)]
@@ -86,7 +89,7 @@ mod tests {
     #[test]
     fn defaults() {
         let config: AuthConfig = toml::from_str("").expect("empty parses");
-        assert!(!config.enabled);
+        assert!(!config.required);
         assert!(config.cache.enabled);
         assert_eq!(config.cache.ttl_ms, 1000);
         assert_eq!(config.cache.max_entries, 10_000);
@@ -96,7 +99,7 @@ mod tests {
     fn full_override() {
         let config: AuthConfig = toml::from_str(
             r#"
-            enabled = true
+            required = true
             [cache]
             enabled = false
             ttl_ms = 5000
@@ -104,7 +107,7 @@ mod tests {
             "#,
         )
         .expect("parse");
-        assert!(config.enabled);
+        assert!(config.required);
         assert!(!config.cache.enabled);
         assert_eq!(config.cache.ttl_ms, 5000);
         assert_eq!(config.cache.max_entries, 50);
@@ -119,7 +122,7 @@ mod tests {
             "#,
         )
         .expect("parse");
-        assert!(!config.enabled);
+        assert!(!config.required);
         assert!(config.cache.enabled);
         assert_eq!(config.cache.ttl_ms, 250);
         assert_eq!(config.cache.max_entries, 10_000);

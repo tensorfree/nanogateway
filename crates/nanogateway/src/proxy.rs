@@ -424,7 +424,7 @@ fn parse_provider_from_path(path: &str) -> Option<(&str, &str)> {
 /// identified by the first path segment.
 ///
 /// The `request_api_key` extractor is `Option`-wrapped because the auth
-/// middleware only inserts `RequestApiKeyExtension` when `[auth] enabled =
+/// middleware only inserts `RequestApiKeyExtension` when `auth.required =
 /// true`. When auth is disabled the extension is absent and the workspace
 /// allowlist check is skipped.
 pub async fn proxy_handler(
@@ -584,7 +584,7 @@ pub async fn proxy_handler(
     // and reqwest derives `Host` (HTTP/1.1) or `:authority` (HTTP/2) from the request URL.
     // Setting `host` explicitly conflicts with `:authority` over HTTP/2 and some upstreams
     // (notably Google's) respond with PROTOCOL_ERROR.
-    let mut upstream_headers = filter_proxy_headers(&headers, state.config.auth.enabled);
+    let mut upstream_headers = filter_proxy_headers(&headers, state.config.auth.required);
 
     // Inject credential (insert overrides any matching downstream header).
     match credential {
