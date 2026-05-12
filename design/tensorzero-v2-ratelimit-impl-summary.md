@@ -14,6 +14,13 @@ the proposal closest to a working implementation. The
 described here. Treat the design as open to revision; the
 implementation is similarly open to feedback.
 
+The rate-limit plugin is *Example #1* of the demo branch's "Three
+Examples" framework-design exercise (Roberts & Johnson, *Evolving
+Frameworks*, PLoP 1996). For the broader methodological framing —
+why the demo branch was shaped as a multi-plugin pilot and how this
+proposal relates to the cross-plugin coordination analysis — see
+`why-plugin-seam.md` Appendix A and `cross-plugin-coordination.md`.
+
 Specifics:
 
 **Implemented and matches this doc:**

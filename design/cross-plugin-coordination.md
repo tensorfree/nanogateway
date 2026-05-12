@@ -6,6 +6,12 @@
 
 The point: a plugin system is only valuable if cross-plugin coordination is clean. If plugins can't share state, observe each other's decisions, and run in correct order without each one inventing its own conventions, the seam is a fiction. This doc tries to pressure-test the design against real use cases.
 
+### Methodological note
+
+This document is the **"Three Examples"** exercise from Don Roberts and Ralph Johnson's *Evolving Frameworks: A Pattern Language for Developing Object-Oriented Frameworks* (PLoP 1996), the canonical pattern paper on framework design. The 15 use cases below are the cross-plugin scenarios the trait needs to support; they're the design input that the plugin-trait proposal is being pressure-tested against, not a downstream consequence of it. The framework-design context — why this exercise is the right thing to do at this stage, and how it relates to the broader literature (Brooks 1975, GoF 1994, Roberts-Johnson 1996) — lives in `why-plugin-seam.md` Appendix A.
+
+In short: this doc is the part of the design process the literature has spent 30+ years arguing needs to happen *before* a framework's trait surface is locked.
+
 ---
 
 ## 1. Why this matters

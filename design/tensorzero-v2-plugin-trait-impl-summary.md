@@ -16,6 +16,19 @@ proposed here. Both the proposal and the subset implementation are
 open to revision. Please review and push back where the shape doesn't
 fit your use case.
 
+**How this proposal was developed.** This trait shape is not
+top-down design. It is extracted from (a) the demo branch with six
+plugins built against successive draft traits — Brooks's "pilot
+system" (`why-plugin-seam.md` Appendix A) — and (b) the cross-plugin
+coordination analysis (`cross-plugin-coordination.md`), which is the
+"Three Examples" exercise from Roberts & Johnson's *Evolving
+Frameworks* (PLoP 1996). The trait surface here is what's left
+after pressure-testing against 6 implementations plus 15 cross-
+plugin use cases. The gaps the analysis surfaced —
+`Phase::OnError`, `ChunkDecision::Terminate`, typed `ctx.shared` —
+are recorded in the cross-plugin doc as v0.2 additions and are not
+yet reflected in this proposal.
+
 What's in the demo code today vs. what this document specifies:
 
 **Implemented in the demo branch:**

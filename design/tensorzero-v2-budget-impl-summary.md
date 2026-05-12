@@ -15,6 +15,18 @@ context. The `feat/plugin-seam-ratelimit` demo branch does not
 contain a budget plugin — only the framework pieces a future budget
 plugin would build on.
 
+A budget plugin is the natural **next "example"** in the framework-
+design exercise (Roberts & Johnson, *Evolving Frameworks*, PLoP
+1996 — see `why-plugin-seam.md` Appendix A). The cross-plugin
+coordination doc (`cross-plugin-coordination.md`) identifies budget
+as the use case that would force `Phase::OnError` into the trait
+(for releasing reservations on errored requests), and the two-phase
+reserve/commit/release pattern is one of the most demanding cross-
+plugin scenarios in the catalog. Building this plugin would
+pressure-test the trait shape on a meaningfully different axis from
+rate-limit; the design here is the spec the spike would be built
+against.
+
 What *is* in place that a budget plugin would build on:
 - `StateBackend` trait + `RedisStateBackend` (multi-pod state, the substrate budgets need).
 - `Phase::OnResponseEnd` (where budget reconciliation runs after the actual cost is known).
