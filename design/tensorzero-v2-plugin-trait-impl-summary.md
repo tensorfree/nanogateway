@@ -6,6 +6,30 @@
 
 ---
 
+## Implementation status — May 2026, `feat/plugin-seam-ratelimit` demo branch
+
+**This document describes the intended design. The current demo implementation covers a subset.** What's actually in the code today vs. what this document specifies:
+
+**Implemented in the demo branch:**
+- Plugin trait with `id()`, `phases()`, `on_request()`, plus streaming-response hooks (`on_response_chunk`, `on_response_end`) and opt-in buffer flags (`wants_buffered_request`, `wants_buffered_response`).
+- Three `Phase` variants: `PostAuth`, `OnResponseChunk`, `OnResponseEnd`.
+- `Decision` enum with two variants: `Continue` and `Respond { status, headers, body: ResponseBody }`. `ResponseBody` is either `Buffered(Bytes)` or `Stream(BoxStream)`.
+- `RequestCtx` with `identity`, `request`, `tags`, `state_backend`, `cel`, and `pending_extensions` (for plugins to publish typed values into the downstream `http::Extensions`).
+- `PluginFactory` / `BuiltPlugin` registry pattern for binding plugins to TOML config sections (not in the design doc — emerged during implementation).
+- In-process test harness (`test_support` module).
+
+**Not yet implemented (still aspirational per this doc):**
+- Phases beyond the three above: `PreAuth`, `PreRoute`, `PostRoute`, `PreUpstream`, `PostUpstream`, `PostStream`, `PreClientSend`, `OnError`.
+- Trait methods: `version()`, `configure()`, `shutdown()`, `on_error()`, `required_capabilities()`.
+- `Decision` variants: `Modify` and `Substitute` (today, request mutation happens directly via `&mut RequestCtx` rather than as a separate decision variant — the design intent is preserved, the encoding differs).
+- `RequestCtx` framework capabilities: `audit`, `telemetry`, `spend_ledger`, `pricing`, `request_id`, `trace_id`, `timestamp` (some of these emerge via `tags` and `pending_extensions` in the demo; first-class fields would land in a follow-up).
+- `plugin_state` map (cross-plugin state today flows via `tags`, which is type-unsafe; a typed `plugin_state` is on the to-do list).
+- `routing` field on `RequestCtx`.
+
+The demo implementation is roughly a 30–40% subset of the surface described here. The design doc remains the target; the trait shape the demo settled on is a subset that survived the first six plugins being built against it, and is forward-compatible with adding the missing pieces non-breakingly.
+
+---
+
 ## What the trait must support
 
 Working backwards from the rate-limit and budget plugins, the trait needs to:

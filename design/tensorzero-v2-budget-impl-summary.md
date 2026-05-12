@@ -6,6 +6,26 @@
 
 ---
 
+## Implementation status — May 2026, `feat/plugin-seam-ratelimit` demo branch
+
+**Not implemented in the demo branch.** This document is a forward-looking design — no `nanogateway-plugin-budget` crate exists yet.
+
+What *is* in place that a budget plugin would build on:
+- `StateBackend` trait + `RedisStateBackend` (multi-pod state, the substrate budgets need).
+- `Phase::OnResponseEnd` (where budget reconciliation runs after the actual cost is known).
+- `RequestCtx::tags` and the pricing plugin's `cost.usd` tag (the input a budget plugin would consume to update spend).
+- `CelEvaluator` (for budget-rule expressions, same as rate limits).
+
+What's missing for a real implementation:
+- The `SpendLedger` capability this doc references (would need to be added to `RequestCtx` or supplied via a separate trait).
+- The two-phase reservation/commit/release pattern described here — depends on `Phase::OnError`, which isn't implemented yet (see the plugin-trait status block).
+- The hierarchical budget aggregation logic (org → workspace → app → user).
+- Soft/hard threshold policy and auto-downgrade actions.
+
+Budget is the natural next plugin to build after rate-limit — most of the framework pieces it needs are already in place. This doc remains the target.
+
+---
+
 ## How budgets differ from rate limits
 
 Rate limits and budgets look superficially similar — both involve "counter against a threshold" — but the requirements diverge in ways that drive different implementations.

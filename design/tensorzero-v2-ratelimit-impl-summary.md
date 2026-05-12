@@ -6,6 +6,27 @@
 
 ---
 
+## Implementation status — May 2026, `feat/plugin-seam-ratelimit` demo branch
+
+**This doc is largely in sync with the demo branch implementation.** Specifics:
+
+**Implemented and matches this doc:**
+- `StateBackend` trait with `incr_by`, `incr`, `get`, `set`, `delete`, `ttl`, `supports_multi_pod`, `name`, `health` — matches the trait shape described here.
+- `InMemoryStateBackend` (default, single-pod) and `RedisStateBackend` (multi-pod, Lua-atomic `INCRBY` with TTL-on-create).
+- `RateLimitPlugin` Tier-2 in-tree, config-toggleable via `[plugins.ratelimit_standard]`.
+- CEL-driven rules (`scope_key`, `applies_when`, `limit`, `cost_function` expressions).
+- `ExceededAction::{Block, Log}` and `FailMode::{FailOpen, FailClosed}`.
+- Compound scope keys, tier-aware limits via CEL ternary, fail-mode policy, multi-rule short-circuit.
+- Test coverage: 21 lib tests in the framework crate (`nanogateway-plugin` — chain, CEL, state, blob, plugin trait) + 12 in the rate-limit crate + 3 in-process harness tests exercising the real chain middleware.
+
+**Minor divergences worth knowing:**
+- Plugin id in the registry is `ratelimit_standard` (matches the doc's `C-RATE` convention via the `category.specific_name` rule).
+- The plugin reads `ctx.identity` directly rather than through a typed capability handle; this matches the simplified `RequestCtx` shape the demo settled on (see plugin-trait status block).
+
+The rate-limit plugin is the most production-ready piece of the demo. It's the part that would land first if the plugin foundation is split into mergeable PRs.
+
+---
+
 ## The architectural picture
 
 Three things compose:
