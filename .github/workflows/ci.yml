@@ -11,8 +11,41 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      docker: ${{ steps.filter.outputs.docker }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: dorny/paths-filter@de90cc6fb38fc0963ad72b210f1f284cd68cea36 # v3.0.2
+        id: filter
+        with:
+          filters: |
+            rust:
+              - 'crates/**'
+              - 'rust-toolchain.toml'
+              - 'ci/check-tensorzero-deps.sh'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/tests.yml'
+              - '.github/workflows/build-gateway-container.yml'
+              - '.github/workflows/build-test-container.yml'
+            docker:
+              - 'crates/Dockerfile.*'
+              - 'docker-compose.yml'
+              - 'ci/download-provider-proxy-cache.sh'
+              - 'ci/upload-provider-proxy-cache.sh'
+              - '.github/workflows/build-gateway-container.yml'
+              - '.github/workflows/build-test-container.yml'
+              - '.github/workflows/tests.yml'
+
   validate-rust:
     name: Validate Rust
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' || github.event_name == 'merge_group' }}
     runs-on: namespace-profile-tensorzero-1x2
     permissions:
       contents: read
@@ -40,22 +73,26 @@ jobs:
       - run: ./ci/check-tensorzero-deps.sh
 
   build-gateway-container:
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' || needs.changes.outputs.docker == 'true' || github.event_name == 'merge_group' }}
     uses: ./.github/workflows/build-gateway-container.yml
     permissions:
       contents: read
       id-token: write  # OIDC token for Namespace registry auth
 
   build-test-container:
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' || needs.changes.outputs.docker == 'true' || github.event_name == 'merge_group' }}
     uses: ./.github/workflows/build-test-container.yml
     permissions:
       contents: read
       id-token: write  # OIDC token for Namespace registry auth
 
   test:
-    needs: [build-test-container]
+    needs: [changes, build-test-container]
     # Skip on dependabot PRs — they intentionally don't have access to
     # secrets the test job needs. The merge queue runs the full job.
-    if: ${{ !(github.event_name == 'pull_request' && github.actor == 'dependabot[bot]') }}
+    if: ${{ (needs.changes.outputs.rust == 'true' || needs.changes.outputs.docker == 'true' || github.event_name == 'merge_group') && !(github.event_name == 'pull_request' && github.actor == 'dependabot[bot]') }}
     # Push fresh provider-proxy cache entries to R2 only after the merge queue
     # job (the deterministic, trusted gate). PR runs read-only; daily-tests.yml
     # handles cron-based regen.
@@ -97,6 +134,7 @@ jobs:
           echo "'needs': ${NEEDS_JSON}"
           echo "github.event_name: ${GITHUB_EVENT_NAME}"
       # In the merge queue, any skipped job is a failure (everything must run).
-      # In PR CI, skips are allowed (e.g. fork PRs without OIDC).
+      # In PR CI, skips are allowed: path-filtered jobs that didn't apply,
+      # fork PRs without OIDC, dependabot test exclusion.
       - if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || (github.event_name == 'merge_group' && contains(needs.*.result, 'skipped')) }}
         run: exit 1
