@@ -925,25 +925,24 @@ terms. Both directions are written below.
 
 ### The argument *for* a kitchen-sink artifact
 
-The sharper version of the principle: **architecture decisions are
-only real if they make falsifiable predictions, and the way you
-falsify them is by building.** A trait diagram doesn't predict
-anything. A PRO/CON table doesn't predict anything. A spike
-implementation predicts "if I build a second plugin against this
-trait, will it compose cleanly or will I find a primitive I forgot?"
-— and the answer is verifiable. Everything else is, in a phrase
-that's worth retiring from architectural discourse, playing
-software architect.
+A sharper way to frame the principle: **architecture decisions are
+most useful when they make predictions you can test by building.**
+A trait diagram, on its own, doesn't predict anything specific. A
+spike implementation predicts something concrete — "if I build a
+second plugin against this trait, will it compose cleanly, or will
+I find a primitive that's missing?" — and the answer is verifiable
+in code.
 
-By that test, most "architecture work" is unfalsifiable — which is
-why it feels productive to produce and rarely changes outcomes.
-The teams that ship coherent frameworks (Tokio, axum, Bevy, the
-Rust language itself) treat "build N things against this and see
-what breaks" as the architect's actual job, not a follow-up to it.
-The Rust RFC process exists in large part to filter for this:
-reference implementations required before stabilization, precisely
-because the language team learned that design-by-debate produces
-traits that don't compose.
+Most up-front architectural work doesn't generate that kind of
+prediction, which is why design discussions can feel productive
+without changing outcomes much. The teams that ship coherent
+frameworks (Tokio, axum, Bevy, the Rust language itself) tend to
+treat "build N things against this and see what breaks" as part of
+the design process, not a follow-up to it. The Rust RFC process
+captures this institutionally: reference implementations are
+expected before stabilization, in part because the language team
+found that design-by-discussion alone produces traits that don't
+compose well in practice.
 
 Framework work is uniquely susceptible to "one-use-case design
 disease." When you build a framework around a single application of
@@ -1109,35 +1108,33 @@ engage with it.
 
 ### The harder version of the point
 
-The blunt restatement, worth keeping handy for any future "should we
-build a plugin system?" conversation:
+A practical reframing, worth keeping handy for any future "should
+we build a plugin system?" conversation:
 
-**The meeting where you talk about whether to build a plugin system
-is the wrong meeting.** The right meeting is "show me three plugin
-spikes and the gaps you found." If nobody has built the spikes,
-there's nothing to decide — any decision made in that room is based
-on opinion, not on what the trait actually demands. If the spikes
-have been built, the decision is mostly already made by what the
-spikes showed.
+**A conversation about whether to build a plugin system is most
+useful once a few spikes exist to discuss.** When the spikes have
+been built, the design conversation has concrete material: which
+primitives were needed, which weren't, which gaps surfaced. When
+the spikes haven't been built, the conversation tends to circle
+back to opinions about the abstract shape, which is harder to
+converge on.
 
 The cross-plugin coordination doc
-(`design/cross-plugin-coordination.md`) is the artifact that doing
-this work generates — 15 use cases walked through, three concrete
-gaps identified in the trait (`Phase::OnError`, `ChunkDecision::Terminate`,
+(`design/cross-plugin-coordination.md`) is what doing this kind of
+work generates — 15 use cases walked through, three concrete gaps
+identified in the trait (`Phase::OnError`, `ChunkDecision::Terminate`,
 typed `ctx.shared`), each gap predicting a specific class of plugin
-that the current trait can't express. Those predictions are
-falsifiable: build one of those plugins and either the prediction
-holds or it doesn't. That's the kind of architecture work worth
-doing.
+the current trait can't express. Those predictions are testable:
+build one of those plugins, see whether the trait composes for it.
+That's the kind of architectural work that tends to change outcomes
+the most per hour spent.
 
-Everything else — diagrams without spikes, PRO/CON tables without
-implementations, roadmaps without prototypes, debates about whether
-to adopt a pattern before anyone's tried it — is playing software
-architect. The output feels productive to produce and rarely
-changes outcomes. Worth being honest about it, because a meaningful
-fraction of what this document set itself produced over its drafting
-history was the architect-playing kind, and the parts that turned
-out to be load-bearing are the ones grounded in concrete code (the
-reference implementations in §1b, the cross-plugin worked example
-in `cross-plugin-coordination.md` §2b, the demo branch's actual
-trait and its actual plugins).
+The work that tends to change outcomes the least — diagrams without
+spikes, PRO/CON tables without implementations, roadmaps without
+prototypes — is the kind that's easy to produce and easy to debate
+without converging. Worth being honest that a fair fraction of what
+this document set produced over its drafting history was that kind,
+and that the load-bearing parts are the ones grounded in concrete
+code: the reference implementations in §1b, the cross-plugin worked
+example in `cross-plugin-coordination.md` §2b, the demo branch's
+actual trait and its actual plugins.
