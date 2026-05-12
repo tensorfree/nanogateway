@@ -44,10 +44,7 @@ pub use genai_attrs::{
     UNKNOWN_OPERATION, inject_traceparent, inner_span_name, operation_name_for, provider_name_for,
     unmapped_span_name,
 };
-pub use loose::{
-    Fallible, Loose, ParseErr, ParseError, ParseErrorKind, ParseErrorScope, ParseStage,
-    push_parse_err,
-};
+pub use loose::{Fallible, Loose, ParseErr, ParseErrorKind, ParseErrorScope, ParseStage};
 pub use middleware::{
     HttpTraceState, http_trace_middleware, parse_server_address, parse_server_port,
 };

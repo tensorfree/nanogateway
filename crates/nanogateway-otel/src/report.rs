@@ -119,8 +119,8 @@ mod tests {
     #[test]
     fn err_field_name_is_attached_by_report_fallible() {
         let scope = crate::loose::ParseErrorScope::enter();
-        let err = ParseErr::with_context(ParseErrorKind::UnexpectedShape, "bad");
-        crate::loose::push_parse_err(Arc::clone(&err));
+        let err = ParseErr::capture_with_context(ParseErrorKind::UnexpectedShape, "bad");
+
         let v: Option<Fallible<String>> = Some(Fallible::Err(err));
 
         let span = tracing::Span::none();
@@ -163,7 +163,7 @@ mod tests {
     #[test]
     fn finish_parse_errors_serializes_when_nonempty() {
         let span = tracing::Span::none();
-        let errors = vec![ParseErr::with_context(
+        let errors = vec![ParseErr::capture_with_context(
             ParseErrorKind::UnexpectedShape,
             "expected number",
         )];
