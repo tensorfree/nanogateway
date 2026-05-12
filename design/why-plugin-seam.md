@@ -3,11 +3,19 @@
 > **Reading time: 15 minutes.** This document makes a case for an
 > architectural direction. Where claims are sourced, citations are
 > inline (file paths, grep commands, public docs). Where they aren't,
-> treat them as opinion, not fact. If you find a claim that's wrong,
+> treat them as opinion, not fact.
+>
+> A fact-checking pass was done on this version (May 2026): every
+> external URL was fetched or searched, every quantitative claim about
+> a third-party project was verified against public docs, every
+> in-repo file:line reference was confirmed against the codebase, and
+> the quoted commit/PR text was confirmed against the artifacts. A
+> previous version shipped with a misattributed quote, two unverified
+> numbers, an incorrect characterization of `agentgateway` as
+> Envoy-based, and a sloppy historical claim about `tokio::AsyncRead`;
+> those have been corrected. If you find anything that's still wrong,
 > overstated, or unsourced, please flag it — accuracy matters more
-> than the argument winning. A prior version of this doc shipped with
-> a misattributed quote and two unverified numbers; those have been
-> corrected, and similar errors elsewhere may still be lurking.
+> than the argument winning.
 
 ## TL;DR
 
@@ -38,21 +46,21 @@ sink and what was wrong with that choice.
 |---|---|---|
 | **Envoy** | HTTP filter chain — native C++ filters + `proxy-wasm` for safe customer code | [Envoy docs — HTTP filters](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/http_filters); [proxy-wasm spec](https://github.com/proxy-wasm/spec). Istio, Cloudflare's gateway, Google Cloud ESPv2 all run Envoy underneath specifically because of the filter system. |
 | **Nginx** | Static modules (compiled in) + dynamic modules (`load_module`) + NJS for runtime JavaScript | [Nginx dynamic modules](https://nginx.org/en/docs/ngx_core_module.html#load_module); [NJS](https://nginx.org/en/docs/njs/) |
-| **Kong** | Plugin trait surface in Lua, with Go / JS / Python via separate runners | [Kong plugin development](https://docs.konghq.com/gateway/latest/plugin-development/); [Kong Hub catalog](https://docs.konghq.com/hub/) — large built-in plugin set; the plugin model is core to the product. |
-| **APISIX** | Lua + `proxy-wasm` | [APISIX plugins](https://apisix.apache.org/docs/apisix/plugins/) — broad built-in plugin set. |
-| **Traefik** | Yaegi (Go interpreter, no recompile) | [Traefik plugins](https://plugins.traefik.io/) |
-| **Tyk** | gRPC plugins in JS / Lua / Python; native Go | [Tyk plugins](https://tyk.io/docs/plugins/) |
-| **HAProxy** | Lua scripting + SPOE (Stream Processing Offload Engine, external workers) | [HAProxy SPOE](https://www.haproxy.com/documentation/haproxy-runtime-api/reference/spoe/) |
+| **Kong** | Native plugin model in Lua, with Go / JS / Python via separate plugin-server runners | [Kong custom plugins reference](https://developer.konghq.com/custom-plugins/); [Kong Plugin Hub](https://developer.konghq.com/plugins/) — the catalog currently lists ~120 plugins across 11 categories; the plugin model is core to the product. |
+| **APISIX** | Lua + `proxy-wasm` | [APISIX Plugin Hub](https://apisix.apache.org/plugins/) — documented as 80+ plugins. |
+| **Traefik** | Yaegi (Go interpreter, plugins load without recompile) | [Traefik plugin catalog](https://plugins.traefik.io/); [Yaegi announcement](https://traefik.io/blog/announcing-yaegi-263a1e2d070a) |
+| **Tyk** | Native Go plugins (recommended), plus JS via JSVM and other languages via gRPC | [Tyk plugins](https://tyk.io/docs/plugins/) |
+| **HAProxy** | Lua scripting + SPOE (Stream Processing Offload Engine — out-of-band workers over the SPOP binary protocol) | [HAProxy SPOE blog post](https://www.haproxy.com/blog/extending-haproxy-with-the-stream-processing-offload-engine); [SPOE.txt spec](https://www.haproxy.org/download/2.0/doc/SPOE.txt) |
 
 ### LLM-specific gateways
 
 | Gateway | Plugin mechanism | Source |
 |---|---|---|
-| **LiteLLM** | Python `callbacks` system — pre/post-call hooks. Plugin-shaped in OO clothing. | [LiteLLM callbacks](https://docs.litellm.ai/docs/observability/callbacks); the [`litellm/integrations/`](https://github.com/BerriAI/litellm/tree/main/litellm/integrations) directory ships many integration modules conforming to a shared interface. |
-| **Portkey** | Config-based pipelines, composable "guardrails" as building blocks | [Portkey guardrails](https://portkey.ai/docs/product/guardrails) |
-| **Cloudflare AI Gateway** | Built on top of Workers, which use the WASM filter model | [Cloudflare AI Gateway](https://developers.cloudflare.com/ai-gateway/) |
-| **Helicone** | Middleware pattern around the proxy; growing toward more plugin surface | [Helicone async logging](https://docs.helicone.ai/) |
-| **kgateway / agentgateway** (Solo.io) | Envoy-based; uses Envoy's HTTP filters directly | [agentgateway docs](https://docs.solo.io/gateway/main/about/) |
+| **LiteLLM** | Python `input_callbacks` / `success_callbacks` / `failure_callbacks` system — pre/post-call hooks. Plugin-shaped in OO clothing. | [LiteLLM callbacks](https://docs.litellm.ai/docs/observability/callbacks); the [`litellm/integrations/`](https://github.com/BerriAI/litellm/tree/main/litellm/integrations) directory ships 50+ integration modules conforming to the same interface. |
+| **Portkey** | "Guardrails" built on top of their gateway as composable checks + actions (deny, log, fallback, retry). | [Portkey guardrails](https://portkey.ai/docs/product/guardrails) |
+| **Cloudflare AI Gateway** | Cloudflare's managed LLM-gateway product (caching, retries, fallback, rate-limit, multi-provider). Implementation details aren't public; the user-facing surface is plugin-shaped. | [Cloudflare AI Gateway docs](https://developers.cloudflare.com/ai-gateway/) |
+| **Helicone** | OpenAI-compatible unified-API gateway with async logging; proxy-style middleware. | [Helicone docs](https://docs.helicone.ai/) |
+| **agentgateway / kgateway** (Solo.io) | Pure Rust data plane, AI-native (MCP, A2A, LLM routing). Not Envoy-based — built from scratch in Rust. | [agentgateway](https://agentgateway.dev/); [kgateway on GitHub](https://github.com/kgateway-dev/kgateway) |
 
 ### The inverse question
 
@@ -73,13 +81,13 @@ examples from publicly documented LLM-gateway customer requests:
 
 - **10 different auth shapes** — API key, JWT (with N IdP integrations
   each), mTLS, OAuth, SAML-fronted, custom enterprise IdP. See
-  [Kong's auth plugins](https://docs.konghq.com/hub/?category=authentication)
+  [Kong's authentication plugin category](https://developer.konghq.com/plugins/?category=authentication)
   for the breadth of what real customers need.
 - **5 different rate-limit shapes** — per-key, per-user, per-org,
   per-model, tag-based. Even within "rate limit" the requirements vary
   by customer.
 - **Caching** — exact match, semantic, provider-native passthrough.
-  Anthropic's [prompt cache](https://docs.claude.com/en/docs/build-with-claude/prompt-caching),
+  Anthropic's [prompt caching](https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching),
   Bedrock's [prompt caching](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html),
   OpenAI's auto-cache all work differently.
 - **Observability** — Datadog, Honeycomb, Splunk, Grafana, internal-built.
@@ -117,14 +125,15 @@ codes. LLM gateways add a whole new dimension of variability:
 - **Token accounting** — every provider returns usage differently.
   OpenAI uses `usage.prompt_tokens` /
   `usage.completion_tokens`
-  ([OpenAI API ref](https://platform.openai.com/docs/api-reference/chat/object));
+  ([OpenAI Chat Completions API reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create));
   Anthropic uses `usage.input_tokens` / `usage.output_tokens` /
-  `usage.cache_read_input_tokens` / `usage.cache_creation_input_tokens`
-  ([Anthropic Messages API](https://docs.claude.com/en/api/messages));
+  `usage.cache_read_input_tokens` /
+  `usage.cache_creation_input_tokens`
+  ([Anthropic Messages API](https://docs.anthropic.com/en/api/messages));
   Google uses `usageMetadata.promptTokenCount` /
   `usageMetadata.candidatesTokenCount`
-  ([Google Gemini API](https://ai.google.dev/api/generate-content#UsageMetadata)).
-  New providers ship every quarter.
+  ([Google Gemini generateContent API](https://ai.google.dev/api/generate-content#UsageMetadata)).
+  New providers ship regularly.
 - **Cost attribution** — different customers attribute cost differently
   (team, project, tag, business unit, environment). The
   [FOCUS spec](https://focus.finops.org/) gives the shape; the
@@ -840,21 +849,25 @@ which are accidents until a second use case forces the question.
 
 The history of widely-used Rust crates is full of this pattern:
 
-- **`tower::Service`** went through multiple iterations because the
-  first version (designed around a single use case) couldn't compose
-  cleanly for the use cases tower's authors hadn't anticipated. The
-  current shape took several years of usage to stabilize. The
-  [Service::poll_ready vs Service::call](https://docs.rs/tower-service/latest/tower_service/trait.Service.html)
-  split exists because backpressure was a use case that didn't surface
-  in the first design.
-- **`std::future::Future`** the Rust async story specifically delayed
-  stabilizing async/await for two years because the team wanted multiple
-  executor implementations and multiple application shapes to validate
-  the shared trait before locking it in.
-- **`tokio::AsyncRead` / `AsyncWrite`** were redesigned (the
-  [0.1 → 0.2 → 1.0 migration](https://tokio.rs/blog/2020-12-tokio-1-0))
-  partly because the original shape — designed around one use case —
-  didn't compose well for the rest.
+- **`tower::Service`** evolved across multiple iterations as its
+  authors worked out how the trait should compose. The current shape —
+  with `poll_ready` for capacity/backpressure signaling separate from
+  `call` for request execution — was designed deliberately rather than
+  retrofitted; the [Tokio team's "Inventing the Service trait"
+  blog](https://tokio.rs/blog/2021-05-14-inventing-the-service-trait)
+  walks through the design reasoning. The broader lesson holds: the
+  trait took time to stabilize across multiple uses before its shape
+  felt settled, and the [trait
+  reference](https://docs.rs/tower-service/latest/tower_service/trait.Service.html)
+  documents the result.
+- **`std::future::Future`** — Rust intentionally delayed stabilizing
+  async/await to let multiple executor implementations and
+  application shapes inform the trait's surface before locking it in.
+- **`tokio::AsyncRead` / `AsyncWrite`** were redesigned in the
+  [tokio 0.3 release](https://tokio.rs/blog/2020-10-tokio-0-3) — the
+  new `ReadBuf` shape replaced the old `&mut [u8]` argument to fix
+  soundness issues around uninitialized memory that became evident
+  only after the original design was in widespread use.
 - **React Hooks** were a retrofit of class-component behavior. They
   exist because the class-component design — built when there was
   effectively one model of stateful component — couldn't accommodate
