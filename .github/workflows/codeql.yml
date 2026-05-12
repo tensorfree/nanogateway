@@ -4,20 +4,18 @@ on:
   pull_request:
     paths:
       - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
       - '.github/workflows/codeql.yml'
   push:
     branches: [main]
     paths:
       - 'crates/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
       - '.github/workflows/codeql.yml'
   schedule:
     - cron: '0 12 * * 1'
+
+concurrency:
+  group: codeql-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -28,9 +26,9 @@ jobs:
     runs-on: namespace-profile-tensorzero-1x2
     timeout-minutes: 20
     permissions:
-      actions: read
-      contents: read
-      security-events: write
+      actions: read # codeql-action reads workflow run metadata for SARIF context
+      contents: read # checkout
+      security-events: write # upload SARIF to Code Scanning
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:

@@ -27,7 +27,6 @@ jobs:
           filters: |
             rust:
               - 'crates/**'
-              - 'rust-toolchain.toml'
               - 'ci/check-tensorzero-deps.sh'
               - '.github/workflows/ci.yml'
               - '.github/workflows/tests.yml'
@@ -120,6 +119,7 @@ jobs:
     permissions: {}
     if: always()
     needs:
+      - changes
       - validate-rust
       - build-gateway-container
       - build-test-container
