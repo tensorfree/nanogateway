@@ -933,8 +933,26 @@ second plugin against this trait, will it compose cleanly, or will
 I find a primitive that's missing?" — and the answer is verifiable
 in code.
 
+This is not a new observation. Fred Brooks made it the title of
+Chapter 11 of *The Mythical Man-Month* (1975) — **"Plan to Throw
+One Away"** — and stated the principle directly:
+
+> "The management question, therefore, is not *whether* to build a
+> pilot system and throw it away. You will do that. The only
+> question is whether to plan in advance to build a throwaway, or
+> to promise to deliver the throwaway to customers. […] Hence plan
+> to throw one away; you will, anyhow."
+>
+> — Frederick P. Brooks Jr., *The Mythical Man-Month* (1975),
+> Ch. 11, p. 116
+
+Brooks's "pilot system" is what we'd call a spike today. His point
+is that the first attempt at any non-trivial system is *the design
+process*, not an early version of the final product — the act of
+building it is what teaches you what the final design needs to be.
+
 Most up-front architectural work doesn't generate that kind of
-prediction, which is why design discussions can feel productive
+learning, which is why design discussions can feel productive
 without changing outcomes much. The teams that ship coherent
 frameworks (Tokio, axum, Bevy, the Rust language itself) tend to
 treat "build N things against this and see what breaks" as part of
@@ -943,6 +961,13 @@ captures this institutionally: reference implementations are
 expected before stabilization, in part because the language team
 found that design-by-discussion alone produces traits that don't
 compose well in practice.
+
+Linus Torvalds said the same thing more compactly on the Linux
+kernel mailing list (May 2, 2000):
+
+> "Talk is cheap. Show me the code."
+>
+> — Linus Torvalds, [LKML, 2000-05-02](https://lkml.org/)
 
 Framework work is uniquely susceptible to "one-use-case design
 disease." When you build a framework around a single application of
