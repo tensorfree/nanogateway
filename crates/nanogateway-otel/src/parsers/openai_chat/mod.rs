@@ -24,7 +24,10 @@ pub mod types;
 
 use crate::extractor::{IntoGenAi, LooseParseFromBytes, loose_extract};
 use crate::loose::{Fallible, Loose, ParseErr, ParseErrorKind};
-use crate::parts::{RequestParts, ResponseParts, SamplingParams, TokenUsage};
+use crate::parts::{
+    ChatCompletionRequestParts, ChatCompletionResponseParts, RequestParts, ResponseParts,
+    SamplingParams, TokenUsage,
+};
 use nanogateway_genai_types::{
     GenAiFinishReason, GenAiInputMessage, GenAiKnownFinishReason, GenAiKnownRole,
     GenAiOutputMessage, GenAiPart, GenAiRole, GenAiToolDefinition,
@@ -117,7 +120,7 @@ impl IntoGenAi<RequestParts> for OpenAIChatCompletionsRequest {
             Fallible::Err(e) => Some(Fallible::Err(e)),
         });
 
-        let parts = RequestParts {
+        let parts = ChatCompletionRequestParts {
             model: self.model,
             messages,
             system_instructions,
@@ -137,7 +140,7 @@ impl IntoGenAi<RequestParts> for OpenAIChatCompletionsRequest {
         };
 
         Loose {
-            value: parts,
+            value: RequestParts::chat_completion(parts),
             errors,
         }
     }
@@ -466,7 +469,7 @@ impl IntoGenAi<ResponseParts> for OpenAIChatCompletionsResponse {
             Fallible::Err(e) => (Some(Fallible::Err(e)), None),
         };
 
-        let parts = ResponseParts {
+        let parts = ChatCompletionResponseParts {
             messages,
             response_id: self.id,
             response_model: self.model,
@@ -475,7 +478,7 @@ impl IntoGenAi<ResponseParts> for OpenAIChatCompletionsResponse {
         };
 
         Loose {
-            value: parts,
+            value: ResponseParts::chat_completion(parts),
             errors,
         }
     }
@@ -757,7 +760,9 @@ fn _import_anchor_for_json_macro() -> Value {
 mod tests {
     use super::*;
     use crate::loose::ParseErrorScope;
-    use crate::parsers::shared::test_helpers::{opt_ok, unwrap_ok};
+    use crate::parsers::shared::test_helpers::{
+        loose_chat, loose_chat_response, opt_ok, unwrap_ok,
+    };
     use nanogateway_genai_types::{GenAiKnownRole, GenAiPart, GenAiRole};
 
     /// Build `Some(Fallible::Ok(v))` ergonomically inside test fixtures.
@@ -819,7 +824,7 @@ mod tests {
         // outer `Fallible<Vec<OpenAIMessage>>` catches it as a single Err
         // without sinking the rest of the request.
         let bytes = br#"{"model":"gpt-4o","messages":42}"#;
-        let loose = parse_request(bytes);
+        let loose = loose_chat(parse_request(bytes));
         // Sibling field `model` survived.
         assert_eq!(opt_ok(&loose.value.model), "gpt-4o");
         // Output `messages` carries the Err.
@@ -838,7 +843,7 @@ mod tests {
         // sink the rest of the request — sibling fields still land. The
         // captured error reaches the scope and is exposed via parse_request.
         let bytes = br#"{"model":"gpt-4o","temperature":"hot","top_p":0.9,"messages":[]}"#;
-        let loose = parse_request(bytes);
+        let loose = loose_chat(parse_request(bytes));
         assert_eq!(opt_ok(&loose.value.model), "gpt-4o");
         // top_p still came through.
         assert!(loose.value.sampling.top_p.is_some());
@@ -884,7 +889,7 @@ mod tests {
     #[test]
     fn stage2_minimal_user_message() {
         let _scope = ParseErrorScope::enter();
-        let loose = req("hi").into_gen_ai();
+        let loose = loose_chat(req("hi").into_gen_ai());
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let msgs = unwrap_ok(loose.value.messages.expect("messages"));
         assert_eq!(msgs.len(), 1);
@@ -914,7 +919,7 @@ mod tests {
             },
         );
         request.messages = Fallible::Ok(existing);
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         let sys = unwrap_ok(
             loose
                 .value
@@ -945,7 +950,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         assert_eq!(unwrap_ok(loose.value.system_instructions.unwrap()).len(), 1);
         assert!(loose.value.messages.is_none());
     }
@@ -968,7 +973,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         let msgs = unwrap_ok(loose.value.messages.unwrap());
         assert_eq!(msgs[0].role, GenAiKnownRole::Assistant.into());
         match &msgs[0].parts[0] {
@@ -1003,7 +1008,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         assert_eq!(loose.errors.len(), 1);
         assert_eq!(
             loose.errors[0].kind,
@@ -1042,7 +1047,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         let msgs = unwrap_ok(loose.value.messages.unwrap());
         let parts = &msgs[0].parts;
         assert_eq!(parts.len(), 2);
@@ -1073,7 +1078,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let msgs = unwrap_ok(loose.value.messages.unwrap());
         match &msgs[0].parts[0] {
@@ -1102,7 +1107,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         let msgs = unwrap_ok(loose.value.messages.unwrap());
         assert_eq!(msgs[0].role, GenAiKnownRole::Tool.into());
         match &msgs[0].parts[0] {
@@ -1135,7 +1140,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         let msgs = unwrap_ok(loose.value.messages.unwrap());
         match &msgs[0].parts[0] {
             GenAiPart::Uri { modality, uri, .. } => {
@@ -1172,7 +1177,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         assert!(
             loose
                 .errors
@@ -1204,7 +1209,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         assert!(
             loose
                 .errors
@@ -1225,7 +1230,7 @@ mod tests {
             n: Some(Fallible::Ok(1)),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         assert!(loose.value.choice_count.is_none());
     }
 
@@ -1236,7 +1241,7 @@ mod tests {
             n: Some(Fallible::Ok(3)),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         assert_eq!(opt_ok(&loose.value.choice_count), &3u32);
     }
 
@@ -1249,7 +1254,7 @@ mod tests {
             })),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         assert_eq!(opt_ok(&loose.value.output_type), "json");
     }
 
@@ -1260,7 +1265,7 @@ mod tests {
             stop: Some(Fallible::Ok(OpenAIStop::Single("end".into()))),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         let stops = unwrap_ok(loose.value.stop_sequences.expect("stops"));
         assert_eq!(stops.len(), 1);
         assert_eq!(stops[0], "end");
@@ -1276,7 +1281,7 @@ mod tests {
             ]))),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         let stops = unwrap_ok(loose.value.stop_sequences.expect("stops"));
         assert_eq!(stops.len(), 2);
     }
@@ -1291,7 +1296,7 @@ mod tests {
             "temperature":"hot",
             "top_p":0.9
         }"#;
-        let loose = parse_request(bytes);
+        let loose = loose_chat(parse_request(bytes));
         // top_p is Ok.
         assert!(loose.value.sampling.top_p.as_ref().unwrap().is_ok());
         // temperature is Err.
@@ -1308,7 +1313,7 @@ mod tests {
     #[test]
     fn parse_request_field_name_propagates_via_arc() {
         let bytes = br#"{"temperature":"hot","messages":[]}"#;
-        let loose = parse_request(bytes);
+        let loose = loose_chat(parse_request(bytes));
         // Mutate the field name on the embedded Fallible::Err.
         let Fallible::Err(embedded) = loose.value.sampling.temperature.as_ref().unwrap() else {
             panic!("expected Err")
@@ -1342,7 +1347,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         let r = loose.value;
         assert_eq!(ok_val(&r.sampling.temperature).copied(), Some(0.7));
         assert_eq!(ok_val(&r.sampling.top_p).copied(), Some(0.9));
@@ -1374,7 +1379,7 @@ mod tests {
             }])),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         let tools = loose.value.tool_definitions.unwrap().into_ok().unwrap();
         assert_eq!(tools.len(), 1);
         match &tools[0] {
@@ -1424,7 +1429,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         let msgs = loose.value.messages.unwrap().into_ok().unwrap();
         let parts = &msgs[0].parts;
         assert_eq!(parts.len(), 2);
@@ -1461,7 +1466,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let msgs = loose.value.messages.unwrap().into_ok().unwrap();
         match &msgs[0].parts[0] {
@@ -1496,7 +1501,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         let msgs = loose.value.messages.unwrap().into_ok().unwrap();
         match &msgs[0].parts[0] {
             GenAiPart::ToolCallResponse { id, response } => {
@@ -1533,7 +1538,7 @@ mod tests {
             ])),
             ..Default::default()
         };
-        let loose = request.into_gen_ai();
+        let loose = loose_chat(request.into_gen_ai());
         assert_eq!(loose.errors.len(), 1);
         assert_eq!(loose.errors[0].kind, ParseErrorKind::UnknownContentBlock);
         let tools = loose.value.tool_definitions.unwrap().into_ok().unwrap();
@@ -1556,7 +1561,7 @@ mod tests {
             ],
             "temperature": 0.5
         }"#;
-        let loose = parse_request(bytes);
+        let loose = loose_chat(parse_request(bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let r = loose.value;
         assert_eq!(
@@ -1586,7 +1591,7 @@ mod tests {
                 "total_tokens": 17
             }
         }"#;
-        let loose = parse_response(bytes);
+        let loose = loose_chat_response(parse_response(bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let r = loose.value;
         assert_eq!(
@@ -1616,7 +1621,7 @@ mod tests {
 
     #[test]
     fn response_invalid_json_yields_error() {
-        let loose = parse_response(b"<not json>");
+        let loose = loose_chat_response(parse_response(b"<not json>"));
         assert!(!loose.is_ok());
         assert_eq!(loose.errors[0].kind, ParseErrorKind::InvalidJson);
         assert!(loose.value.response_id.is_none());
@@ -1639,7 +1644,7 @@ mod tests {
                 }
             }]
         }"#;
-        let loose = parse_response(bytes);
+        let loose = loose_chat_response(parse_response(bytes));
         let r = loose.value;
         let msg = &r.messages.unwrap().into_ok().unwrap()[0];
         assert_eq!(msg.finish_reason, GenAiKnownFinishReason::ToolCall.into());
@@ -1664,7 +1669,7 @@ mod tests {
         let bytes = br#"{
             "choices":[{"message":{"role":"assistant","content":"hi"}}]
         }"#;
-        let loose = parse_response(bytes);
+        let loose = loose_chat_response(parse_response(bytes));
         assert_eq!(loose.errors.len(), 1);
         assert_eq!(loose.errors[0].kind, ParseErrorKind::MissingRequiredField);
         // Default still populated so consumers can render the field.
@@ -1679,7 +1684,7 @@ mod tests {
         let bytes = br#"{
             "choices":[{"finish_reason":"max_steps","message":{"role":"assistant","content":""}}]
         }"#;
-        let loose = parse_response(bytes);
+        let loose = loose_chat_response(parse_response(bytes));
         assert_eq!(loose.errors.len(), 1);
         assert_eq!(loose.errors[0].kind, ParseErrorKind::UnknownFinishReason);
         assert_eq!(
@@ -1700,7 +1705,7 @@ mod tests {
                 "prompt_tokens_details": {"cached_tokens": 64}
             }
         }"#;
-        let loose = parse_response(bytes);
+        let loose = loose_chat_response(parse_response(bytes));
         let u = &loose.value.usage;
         assert_eq!(ok_val(&u.input).copied(), Some(100));
         assert_eq!(ok_val(&u.output).copied(), Some(30));
@@ -1716,7 +1721,7 @@ mod tests {
                 {"finish_reason":"length","message":{"role":"assistant","content":"b"}}
             ]
         }"#;
-        let loose = parse_response(bytes);
+        let loose = loose_chat_response(parse_response(bytes));
         let frs = loose
             .value
             .finish_reasons
@@ -1745,7 +1750,7 @@ mod tests {
                 }
             }]
         }"#;
-        let loose = parse_response(bytes);
+        let loose = loose_chat_response(parse_response(bytes));
         let msgs = loose.value.messages.unwrap().into_ok().unwrap();
         let parts = &msgs[0].parts;
         assert_eq!(parts.len(), 2);
@@ -1771,7 +1776,7 @@ mod tests {
         let bytes = br#"{
             "choices":[{"finish_reason":"stop","message":{"content":"hi"}}]
         }"#;
-        let loose = parse_response(bytes);
+        let loose = loose_chat_response(parse_response(bytes));
         assert!(
             loose
                 .errors
@@ -1792,7 +1797,7 @@ mod tests {
         // assistant is the typical role for output, but spec allows any
         // string; "system" is handled as Known::System on the genai side
         // (no error).
-        let loose = parse_response(bytes);
+        let loose = loose_chat_response(parse_response(bytes));
         assert!(
             loose.is_ok(),
             "system role should not error: {:?}",
@@ -1825,7 +1830,7 @@ mod tests {
             r#"{"id":"chatcmpl-x","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
             "[DONE]",
         ]);
-        let loose = parse_streaming_response(&bytes);
+        let loose = loose_chat_response(parse_streaming_response(&bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let r = loose.value;
         assert_eq!(
@@ -1856,7 +1861,7 @@ mod tests {
             r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
             "[DONE]",
         ]);
-        let stream_loose = parse_streaming_response(&stream_bytes);
+        let stream_loose = loose_chat_response(parse_streaming_response(&stream_bytes));
         assert!(stream_loose.is_ok(), "errors: {:?}", stream_loose.errors);
         let stream_msgs = stream_loose.value.messages.unwrap().into_ok().unwrap();
         let stream_msg = &stream_msgs[0];
@@ -1877,7 +1882,7 @@ mod tests {
                 "message":{"role":"assistant","content":""}
             }]
         }"#;
-        let non_streaming_loose = parse_response(non_streaming_bytes);
+        let non_streaming_loose = loose_chat_response(parse_response(non_streaming_bytes));
         assert!(
             non_streaming_loose.is_ok(),
             "errors: {:?}",
@@ -1900,7 +1905,7 @@ mod tests {
             r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
             "[DONE]",
         ]);
-        let loose = parse_streaming_response(&bytes);
+        let loose = loose_chat_response(parse_streaming_response(&bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let msgs = loose.value.messages.unwrap().into_ok().unwrap();
         let msg = &msgs[0];
@@ -1910,7 +1915,7 @@ mod tests {
     #[test]
     fn streaming_done_sentinel_skipped() {
         let bytes = b"data: [DONE]\n\n";
-        let loose = parse_streaming_response(bytes);
+        let loose = loose_chat_response(parse_streaming_response(bytes));
         assert!(loose.is_ok());
         assert!(loose.value.messages.is_none());
     }
@@ -1924,7 +1929,7 @@ mod tests {
             r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
             "[DONE]",
         ]);
-        let loose = parse_streaming_response(&bytes);
+        let loose = loose_chat_response(parse_streaming_response(&bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let msgs = loose.value.messages.unwrap().into_ok().unwrap();
         let msg = &msgs[0];
@@ -1951,7 +1956,7 @@ mod tests {
             r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"#,
             "[DONE]",
         ]);
-        let loose = parse_streaming_response(&bytes);
+        let loose = loose_chat_response(parse_streaming_response(&bytes));
         assert_eq!(ok_val(&loose.value.usage.input).copied(), Some(10));
         assert_eq!(ok_val(&loose.value.usage.output).copied(), Some(2));
     }
@@ -1964,7 +1969,7 @@ mod tests {
             r#"{"choices":[{"index":0,"delta":{"content":"b"},"finish_reason":"stop"}]}"#,
             "[DONE]",
         ]);
-        let loose = parse_streaming_response(&bytes);
+        let loose = loose_chat_response(parse_streaming_response(&bytes));
         assert_eq!(loose.errors.len(), 1);
         assert_eq!(loose.errors[0].kind, ParseErrorKind::InvalidJson);
         let msgs = loose.value.messages.unwrap().into_ok().unwrap();
@@ -1979,7 +1984,7 @@ mod tests {
 
     #[test]
     fn streaming_empty_buffer_yields_empty_loose() {
-        let loose = parse_streaming_response(b"");
+        let loose = loose_chat_response(parse_streaming_response(b""));
         assert!(loose.is_ok());
         assert!(loose.value.messages.is_none());
     }
@@ -1993,7 +1998,7 @@ mod tests {
             r#"{"choices":[{"index":1,"delta":{},"finish_reason":"length"}]}"#,
             "[DONE]",
         ]);
-        let loose = parse_streaming_response(&bytes);
+        let loose = loose_chat_response(parse_streaming_response(&bytes));
         let msgs = loose.value.messages.clone().unwrap().into_ok().unwrap();
         assert_eq!(msgs.len(), 2);
         assert_eq!(
@@ -2046,7 +2051,7 @@ mod tests {
             r#"{"id":"x","model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"}}]}"#,
             r#"{"choices":[{"index":0,"delta":{"content":" world"}}]}"#,
         ]);
-        let loose = parse_streaming_response(&bytes);
+        let loose = loose_chat_response(parse_streaming_response(&bytes));
         let msgs = loose.value.messages.unwrap().into_ok().unwrap();
         let msg = &msgs[0];
         assert_eq!(
@@ -2070,7 +2075,7 @@ mod tests {
             r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
             "[DONE]",
         ]);
-        let loose = parse_streaming_response(&bytes);
+        let loose = loose_chat_response(parse_streaming_response(&bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let msgs = loose.value.messages.unwrap().into_ok().unwrap();
         let parts = &msgs[0].parts;
@@ -2110,7 +2115,7 @@ mod tests {
             r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
             "[DONE]",
         ]);
-        let loose = parse_streaming_response(&bytes);
+        let loose = loose_chat_response(parse_streaming_response(&bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let msgs = loose.value.messages.unwrap().into_ok().unwrap();
         match &msgs[0].parts[0] {
@@ -2135,7 +2140,7 @@ mod tests {
             r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
             "[DONE]",
         ]);
-        let loose = parse_streaming_response(&bytes);
+        let loose = loose_chat_response(parse_streaming_response(&bytes));
         let msgs = loose.value.messages.unwrap().into_ok().unwrap();
         let parts = &msgs[0].parts;
         assert_eq!(parts.len(), 1);
@@ -2156,7 +2161,7 @@ mod tests {
             r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
             "[DONE]",
         ]);
-        let loose = parse_streaming_response(&bytes);
+        let loose = loose_chat_response(parse_streaming_response(&bytes));
         assert_eq!(loose.errors.len(), 1);
         assert_eq!(
             loose.errors[0].kind,
@@ -2180,7 +2185,7 @@ mod tests {
             r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
             "[DONE]",
         ]);
-        let loose = parse_streaming_response(&bytes);
+        let loose = loose_chat_response(parse_streaming_response(&bytes));
         let msgs = loose.value.messages.unwrap().into_ok().unwrap();
         let parts = &msgs[0].parts;
         assert_eq!(parts.len(), 2);
@@ -2208,7 +2213,7 @@ mod tests {
             r#"{"id":"second","model":"different","created":1800000000,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
             "[DONE]",
         ]);
-        let loose = parse_streaming_response(&bytes);
+        let loose = loose_chat_response(parse_streaming_response(&bytes));
         assert_eq!(
             ok_val(&loose.value.response_id).map(String::as_str),
             Some("first")
@@ -2226,7 +2231,7 @@ mod tests {
             r#"{"choices":[{"index":0,"delta":{"content":"b"},"finish_reason":"stop"}]}"#,
             "[DONE]",
         ]);
-        let loose = parse_streaming_response(&bytes);
+        let loose = loose_chat_response(parse_streaming_response(&bytes));
         let msgs = loose.value.messages.unwrap().into_ok().unwrap();
         let msg = &msgs[0];
         assert_eq!(msg.finish_reason, GenAiKnownFinishReason::Stop.into());
@@ -2240,7 +2245,7 @@ mod tests {
             r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#,
             "[DONE]",
         ]);
-        let loose = parse_streaming_response(&bytes);
+        let loose = loose_chat_response(parse_streaming_response(&bytes));
         assert_eq!(ok_val(&loose.value.usage.input).copied(), Some(10));
         assert_eq!(ok_val(&loose.value.usage.output).copied(), Some(5));
     }
@@ -2252,7 +2257,7 @@ mod tests {
             r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
             "[DONE]",
         ]);
-        let loose = parse_streaming_response(&bytes);
+        let loose = loose_chat_response(parse_streaming_response(&bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let msgs = loose.value.messages.unwrap().into_ok().unwrap();
         match &msgs[0].parts[0] {
@@ -2275,7 +2280,7 @@ mod tests {
             r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
             "[DONE]",
         ]);
-        let loose = parse_streaming_response(&bytes);
+        let loose = loose_chat_response(parse_streaming_response(&bytes));
         let msgs = loose.value.messages.unwrap().into_ok().unwrap();
         let parts = &msgs[0].parts;
         assert_eq!(parts.len(), 3);

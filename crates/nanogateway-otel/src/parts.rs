@@ -16,11 +16,88 @@ use serde_json::Value;
 
 /// Result of parsing a request body.
 ///
-/// Surfaces the spec-required attributes alongside the optional sampling
-/// parameters and the opt-in content fields (input messages, system
-/// instructions, tool definitions).
+/// Split by operation kind because the available `gen_ai.request.*`
+/// attributes differ: chat completions carry messages, tools, and sampling
+/// parameters; embeddings carry only model + encoding format(s).
+///
+/// The chat-completion variant carries ~500 bytes of optional fields, so it
+/// is boxed to keep the enum small. The embeddings variant stays inline.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RequestParts {
+    /// `gen_ai.operation.name = "chat"` (OpenAI Chat Completions, OpenAI
+    /// Responses, Anthropic Messages, AWS Bedrock Converse/InvokeModel,
+    /// Google/Vertex GenerateContent).
+    ChatCompletion(Box<ChatCompletionRequestParts>),
+    /// `gen_ai.operation.name = "embeddings"` (OpenAI Embeddings).
+    Embeddings(EmbeddingsRequestParts),
+}
+
+impl Default for RequestParts {
+    /// `ChatCompletion` with all fields unset — the fallback shape for routes
+    /// that have no parser (where the §12 best-effort path still records
+    /// provider/operation/model-from-URL without a body parse).
+    fn default() -> Self {
+        Self::ChatCompletion(Box::default())
+    }
+}
+
+impl RequestParts {
+    /// Convenience constructor: box the chat-completion parts and wrap in the
+    /// enum. Lets call sites read `RequestParts::chat_completion(c)` instead
+    /// of `RequestParts::ChatCompletion(Box::new(c))`.
+    pub fn chat_completion(parts: ChatCompletionRequestParts) -> Self {
+        Self::ChatCompletion(Box::new(parts))
+    }
+
+    /// Borrow the inner [`ChatCompletionRequestParts`] when this is a chat
+    /// completion request; otherwise `None`.
+    pub fn as_chat_completion(&self) -> Option<&ChatCompletionRequestParts> {
+        match self {
+            RequestParts::ChatCompletion(c) => Some(c),
+            RequestParts::Embeddings(_) => None,
+        }
+    }
+
+    /// Consume into the inner [`ChatCompletionRequestParts`] when this is a
+    /// chat completion request; otherwise `None`.
+    pub fn into_chat_completion(self) -> Option<ChatCompletionRequestParts> {
+        match self {
+            RequestParts::ChatCompletion(c) => Some(*c),
+            RequestParts::Embeddings(_) => None,
+        }
+    }
+
+    /// Borrow the inner [`EmbeddingsRequestParts`] when this is an embeddings
+    /// request; otherwise `None`.
+    pub fn as_embeddings(&self) -> Option<&EmbeddingsRequestParts> {
+        match self {
+            RequestParts::Embeddings(e) => Some(e),
+            RequestParts::ChatCompletion(_) => None,
+        }
+    }
+
+    /// Consume into the inner [`EmbeddingsRequestParts`] when this is an
+    /// embeddings request; otherwise `None`.
+    pub fn into_embeddings(self) -> Option<EmbeddingsRequestParts> {
+        match self {
+            RequestParts::Embeddings(e) => Some(e),
+            RequestParts::ChatCompletion(_) => None,
+        }
+    }
+
+    /// `gen_ai.request.model`, present in every variant. Lifted so span
+    /// emission can record the model attribute without re-matching.
+    pub fn model(&self) -> &Option<Fallible<String>> {
+        match self {
+            RequestParts::ChatCompletion(c) => &c.model,
+            RequestParts::Embeddings(e) => &e.model,
+        }
+    }
+}
+
+/// Chat-completion-shaped request: messages, sampling, tools, etc.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-pub struct RequestParts {
+pub struct ChatCompletionRequestParts {
     /// `gen_ai.request.model`.
     #[serde(default)]
     pub model: Option<Fallible<String>>,
@@ -89,9 +166,111 @@ pub struct RequestParts {
     pub reasoning: Option<Fallible<Value>>,
 }
 
-/// Result of parsing a response body (non-streaming or post-aggregation).
+/// Embeddings-shaped request: model + encoding format(s) only. No messages,
+/// no sampling, no tools.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-pub struct ResponseParts {
+pub struct EmbeddingsRequestParts {
+    /// `gen_ai.request.model`.
+    #[serde(default)]
+    pub model: Option<Fallible<String>>,
+
+    /// `gen_ai.request.encoding_formats`. Spec stores this as `string[]`;
+    /// providers like OpenAI Embeddings pass a single value (`"float"` |
+    /// `"base64"`) which the parser wraps in a one-element vec.
+    #[serde(default)]
+    pub encoding_formats: Option<Fallible<Vec<String>>>,
+}
+
+/// Result of parsing a response body (non-streaming or post-aggregation).
+///
+/// Split by operation kind to match [`RequestParts`]: chat completions carry
+/// per-choice output messages and finish reasons; embeddings carry only the
+/// response model and token usage.
+///
+/// The chat-completion variant is boxed to keep the enum size in line with
+/// the much-smaller embeddings variant.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResponseParts {
+    /// `gen_ai.operation.name = "chat"` response shape.
+    ChatCompletion(Box<ChatCompletionResponseParts>),
+    /// `gen_ai.operation.name = "embeddings"` response shape — no output
+    /// messages, no finish reasons, and `output_tokens` is always unset (per
+    /// the OpenAI embeddings response).
+    Embeddings(EmbeddingsResponseParts),
+}
+
+impl Default for ResponseParts {
+    /// `ChatCompletion` with all fields unset — the fallback shape for routes
+    /// that have no parser.
+    fn default() -> Self {
+        Self::ChatCompletion(Box::default())
+    }
+}
+
+impl ResponseParts {
+    /// Convenience constructor: box the chat-completion parts and wrap in the
+    /// enum.
+    pub fn chat_completion(parts: ChatCompletionResponseParts) -> Self {
+        Self::ChatCompletion(Box::new(parts))
+    }
+
+    /// Borrow the inner [`ChatCompletionResponseParts`] when this is a chat
+    /// completion response; otherwise `None`.
+    pub fn as_chat_completion(&self) -> Option<&ChatCompletionResponseParts> {
+        match self {
+            ResponseParts::ChatCompletion(c) => Some(c),
+            ResponseParts::Embeddings(_) => None,
+        }
+    }
+
+    /// Consume into the inner [`ChatCompletionResponseParts`] when this is a
+    /// chat completion response; otherwise `None`.
+    pub fn into_chat_completion(self) -> Option<ChatCompletionResponseParts> {
+        match self {
+            ResponseParts::ChatCompletion(c) => Some(*c),
+            ResponseParts::Embeddings(_) => None,
+        }
+    }
+
+    /// Borrow the inner [`EmbeddingsResponseParts`] when this is an embeddings
+    /// response; otherwise `None`.
+    pub fn as_embeddings(&self) -> Option<&EmbeddingsResponseParts> {
+        match self {
+            ResponseParts::Embeddings(e) => Some(e),
+            ResponseParts::ChatCompletion(_) => None,
+        }
+    }
+
+    /// Consume into the inner [`EmbeddingsResponseParts`] when this is an
+    /// embeddings response; otherwise `None`.
+    pub fn into_embeddings(self) -> Option<EmbeddingsResponseParts> {
+        match self {
+            ResponseParts::Embeddings(e) => Some(e),
+            ResponseParts::ChatCompletion(_) => None,
+        }
+    }
+
+    /// `gen_ai.response.model`, present in every variant.
+    pub fn response_model(&self) -> &Option<Fallible<String>> {
+        match self {
+            ResponseParts::ChatCompletion(c) => &c.response_model,
+            ResponseParts::Embeddings(e) => &e.response_model,
+        }
+    }
+
+    /// Token usage, present in every variant.
+    pub fn usage(&self) -> &TokenUsage {
+        match self {
+            ResponseParts::ChatCompletion(c) => &c.usage,
+            ResponseParts::Embeddings(e) => &e.usage,
+        }
+    }
+}
+
+/// Chat-completion-shaped response: output messages, response id, finish
+/// reasons, and token usage.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct ChatCompletionResponseParts {
     /// `gen_ai.output.messages`. One [`GenAiOutputMessage`] per generation
     /// (choice/candidate). `None` when content was not captured.
     #[serde(default)]
@@ -112,6 +291,20 @@ pub struct ResponseParts {
     pub finish_reasons: Option<Fallible<Vec<GenAiFinishReason>>>,
 
     /// Token-usage breakdown.
+    #[serde(default)]
+    pub usage: TokenUsage,
+}
+
+/// Embeddings-shaped response: response model + token usage only. No output
+/// messages, no finish reasons.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct EmbeddingsResponseParts {
+    /// `gen_ai.response.model`.
+    #[serde(default)]
+    pub response_model: Option<Fallible<String>>,
+
+    /// Token-usage breakdown. OpenAI's embeddings response includes only
+    /// `prompt_tokens` / `total_tokens`; `output` stays unset.
     #[serde(default)]
     pub usage: TokenUsage,
 }
@@ -195,15 +388,94 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_empty() {
+    fn default_request_parts_is_empty_chat_completion() {
         let r = RequestParts::default();
-        assert!(r.model.is_none());
-        assert!(r.messages.is_none());
-        assert!(r.sampling.is_empty());
+        let chat = r.as_chat_completion().expect("default is ChatCompletion");
+        assert!(chat.model.is_none());
+        assert!(chat.messages.is_none());
+        assert!(chat.sampling.is_empty());
+    }
 
+    #[test]
+    fn default_response_parts_is_empty_chat_completion() {
         let s = ResponseParts::default();
-        assert!(s.messages.is_none());
-        assert!(s.usage.is_empty());
+        let chat = s.as_chat_completion().expect("default is ChatCompletion");
+        assert!(chat.messages.is_none());
+        assert!(chat.usage.is_empty());
+    }
+
+    #[test]
+    fn response_parts_accessors_round_trip() {
+        let chat = ResponseParts::chat_completion(ChatCompletionResponseParts {
+            response_id: Some(Fallible::Ok("chatcmpl-1".into())),
+            response_model: Some(Fallible::Ok("gpt-4o".into())),
+            ..ChatCompletionResponseParts::default()
+        });
+        assert!(chat.as_chat_completion().is_some());
+        assert!(chat.as_embeddings().is_none());
+        assert_eq!(
+            chat.response_model()
+                .as_ref()
+                .and_then(Fallible::as_ok)
+                .map(String::as_str),
+            Some("gpt-4o")
+        );
+
+        let emb = ResponseParts::Embeddings(EmbeddingsResponseParts {
+            response_model: Some(Fallible::Ok("text-embedding-3-small".into())),
+            usage: TokenUsage {
+                input: Some(Fallible::Ok(5)),
+                ..TokenUsage::default()
+            },
+        });
+        assert!(emb.as_embeddings().is_some());
+        assert!(emb.as_chat_completion().is_none());
+        assert_eq!(
+            emb.response_model()
+                .as_ref()
+                .and_then(Fallible::as_ok)
+                .map(String::as_str),
+            Some("text-embedding-3-small")
+        );
+        assert_eq!(
+            emb.usage()
+                .input
+                .as_ref()
+                .and_then(Fallible::as_ok)
+                .copied(),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn request_parts_accessors_round_trip() {
+        let chat = RequestParts::chat_completion(ChatCompletionRequestParts {
+            model: Some(Fallible::Ok("gpt-4o".into())),
+            ..ChatCompletionRequestParts::default()
+        });
+        assert!(chat.as_chat_completion().is_some());
+        assert!(chat.as_embeddings().is_none());
+        assert_eq!(
+            chat.model()
+                .as_ref()
+                .and_then(Fallible::as_ok)
+                .map(String::as_str),
+            Some("gpt-4o")
+        );
+
+        let emb = RequestParts::Embeddings(EmbeddingsRequestParts {
+            model: Some(Fallible::Ok("text-embedding-3-small".into())),
+            encoding_formats: None,
+        });
+        assert!(emb.as_chat_completion().is_none());
+        assert!(emb.as_embeddings().is_some());
+        assert_eq!(
+            emb.model()
+                .as_ref()
+                .and_then(Fallible::as_ok)
+                .map(String::as_str),
+            Some("text-embedding-3-small")
+        );
     }
 
     #[test]

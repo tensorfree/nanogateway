@@ -68,7 +68,11 @@ pub fn role_to_genai(role: &str, errors: &mut Vec<Arc<ParseErr>>) -> GenAiRole {
 
 #[cfg(test)]
 pub(crate) mod test_helpers {
-    use crate::loose::Fallible;
+    use crate::loose::{Fallible, Loose};
+    use crate::parts::{
+        ChatCompletionRequestParts, ChatCompletionResponseParts, EmbeddingsRequestParts,
+        EmbeddingsResponseParts, RequestParts, ResponseParts,
+    };
 
     /// Extract `&T` from `Option<Fallible<T>>` or panic. Test-only convenience.
     pub(crate) fn opt_ok<T>(f: &Option<Fallible<T>>) -> &T {
@@ -82,6 +86,60 @@ pub(crate) mod test_helpers {
         match f {
             Fallible::Ok(v) => v,
             Fallible::Err(e) => panic!("expected Ok, got Err: {e:?}"),
+        }
+    }
+
+    /// Project a `Loose<RequestParts>` into the chat-completion variant,
+    /// preserving accumulated parse errors. Panics if the variant is not
+    /// [`RequestParts::ChatCompletion`].
+    pub(crate) fn loose_chat(loose: Loose<RequestParts>) -> Loose<ChatCompletionRequestParts> {
+        let Loose { value, errors } = loose;
+        Loose {
+            value: value
+                .into_chat_completion()
+                .expect("expected RequestParts::ChatCompletion"),
+            errors,
+        }
+    }
+
+    /// Project a `Loose<RequestParts>` into the embeddings variant,
+    /// preserving accumulated parse errors. Panics if the variant is not
+    /// [`RequestParts::Embeddings`].
+    pub(crate) fn loose_embeddings(loose: Loose<RequestParts>) -> Loose<EmbeddingsRequestParts> {
+        let Loose { value, errors } = loose;
+        Loose {
+            value: value
+                .into_embeddings()
+                .expect("expected RequestParts::Embeddings"),
+            errors,
+        }
+    }
+
+    /// Project a `Loose<ResponseParts>` into the chat-completion variant.
+    /// Panics if the variant is not [`ResponseParts::ChatCompletion`].
+    pub(crate) fn loose_chat_response(
+        loose: Loose<ResponseParts>,
+    ) -> Loose<ChatCompletionResponseParts> {
+        let Loose { value, errors } = loose;
+        Loose {
+            value: value
+                .into_chat_completion()
+                .expect("expected ResponseParts::ChatCompletion"),
+            errors,
+        }
+    }
+
+    /// Project a `Loose<ResponseParts>` into the embeddings variant.
+    /// Panics if the variant is not [`ResponseParts::Embeddings`].
+    pub(crate) fn loose_embeddings_response(
+        loose: Loose<ResponseParts>,
+    ) -> Loose<EmbeddingsResponseParts> {
+        let Loose { value, errors } = loose;
+        Loose {
+            value: value
+                .into_embeddings()
+                .expect("expected ResponseParts::Embeddings"),
+            errors,
         }
     }
 }

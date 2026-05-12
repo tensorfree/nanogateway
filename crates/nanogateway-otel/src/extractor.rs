@@ -247,10 +247,12 @@ mod tests {
     }
     impl IntoGenAi<RequestParts> for DummyReq {
         fn into_gen_ai(self) -> Loose<RequestParts> {
-            Loose::ok(RequestParts {
-                model: Some(Fallible::Ok("dummy-1".into())),
-                ..RequestParts::default()
-            })
+            Loose::ok(RequestParts::chat_completion(
+                crate::parts::ChatCompletionRequestParts {
+                    model: Some(Fallible::Ok("dummy-1".into())),
+                    ..Default::default()
+                },
+            ))
         }
     }
 
@@ -261,10 +263,12 @@ mod tests {
     }
     impl IntoGenAi<ResponseParts> for DummyResp {
         fn into_gen_ai(self) -> Loose<ResponseParts> {
-            Loose::ok(ResponseParts {
-                response_id: Some(Fallible::Ok("resp_1".into())),
-                ..ResponseParts::default()
-            })
+            Loose::ok(ResponseParts::chat_completion(
+                crate::parts::ChatCompletionResponseParts {
+                    response_id: Some(Fallible::Ok("resp_1".into())),
+                    ..Default::default()
+                },
+            ))
         }
     }
 
@@ -276,10 +280,10 @@ mod tests {
     impl IntoGenAi<ResponseParts> for DummyStream {
         fn into_gen_ai(self) -> Loose<ResponseParts> {
             Loose::with_error(
-                ResponseParts {
+                ResponseParts::chat_completion(crate::parts::ChatCompletionResponseParts {
                     response_id: Some(Fallible::Ok("stream_1".into())),
-                    ..ResponseParts::default()
-                },
+                    ..Default::default()
+                }),
                 ParseErr::kind(ParseErrorKind::StreamingAggregationFailed),
             )
         }
@@ -294,7 +298,7 @@ mod tests {
         assert!(out.is_ok());
         assert_eq!(
             out.value
-                .model
+                .model()
                 .as_ref()
                 .and_then(Fallible::as_ok)
                 .map(String::as_str),
@@ -308,7 +312,7 @@ mod tests {
         let out = ext.extract_request(b"");
         assert_eq!(
             out.value
-                .model
+                .model()
                 .as_ref()
                 .and_then(Fallible::as_ok)
                 .map(String::as_str),
@@ -323,9 +327,12 @@ mod tests {
         let ext = DummyExtractor::new();
         let out = ext.extract_response(b"any");
         assert!(out.is_ok());
+        let chat = out
+            .value
+            .as_chat_completion()
+            .expect("chat completion variant");
         assert_eq!(
-            out.value
-                .response_id
+            chat.response_id
                 .as_ref()
                 .and_then(Fallible::as_ok)
                 .map(String::as_str),
@@ -337,9 +344,12 @@ mod tests {
     fn typed_extractor_streaming_carries_aggregation_error() {
         let ext = DummyExtractor::new();
         let out = ext.extract_streaming_response(b"any");
+        let chat = out
+            .value
+            .as_chat_completion()
+            .expect("chat completion variant");
         assert_eq!(
-            out.value
-                .response_id
+            chat.response_id
                 .as_ref()
                 .and_then(Fallible::as_ok)
                 .map(String::as_str),

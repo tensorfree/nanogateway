@@ -78,6 +78,7 @@ pub const UNKNOWN_OPERATION: &str = "unknown";
 /// |---|---|
 /// | `OpenaiV1ChatCompletions` | `chat` |
 /// | `OpenaiV1Responses` | `chat` (closest predefined value) |
+/// | `OpenaiV1Embeddings` | `embeddings` |
 /// | `AnthropicV1Messages` | `chat` |
 /// | `AwsBedrockConverse{,Stream}` | `chat` |
 /// | `AwsBedrockInvokeModel{,WithResponseStream}` | `chat` |
@@ -85,6 +86,7 @@ pub const UNKNOWN_OPERATION: &str = "unknown";
 /// | `GcpVertexV1Models{,Stream}GenerateContent` | `generate_content` |
 pub fn operation_name_for(route: &SpecialRoute) -> &'static str {
     match route {
+        SpecialRoute::OpenaiV1Embeddings { .. } => "embeddings",
         SpecialRoute::OpenaiV1ChatCompletions { .. }
         | SpecialRoute::OpenaiV1Responses { .. }
         | SpecialRoute::AnthropicV1Messages { .. }
@@ -279,6 +281,15 @@ mod tests {
                 "wrong op for {sr:?}"
             );
         }
+    }
+
+    #[test]
+    fn operation_name_for_embeddings_route() {
+        let sr = SpecialRoute::OpenaiV1Embeddings {
+            route: route("/v1/embeddings"),
+            credential: None,
+        };
+        assert_eq!(operation_name_for(&sr), "embeddings");
     }
 
     // --- inner_span_name -----------------------------------------------------

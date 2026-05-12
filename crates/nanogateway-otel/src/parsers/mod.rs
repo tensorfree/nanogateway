@@ -14,6 +14,7 @@
 
 pub mod anthropic_messages;
 pub mod openai_chat;
+pub mod openai_embeddings;
 pub mod shared;
 
 use crate::loose::Loose;
@@ -39,6 +40,7 @@ pub fn has_request_parser(route: &SpecialRoute) -> bool {
 pub fn request_parser_for(route: &SpecialRoute) -> Option<RequestParser> {
     match route {
         SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_request),
+        SpecialRoute::OpenaiV1Embeddings { .. } => Some(openai_embeddings::parse_request),
         SpecialRoute::AnthropicV1Messages { .. } => Some(anthropic_messages::parse_request),
         _ => None,
     }
@@ -68,6 +70,7 @@ pub fn has_response_parser(route: &SpecialRoute) -> bool {
 pub fn response_parser_for(route: &SpecialRoute) -> Option<ResponseParser> {
     match route {
         SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_response),
+        SpecialRoute::OpenaiV1Embeddings { .. } => Some(openai_embeddings::parse_response),
         SpecialRoute::AnthropicV1Messages { .. } => Some(anthropic_messages::parse_response),
         _ => None,
     }
@@ -106,7 +109,9 @@ pub fn parse_streaming_response_for(route: &SpecialRoute, bytes: &[u8]) -> Loose
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parsers::shared::test_helpers::opt_ok;
+    use crate::parsers::shared::test_helpers::{
+        loose_chat, loose_chat_response, loose_embeddings, loose_embeddings_response, opt_ok,
+    };
     use nanogateway_config::LiteralOrRegex;
 
     fn lit(s: &str) -> LiteralOrRegex {
@@ -138,7 +143,7 @@ mod tests {
             credential: None,
         };
         let bytes = br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
-        let loose = parse_request_for(&route, bytes);
+        let loose = loose_chat(parse_request_for(&route, bytes));
         assert!(loose.is_ok());
         assert_eq!(opt_ok(&loose.value.model), "gpt-4o");
     }
@@ -150,9 +155,29 @@ mod tests {
             credential: None,
         };
         let bytes = br#"{"model":"claude-3-5-sonnet","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#;
-        let loose = parse_request_for(&route, bytes);
+        let loose = loose_chat(parse_request_for(&route, bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         assert_eq!(opt_ok(&loose.value.model), "claude-3-5-sonnet");
+    }
+
+    #[test]
+    fn has_request_parser_for_openai_embeddings() {
+        assert!(has_request_parser(&SpecialRoute::OpenaiV1Embeddings {
+            route: lit("/v1/embeddings"),
+            credential: None,
+        }));
+    }
+
+    #[test]
+    fn parse_request_for_openai_embeddings_routes_through() {
+        let route = SpecialRoute::OpenaiV1Embeddings {
+            route: lit("/v1/embeddings"),
+            credential: None,
+        };
+        let bytes = br#"{"model":"text-embedding-3-small","input":"hello"}"#;
+        let loose = loose_embeddings(parse_request_for(&route, bytes));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        assert_eq!(opt_ok(&loose.value.model), "text-embedding-3-small");
     }
 
     #[test]
@@ -161,7 +186,9 @@ mod tests {
             route: lit("/x"),
             credential: None,
         };
-        let loose = parse_request_for(&route, b"any bytes");
+        // Unmapped routes get the default RequestParts, which is the
+        // ChatCompletion variant with no fields set.
+        let loose = loose_chat(parse_request_for(&route, b"any bytes"));
         assert!(loose.is_ok());
         assert!(loose.value.model.is_none());
         assert!(loose.value.messages.is_none());
@@ -192,7 +219,7 @@ mod tests {
             "model": "gpt-4o",
             "choices": [{"finish_reason":"stop","message":{"role":"assistant","content":"hi"}}]
         }"#;
-        let loose = parse_response_for(&route, bytes);
+        let loose = loose_chat_response(parse_response_for(&route, bytes));
         assert!(loose.is_ok());
         assert_eq!(opt_ok(&loose.value.response_id), "chatcmpl-1");
     }
@@ -211,9 +238,48 @@ mod tests {
             "content": [{"type":"text","text":"hi"}],
             "stop_reason": "end_turn"
         }"#;
-        let loose = parse_response_for(&route, bytes);
+        let loose = loose_chat_response(parse_response_for(&route, bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         assert_eq!(opt_ok(&loose.value.response_id), "msg_1");
+    }
+
+    #[test]
+    fn has_response_parser_for_openai_embeddings() {
+        assert!(has_response_parser(&SpecialRoute::OpenaiV1Embeddings {
+            route: lit("/v1/embeddings"),
+            credential: None,
+        }));
+    }
+
+    #[test]
+    fn parse_response_for_openai_embeddings_routes_through() {
+        let route = SpecialRoute::OpenaiV1Embeddings {
+            route: lit("/v1/embeddings"),
+            credential: None,
+        };
+        let bytes = br#"{
+            "object":"list",
+            "data":[{"object":"embedding","index":0,"embedding":[0.1,0.2,0.3]}],
+            "model":"text-embedding-3-small",
+            "usage":{"prompt_tokens":5,"total_tokens":5}
+        }"#;
+        let loose = loose_embeddings_response(parse_response_for(&route, bytes));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        assert_eq!(
+            opt_ok(&loose.value.response_model),
+            "text-embedding-3-small"
+        );
+    }
+
+    #[test]
+    fn streaming_response_parser_for_openai_embeddings_is_none() {
+        assert!(
+            streaming_response_parser_for(&SpecialRoute::OpenaiV1Embeddings {
+                route: lit("/v1/embeddings"),
+                credential: None,
+            })
+            .is_none()
+        );
     }
 
     #[test]
@@ -242,7 +308,7 @@ mod tests {
         };
         let bytes = b"data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
         let parser = streaming_response_parser_for(&route).expect("parser exists");
-        let loose = parser(bytes);
+        let loose = loose_chat_response(parser(bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         assert_eq!(opt_ok(&loose.value.response_id), "chatcmpl-1");
     }
@@ -254,7 +320,7 @@ mod tests {
             credential: None,
         };
         let bytes = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"claude-3-5-sonnet\"}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
-        let loose = parse_streaming_response_for(&route, bytes);
+        let loose = loose_chat_response(parse_streaming_response_for(&route, bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         assert_eq!(opt_ok(&loose.value.response_id), "msg_1");
     }

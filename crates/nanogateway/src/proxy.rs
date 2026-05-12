@@ -240,42 +240,56 @@ fn record_response_parts(
     span: &tracing::Span,
     loose: &nanogateway_otel::Loose<nanogateway_otel::ResponseParts>,
 ) {
-    let parts = &loose.value;
+    // `gen_ai.response.model` and `gen_ai.usage.input_tokens` are present on
+    // every variant — pull them through the common accessors so we don't
+    // repeat the calls inside each arm. `output_tokens` and the prompt-cache
+    // fields (`cache_creation.input_tokens`, `cache_read.input_tokens`) are
+    // chat-only (embeddings has no generation phase, no prompt cache) and
+    // emitted in that arm.
+    report_fallible(span, "gen_ai.response.model", loose.value.response_model());
+    let usage = loose.value.usage();
+    report_fallible(span, "gen_ai.usage.input_tokens", &usage.input);
 
-    report_fallible(span, "gen_ai.response.id", &parts.response_id);
-    report_fallible(span, "gen_ai.response.model", &parts.response_model);
-    report_fallible(
-        span,
-        "gen_ai.response.finish_reasons",
-        &parts.finish_reasons,
-    );
-    report_fallible(span, "gen_ai.usage.input_tokens", &parts.usage.input);
-    report_fallible(span, "gen_ai.usage.output_tokens", &parts.usage.output);
-    report_fallible(
-        span,
-        "gen_ai.usage.cache_read.input_tokens",
-        &parts.usage.cache_read,
-    );
-    report_fallible(
-        span,
-        "gen_ai.usage.cache_creation.input_tokens",
-        &parts.usage.cache_creation,
-    );
+    let any_value_set = match &loose.value {
+        nanogateway_otel::ResponseParts::ChatCompletion(parts) => {
+            report_fallible(span, "gen_ai.response.id", &parts.response_id);
+            report_fallible(
+                span,
+                "gen_ai.response.finish_reasons",
+                &parts.finish_reasons,
+            );
+            report_fallible(span, "gen_ai.usage.output_tokens", &parts.usage.output);
+            report_fallible(
+                span,
+                "gen_ai.usage.cache_read.input_tokens",
+                &parts.usage.cache_read,
+            );
+            report_fallible(
+                span,
+                "gen_ai.usage.cache_creation.input_tokens",
+                &parts.usage.cache_creation,
+            );
 
-    // Content field — gated on the §10.1 opt-out marker.
-    if !is_content_suppressed() {
-        report_fallible(span, "gen_ai.output.messages", &parts.messages);
-    }
+            // Content field — gated on the §10.1 opt-out marker.
+            if !is_content_suppressed() {
+                report_fallible(span, "gen_ai.output.messages", &parts.messages);
+            }
+
+            parts.response_id.is_some()
+                || parts.response_model.is_some()
+                || parts.messages.is_some()
+                || parts.finish_reasons.is_some()
+                || !parts.usage.is_empty()
+        }
+        nanogateway_otel::ResponseParts::Embeddings(parts) => {
+            parts.response_model.is_some() || !parts.usage.is_empty()
+        }
+    };
 
     // Parse-error summary (§13). Held in `response_parse_*` fields so the
     // async response-side write can't overwrite the request-side signal
     // recorded earlier in the request handler.
     if !loose.errors.is_empty() {
-        let any_value_set = parts.response_id.is_some()
-            || parts.response_model.is_some()
-            || parts.messages.is_some()
-            || parts.finish_reasons.is_some()
-            || !parts.usage.is_empty();
         let status = if any_value_set { "partial" } else { "failed" };
         span.record("nanogateway.otel.response_parse_status", status);
         let mut kinds: Vec<&'static str> = loose.errors.iter().map(|e| e.kind.as_str()).collect();
@@ -305,65 +319,78 @@ fn record_request_parts(
     span: &tracing::Span,
     loose: &nanogateway_otel::Loose<nanogateway_otel::RequestParts>,
 ) {
-    let parts = &loose.value;
-
+    // `gen_ai.request.model` is present on every variant — record it through
+    // the common accessor so we don't have to repeat the call inside each arm.
     // Body-extracted model wins over the URL-extracted model recorded earlier:
     // for OpenAI/Anthropic the model is in the body, never in the URL.
-    report_fallible(span, "gen_ai.request.model", &parts.model);
-    report_fallible(
-        span,
-        "gen_ai.request.temperature",
-        &parts.sampling.temperature,
-    );
-    report_fallible(span, "gen_ai.request.top_p", &parts.sampling.top_p);
-    report_fallible(span, "gen_ai.request.top_k", &parts.sampling.top_k);
-    report_fallible(
-        span,
-        "gen_ai.request.max_tokens",
-        &parts.sampling.max_tokens,
-    );
-    report_fallible(
-        span,
-        "gen_ai.request.frequency_penalty",
-        &parts.sampling.frequency_penalty,
-    );
-    report_fallible(
-        span,
-        "gen_ai.request.presence_penalty",
-        &parts.sampling.presence_penalty,
-    );
-    report_fallible(span, "gen_ai.request.stream", &parts.stream);
-    report_fallible(span, "gen_ai.request.seed", &parts.seed);
-    // OTel attribute values can be string arrays — JSON-encode for now;
-    // PR 12's e2e harness will assert the shape arrives intact.
-    report_fallible(span, "gen_ai.request.stop_sequences", &parts.stop_sequences);
-    report_fallible(span, "gen_ai.request.choice.count", &parts.choice_count);
-    report_fallible(span, "gen_ai.output.type", &parts.output_type);
+    report_fallible(span, "gen_ai.request.model", loose.value.model());
 
-    // Content fields — gated on the §10.1 opt-out marker.
-    let suppressed = is_content_suppressed();
-    if !suppressed {
-        report_fallible(span, "gen_ai.input.messages", &parts.messages);
-        report_fallible(
-            span,
-            "gen_ai.system_instructions",
-            &parts.system_instructions,
-        );
-        report_fallible(span, "gen_ai.tool.definitions", &parts.tool_definitions);
-    }
+    let any_value_set = match &loose.value {
+        nanogateway_otel::RequestParts::ChatCompletion(parts) => {
+            report_fallible(
+                span,
+                "gen_ai.request.temperature",
+                &parts.sampling.temperature,
+            );
+            report_fallible(span, "gen_ai.request.top_p", &parts.sampling.top_p);
+            report_fallible(span, "gen_ai.request.top_k", &parts.sampling.top_k);
+            report_fallible(
+                span,
+                "gen_ai.request.max_tokens",
+                &parts.sampling.max_tokens,
+            );
+            report_fallible(
+                span,
+                "gen_ai.request.frequency_penalty",
+                &parts.sampling.frequency_penalty,
+            );
+            report_fallible(
+                span,
+                "gen_ai.request.presence_penalty",
+                &parts.sampling.presence_penalty,
+            );
+            report_fallible(span, "gen_ai.request.stream", &parts.stream);
+            report_fallible(span, "gen_ai.request.seed", &parts.seed);
+            // OTel attribute values can be string arrays — JSON-encode for now;
+            // PR 12's e2e harness will assert the shape arrives intact.
+            report_fallible(span, "gen_ai.request.stop_sequences", &parts.stop_sequences);
+            report_fallible(span, "gen_ai.request.choice.count", &parts.choice_count);
+            report_fallible(span, "gen_ai.output.type", &parts.output_type);
+
+            // Content fields — gated on the §10.1 opt-out marker.
+            if !is_content_suppressed() {
+                report_fallible(span, "gen_ai.input.messages", &parts.messages);
+                report_fallible(
+                    span,
+                    "gen_ai.system_instructions",
+                    &parts.system_instructions,
+                );
+                report_fallible(span, "gen_ai.tool.definitions", &parts.tool_definitions);
+            }
+
+            parts.model.is_some()
+                || parts.messages.is_some()
+                || parts.system_instructions.is_some()
+                || parts.tool_definitions.is_some()
+                || !parts.sampling.is_empty()
+                || parts.stream.is_some()
+                || parts.seed.is_some()
+                || parts.stop_sequences.is_some()
+                || parts.choice_count.is_some()
+                || parts.output_type.is_some()
+        }
+        nanogateway_otel::RequestParts::Embeddings(parts) => {
+            report_fallible(
+                span,
+                "gen_ai.request.encoding_formats",
+                &parts.encoding_formats,
+            );
+            parts.model.is_some() || parts.encoding_formats.is_some()
+        }
+    };
 
     // Parse-error summary attributes (§13).
     if !loose.errors.is_empty() {
-        let any_value_set = parts.model.is_some()
-            || parts.messages.is_some()
-            || parts.system_instructions.is_some()
-            || parts.tool_definitions.is_some()
-            || !parts.sampling.is_empty()
-            || parts.stream.is_some()
-            || parts.seed.is_some()
-            || parts.stop_sequences.is_some()
-            || parts.choice_count.is_some()
-            || parts.output_type.is_some();
         let status = if any_value_set { "partial" } else { "failed" };
         span.record("nanogateway.otel.request_parse_status", status);
         // Bounded-cardinality kind set, deduplicated.
@@ -685,6 +712,7 @@ pub async fn proxy_handler(
         gen_ai.request.frequency_penalty = field::Empty,
         gen_ai.request.presence_penalty = field::Empty,
         gen_ai.request.stop_sequences = field::Empty,
+        gen_ai.request.encoding_formats = field::Empty,
         gen_ai.request.choice.count = field::Empty,
         gen_ai.output.type = field::Empty,
         gen_ai.input.messages = field::Empty,

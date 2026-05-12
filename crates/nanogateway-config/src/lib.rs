@@ -131,13 +131,15 @@ pub enum SpecialRouteKind {
     GoogleV1betaModelsGenerateContent,
     GoogleV1betaModelsStreamGenerateContent,
     OpenaiV1ChatCompletions,
+    OpenaiV1Embeddings,
     OpenaiV1Responses,
 }
 
 /// A special route that triggers model extraction and allowlist/denylist checking.
 ///
 /// The `type` determines how the model is extracted:
-/// - Body-based types (`anthropic_v1_messages`, `openai_v1_chat_completions`, `openai_v1_responses`):
+/// - Body-based types (`anthropic_v1_messages`, `openai_v1_chat_completions`,
+///   `openai_v1_embeddings`, `openai_v1_responses`):
 ///   model is extracted from the `"model"` field in the JSON request body.
 /// - URL-based types (`google_v1beta_models_generate_content`, `google_v1beta_models_stream_generate_content`,
 ///   `gcp_vertex_v1_models_generate_content`, `gcp_vertex_v1_models_stream_generate_content`):
@@ -195,6 +197,11 @@ pub enum SpecialRoute {
         #[serde(default)]
         credential: Option<Credential>,
     },
+    OpenaiV1Embeddings {
+        route: LiteralOrRegex,
+        #[serde(default)]
+        credential: Option<Credential>,
+    },
     OpenaiV1Responses {
         route: LiteralOrRegex,
         #[serde(default)]
@@ -216,6 +223,7 @@ impl SpecialRoute {
             | SpecialRoute::GoogleV1betaModelsGenerateContent { route, .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { route, .. }
             | SpecialRoute::OpenaiV1ChatCompletions { route, .. }
+            | SpecialRoute::OpenaiV1Embeddings { route, .. }
             | SpecialRoute::OpenaiV1Responses { route, .. } => route,
         }
     }
@@ -233,6 +241,7 @@ impl SpecialRoute {
             | SpecialRoute::GoogleV1betaModelsGenerateContent { credential, .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { credential, .. }
             | SpecialRoute::OpenaiV1ChatCompletions { credential, .. }
+            | SpecialRoute::OpenaiV1Embeddings { credential, .. }
             | SpecialRoute::OpenaiV1Responses { credential, .. } => credential.as_ref(),
         }
     }
@@ -256,6 +265,7 @@ impl SpecialRoute {
             // Body-based model extraction — no URL extraction.
             SpecialRoute::AnthropicV1Messages { .. }
             | SpecialRoute::OpenaiV1ChatCompletions { .. }
+            | SpecialRoute::OpenaiV1Embeddings { .. }
             | SpecialRoute::OpenaiV1Responses { .. } => None,
         }
     }
@@ -274,6 +284,7 @@ impl SpecialRoute {
 
             SpecialRoute::AnthropicV1Messages { .. }
             | SpecialRoute::OpenaiV1ChatCompletions { .. }
+            | SpecialRoute::OpenaiV1Embeddings { .. }
             | SpecialRoute::OpenaiV1Responses { .. } => false,
         }
     }
@@ -283,6 +294,7 @@ impl SpecialRoute {
         match self {
             SpecialRoute::AnthropicV1Messages { .. }
             | SpecialRoute::OpenaiV1ChatCompletions { .. }
+            | SpecialRoute::OpenaiV1Embeddings { .. }
             | SpecialRoute::OpenaiV1Responses { .. } => true,
 
             SpecialRoute::AwsBedrockConverse { .. }
@@ -891,6 +903,7 @@ mod tests {
                 "openai_v1_chat_completions",
                 SpecialRouteKind::OpenaiV1ChatCompletions,
             ),
+            ("openai_v1_embeddings", SpecialRouteKind::OpenaiV1Embeddings),
             ("openai_v1_responses", SpecialRouteKind::OpenaiV1Responses),
         ];
         #[derive(Deserialize)]

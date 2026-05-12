@@ -55,7 +55,10 @@ pub use parsers::{
     RequestParser, ResponseParser, has_request_parser, has_response_parser, parse_request_for,
     parse_response_for, request_parser_for, response_parser_for, streaming_response_parser_for,
 };
-pub use parts::{RequestParts, ResponseParts, SamplingParams, TokenUsage};
+pub use parts::{
+    ChatCompletionRequestParts, ChatCompletionResponseParts, EmbeddingsRequestParts,
+    EmbeddingsResponseParts, RequestParts, ResponseParts, SamplingParams, TokenUsage,
+};
 pub use report::{ParseSide, finish_parse_errors, report_fallible};
 pub use span_leak_detector::SpanLeakDetector;
 pub use subscriber::{
