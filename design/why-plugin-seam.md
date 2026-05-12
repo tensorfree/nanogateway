@@ -5,17 +5,12 @@
 > inline (file paths, grep commands, public docs). Where they aren't,
 > treat them as opinion, not fact.
 >
-> A fact-checking pass was done on this version (May 2026): every
-> external URL was fetched or searched, every quantitative claim about
-> a third-party project was verified against public docs, every
-> in-repo file:line reference was confirmed against the codebase, and
-> the quoted commit/PR text was confirmed against the artifacts. A
-> previous version shipped with a misattributed quote, two unverified
-> numbers, an incorrect characterization of `agentgateway` as
-> Envoy-based, and a sloppy historical claim about `tokio::AsyncRead`;
-> those have been corrected. If you find anything that's still wrong,
-> overstated, or unsourced, please flag it — accuracy matters more
-> than the argument winning.
+> A fact-checking pass has been done on this version (May 2026) —
+> external URLs fetched, third-party project claims verified against
+> public docs, in-repo references confirmed against the codebase,
+> quoted artifact text checked against the source. If you find
+> anything that's wrong, overstated, or unsourced, please flag it —
+> accuracy matters more than the argument winning.
 
 ## TL;DR
 
