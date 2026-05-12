@@ -951,6 +951,49 @@ is that the first attempt at any non-trivial system is *the design
 process*, not an early version of the final product — the act of
 building it is what teaches you what the final design needs to be.
 
+The point is especially sharp for **framework** design, which the
+literature treats as a distinct, harder discipline than building
+applications. The canonical statement is in the *Design Patterns*
+book — the Gang of Four explicitly call this out:
+
+> "applications are hard to design, toolkits are harder, and
+> frameworks are the hardest to design."
+>
+> — Gamma, Helm, Johnson, Vlissides, *Design Patterns: Elements of
+> Reusable Object-Oriented Software* (1994), Introduction
+
+And the canonical prescription for **how** to design a framework
+comes from Don Roberts and Ralph Johnson's "Evolving Frameworks: A
+Pattern Language for Developing Object-Oriented Frameworks" (1996),
+whose first pattern is **"Three Examples"**:
+
+> "The general rule is: build an application, build a second
+> application that is slightly different from the first, and
+> finally build a third application that is even more different
+> than the first two. Provided that all of the applications fall
+> within the problem domain, common abstractions will become
+> apparent."
+>
+> — Roberts & Johnson, *Evolving Frameworks*, PLoP 1996
+
+This is the literature's settled answer to "how do you design a
+framework?" — you don't, directly. You build three applications,
+look at what they share, and *extract* the framework from them.
+The frameworks that compose well are the ones that emerged from
+multiple concrete uses; the ones that don't are the ones designed
+top-down from a single use case or no use case at all. This is
+the rule of three for framework abstraction — closely related to
+(and originating) the rule of three for refactoring, which Martin
+Fowler later popularized in *Refactoring*.
+
+Our cross-plugin coordination doc is doing exactly the Three
+Examples exercise — walking the trait through 15 plugin scenarios
+to see which primitives are common, which are missing, which are
+specific to one plugin and shouldn't be in the trait. The demo
+branch with six concrete plugins is the *Plan to Throw One Away*
+pilot. Together they're the framework-design discipline Brooks,
+the GoF, and Roberts-Johnson all spent decades arguing for.
+
 Most up-front architectural work doesn't generate that kind of
 learning, which is why design discussions can feel productive
 without changing outcomes much. The teams that ship coherent
