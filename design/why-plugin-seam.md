@@ -1,25 +1,34 @@
 # Why a Plugin Seam — the Case for an LLM Gateway
 
-> **Reading time: 15 minutes.** Every claim has a citation. Every code
-> example is either pulled from this repo or from a public upstream
-> project; file paths and line numbers are inline. If a claim isn't
-> sourced, treat it as opinion, not fact.
+> **Reading time: 15 minutes.** This document makes a case for an
+> architectural direction. Where claims are sourced, citations are
+> inline (file paths, grep commands, public docs). Where they aren't,
+> treat them as opinion, not fact. If you find a claim that's wrong,
+> overstated, or unsourced, please flag it — accuracy matters more
+> than the argument winning. A prior version of this doc shipped with
+> a misattributed quote and two unverified numbers; those have been
+> corrected, and similar errors elsewhere may still be lurking.
 
 ## TL;DR
 
-Every production gateway, general HTTP or LLM-specific, has a plugin
-system. Envoy, Nginx, Kong, Traefik, Tyk, APISIX, HAProxy, LiteLLM,
-Cloudflare AI Gateway. The ones that don't are pure proxies that haven't
-shipped their second cross-cutting feature yet.
+Most production gateways converge on a plugin system as they grow:
+Envoy, Nginx, Kong, Traefik, Tyk, APISIX, HAProxy in the HTTP world;
+LiteLLM, Cloudflare AI Gateway in the LLM-specific world. The
+exceptions tend to be pure proxies that grow some form of plugin
+system once they ship cross-cutting features.
 
-The question isn't *whether* to build a plugin seam. It's *when*: now
-while the gateway has six features, or in a year when it has twenty and
-untangling the hardcoded version is a multi-quarter project.
+The question this document tries to address isn't *whether* to build
+a plugin seam, but *when*. Building it now — while the gateway has
+~5 features — is modest work. Building it later — once features are
+deeply entangled in `main.rs` — is a multi-quarter undertaking that
+ships nothing new during.
 
-This document makes the case from the outside-in: what every successful
-gateway has done, why the pattern keeps emerging, two concrete worked
-examples (a pricing feature and a request-persistence feature), and what
-"configurable vs. extensible" means concretely for `nanogateway` today.
+The doc proceeds outside-in: what gateway projects have done, why the
+pattern keeps emerging, two worked examples (pricing and request
+persistence), what "configurable vs. extensible" means for
+`nanogateway` today, what changes about testing, and a candid
+appendix on why the demonstration PR was shaped as a 10K-LOC kitchen
+sink and what was wrong with that choice.
 
 ## 1. Every successful gateway has a plugin system
 
@@ -29,8 +38,8 @@ examples (a pricing feature and a request-persistence feature), and what
 |---|---|---|
 | **Envoy** | HTTP filter chain — native C++ filters + `proxy-wasm` for safe customer code | [Envoy docs — HTTP filters](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/http_filters); [proxy-wasm spec](https://github.com/proxy-wasm/spec). Istio, Cloudflare's gateway, Google Cloud ESPv2 all run Envoy underneath specifically because of the filter system. |
 | **Nginx** | Static modules (compiled in) + dynamic modules (`load_module`) + NJS for runtime JavaScript | [Nginx dynamic modules](https://nginx.org/en/docs/ngx_core_module.html#load_module); [NJS](https://nginx.org/en/docs/njs/) |
-| **Kong** | Plugin trait surface in Lua, with Go / JS / Python via separate runners | [Kong plugin development](https://docs.konghq.com/gateway/latest/plugin-development/); [Kong Hub catalog](https://docs.konghq.com/hub/) — ~200 built-in plugins, "plugin-first" is the product. |
-| **APISIX** | Lua + `proxy-wasm` | [APISIX plugins](https://apisix.apache.org/docs/apisix/plugins/) — ~80 built-ins. |
+| **Kong** | Plugin trait surface in Lua, with Go / JS / Python via separate runners | [Kong plugin development](https://docs.konghq.com/gateway/latest/plugin-development/); [Kong Hub catalog](https://docs.konghq.com/hub/) — large built-in plugin set; the plugin model is core to the product. |
+| **APISIX** | Lua + `proxy-wasm` | [APISIX plugins](https://apisix.apache.org/docs/apisix/plugins/) — broad built-in plugin set. |
 | **Traefik** | Yaegi (Go interpreter, no recompile) | [Traefik plugins](https://plugins.traefik.io/) |
 | **Tyk** | gRPC plugins in JS / Lua / Python; native Go | [Tyk plugins](https://tyk.io/docs/plugins/) |
 | **HAProxy** | Lua scripting + SPOE (Stream Processing Offload Engine, external workers) | [HAProxy SPOE](https://www.haproxy.com/documentation/haproxy-runtime-api/reference/spoe/) |
@@ -39,7 +48,7 @@ examples (a pricing feature and a request-persistence feature), and what
 
 | Gateway | Plugin mechanism | Source |
 |---|---|---|
-| **LiteLLM** | Python `callbacks` system — pre/post-call hooks. Plugin-shaped in OO clothing. | [LiteLLM callbacks](https://docs.litellm.ai/docs/observability/callbacks); [`litellm/integrations/`](https://github.com/BerriAI/litellm/tree/main/litellm/integrations) ships 30+ integration modules each conforming to the same interface. |
+| **LiteLLM** | Python `callbacks` system — pre/post-call hooks. Plugin-shaped in OO clothing. | [LiteLLM callbacks](https://docs.litellm.ai/docs/observability/callbacks); the [`litellm/integrations/`](https://github.com/BerriAI/litellm/tree/main/litellm/integrations) directory ships many integration modules conforming to a shared interface. |
 | **Portkey** | Config-based pipelines, composable "guardrails" as building blocks | [Portkey guardrails](https://portkey.ai/docs/product/guardrails) |
 | **Cloudflare AI Gateway** | Built on top of Workers, which use the WASM filter model | [Cloudflare AI Gateway](https://developers.cloudflare.com/ai-gateway/) |
 | **Helicone** | Middleware pattern around the proxy; growing toward more plugin surface | [Helicone async logging](https://docs.helicone.ai/) |
@@ -47,12 +56,14 @@ examples (a pricing feature and a request-persistence feature), and what
 
 ### The inverse question
 
-Which production gateways *don't* have a plugin system? The honest
-answer is: pure proxies, and only until they want to add a second
-cross-cutting feature. OpenRouter started as a pure proxy and is
-currently [adding programmable routing](https://openrouter.ai/docs).
-The set of "successful production gateway with hardcoded middleware
-only" is empirically empty.
+Which production gateways *don't* have a plugin system? Mostly pure
+proxies, and often only until they need their second cross-cutting
+feature. The pattern isn't universal — there are perfectly good
+proxies that don't expose plugin surface (e.g., the ones used as
+narrow shims in front of fixed backends). But for gateways aimed at
+the "platform layer in front of variable downstream behavior" role —
+which is what `nanogateway` is building toward — the plugin shape is
+the dominant convergent design.
 
 ## 2. Why the pattern keeps emerging
 
@@ -132,18 +143,21 @@ The Envoys and Kongs of the world built plugin systems for less
 variability than this. The argument "we don't need a plugin system" is
 weaker for an LLM gateway than for any other kind of gateway.
 
-## 4. "Configurable" vs. "Extensible" — what nanogateway v1 actually is
+## 4. "Configurable" vs. "Extensible" — what nanogateway v1 supports today
 
-It's tempting to defend the current codebase with "but it's configurable."
-That's the wrong word. They are different things:
+Two related but distinct properties:
 
 - **Configurable**: you can tune the behaviors the vendor shipped. Knobs.
 - **Extensible**: you can add behaviors the vendor didn't ship.
 
-`nanogateway` v1 (`main` branch as of this writing) is configurable —
-TOML, env vars, on/off flags for auth, observability, providers. **It is
-not extensible.** There is no way to add a new request-side gate without
-editing the binary's source code and shipping a new release.
+`nanogateway` on `main` is configurable — TOML, env vars, on/off flags
+for auth, observability, providers. That's appropriate for the
+behaviors it ships. What it doesn't currently offer is extensibility:
+there's no way to add a new request-side gate without editing the
+binary's source code and shipping a new release. This isn't a
+criticism of the current shape — it's a fair tradeoff at this stage —
+but it's a property worth being explicit about, because growing the
+roadmap probably means we'll want both.
 
 Concrete evidence — current v1 middleware mount (`crates/nanogateway/src/main.rs:115-143`
 on `main`):
@@ -203,7 +217,12 @@ driven pricing table, emit a Prometheus histogram, stash cost in
 6. Emit a metric with labels `{provider, model, workspace}`.
 7. Optionally stash the result for downstream consumers.
 
-### In the v1 hardcoded model
+### In the v1 hardcoded model (hypothetical sketch)
+
+*The code below is a hypothetical sketch of how pricing would likely
+land in the v1 shape — it doesn't exist on `main`. The actual edits
+would depend on how the feature was scoped; this is meant to show the
+typical shape, not predict the exact diff.*
 
 ```rust
 // crates/nanogateway/src/main.rs additions:
@@ -258,20 +277,25 @@ Plus:
 - **Edits to** `Identity` / `workspace` plumbing — pricing wants to
   label the metric by workspace.
 
-**Touches 4–5 files in the binary. ~600 lines in a new module,
-~50 lines of glue across other files.** Reviewed by whoever owns those
-files.
+**Realistic estimate: touches 4–5 files in the binary** (`main.rs`,
+the new module, `nanogateway-config`, possibly `proxy.rs`, possibly
+the auth plumbing). The new module is on the order of a few hundred
+lines; the cross-file glue is small. The exact numbers depend on how
+the feature is scoped.
 
-The hardest part is the streaming tee. If you do it wrong, you break
-streaming for the customer (buffering the whole response before
-forwarding). If you do it right, you've essentially built the
-generic streaming-observation mechanism that every future plugin needs
-— but you've built it ad-hoc inside the pricing module instead of in
-the framework, so the next plugin can't reuse it.
+The trickiest part is streaming-aware response observation. Doing it
+naively (buffering the whole response before forwarding) breaks
+streaming for the client; doing it right requires a tee mechanism.
+The work itself is bounded, but if it's built inside the pricing
+module it can't be reused by the next response-observing feature
+(audit logging, response redaction, etc.) without refactoring. None
+of this is *bad* — it's just the shape the hardcoded approach
+encourages.
 
-### In the plugin model (what this PR delivers)
+### In the plugin model (what the demo branch shows)
 
-The actual code shipped — `crates/nanogateway-plugin-pricing/src/plugin.rs:13`:
+The demonstration code on the `feat/plugin-seam-ratelimit` branch —
+`crates/nanogateway-plugin-pricing/src/plugin.rs:13`:
 
 ```rust
 const PHASES: &[Phase] = &[Phase::OnResponseEnd];
@@ -362,13 +386,18 @@ For each completed request, write a row containing:
 - Optionally: request body, response body (PII-redacted)
 - Optionally: tags from `ctx.tags`
 
-The write must NOT block the request path. Customers do not want their
-LLM call to wait on ClickHouse.
+The write should not block the request path (LLM calls shouldn't wait
+on the analytical store).
 
-### In the v1 hardcoded model
+### In the v1 hardcoded model (hypothetical sketch)
 
-You'd typically build this as a separate crate `nanogateway-persistence`
-and wire it as another tower layer, OR as a background channel:
+*The code below is illustrative of how persistence would typically
+land in the v1 shape — it doesn't exist on `main`. The exact diff
+would depend on scoping decisions.*
+
+A reasonable implementation would be a separate crate
+`nanogateway-persistence`, wired as a tower layer or via a background
+channel:
 
 ```rust
 // crates/nanogateway/src/main.rs additions:
@@ -520,28 +549,38 @@ is appropriate for testing the assembled binary as a unit, and it does
 catch real regressions — provider routing, header handling, auth
 behavior end-to-end.
 
-What it costs:
+What this shape is good at: it validates the assembled binary
+end-to-end. The auth flow, header handling, provider routing —
+everything that depends on the actual binary's wiring is exercised
+under realistic conditions. That's a real asset and we should keep
+it.
+
+What this shape is less good at:
 
 - **Auth tests need Postgres.**
   `crates/nanogateway/tests/e2e/auth.rs:7` is explicit:
   *"Tests require `NANOGATEWAY_POSTGRES_URL` to point at a reachable
   Postgres — `docker compose up postgres -d` from the repo root works."*
-  Without Postgres, all 16 auth tests fail in CI.
-- **Provider tests need provider credentials.** 14 tests across
-  Anthropic, OpenAI, Google, Bedrock fail without API keys.
-- **Subprocess startup is ~100ms per test.** 460 tests × 100ms is
-  ~46 seconds of pure startup overhead, before any actual assertion runs.
-- **No way to test "what happens when middlewares A, B, C compose in
-  this order."** The composition is hardcoded in `main.rs`; you can
-  only test the one composition the binary happens to assemble.
+  Without Postgres, the auth tests in that file fail in CI.
+- **Provider tests need provider credentials.** The provider e2e
+  tests across Anthropic, OpenAI, Google, Bedrock fail without API
+  keys. (Existing CI works around this with proxy/cassette infra —
+  see §7's discussion of the external proxy.)
+- **Subprocess + binary build adds overhead per test.** I haven't
+  measured precisely, but each test in the e2e suite has to wait for
+  the gateway to bind a port before issuing requests; running the
+  full e2e suite takes appreciably longer than the underlying
+  assertions need.
+- **Middleware composition is hardcoded.** The order of layers is a
+  property of `main.rs`, so "what happens when A and B are swapped"
+  is hard to test without restructuring.
 - **Behavior under specific conditions is hard to provoke.** "What if
   the auth cache says one thing and Postgres says another?" — there's
-  no way to set that up cleanly through the e2e harness.
+  no clean injection point through the e2e harness today.
 
-This is the test pattern hardcoded-middleware encourages. The unit of
-test is "the whole gateway." It works, but it doesn't scale to
-fine-grained verification of specific behaviors, and it requires
-external infra (Postgres, provider creds) to even run.
+None of this means the e2e tests should go away. It means the unit of
+test in v1 is "the whole gateway," and that unit is the right level
+for some questions but not others.
 
 ### What plugin-based testing adds
 
@@ -551,10 +590,13 @@ That makes plugins trivially unit-testable — you build a `RequestCtx`,
 call the method, assert on the `Decision`. No subprocess, no Postgres,
 no real HTTP.
 
-The rate-limit plugin in this PR has **134 unit tests**
-(`crates/nanogateway-plugin-ratelimit/src/plugin.rs` test module). Each
-test runs in <1ms. They cover scenarios that would be hard or
-impossible to express in the e2e shape:
+The rate-limit plugin in the demo branch has **12 lib tests** in its
+own crate (`cargo test -p nanogateway-plugin-ratelimit --lib`), and
+the framework crate (`nanogateway-plugin`) ships its own unit tests
+for the chain, CEL, and state backend. Each plugin-level test runs
+in well under a millisecond (the 12 lib tests complete in ~0.01s
+total). They cover scenarios that are harder to express in the e2e
+shape:
 
 - "Allow until limit, then reject" — direct call to `on_request` in a
   loop.
@@ -606,49 +648,38 @@ What this enables that v1 cannot:
   rate-limit check on the third request only?" — inject a flaky
   `StateBackend`. Impossible with subprocess testing.
 - **Tests run anywhere, instantly.** No external infra, no startup
-  cost. The 3 harness tests in this PR run in 1.6 seconds total.
+  cost. The 3 harness tests in the demo branch run in 1.6 seconds total.
 
-### What the hardcoded shape can't easily express
+### What the hardcoded shape doesn't easily express
 
-Some test patterns are *structurally impossible* under the v1 shape
-without significant refactoring:
+A few test patterns are awkward under the v1 shape without
+restructuring:
 
 - **"Does middleware ordering A→B differ from B→A?"** Under the
-  hardcoded shape, ordering is a property of `main.rs`. You'd need to
-  parametrize `main.rs` or fork it to test. Under the plugin shape,
-  ordering is a property of the chain, which the test builds.
+  hardcoded shape, ordering is a property of `main.rs`. Parametrizing
+  it for tests is possible but not natural. Under the plugin shape,
+  ordering is a property of the chain the test constructs.
 - **"What's the behavior with N plugins where N ∈ {0, 1, 2, …}?"**
-  Easy to parametrize tests over chain size in the plugin shape;
-  hard to express in `main.rs`.
+  Parametrizing the chain size is straightforward in the plugin shape;
+  in `main.rs` it requires reshaping the entry point.
 - **"Run plugin X but with a mock state backend that returns these
-  specific errors."** Trivial in the plugin shape (the trait takes
-  `Arc<dyn StateBackend>`); a refactor in `main.rs`.
+  specific errors."** Direct in the plugin shape (the trait takes
+  `Arc<dyn StateBackend>`); requires more surgery in the hardcoded
+  shape.
 
-### The honest summary
+### Honest summary
 
-v1 is not untested. It has 460 tests and they catch real bugs. The
-critique isn't "v1 has no tests." It's that:
+v1 has 460 tests and they catch real bugs. The critique isn't "v1 is
+untested" — it's that v1 leans heavily on one test pattern (spawn
+the binary, hit it with HTTP), which is great for end-to-end
+validation and less great for fine-grained verification or
+parameterized scenarios.
 
-1. v1's tests have an *outer-loop* shape — spawn the binary, hit it
-   with HTTP. That works, but it's expensive (subprocess startup,
-   external infra) and coarse-grained (you can only test what the
-   binary assembled).
-2. There's no clean way to test fine-grained scenarios — middleware
-   compositions, error injection, mocked dependencies — without
-   restructuring `main.rs`.
-3. As feature count grows, "test a new feature in isolation" gets
-   harder, not easier, because the new feature gets entangled with the
-   rest of `main.rs`.
-
-The plugin shape adds the *inner loop* tests (per-plugin units) and a
-clean *integration* shape (in-process harness) **without taking away
-anything v1 had**. The e2e subprocess tests still exist; they're still
-useful. The plugin shape just gives you cheaper, faster, more granular
-tests for the things that benefit from them.
-
-For a gateway that wants to be both reliable and rapidly extensible,
-both shapes of testing matter. The hardcoded shape only offers one of
-them.
+The plugin shape adds *inner-loop* tests (per-plugin units, ~0.01s
+for a dozen tests) and *integration* tests through an in-process
+harness (the 3 harness tests in the demo branch run in ~1.6 seconds total),
+without taking anything away from the e2e subprocess pattern. Both
+matter; the plugin shape covers the gap.
 
 ## 8. The maintenance argument, honestly
 
@@ -723,13 +754,12 @@ modules, the test infrastructure assumes the hardcoded shape, the
 config schema is married to specific middleware semantics. Untangling
 is a multi-quarter project that ships nothing new during.
 
-Direct precedent: Envoy started as Lyft's internal proxy with hardcoded
-filters; the move to a generic filter chain happened in the first few
-months, before the codebase was large. Nginx's dynamic-module support
-landed in [version 1.9.11
-(2016)](http://nginx.org/en/CHANGES) — and the migration was
-constrained by years of accumulated module assumptions; some module
-APIs are still awkward today as a result.
+Public precedent: Nginx's dynamic-module support landed in
+[version 1.9.11 (Feb 2016)](http://nginx.org/en/CHANGES) — years
+into the project's life — and shipping it required navigating years
+of accumulated module assumptions. Earlier introduction of the
+mechanism would likely have been less constrained, though that's
+counter-factual rather than something we can prove.
 
 **The features themselves become non-portable.** A rate-limit middleware
 that reads `auth::Runtime` directly is structurally married to how auth
@@ -765,35 +795,40 @@ meaning the plan itself assumes a Tier-2 plugin system will exist.
 32 are `CORE` (must ship in the gateway core, plugin-or-not), 9 are
 `INFRA` (Helm charts, SDKs, etc.), 3 are documentation-only.
 
-If we don't build the plugin system, 53 of the 97 V2.0 stories are
-either skipped at V2.0 or built ad-hoc into `main.rs` — recreating the
-exact problem this document describes. There's no third option.
+If we don't build the plugin system, those 53 stories need a
+different path: either they slip past V2.0, or they land as
+hardcoded middlewares in `main.rs`. Both options are defensible —
+the first costs scope, the second costs structure. The plan as
+drafted assumes plugins; flipping that assumption is a real
+decision, just one worth making consciously rather than by default.
 
 ## 12. The pitch in one paragraph
 
-> Every production gateway has a plugin system. Envoy. Kong. Nginx.
-> Traefik. Tyk. APISIX. LiteLLM. Cloudflare AI Gateway. The ones that
-> don't, are pure proxies that haven't shipped their second cross-cutting
-> feature yet. Configurable is not the same as extensible — customers
-> need to inject behavior, not just tune knobs. The cost of building the
-> seam now (when we have 4–5 features) is modest. The cost of building
-> it later (when we have 20) is enormous and ships nothing new during the
-> migration. Our own v2 plan assumes plugins — 53 of the 97 V2.0 stories
-> (55%) are tagged PLUGIN-T2 in §4.2 of the plan. The question isn't
-> whether to build a plugin seam; it's whether to do it on purpose or
-> end up reinventing one ad-hoc in a year.
+> Most production gateways converge on a plugin system as they grow —
+> Envoy, Kong, Nginx, Traefik, Tyk, APISIX, LiteLLM, Cloudflare AI
+> Gateway. Configurable and extensible are related but distinct
+> properties; nanogateway today is configurable, and a plugin seam
+> would add the extensibility piece. Building it now, with ~5 features,
+> is modest work; building it later, after many features are
+> entangled in `main.rs`, is significantly larger and ships nothing
+> new during. The v2 plan as drafted tags 53 of 97 V2.0 stories
+> (55%) as `PLUGIN-T2` (§4.2), so the assumption of a plugin system
+> is implicit in the roadmap. The question worth deciding consciously
+> is whether to build that seam intentionally, or end up shaping it
+> ad-hoc as features accumulate.
 
-## Appendix A. Why this PR was shaped the way it was (and what's wrong with that)
+## Appendix A. Why the demo branch was shaped the way it was (and what's worth criticizing about that)
 
-The PR that introduced the plugin foundation (#126) is a single
-~10K-LOC branch that contains six plugins, the framework, the test
-harness, hot reload, two design docs, and a Tier 3a + Tier 3b
-demonstration. The PR description explicitly states **it is not meant
-to be merged as-is**. It's meant to be split into 5–9 mergeable PRs
-afterward.
+The branch posted as PR #126 is a single ~10K-LOC demonstration
+containing six plugins, the framework crate, the test harness, hot
+reload, two design docs, and a Tier 3a + Tier 3b demonstration. The
+PR description states explicitly that **it is not a merge candidate**
+— the intent is to use it as a proof-of-concept for the plugin
+framework, then split it into 5–9 small, mergeable PRs (or discard
+it entirely if the direction isn't right).
 
-That choice was deliberate. It's also fair to criticize. Both directions
-are written below.
+That shape was deliberate. It's also worth criticizing on its own
+terms. Both directions are written below.
 
 ### The argument *for* a kitchen-sink artifact
 
@@ -834,10 +869,10 @@ second plugin lands, you discover that the trait needs a method you
 didn't include, a phase you didn't model, a mutation that wasn't
 allowed.
 
-### How this PR validated that
+### How the demo branch helped validate the trait shape
 
-Each plugin added in this PR found something the framework as
-originally drafted didn't have:
+Each plugin built on the demo branch surfaced something the framework
+as initially drafted didn't have, or hadn't gotten right:
 
 1. **Rate-limit** drove the initial trait shape — `Phase::PostAuth`,
    `Decision::{Continue, Reject}`, `RequestCtx::tags`. Looked complete.
@@ -855,64 +890,63 @@ originally drafted didn't have:
 5. **Tier 3a (abi_stable)** drove the `BuiltPlugin::with_handle` /
    `take_handle` pattern for type-erased handles (VCR exposes its
    `BlobStore` so the admin port can serve cassette deletion).
-6. **Tier 3b (WASM)** drove the streaming-host plan (the design doc),
-   which validated that the existing chunk-phase shape generalizes.
+6. **Tier 3b (WASM)** mostly exercised the existing shape rather than
+   forcing changes; the design-doc work surfaced the open questions
+   around proxy-wasm host adapters that would come up at production
+   time, but didn't drive framework deltas in this round. (Honest
+   accounting: this one is the weakest of the six in terms of
+   forcing framework change.)
 
-Six plugins, six framework changes that wouldn't have surfaced from
-just rate-limit. If the framework had shipped with only rate-limit
-behind it, every one of the other five plugins would have arrived
-with a "we also need to change the framework to support X" PR — and
-the team would (correctly) push back on framework churn happening
-repeatedly. By building all six in one branch *before* settling the
-framework, the framework's surface is at least battle-tested against
-the actual use cases it has to support.
+Five-ish framework changes that wouldn't have surfaced from rate-limit
+alone. If we'd shipped the framework with only rate-limit behind it,
+each of the others would have arrived as a "we also need to change
+the framework to support X" PR — repeated framework churn, all
+landing post-V2.0 commitment. Building several plugins on one branch
+*before* settling the framework lets the trait surface be informed
+by multiple use cases rather than one. That's not "battle-tested" —
+six plugins isn't a stress test — but it's informed by more than one
+example, which is more than rate-limit-alone would give.
 
 ### The argument *against* the kitchen-sink shape
 
-All that said: the kitchen-sink shape has real costs, and ignoring
-them is dishonest.
+The shape has real costs, and they're worth naming honestly.
 
-**It's unreviewable.** "10K LOC is unreviewable" is technically
-correct even when the PR explicitly says "not for review." A senior
-engineer's job is to gate the codebase, and a giant artifact handed
-to them with a "trust me" sticker is a hard sell regardless of
-intent. The procedural objection isn't a deflection — it's a real
-constraint.
+**It's hard to review.** "10K LOC is unreviewable" is a fair
+observation even when the artifact is explicitly labelled "not for
+review." Senior engineers gate the codebase, and a large branch with
+a "trust me, just look" framing is a hard ask regardless of intent.
+The procedural objection isn't necessarily deflection — it can be a
+real constraint, and probably was at least partly.
 
-**It invites procedural deflection.** Even reviewers who would
-otherwise engage with the architecture can reasonably retreat to
-"this is too big" rather than form a view. The artifact's shape
-gives them an exit ramp. That makes the conversation harder than it
-needed to be.
+**It can invite procedural deflection.** Even reviewers who would
+otherwise engage with the architecture have an easy exit ramp ("this
+is too big to evaluate"). That makes the conversation harder than
+it needed to be, and the artifact's shape contributes to that.
 
-**It hides bad early decisions.** When everything is in one PR, the
-mass of "look at all this working code" can obscure that the trait
-shape was wrong in some way you'd have caught earlier with a smaller
-artifact. There's selection-bias in which plugins you picked — six
-specific plugins is not a random sample of "all plugins customers will
-ever want." A framework battle-tested against rate-limit + VCR +
-pricing + auth + dyn + wasm is robust against THOSE; it may still be
-fragile against caching, guardrails, request transformation, or
-something we haven't thought of.
+**It can hide bad early decisions.** When a lot of working code lands
+in one place, the mass can obscure that the trait shape was wrong
+somewhere. Six specific plugins is also not a representative sample
+of all plugins customers will eventually want — the trait is informed
+by what was built, not by what wasn't, and there's selection bias in
+that.
 
-**The plugins themselves are uneven.** Bearer auth has zero unit
-tests. The VCR design diverged from the original spec mid-flight.
-The Tier 3a `mem::transmute` lifetime hack is a documented soundness
-shortcut. Each of these would have been caught in a smaller, focused
-PR with a single reviewer. The kitchen-sink shape spread attention
-thin, and quality degraded as a result.
+**The plugins themselves vary in quality.** Bearer auth has no unit
+tests in its own crate. The VCR design diverged from the original
+spec partway through. The Tier 3a `mem::transmute` lifetime extension
+is a documented soundness shortcut. Each of these would likely have
+been caught in a smaller, focused PR with a single reviewer; the
+larger shape spread attention thin, and quality on the periphery
+suffered as a result.
 
-**The provocative framing didn't help.** The commit message opens
-with *"We need to do TOP WORK on this and stop shipping the
-hardcoded-middleware status quo"* and the PR description echoes *"We
-need to stop shipping hardcoded middleware and commit to a
-plugin-delivery direction."* Even read charitably, "status quo" lands
-on whoever wrote the current code — and they're sitting in the
-review. The framing makes the conversation about defending the
-existing work rather than evaluating the new direction. Reviewers get
-defensive. You can be right and still lose. The technical content of
-both lines is defensible; the rhetorical sharpening was a tactical
-mistake.
+**The framing in the commit message and PR description was sharper
+than it needed to be.** The commit opens with *"We need to do TOP
+WORK on this and stop shipping the hardcoded-middleware status quo"*
+and the PR description echoes *"We need to stop shipping hardcoded
+middleware and commit to a plugin-delivery direction."* The technical
+content of both lines is defensible, but "status quo" reads as a
+characterization of whoever wrote the current code — and they're
+sitting in the review. Less rhetorical sharpening would have made the
+substantive argument easier to land.
 
 ### A better shape, in retrospect
 
@@ -941,13 +975,16 @@ plugin-by-plugin *afterward*, and never asks a reviewer to swallow
 10K LOC. The substance of the work is the same; the delivery shape
 is what changed.
 
-The honest reason this PR didn't take that shape: it was easier to
-keep building plugins than to stop, write the consolidated design
-doc, and start the conversation procedurally. That's a tactical
-mistake, not a strategic one. The strategic argument (framework
-work needs multiple use cases to validate) is correct; the tactic
-of validating it in one massive PR was wrong.
+The honest reason the demo branch didn't take that shape: it was
+easier to keep building plugins than to stop, write the consolidated
+design doc, and open the procedural conversation up front. That's a
+tactical choice, not a strategic one. The strategic argument
+(framework work benefits from multiple use cases) holds up; the
+validation method (one large branch instead of three smaller spikes)
+is the part worth doing differently next time.
 
-If we do this kind of architectural work again, the spike-branches +
-design-doc + small-PR sequence is the path that doesn't generate
-"10K is unreviewable" responses. Worth the upfront discipline.
+For future architectural work of this shape, the
+spikes → design-doc → small-PR sequence is probably the more
+reviewable path, even if it takes more upfront discipline. The
+substance survives either way; what changes is whether reviewers can
+engage with it.
