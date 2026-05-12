@@ -6,9 +6,15 @@
 
 ---
 
-## Implementation status — May 2026, `feat/plugin-seam-ratelimit` demo branch
+## Status: Proposal, mostly implemented — May 2026
 
-**This doc is largely in sync with the demo branch implementation.** Specifics:
+**This document is a proposal, not a finalized spec**, although it's
+the proposal closest to a working implementation. The
+`feat/plugin-seam-ratelimit` demo branch implements most of what's
+described here. Treat the design as open to revision; the
+implementation is similarly open to feedback.
+
+Specifics:
 
 **Implemented and matches this doc:**
 - `StateBackend` trait with `incr_by`, `incr`, `get`, `set`, `delete`, `ttl`, `supports_multi_pod`, `name`, `health` — matches the trait shape described here.

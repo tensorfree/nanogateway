@@ -6,9 +6,17 @@
 
 ---
 
-## Implementation status — May 2026, `feat/plugin-seam-ratelimit` demo branch
+## Status: Proposal, needs review — May 2026
 
-**This document describes the intended design. The current demo implementation covers a subset.** What's actually in the code today vs. what this document specifies:
+**This document is a proposal, not a finalized spec.** It describes
+the intended design for the plugin trait; it has not been formally
+reviewed or signed off. The current demo implementation on the
+`feat/plugin-seam-ratelimit` branch covers a subset of what's
+proposed here. Both the proposal and the subset implementation are
+open to revision. Please review and push back where the shape doesn't
+fit your use case.
+
+What's in the demo code today vs. what this document specifies:
 
 **Implemented in the demo branch:**
 - Plugin trait with `id()`, `phases()`, `on_request()`, plus streaming-response hooks (`on_response_chunk`, `on_response_end`) and opt-in buffer flags (`wants_buffered_request`, `wants_buffered_response`).

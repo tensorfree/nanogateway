@@ -6,9 +6,14 @@
 
 ---
 
-## Implementation status — May 2026, `feat/plugin-seam-ratelimit` demo branch
+## Status: Proposal, not yet implemented — May 2026
 
-**Not implemented in the demo branch.** This document is a forward-looking design — no `nanogateway-plugin-budget` crate exists yet.
+**This document is a proposal, not a finalized spec, and there is no
+implementation yet.** The design here builds on the plugin-trait
+proposal and the rate-limit proposal; it should be reviewed in that
+context. The `feat/plugin-seam-ratelimit` demo branch does not
+contain a budget plugin — only the framework pieces a future budget
+plugin would build on.
 
 What *is* in place that a budget plugin would build on:
 - `StateBackend` trait + `RedisStateBackend` (multi-pod state, the substrate budgets need).

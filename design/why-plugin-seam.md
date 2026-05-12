@@ -68,6 +68,95 @@ the "platform layer in front of variable downstream behavior" role —
 which is what `nanogateway` is building toward — the plugin shape is
 the dominant convergent design.
 
+## 1b. What plugins actually look like — reference implementations
+
+It's one thing to say "these gateways have plugin systems"; it's
+more useful to read the actual plugin code. Each link below is a
+small, canonical plugin in the relevant system. Anyone evaluating
+this design direction should skim a few — five minutes per system
+is enough to see how each shape feels in practice.
+
+### General gateways
+
+- **Envoy — native C++ filter.** `envoyproxy/envoy-filter-example`
+  is the official starter repo; it adds a custom HTTP header and
+  ships with integration tests.
+  → [envoyproxy/envoy-filter-example](https://github.com/envoyproxy/envoy-filter-example)
+  ([http-filter-example README](https://github.com/envoyproxy/envoy-filter-example/blob/main/http-filter-example/README.md))
+
+- **Envoy — `proxy-wasm` filter in Rust.** The proxy-wasm Rust SDK's
+  HTTP-filter example. Implements `HttpContext::on_http_request_headers`,
+  reads/sets headers, returns `Action::Continue`. This is the shape
+  customer plugins would target across Envoy / Istio / Kuma / our
+  Tier 3b once proxy-wasm migration is done.
+  → [proxy-wasm/proxy-wasm-rust-sdk](https://github.com/proxy-wasm/proxy-wasm-rust-sdk)
+
+- **Kong — Lua plugin.** `key-auth` is the canonical "look at a real
+  plugin in production use" example. `handler.lua` does the auth
+  check, `schema.lua` declares the config surface. Small, complete,
+  used in every Kong deployment.
+  → [Kong/kong — `plugins/key-auth/handler.lua`](https://github.com/Kong/kong/blob/master/kong/plugins/key-auth/handler.lua) and [`schema.lua`](https://github.com/Kong/kong/blob/master/kong/plugins/key-auth/schema.lua)
+  → Template repo for custom plugins: [Kong/kong-plugin](https://github.com/Kong/kong-plugin)
+
+- **APISIX — Lua plugin.** `limit-req` is the rate-limit equivalent —
+  comparable in scope to what we built. APISIX also ships an
+  `example-plugin.lua` specifically as a "minimum viable plugin"
+  reference.
+  → [apache/apisix — `plugins/limit-req.lua`](https://github.com/apache/apisix/blob/master/apisix/plugins/limit-req.lua)
+  → [apache/apisix — `plugins/example-plugin.lua`](https://github.com/apache/apisix/blob/master/apisix/plugins/example-plugin.lua)
+
+- **Traefik — Yaegi plugin.** Plain Go source, interpreted at
+  runtime (no recompile). `traefik/plugindemo` is the official
+  reference shape: `demo.go` + `demo_test.go` + `go.mod`.
+  → [traefik/plugindemo](https://github.com/traefik/plugindemo)
+
+- **Tyk — Go plugin.** Two flavors: native Go (compiled against the
+  Tyk binary) and gRPC-based (any language). `custom-go-plugin` is
+  the starter; `tyk-plugin-demo-golang` is the canonical header-
+  injection example.
+  → [TykTechnologies/custom-go-plugin](https://github.com/TykTechnologies/custom-go-plugin)
+  → [TykTechnologies/tyk-plugin-demo-golang](https://github.com/TykTechnologies/tyk-plugin-demo-golang)
+  → [TykTechnologies/custom-plugin-examples](https://github.com/TykTechnologies/custom-plugin-examples)
+
+- **Nginx — dynamic module.** The headers-more module is the most
+  widely-deployed third-party Nginx module; loadable via
+  `load_module` since Nginx 1.9.11.
+  → [openresty/headers-more-nginx-module](https://github.com/openresty/headers-more-nginx-module)
+
+### LLM-specific gateways
+
+- **LiteLLM — Python callback.** A "custom callback" is a Python
+  class extending `CustomLogger` with hooks like `log_success_event`
+  / `log_failure_event` (sync) and `async_log_success_event` /
+  `async_log_failure_event` (async). LiteLLM's official doc walks
+  through one end-to-end.
+  → [LiteLLM custom callback docs / source](https://github.com/BerriAI/litellm/blob/main/docs/my-website/docs/observability/custom_callback.md)
+  → [`litellm/integrations/`](https://github.com/BerriAI/litellm/tree/main/litellm/integrations) (50+ shipped integrations conforming to the same interface)
+
+### Why this matters for our review
+
+Skimming any one of these makes the design space concrete in ways
+this document can't. Specifically:
+
+- **The shape is consistent across systems.** Every plugin has some
+  combination of: a config schema, a request-phase callback, a
+  response-phase callback (sometimes), and access to shared
+  capabilities (state, logging, metrics) supplied by the framework.
+  The trait surface in the demo branch is in this family.
+- **Sizes are modest.** A real plugin in production use is hundreds
+  of lines, not thousands. Most of the references above are <500
+  lines of plugin-specific logic.
+- **Customers can write them.** Every one of these systems supports
+  customer-authored plugins in their respective language. That's
+  the property `nanogateway` today doesn't have, and the property
+  the demo branch establishes.
+
+If we're going to spend serious time deciding whether to adopt a
+plugin direction, looking at how other production systems shaped
+their plugin interfaces is the highest-leverage input we can get.
+
+---
+
 ## 2. Why the pattern keeps emerging
 
 Gateways are cross-cutting infrastructure. The list of behaviors
