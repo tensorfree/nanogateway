@@ -902,12 +902,17 @@ shortcut. Each of these would have been caught in a smaller, focused
 PR with a single reviewer. The kitchen-sink shape spread attention
 thin, and quality degraded as a result.
 
-**The provocative framing didn't help.** The commit message and
-original PR description called the existing approach "v1 crap" and
-"the status quo we need to stop." Even if accurate in some technical
-sense, that framing makes the conversation about defending the team's
-existing work rather than evaluating the new direction. Reviewers
-get defensive. You can be right and still lose.
+**The provocative framing didn't help.** The commit message opens
+with *"We need to do TOP WORK on this and stop shipping the
+hardcoded-middleware status quo"* and the PR description echoes *"We
+need to stop shipping hardcoded middleware and commit to a
+plugin-delivery direction."* Even read charitably, "status quo" lands
+on whoever wrote the current code — and they're sitting in the
+review. The framing makes the conversation about defending the
+existing work rather than evaluating the new direction. Reviewers get
+defensive. You can be right and still lose. The technical content of
+both lines is defensible; the rhetorical sharpening was a tactical
+mistake.
 
 ### A better shape, in retrospect
 
