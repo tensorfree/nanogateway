@@ -925,11 +925,32 @@ terms. Both directions are written below.
 
 ### The argument *for* a kitchen-sink artifact
 
+The sharper version of the principle: **architecture decisions are
+only real if they make falsifiable predictions, and the way you
+falsify them is by building.** A trait diagram doesn't predict
+anything. A PRO/CON table doesn't predict anything. A spike
+implementation predicts "if I build a second plugin against this
+trait, will it compose cleanly or will I find a primitive I forgot?"
+— and the answer is verifiable. Everything else is, in a phrase
+that's worth retiring from architectural discourse, playing
+software architect.
+
+By that test, most "architecture work" is unfalsifiable — which is
+why it feels productive to produce and rarely changes outcomes.
+The teams that ship coherent frameworks (Tokio, axum, Bevy, the
+Rust language itself) treat "build N things against this and see
+what breaks" as the architect's actual job, not a follow-up to it.
+The Rust RFC process exists in large part to filter for this:
+reference implementations required before stabilization, precisely
+because the language team learned that design-by-debate produces
+traits that don't compose.
+
 Framework work is uniquely susceptible to "one-use-case design
 disease." When you build a framework around a single application of
 it, every assumption you make is shaped by that one application's
 needs. You don't know which parts of your trait are load-bearing and
-which are accidents until a second use case forces the question.
+which are accidents until a second use case forces the question. The
+only way to find out is to build the second use case.
 
 The history of widely-used Rust crates is full of this pattern:
 
@@ -1085,3 +1106,38 @@ spikes → design-doc → small-PR sequence is probably the more
 reviewable path, even if it takes more upfront discipline. The
 substance survives either way; what changes is whether reviewers can
 engage with it.
+
+### The harder version of the point
+
+The blunt restatement, worth keeping handy for any future "should we
+build a plugin system?" conversation:
+
+**The meeting where you talk about whether to build a plugin system
+is the wrong meeting.** The right meeting is "show me three plugin
+spikes and the gaps you found." If nobody has built the spikes,
+there's nothing to decide — any decision made in that room is based
+on opinion, not on what the trait actually demands. If the spikes
+have been built, the decision is mostly already made by what the
+spikes showed.
+
+The cross-plugin coordination doc
+(`design/cross-plugin-coordination.md`) is the artifact that doing
+this work generates — 15 use cases walked through, three concrete
+gaps identified in the trait (`Phase::OnError`, `ChunkDecision::Terminate`,
+typed `ctx.shared`), each gap predicting a specific class of plugin
+that the current trait can't express. Those predictions are
+falsifiable: build one of those plugins and either the prediction
+holds or it doesn't. That's the kind of architecture work worth
+doing.
+
+Everything else — diagrams without spikes, PRO/CON tables without
+implementations, roadmaps without prototypes, debates about whether
+to adopt a pattern before anyone's tried it — is playing software
+architect. The output feels productive to produce and rarely
+changes outcomes. Worth being honest about it, because a meaningful
+fraction of what this document set itself produced over its drafting
+history was the architect-playing kind, and the parts that turned
+out to be load-bearing are the ones grounded in concrete code (the
+reference implementations in §1b, the cross-plugin worked example
+in `cross-plugin-coordination.md` §2b, the demo branch's actual
+trait and its actual plugins).
