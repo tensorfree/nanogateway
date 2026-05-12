@@ -1,6 +1,7 @@
 ARG PROFILE="dev"
 
 FROM lukemathwalker/cargo-chef:latest-rust-1 AS chef
+ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 WORKDIR /src
 
 FROM chef AS planner
