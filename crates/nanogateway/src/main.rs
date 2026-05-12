@@ -44,7 +44,15 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let exit_code = main_inner(&mut handle).await;
+    // Wait for in-flight spans to drain, then shut down the OTLP exporter.
+    // Spans owned by background tasks (the §8 parse-and-record path in PR 8)
+    // outlive the request handler, so without this they'd be lost on SIGTERM.
+    handle.shutdown(SHUTDOWN_DRAIN_TIMEOUT).await;
+    exit_code
+}
 
+async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
     let args = cli::Args::parse();
 
     let (config, user_specified_providers) = match args.config {
@@ -78,7 +86,6 @@ async fn main() -> ExitCode {
         Ok(h) => h,
         Err(e) => {
             tracing::error!("failed to set up metrics: {e}");
-            graceful_shutdown(handle).await;
             return ExitCode::FAILURE;
         }
     };
@@ -91,7 +98,6 @@ async fn main() -> ExitCode {
         Ok(rt) => rt,
         Err(e) => {
             tracing::error!("failed to initialize auth: {e}");
-            graceful_shutdown(handle).await;
             return ExitCode::FAILURE;
         }
     };
@@ -102,7 +108,6 @@ async fn main() -> ExitCode {
             for e in &errors {
                 tracing::error!("{e}");
             }
-            graceful_shutdown(handle).await;
             return ExitCode::FAILURE;
         }
     };
@@ -172,7 +177,6 @@ async fn main() -> ExitCode {
         Ok(l) => l,
         Err(e) => {
             tracing::error!("failed to bind to {bind_address}: {e}");
-            graceful_shutdown(handle).await;
             return ExitCode::FAILURE;
         }
     };
@@ -200,7 +204,6 @@ async fn main() -> ExitCode {
             }
             Err(e) => {
                 tracing::error!("failed to bind admin listener {admin_address}: {e}");
-                graceful_shutdown(handle).await;
                 return ExitCode::FAILURE;
             }
         }
@@ -230,11 +233,9 @@ async fn main() -> ExitCode {
     };
     if let Err(e) = serve_result {
         tracing::error!("server error: {e}");
-        graceful_shutdown(handle).await;
         return ExitCode::FAILURE;
     }
 
-    graceful_shutdown(handle).await;
     ExitCode::SUCCESS
 }
 
@@ -264,11 +265,4 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-}
-
-/// Wait for in-flight spans to drain, then shut down the OTLP exporter.
-/// Spans owned by background tasks (the §8 parse-and-record path in PR 8)
-/// outlive the request handler, so without this they'd be lost on SIGTERM.
-async fn graceful_shutdown(handle: ObservabilityHandle) {
-    handle.shutdown(SHUTDOWN_DRAIN_TIMEOUT).await;
 }
