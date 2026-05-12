@@ -490,7 +490,167 @@ because:
    coordinate through a shared context, the same way Envoy filters
    coordinate through filter state.
 
-## 7. The maintenance argument, honestly
+## 7. Testability — what gets tested, and what doesn't
+
+This is the argument that's hardest to make in the abstract and easy
+to make once you look at actual test infrastructure.
+
+### What v1 testing looks like today
+
+`nanogateway` on `main` has **460 tests** (verified:
+`find crates -name "*.rs" | xargs grep -c "#\[tokio::test\]\|#\[test\]"
+| awk -F: '{s+=$2} END {print s}'`). That's not nothing — it's
+substantially more test coverage than most early-stage projects have.
+Most of those tests are in
+`crates/nanogateway/tests/e2e/` and they all share one pattern.
+
+The canonical test setup (`crates/nanogateway/tests/e2e/helpers.rs:78`):
+
+```rust
+pub struct GatewayProcess {
+    child: Child,
+    port: u16,
+}
+// ... spawn the gateway binary, wait for it to bind, hit it with HTTP
+```
+
+Each test spawns the gateway as a **subprocess**, waits for it to bind
+a port, and then hits the running binary with `reqwest`. This pattern
+is appropriate for testing the assembled binary as a unit, and it does
+catch real regressions — provider routing, header handling, auth
+behavior end-to-end.
+
+What it costs:
+
+- **Auth tests need Postgres.**
+  `crates/nanogateway/tests/e2e/auth.rs:7` is explicit:
+  *"Tests require `NANOGATEWAY_POSTGRES_URL` to point at a reachable
+  Postgres — `docker compose up postgres -d` from the repo root works."*
+  Without Postgres, all 16 auth tests fail in CI.
+- **Provider tests need provider credentials.** 14 tests across
+  Anthropic, OpenAI, Google, Bedrock fail without API keys.
+- **Subprocess startup is ~100ms per test.** 460 tests × 100ms is
+  ~46 seconds of pure startup overhead, before any actual assertion runs.
+- **No way to test "what happens when middlewares A, B, C compose in
+  this order."** The composition is hardcoded in `main.rs`; you can
+  only test the one composition the binary happens to assemble.
+- **Behavior under specific conditions is hard to provoke.** "What if
+  the auth cache says one thing and Postgres says another?" — there's
+  no way to set that up cleanly through the e2e harness.
+
+This is the test pattern hardcoded-middleware encourages. The unit of
+test is "the whole gateway." It works, but it doesn't scale to
+fine-grained verification of specific behaviors, and it requires
+external infra (Postgres, provider creds) to even run.
+
+### What plugin-based testing adds
+
+The plugin trait's input/output shape is small and well-defined:
+`async fn on_request(&self, ctx: &mut RequestCtx, phase: Phase) -> Decision`.
+That makes plugins trivially unit-testable — you build a `RequestCtx`,
+call the method, assert on the `Decision`. No subprocess, no Postgres,
+no real HTTP.
+
+The rate-limit plugin in this PR has **134 unit tests**
+(`crates/nanogateway-plugin-ratelimit/src/plugin.rs` test module). Each
+test runs in <1ms. They cover scenarios that would be hard or
+impossible to express in the e2e shape:
+
+- "Allow until limit, then reject" — direct call to `on_request` in a
+  loop.
+- "Limits are per-scope-key (alice's overflow doesn't block bob)" —
+  two `Identity` values, same plugin instance.
+- "Tier-aware limit via CEL ternary, free tier blocks at 10, pro tier
+  blocks at 100" — set `Identity.tier`, observe behavior.
+- "Fail-mode fail-open vs fail-closed when the state backend errors" —
+  inject a backend that returns errors.
+
+That's the *unit* of test the plugin shape unlocks: one plugin, one
+condition, one assertion. Subprocess not required.
+
+### The integration story: in-process gateway harness
+
+The plugin trait also enables in-process **integration** testing —
+testing multiple plugins composed through the real chain middleware,
+without spawning the binary.
+
+`crates/nanogateway-plugin/src/test_support.rs:53` ships a
+`TestGateway` builder:
+
+```rust
+let gateway = TestGateway::builder()
+    .plugin(build_ratelimit_plugin("2"))
+    .build();
+
+let resp = gateway
+    .send(request_as(alice(), Method::POST, "/v1/messages"))
+    .await;
+assert_eq!(resp.status, StatusCode::OK);
+```
+
+`crates/nanogateway-plugin-ratelimit/tests/in_process.rs` (121 lines)
+demonstrates three scenarios — limit enforcement, per-identity
+isolation, empty chain — all through the **real** chain middleware,
+no subprocess, no Postgres.
+
+What this enables that v1 cannot:
+
+- **Test plugin compositions.** Want to verify "auth then rate-limit
+  then VCR replay" works end-to-end? Build three plugins, register
+  them, send requests. ~30 lines.
+- **Test multi-gateway scenarios.** Multi-pod shared rate-limit?
+  Construct two `TestGateway` instances sharing a `StateBackend`,
+  send 60 requests to each, assert the 121st gets 429. No
+  docker-compose required.
+- **Test rare failure modes.** "What if Redis times out during a
+  rate-limit check on the third request only?" — inject a flaky
+  `StateBackend`. Impossible with subprocess testing.
+- **Tests run anywhere, instantly.** No external infra, no startup
+  cost. The 3 harness tests in this PR run in 1.6 seconds total.
+
+### What the hardcoded shape can't easily express
+
+Some test patterns are *structurally impossible* under the v1 shape
+without significant refactoring:
+
+- **"Does middleware ordering A→B differ from B→A?"** Under the
+  hardcoded shape, ordering is a property of `main.rs`. You'd need to
+  parametrize `main.rs` or fork it to test. Under the plugin shape,
+  ordering is a property of the chain, which the test builds.
+- **"What's the behavior with N plugins where N ∈ {0, 1, 2, …}?"**
+  Easy to parametrize tests over chain size in the plugin shape;
+  hard to express in `main.rs`.
+- **"Run plugin X but with a mock state backend that returns these
+  specific errors."** Trivial in the plugin shape (the trait takes
+  `Arc<dyn StateBackend>`); a refactor in `main.rs`.
+
+### The honest summary
+
+v1 is not untested. It has 460 tests and they catch real bugs. The
+critique isn't "v1 has no tests." It's that:
+
+1. v1's tests have an *outer-loop* shape — spawn the binary, hit it
+   with HTTP. That works, but it's expensive (subprocess startup,
+   external infra) and coarse-grained (you can only test what the
+   binary assembled).
+2. There's no clean way to test fine-grained scenarios — middleware
+   compositions, error injection, mocked dependencies — without
+   restructuring `main.rs`.
+3. As feature count grows, "test a new feature in isolation" gets
+   harder, not easier, because the new feature gets entangled with the
+   rest of `main.rs`.
+
+The plugin shape adds the *inner loop* tests (per-plugin units) and a
+clean *integration* shape (in-process harness) **without taking away
+anything v1 had**. The e2e subprocess tests still exist; they're still
+useful. The plugin shape just gives you cheaper, faster, more granular
+tests for the things that benefit from them.
+
+For a gateway that wants to be both reliable and rapidly extensible,
+both shapes of testing matter. The hardcoded shape only offers one of
+them.
+
+## 8. The maintenance argument, honestly
 
 The objection that "plugins are more maintenance" deserves a serious
 answer.
@@ -518,7 +678,7 @@ is **quadratic** (each feature interacts with all existing ones in
 about 6 features, the plugin approach is genuinely less maintenance,
 not more.
 
-## 8. The Tier-3 argument
+## 9. The Tier-3 argument
 
 This is the argument the hardcoded approach can't answer at all.
 
@@ -552,7 +712,7 @@ their own filters](https://www.envoyproxy.io/docs/envoy/latest/extending/extendi
 Same for Kong's plugin marketplace, Traefik's catalog, APISIX's WASM
 support.
 
-## 9. Why now, not later
+## 10. Why now, not later
 
 "We can add a plugin system later when we need one" sounds reasonable.
 It's the path of most regret. Two failure modes when you defer:
@@ -582,7 +742,7 @@ The cost of building the seam now, when there are 4–5 features to plug
 in, is modest. The cost of building it later, when there are 20, is
 enormous.
 
-## 10. The "we don't have customers asking for this" objection
+## 11. The "we don't have customers asking for this" objection
 
 Customers rarely file tickets requesting infrastructure; they file
 tickets requesting features. The infrastructure either makes those
@@ -609,7 +769,7 @@ If we don't build the plugin system, 53 of the 97 V2.0 stories are
 either skipped at V2.0 or built ad-hoc into `main.rs` — recreating the
 exact problem this document describes. There's no third option.
 
-## 11. The pitch in one paragraph
+## 12. The pitch in one paragraph
 
 > Every production gateway has a plugin system. Envoy. Kong. Nginx.
 > Traefik. Tyk. APISIX. LiteLLM. Cloudflare AI Gateway. The ones that
@@ -622,3 +782,167 @@ exact problem this document describes. There's no third option.
 > (55%) are tagged PLUGIN-T2 in §4.2 of the plan. The question isn't
 > whether to build a plugin seam; it's whether to do it on purpose or
 > end up reinventing one ad-hoc in a year.
+
+## Appendix A. Why this PR was shaped the way it was (and what's wrong with that)
+
+The PR that introduced the plugin foundation (#126) is a single
+~10K-LOC branch that contains six plugins, the framework, the test
+harness, hot reload, two design docs, and a Tier 3a + Tier 3b
+demonstration. The PR description explicitly states **it is not meant
+to be merged as-is**. It's meant to be split into 5–9 mergeable PRs
+afterward.
+
+That choice was deliberate. It's also fair to criticize. Both directions
+are written below.
+
+### The argument *for* a kitchen-sink artifact
+
+Framework work is uniquely susceptible to "one-use-case design
+disease." When you build a framework around a single application of
+it, every assumption you make is shaped by that one application's
+needs. You don't know which parts of your trait are load-bearing and
+which are accidents until a second use case forces the question.
+
+The history of widely-used Rust crates is full of this pattern:
+
+- **`tower::Service`** went through multiple iterations because the
+  first version (designed around a single use case) couldn't compose
+  cleanly for the use cases tower's authors hadn't anticipated. The
+  current shape took several years of usage to stabilize. The
+  [Service::poll_ready vs Service::call](https://docs.rs/tower-service/latest/tower_service/trait.Service.html)
+  split exists because backpressure was a use case that didn't surface
+  in the first design.
+- **`std::future::Future`** the Rust async story specifically delayed
+  stabilizing async/await for two years because the team wanted multiple
+  executor implementations and multiple application shapes to validate
+  the shared trait before locking it in.
+- **`tokio::AsyncRead` / `AsyncWrite`** were redesigned (the
+  [0.1 → 0.2 → 1.0 migration](https://tokio.rs/blog/2020-12-tokio-1-0))
+  partly because the original shape — designed around one use case —
+  didn't compose well for the rest.
+- **React Hooks** were a retrofit of class-component behavior. They
+  exist because the class-component design — built when there was
+  effectively one model of stateful component — couldn't accommodate
+  use cases (memoization, side-effect cleanup, composition) that
+  surfaced after years of class-component code.
+
+The principle this points at: **a framework's surface area is only
+trustworthy after it's been pressure-tested against multiple
+applications.** If you ship the framework + one plugin, you almost
+certainly have a framework over-fit to that one plugin. When the
+second plugin lands, you discover that the trait needs a method you
+didn't include, a phase you didn't model, a mutation that wasn't
+allowed.
+
+### How this PR validated that
+
+Each plugin added in this PR found something the framework as
+originally drafted didn't have:
+
+1. **Rate-limit** drove the initial trait shape — `Phase::PostAuth`,
+   `Decision::{Continue, Reject}`, `RequestCtx::tags`. Looked complete.
+2. **VCR** required `Decision::Reject` to be renamed `Decision::Respond`
+   because cassette replay returns success responses, not denials.
+   It also required a *response-side* phase, which didn't exist —
+   adding `Phase::OnResponseEnd` was the change.
+3. **Pricing** required the response phase to support **streaming**
+   responses, not just buffered ones. That drove the tee channel
+   (`STREAM_CHANNEL_DEPTH = 8`) and the
+   `wants_buffered_response` opt-in.
+4. **Bearer auth** required plugins to publish typed values into the
+   downstream request's `http::Extensions`. That added
+   `RequestCtx::pending_extensions` to the framework.
+5. **Tier 3a (abi_stable)** drove the `BuiltPlugin::with_handle` /
+   `take_handle` pattern for type-erased handles (VCR exposes its
+   `BlobStore` so the admin port can serve cassette deletion).
+6. **Tier 3b (WASM)** drove the streaming-host plan (the design doc),
+   which validated that the existing chunk-phase shape generalizes.
+
+Six plugins, six framework changes that wouldn't have surfaced from
+just rate-limit. If the framework had shipped with only rate-limit
+behind it, every one of the other five plugins would have arrived
+with a "we also need to change the framework to support X" PR — and
+the team would (correctly) push back on framework churn happening
+repeatedly. By building all six in one branch *before* settling the
+framework, the framework's surface is at least battle-tested against
+the actual use cases it has to support.
+
+### The argument *against* the kitchen-sink shape
+
+All that said: the kitchen-sink shape has real costs, and ignoring
+them is dishonest.
+
+**It's unreviewable.** "10K LOC is unreviewable" is technically
+correct even when the PR explicitly says "not for review." A senior
+engineer's job is to gate the codebase, and a giant artifact handed
+to them with a "trust me" sticker is a hard sell regardless of
+intent. The procedural objection isn't a deflection — it's a real
+constraint.
+
+**It invites procedural deflection.** Even reviewers who would
+otherwise engage with the architecture can reasonably retreat to
+"this is too big" rather than form a view. The artifact's shape
+gives them an exit ramp. That makes the conversation harder than it
+needed to be.
+
+**It hides bad early decisions.** When everything is in one PR, the
+mass of "look at all this working code" can obscure that the trait
+shape was wrong in some way you'd have caught earlier with a smaller
+artifact. There's selection-bias in which plugins you picked — six
+specific plugins is not a random sample of "all plugins customers will
+ever want." A framework battle-tested against rate-limit + VCR +
+pricing + auth + dyn + wasm is robust against THOSE; it may still be
+fragile against caching, guardrails, request transformation, or
+something we haven't thought of.
+
+**The plugins themselves are uneven.** Bearer auth has zero unit
+tests. The VCR design diverged from the original spec mid-flight.
+The Tier 3a `mem::transmute` lifetime hack is a documented soundness
+shortcut. Each of these would have been caught in a smaller, focused
+PR with a single reviewer. The kitchen-sink shape spread attention
+thin, and quality degraded as a result.
+
+**The provocative framing didn't help.** The commit message and
+original PR description called the existing approach "v1 crap" and
+"the status quo we need to stop." Even if accurate in some technical
+sense, that framing makes the conversation about defending the team's
+existing work rather than evaluating the new direction. Reviewers
+get defensive. You can be right and still lose.
+
+### A better shape, in retrospect
+
+A more disciplined version of the same exercise would have been:
+
+1. **Three or four "spike" branches**, each ~500-1000 LOC, each
+   implementing a single plugin against a deliberately minimal
+   trait. **Explicitly throwaway** — not merge candidates, not even
+   review candidates. Each spike is a question: "would the trait need
+   to change to support this?" The output is a list of trait deltas,
+   not code.
+2. **A short design doc** — the kind a reviewer can read in 20 minutes
+   — that consolidates the trait deltas, picks the final shape, and
+   explains the tradeoffs. Some version of this exists in the
+   `tensorzero-v2-plugin-trait-impl-summary.md` doc but is more
+   abstract.
+3. **A single small PR landing the framework** with one canonical
+   plugin (rate-limit). Reviewable in 2 hours. Lands the trait surface
+   as the seam decision, separate from any feature decisions.
+4. **Subsequent PRs landing one plugin per PR**, each ~1-2K LOC, each
+   reviewed by a feature owner. Each PR builds confidence the framework
+   shape was right.
+
+That order ships the seam in a reviewable form *first*, validates it
+plugin-by-plugin *afterward*, and never asks a reviewer to swallow
+10K LOC. The substance of the work is the same; the delivery shape
+is what changed.
+
+The honest reason this PR didn't take that shape: it was easier to
+keep building plugins than to stop, write the consolidated design
+doc, and start the conversation procedurally. That's a tactical
+mistake, not a strategic one. The strategic argument (framework
+work needs multiple use cases to validate) is correct; the tactic
+of validating it in one massive PR was wrong.
+
+If we do this kind of architectural work again, the spike-branches +
+design-doc + small-PR sequence is the path that doesn't generate
+"10K is unreviewable" responses. Worth the upfront discipline.
