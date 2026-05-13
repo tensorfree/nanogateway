@@ -1,8 +1,8 @@
 //! GCP credential resolution for nanogateway.
 //!
 //! Thin wrapper over `google-cloud-auth`'s Application Default Credentials
-//! chain. For a `Credential::Gcp` config, this crate builds a cached
-//! `Credentials` handle; per request we call `prepare_headers()` to fetch the
+//! chain. For a [`GcpCredential`] config, [`resolve`] builds a cached
+//! `Credentials` handle; per request we call [`prepare_headers`] to fetch the
 //! authorization headers (cache-hot once the token is warmed).
 
 use google_cloud_auth::credentials::{
@@ -11,7 +11,7 @@ use google_cloud_auth::credentials::{
 };
 use http::{Extensions, HeaderMap};
 use nanogateway_config::{
-    Credential, CredentialError, CredentialSource, GcpCredential, LiteralOrCredentialSource,
+    CredentialError, CredentialSource, GcpCredential, LiteralOrCredentialSource,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -26,22 +26,16 @@ pub struct ResolvedGcpCredential {
     credentials: Credentials,
 }
 
-/// Resolve a `Credential::Gcp` into a `ResolvedGcpCredential`.
+/// Resolve a [`GcpCredential`] into a [`ResolvedGcpCredential`].
 ///
 /// Startup validation: after building, this calls `.headers()` once to force
 /// the first token fetch. Any failure aborts startup with a clear error rather
 /// than deferring it to the first request. Off-GCP metadata-server fallback
 /// may block up to ~30 s when ADC is misconfigured; treat this as the "fail
 /// loudly at boot" signal.
-pub async fn resolve_gcp_credential(
-    credential: &Credential,
-) -> Result<ResolvedGcpCredential, Vec<CredentialError>> {
-    let Credential::Gcp(gcp) = credential else {
-        return Err(vec![CredentialError::GcpResolve(
-            "expected Credential::Gcp variant".to_owned(),
-        )]);
-    };
-
+///
+/// Chain walking (the `Credential::fallback` field) is handled by the caller.
+pub async fn resolve(gcp: &GcpCredential) -> Result<ResolvedGcpCredential, Vec<CredentialError>> {
     let quota_project = resolve_quota_project(
         std::env::var(GOOGLE_CLOUD_QUOTA_PROJECT_VAR)
             .ok()
@@ -247,20 +241,13 @@ mod tests {
     use tempfile::NamedTempFile;
 
     #[tokio::test]
-    async fn test_resolve_rejects_non_gcp_variant() {
-        let cred = Credential::None;
-        let err = resolve_gcp_credential(&cred).await.unwrap_err();
-        assert!(matches!(err.as_slice(), [CredentialError::GcpResolve(_)]));
-    }
-
-    #[tokio::test]
     async fn test_resolve_missing_credentials_file() {
-        let cred = Credential::Gcp(GcpCredential {
+        let gcp = GcpCredential {
             credentials_file: Some(PathBuf::from("/nonexistent/path/to/gcp.json")),
             scopes: None,
             quota_project: None,
-        });
-        let err = resolve_gcp_credential(&cred).await.unwrap_err();
+        };
+        let err = resolve(&gcp).await.unwrap_err();
         match err.as_slice() {
             [CredentialError::GcpResolve(msg)] => {
                 assert!(msg.contains("/nonexistent"), "unexpected msg: {msg}");
@@ -273,12 +260,12 @@ mod tests {
     async fn test_resolve_malformed_json() {
         let mut f = NamedTempFile::new().expect("tempfile");
         std::io::Write::write_all(&mut f, b"{ not json").expect("write");
-        let cred = Credential::Gcp(GcpCredential {
+        let gcp = GcpCredential {
             credentials_file: Some(f.path().to_path_buf()),
             scopes: None,
             quota_project: None,
-        });
-        let err = resolve_gcp_credential(&cred).await.unwrap_err();
+        };
+        let err = resolve(&gcp).await.unwrap_err();
         match err.as_slice() {
             [CredentialError::GcpResolve(msg)] => {
                 assert!(msg.contains("parsing"), "unexpected msg: {msg}");
@@ -291,12 +278,12 @@ mod tests {
     async fn test_resolve_missing_type_field() {
         let mut f = NamedTempFile::new().expect("tempfile");
         std::io::Write::write_all(&mut f, b"{\"foo\": \"bar\"}").expect("write");
-        let cred = Credential::Gcp(GcpCredential {
+        let gcp = GcpCredential {
             credentials_file: Some(f.path().to_path_buf()),
             scopes: None,
             quota_project: None,
-        });
-        let err = resolve_gcp_credential(&cred).await.unwrap_err();
+        };
+        let err = resolve(&gcp).await.unwrap_err();
         match err.as_slice() {
             [CredentialError::GcpResolve(msg)] => {
                 assert!(msg.contains("`type`"), "unexpected msg: {msg}");
@@ -309,12 +296,12 @@ mod tests {
     async fn test_resolve_unknown_type_field() {
         let mut f = NamedTempFile::new().expect("tempfile");
         std::io::Write::write_all(&mut f, b"{\"type\": \"api_key\"}").expect("write");
-        let cred = Credential::Gcp(GcpCredential {
+        let gcp = GcpCredential {
             credentials_file: Some(f.path().to_path_buf()),
             scopes: None,
             quota_project: None,
-        });
-        let err = resolve_gcp_credential(&cred).await.unwrap_err();
+        };
+        let err = resolve(&gcp).await.unwrap_err();
         match err.as_slice() {
             [CredentialError::GcpResolve(msg)] => {
                 assert!(
@@ -328,14 +315,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_resolve_quota_project_env_missing() {
-        let cred = Credential::Gcp(GcpCredential {
+        let gcp = GcpCredential {
             credentials_file: None,
             scopes: None,
             quota_project: Some(LiteralOrCredentialSource::Env(
                 "_NANOGATEWAY_GCP_TEST_UNSET_VAR_zxq".to_owned(),
             )),
-        });
-        let err = resolve_gcp_credential(&cred).await.unwrap_err();
+        };
+        let err = resolve(&gcp).await.unwrap_err();
         match err.as_slice() {
             [CredentialError::EnvVarNotFound { var_name }] => {
                 assert_eq!(var_name, "_NANOGATEWAY_GCP_TEST_UNSET_VAR_zxq");

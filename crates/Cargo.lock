@@ -1284,7 +1284,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2536,7 +2536,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "tensorzero-auth",
- "tensorzero-http 2026.5.0 (git+https://github.com/tensorzero/tensorzero?rev=fdac28cb635685f7afca5af0b5fa662fdaa42c98)",
+ "tensorzero-http",
  "tensorzero-overhead",
  "thiserror 2.0.18",
  "tokio",
@@ -2651,7 +2651,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3490,20 +3490,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "reqwest-sse-stream"
-version = "2026.5.0"
-source = "git+https://github.com/tensorzero/tensorzero?rev=fdac28cb635685f7afca5af0b5fa662fdaa42c98#fdac28cb635685f7afca5af0b5fa662fdaa42c98"
-dependencies = [
- "async-stream",
- "futures",
- "http 1.4.0",
- "http-body 1.0.1",
- "reqwest 0.13.3",
- "sse-stream",
- "thiserror 2.0.18",
-]
-
-[[package]]
 name = "ring"
 version = "0.17.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3608,7 +3594,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3667,7 +3653,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4389,13 +4375,13 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "tensorzero-auth"
 version = "2026.5.0"
-source = "git+https://github.com/tensorzero/tensorzero?rev=b7d3922eecf6a882c0b951b42befea1745ed8d0b#b7d3922eecf6a882c0b951b42befea1745ed8d0b"
+source = "git+https://github.com/tensorzero/tensorzero?rev=6e20b54f00872e19f8d4e8bf56f721ab9f73f117#6e20b54f00872e19f8d4e8bf56f721ab9f73f117"
 dependencies = [
  "axum",
  "chrono",
@@ -4428,31 +4414,7 @@ dependencies = [
  "opentelemetry-http",
  "pin-project",
  "reqwest 0.13.3",
- "reqwest-sse-stream 2026.5.0 (git+https://github.com/tensorzero/tensorzero?rev=6e20b54f00872e19f8d4e8bf56f721ab9f73f117)",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "tracing",
- "tracing-futures",
- "ts-rs",
-]
-
-[[package]]
-name = "tensorzero-http"
-version = "2026.5.0"
-source = "git+https://github.com/tensorzero/tensorzero?rev=fdac28cb635685f7afca5af0b5fa662fdaa42c98#fdac28cb635685f7afca5af0b5fa662fdaa42c98"
-dependencies = [
- "bytes",
- "chrono",
- "futures",
- "http 1.4.0",
- "http-body 1.0.1",
- "once_cell",
- "opentelemetry",
- "opentelemetry-http",
- "pin-project",
- "reqwest 0.13.3",
- "reqwest-sse-stream 2026.5.0 (git+https://github.com/tensorzero/tensorzero?rev=fdac28cb635685f7afca5af0b5fa662fdaa42c98)",
+ "reqwest-sse-stream",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -4468,7 +4430,7 @@ source = "git+https://github.com/tensorzero/tensorzero?rev=6e20b54f00872e19f8d4e
 dependencies = [
  "http 1.4.0",
  "metrics",
- "tensorzero-http 2026.5.0 (git+https://github.com/tensorzero/tensorzero?rev=6e20b54f00872e19f8d4e8bf56f721ab9f73f117)",
+ "tensorzero-http",
  "tracing",
  "tracing-subscriber",
 ]
@@ -5338,7 +5300,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
