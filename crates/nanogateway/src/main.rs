@@ -233,16 +233,17 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
     let admin_serve =
         axum::serve(admin_listener, admin_app).with_graceful_shutdown(shutdown_signal());
     let (proxy_result, admin_result) = tokio::join!(proxy_serve, admin_serve);
+    let mut res = ExitCode::SUCCESS;
     if let Err(e) = admin_result {
         tracing::error!("admin server error: {e}");
+        res = ExitCode::FAILURE;
     }
-    let serve_result = proxy_result;
-    if let Err(e) = serve_result {
+    if let Err(e) = proxy_result {
         tracing::error!("server error: {e}");
-        return ExitCode::FAILURE;
+        res = ExitCode::FAILURE;
     }
 
-    ExitCode::SUCCESS
+    res
 }
 
 /// Resolves on the first SIGINT or SIGTERM, signaling axum to drain. SIGTERM
