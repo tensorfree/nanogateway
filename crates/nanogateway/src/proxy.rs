@@ -32,6 +32,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tracing::{Instrument, field};
 
+/// Workspace name attributed to requests that arrive without authentication
+/// (i.e. when `auth.required = false`). Chosen to be distinct from any real
+/// workspace operators are likely to provision, so allowlist/denylist rules
+/// can target anonymous traffic explicitly.
 pub const UNAUTHENTICATED_WORKSPACE: &str = "tensorzero::unauthenticated";
 
 pub struct AppState {
@@ -513,8 +517,9 @@ fn parse_provider_from_path(path: &str) -> Option<(&str, &str)> {
 ///
 /// The `request_api_key` extractor is `Option`-wrapped because the auth
 /// middleware only inserts `RequestApiKeyExtension` when `auth.required =
-/// true`. When auth is disabled the extension is absent and the workspace
-/// allowlist check is skipped.
+/// true`. When auth is disabled the extension is absent and the request is
+/// treated as belonging to [`UNAUTHENTICATED_WORKSPACE`] for the workspace
+/// allowlist/denylist check.
 pub async fn proxy_handler(
     State(state): State<Arc<AppState>>,
     request_api_key: Option<Extension<RequestApiKeyExtension>>,
@@ -554,20 +559,22 @@ pub async fn proxy_handler(
         ));
     }
 
-    // Workspace allowlist/denylist — only enforced when the request carried
-    // an authenticated key (i.e. when auth is enabled and the middleware
-    // accepted the request). With auth disabled, every key is anonymous so
-    // there's no workspace to check against.
-    if let Some(Extension(ref ext)) = request_api_key
-        && !is_allowed(
-            &ext.key_info.workspace,
-            provider.workspace_allowlist.as_deref(),
-            provider.workspace_denylist.as_deref(),
-        )
-    {
+    // Workspace allowlist/denylist. When the request carried an authenticated
+    // key, check against that key's workspace. When auth is disabled and the
+    // extension is absent, attribute the request to UNAUTHENTICATED_WORKSPACE
+    // so operators can gate anonymous traffic with the same lists.
+    let workspace = request_api_key
+        .as_ref()
+        .map(|Extension(ext)| ext.key_info.workspace.as_str())
+        .unwrap_or(UNAUTHENTICATED_WORKSPACE);
+    if !is_allowed(
+        workspace,
+        provider.workspace_allowlist.as_deref(),
+        provider.workspace_denylist.as_deref(),
+    ) {
         return Ok(error_response(
             StatusCode::FORBIDDEN,
-            &format!("workspace not allowed: {}\n", ext.key_info.workspace),
+            &format!("workspace not allowed: {workspace}\n"),
         ));
     }
 

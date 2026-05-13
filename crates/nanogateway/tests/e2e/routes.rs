@@ -247,11 +247,10 @@ async fn test_route_regex_denylist() {
 }
 
 #[tokio::test]
-async fn test_workspace_denylist_ignored_when_auth_off() {
-    // The provider declares a `workspace_denylist`, but with `[auth]` off
-    // there's no authenticated workspace to check against, so the list is
-    // a no-op. Without enforcement skipping, the proxy would have no key
-    // to look up and would 401 instead.
+async fn test_workspace_denylist_blocks_unauthenticated_when_auth_off() {
+    // With `[auth]` off, anonymous requests are attributed to
+    // "tensorzero::unauthenticated", so a denylist that names that
+    // workspace should block them with a 403.
     let mock_port = start_mock_upstream();
     let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
     tmp.write_all(
@@ -260,7 +259,36 @@ async fn test_workspace_denylist_ignored_when_auth_off() {
             [providers.mock]
             hostname = "127.0.0.1:{mock_port}"
             use_tls = false
-            workspace_denylist = ["any-workspace"]
+            workspace_denylist = ["tensorzero::unauthenticated"]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/mock/health"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 403);
+}
+
+#[tokio::test]
+async fn test_workspace_denylist_allows_unauthenticated_when_auth_off() {
+    // Denylist set, but it doesn't name the unauthenticated workspace —
+    // the anonymous request should pass.
+    let mock_port = start_mock_upstream();
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            workspace_denylist = ["some-other"]
             "#
         )
         .as_bytes(),
@@ -278,10 +306,9 @@ async fn test_workspace_denylist_ignored_when_auth_off() {
 }
 
 #[tokio::test]
-async fn test_workspace_allowlist_ignored_when_auth_off() {
-    // Same shape, but for the allowlist: with auth off, anonymous requests
-    // shouldn't be filtered by a list that names workspaces nobody can
-    // claim.
+async fn test_workspace_allowlist_rejects_unauthenticated_when_auth_off() {
+    // Allowlist names something other than "tensorzero::unauthenticated"
+    // — anonymous requests should be rejected with 403.
     let mock_port = start_mock_upstream();
     let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
     tmp.write_all(
@@ -291,6 +318,35 @@ async fn test_workspace_allowlist_ignored_when_auth_off() {
             hostname = "127.0.0.1:{mock_port}"
             use_tls = false
             workspace_allowlist = ["never-matched"]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/mock/health"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 403);
+}
+
+#[tokio::test]
+async fn test_workspace_allowlist_permits_unauthenticated_when_auth_off() {
+    // Allowlist names "tensorzero::unauthenticated", which matches the
+    // anonymous-request fallback workspace, so the request passes.
+    let mock_port = start_mock_upstream();
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            workspace_allowlist = ["tensorzero::unauthenticated"]
             "#
         )
         .as_bytes(),
