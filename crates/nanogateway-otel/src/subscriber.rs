@@ -43,6 +43,7 @@ use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 use tracing::Metadata;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer;
 use tracing_subscriber::filter;
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -385,10 +386,6 @@ where
 /// (no-op); tests pass e.g. a `SpanLeakDetector`. The layer is innermost so
 /// fmt/OTel see spans in the same order as production.
 ///
-/// The match arms each build a fully-determined `Layered<...>` chain — the
-/// arms don't unify with each other, only with `set_global_default`'s
-/// `Subscriber` bound, so per-arm type inference resolves cleanly.
-///
 /// Note: routing `EnvFilter` through `dynamic_filter_fn` (inside the helper)
 /// only forwards the `Filter::enabled` hook; span-aware `RUST_LOG` directives
 /// such as `my_crate[my_span]=debug` rely on `on_new_span`/`on_record` and
@@ -404,48 +401,29 @@ fn install<L>(
 where
     L: tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync + 'static,
 {
-    // OTel and overhead layers are constructed inside each arm because their
-    // generic `S` parameter must unify with the per-arm `Layered<...>` chain;
-    // hoisting them out forces a single `S` that can't satisfy both arms.
-    // The overhead layer needs to observe every span close so it can walk
-    // the parent chain on egress (`external_span`) closes; no per-layer
-    // filter.
-    match log_format {
+    let fmt_layer = match log_format {
         LogFormat::Pretty => {
-            let subscriber = tracing_subscriber::registry()
-                .with(extra)
-                .with(apply_filter_fixing_tracing_bug(
-                    tracing_subscriber::fmt::layer(),
-                    fmt_env_filter,
-                ))
-                .with(apply_filter_fixing_tracing_bug(
-                    tracing_opentelemetry::layer().with_tracer(tracer),
-                    filter::filter_fn(accept_for_otel),
-                ))
-                .with(tensorzero_overhead::OverheadTimingLayer::new(
-                    OVERHEAD_HISTOGRAM_NAME,
-                ));
-            tracing::subscriber::set_global_default(subscriber)
-                .map_err(|e| ObservabilityError::SubscriberInit(e.to_string()))
+            apply_filter_fixing_tracing_bug(tracing_subscriber::fmt::layer(), fmt_env_filter)
+                .boxed()
         }
         LogFormat::Json => {
-            let subscriber = tracing_subscriber::registry()
-                .with(extra)
-                .with(apply_filter_fixing_tracing_bug(
-                    tracing_subscriber::fmt::layer().json(),
-                    fmt_env_filter,
-                ))
-                .with(apply_filter_fixing_tracing_bug(
-                    tracing_opentelemetry::layer().with_tracer(tracer),
-                    filter::filter_fn(accept_for_otel),
-                ))
-                .with(tensorzero_overhead::OverheadTimingLayer::new(
-                    OVERHEAD_HISTOGRAM_NAME,
-                ));
-            tracing::subscriber::set_global_default(subscriber)
-                .map_err(|e| ObservabilityError::SubscriberInit(e.to_string()))
+            apply_filter_fixing_tracing_bug(tracing_subscriber::fmt::layer().json(), fmt_env_filter)
+                .boxed()
         }
-    }
+    };
+
+    let subscriber = tracing_subscriber::registry()
+        .with(extra)
+        .with(fmt_layer)
+        .with(apply_filter_fixing_tracing_bug(
+            tracing_opentelemetry::layer().with_tracer(tracer),
+            filter::filter_fn(accept_for_otel),
+        ))
+        .with(tensorzero_overhead::OverheadTimingLayer::new(
+            OVERHEAD_HISTOGRAM_NAME,
+        ));
+    tracing::subscriber::set_global_default(subscriber)
+        .map_err(|e| ObservabilityError::SubscriberInit(e.to_string()))
 }
 
 // =============================================================================
