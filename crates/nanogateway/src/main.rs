@@ -134,6 +134,8 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
             pool: Some(runtime.pool.clone()),
             error_json: false,
             base_path: None,
+            // Use the default `Authorization` header for now
+            auth_header: None,
         });
         proxy_router =
             proxy_router.layer(from_fn_with_state(auth_state, tensorzero_auth_middleware));
