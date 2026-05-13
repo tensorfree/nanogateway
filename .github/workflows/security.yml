@@ -19,6 +19,7 @@ jobs:
   pinact:
     name: pinact
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read # Required for checkout or repository metadata reads.
     steps:
@@ -33,6 +34,7 @@ jobs:
   zizmor:
     name: zizmor
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       actions: read # Required by upload-sarif to read workflow run metadata
       contents: read # Required for checkout or repository metadata reads.
@@ -54,6 +56,7 @@ jobs:
       - pinact
       - zizmor
     runs-on: ubuntu-latest
+    timeout-minutes: 2
     steps:
       - name: Print all job results
         env:

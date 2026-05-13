@@ -1,0 +1,50 @@
+---
+title: "Disable an API key"
+description: "Permanently disables an API key so it can no longer authenticate against the gateway."
+api: "POST http://localhost:3001/v1/api_keys/{public_id}/disable"
+authMethod: "bearer"
+---
+
+## Request
+
+### Auth
+
+Requests must include an `Authorization: Bearer <token>` header, where `<token>` is the value of the `NANOGATEWAY_ADMIN_API_KEY` environment variable the gateway was started with.
+
+### Path Parameters
+
+<ParamField path="public_id" type="string" required>
+
+Public identifier of the API key to disable.
+
+The public ID is the the 12-character portion after `sk-t0-`.
+It is also returned in the `public_id` field when you retrieve an API key via the admin API.
+
+</ParamField>
+
+## Response
+
+### Body
+
+<ResponseField name="disabled_at" type="string" required>
+  Timestamp (RFC 3339) at which the key was disabled.
+</ResponseField>
+
+<RequestExample>
+
+```bash HTTP
+curl -X POST http://localhost:3001/v1/api_keys/abcdefghijkl/disable \
+  -H "Authorization: Bearer $NANOGATEWAY_ADMIN_API_KEY"
+```
+
+</RequestExample>
+
+<ResponseExample>
+
+```json 200
+{
+  "disabled_at": "2026-05-11T12:00:00Z"
+}
+```
+
+</ResponseExample>

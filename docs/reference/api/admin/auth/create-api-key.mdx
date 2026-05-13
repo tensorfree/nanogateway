@@ -1,0 +1,73 @@
+---
+title: "Create an API key"
+description: "Create a new API key for accessing the gateway."
+api: "POST http://localhost:3001/v1/api_keys"
+authMethod: "bearer"
+---
+
+<Warning>
+
+The API key can't be retrieved later. Store it safely after calling this endpoint.
+
+</Warning>
+
+## Request
+
+### Auth
+
+Requests must include an `Authorization: Bearer <token>` header, where `<token>` is the value of the `NANOGATEWAY_ADMIN_API_KEY` environment variable the gateway was started with.
+
+### Body
+
+<ParamField body="description" type="string">
+  Human-readable description for the API key.
+</ParamField>
+
+<ParamField body="expires_at" type="string">
+  Timestamp (RFC 3339) at which the key should expire. Omit for a key that never
+  expires.
+</ParamField>
+
+<ParamField body="workspace" type="string" default="default">
+  Workspace the key belongs to.
+</ParamField>
+
+## Response
+
+### Body
+
+<ResponseField name="api_key" type="string" required>
+  The newly created API key. Format: `sk-t0-<public_id>-<long_key>`.
+</ResponseField>
+
+<RequestExample>
+
+```bash HTTP
+curl -X POST http://localhost:3001/v1/api_keys \
+  -H "Authorization: Bearer $NANOGATEWAY_ADMIN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+```
+
+```bash HTTP (with optional fields)
+curl -X POST http://localhost:3001/v1/api_keys \
+  -H "Authorization: Bearer $NANOGATEWAY_ADMIN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "description": "CI pipeline",
+    "expires_at": "2027-01-01T00:00:00Z",
+    "workspace": "default"
+  }'
+```
+
+</RequestExample>
+
+<ResponseExample>
+
+```json 200
+{
+  "api_key": "sk-t0-abcdefghijkl-abcdefghijklmnopqrstuvwxyz0123456789abcdefghij"
+}
+```
+
+</ResponseExample>

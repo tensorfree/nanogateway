@@ -10,6 +10,7 @@ jobs:
   build-test-container:
     name: Build nanogateway-test container
     runs-on: namespace-profile-tensorzero-1x2
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write  # OIDC token for Namespace registry auth

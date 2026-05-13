@@ -45,6 +45,7 @@ jobs:
   test:
     name: Tests
     runs-on: namespace-profile-tensorzero-1x2
+    timeout-minutes: 30
     environment: e2e-tests
     permissions:
       contents: read

@@ -8,14 +8,14 @@
 pub mod types;
 
 use crate::extractor::{IntoGenAi, loose_extract};
-use crate::loose::{Fallible, Loose};
+use crate::loose::{Fallible, Loose, ParseErrorScope};
 use crate::parts::{
     EmbeddingsRequestParts, EmbeddingsResponseParts, RequestParts, ResponseParts, TokenUsage,
 };
 pub use types::{OpenAIEmbeddingsRequest, OpenAIEmbeddingsResponse, OpenAIEmbeddingsUsage};
 
 impl IntoGenAi<RequestParts> for OpenAIEmbeddingsRequest {
-    fn into_gen_ai(self) -> Loose<RequestParts> {
+    fn into_gen_ai(self, _scope: &ParseErrorScope) -> RequestParts {
         // Spec `gen_ai.request.encoding_formats` is string[]; OpenAI carries
         // a single value, so wrap it as a one-element vec.
         let encoding_formats: Option<Fallible<Vec<String>>> =
@@ -23,15 +23,15 @@ impl IntoGenAi<RequestParts> for OpenAIEmbeddingsRequest {
                 Fallible::Ok(s) => Fallible::Ok(vec![s]),
                 Fallible::Err(e) => Fallible::Err(e),
             });
-        Loose::ok(RequestParts::Embeddings(EmbeddingsRequestParts {
+        RequestParts::Embeddings(EmbeddingsRequestParts {
             model: self.model,
             encoding_formats,
-        }))
+        })
     }
 }
 
 impl IntoGenAi<ResponseParts> for OpenAIEmbeddingsResponse {
-    fn into_gen_ai(self) -> Loose<ResponseParts> {
+    fn into_gen_ai(self, _scope: &ParseErrorScope) -> ResponseParts {
         let usage: TokenUsage = match self.usage.and_then(Fallible::into_ok) {
             Some(u) => TokenUsage {
                 input: u.prompt_tokens,
@@ -42,14 +42,16 @@ impl IntoGenAi<ResponseParts> for OpenAIEmbeddingsResponse {
             },
             None => TokenUsage::default(),
         };
-        Loose::ok(ResponseParts::Embeddings(EmbeddingsResponseParts {
+        ResponseParts::Embeddings(EmbeddingsResponseParts {
             response_model: self.model,
             usage,
-        }))
+        })
     }
 }
 
-pub fn parse_request(bytes: &[u8]) -> Loose<RequestParts> {
+/// The `_parts` argument is unused by OpenAI's embeddings parser — it
+/// exists to match the shared [`crate::parsers::RequestParser`] signature.
+pub fn parse_request(_parts: &http::request::Parts, bytes: &[u8]) -> Loose<RequestParts> {
     loose_extract::<OpenAIEmbeddingsRequest, RequestParts>(bytes)
 }
 
@@ -63,6 +65,13 @@ mod tests {
     use crate::parsers::shared::test_helpers::{
         loose_embeddings, loose_embeddings_response, opt_ok,
     };
+
+    /// Shadow [`parse_request`] inside tests so existing assertions keep
+    /// their `parse_request(bytes)` shape — embeddings ignores headers.
+    fn parse_request(bytes: &[u8]) -> Loose<RequestParts> {
+        let parts = http::Request::new(()).into_parts().0;
+        super::parse_request(&parts, bytes)
+    }
 
     #[test]
     fn parse_request_extracts_model() {

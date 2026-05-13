@@ -164,6 +164,10 @@ pub struct ChatCompletionRequestParts {
     /// provider-specific; preserved verbatim. Not in the OTel gen_ai spec.
     #[serde(default)]
     pub reasoning: Option<Fallible<Value>>,
+
+    /// `gen_ai.conversation.id` (currently only set from `X-Claude-Code-Session-Id`)
+    #[serde(default, skip)]
+    pub conversation_id: Option<Fallible<String>>,
 }
 
 /// Embeddings-shaped request: model + encoding format(s) only. No messages,

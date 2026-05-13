@@ -9,6 +9,11 @@
     "dark": "#FF4F00"
   },
   "favicon": "/favicon.svg",
+  "api": {
+    "playground": {
+      "display": "none"
+    }
+  },
   "contextual": {
     "options": ["copy", "view", "chatgpt", "claude"]
   },
@@ -36,11 +41,7 @@
         "icon": "code",
         "pages": [
           "reference/index",
-          {
-            "group": "Configuration",
-            "icon": "wrench",
-            "pages": ["reference/configuration/index"]
-          },
+
           {
             "group": "API",
             "icon": "braces",
@@ -48,18 +49,40 @@
               "reference/api/index",
               {
                 "group": "Gateway Endpoints",
-                "pages": ["reference/api/gateway-endpoints/index"]
+                "pages": ["reference/api/gateway/index"]
               },
               {
                 "group": "Admin Endpoints",
-                "pages": ["reference/api/admin-endpoints/index"]
+                "pages": [
+                  "reference/api/admin/index",
+                  {
+                    "group": "Auth (API Keys)",
+                    "expanded": true,
+                    "pages": [
+                      "reference/api/admin/auth/create-api-key",
+                      "reference/api/admin/auth/disable-api-key",
+                      "reference/api/admin/auth/get-api-key",
+                      "reference/api/admin/auth/list-api-keys",
+                      "reference/api/admin/auth/update-api-key"
+                    ]
+                  }
+                ]
               }
             ]
           },
           {
             "group": "CLI",
             "icon": "terminal",
-            "pages": ["reference/cli/index"]
+            "pages": [
+              "reference/cli/index",
+              "reference/cli/cli-flags",
+              "reference/cli/environment-variables"
+            ]
+          },
+          {
+            "group": "Configuration",
+            "icon": "wrench",
+            "pages": ["reference/configuration/index"]
           }
         ]
       }

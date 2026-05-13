@@ -9,7 +9,6 @@ pub mod sse;
 
 use crate::loose::{Fallible, ParseErr, ParseErrorKind};
 use nanogateway_genai_types::{GenAiKnownRole, GenAiRole};
-use std::sync::Arc;
 
 // =============================================================================
 // Helpers — unwrap / propagate Fallible
@@ -42,21 +41,18 @@ pub fn ok_nonempty<T>(v: Vec<T>) -> Option<Fallible<Vec<T>>> {
 /// Map a wire-format role string to a [`GenAiRole`]. Used by both the OpenAI
 /// and Anthropic parsers — the four canonical roles overlap exactly, and an
 /// empty string is treated as a missing field rather than a custom role.
-pub fn role_to_genai(role: &str, errors: &mut Vec<Arc<ParseErr>>) -> GenAiRole {
+pub fn role_to_genai(role: &str) -> GenAiRole {
     match role {
         "user" => GenAiKnownRole::User.into(),
         "assistant" => GenAiKnownRole::Assistant.into(),
         "tool" => GenAiKnownRole::Tool.into(),
         "system" => GenAiKnownRole::System.into(),
         "" => {
-            errors.push(ParseErr::kind(ParseErrorKind::MissingRequiredField));
+            ParseErr::capture_with_kind(ParseErrorKind::MissingRequiredField);
             GenAiKnownRole::User.into()
         }
         other => {
-            errors.push(ParseErr::with_context(
-                ParseErrorKind::UnknownRole,
-                other.to_owned(),
-            ));
+            ParseErr::capture_with_context(ParseErrorKind::UnknownRole, other.to_owned());
             GenAiRole::Custom(other.to_owned())
         }
     }

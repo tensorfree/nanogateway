@@ -23,7 +23,7 @@
 pub mod types;
 
 use crate::extractor::{IntoGenAi, LooseParseFromBytes, loose_extract};
-use crate::loose::{Fallible, Loose, ParseErr, ParseErrorKind};
+use crate::loose::{Fallible, Loose, ParseErr, ParseErrorKind, ParseErrorScope};
 use crate::parts::{
     ChatCompletionRequestParts, ChatCompletionResponseParts, RequestParts, ResponseParts,
     SamplingParams, TokenUsage,
@@ -44,7 +44,6 @@ pub use types::{
 
 use crate::parsers::shared::{ok_nonempty, opt_into_ok, sse, wrap_ok};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 // =============================================================================
 // Stage 2: typed mirror -> OTel RequestParts
@@ -52,9 +51,7 @@ use std::sync::Arc;
 // =============================================================================
 
 impl IntoGenAi<RequestParts> for OpenAIChatCompletionsRequest {
-    fn into_gen_ai(self) -> Loose<RequestParts> {
-        let mut errors = Vec::new();
-
+    fn into_gen_ai(self, _scope: &ParseErrorScope) -> RequestParts {
         let sampling = SamplingParams {
             temperature: self.temperature,
             top_p: self.top_p,
@@ -97,7 +94,7 @@ impl IntoGenAi<RequestParts> for OpenAIChatCompletionsRequest {
                 let mut messages: Vec<GenAiInputMessage> = Vec::new();
                 let mut system_parts: Vec<GenAiPart> = Vec::new();
                 for msg in msgs {
-                    classify_message(msg, &mut messages, &mut system_parts, &mut errors);
+                    classify_message(msg, &mut messages, &mut system_parts);
                 }
                 (ok_nonempty(messages), ok_nonempty(system_parts))
             }
@@ -107,7 +104,7 @@ impl IntoGenAi<RequestParts> for OpenAIChatCompletionsRequest {
         let tool_definitions: Option<Fallible<Vec<GenAiToolDefinition>>> =
             self.tools.and_then(|f| match f {
                 Fallible::Ok(tools) => {
-                    let defs = convert_tools(tools, &mut errors);
+                    let defs = convert_tools(tools);
                     ok_nonempty(defs)
                 }
                 Fallible::Err(e) => Some(Fallible::Err(e)),
@@ -120,7 +117,7 @@ impl IntoGenAi<RequestParts> for OpenAIChatCompletionsRequest {
             Fallible::Err(e) => Some(Fallible::Err(e)),
         });
 
-        let parts = ChatCompletionRequestParts {
+        RequestParts::chat_completion(ChatCompletionRequestParts {
             model: self.model,
             messages,
             system_instructions,
@@ -137,12 +134,8 @@ impl IntoGenAi<RequestParts> for OpenAIChatCompletionsRequest {
             tool_choice: None,
             request_metadata: None,
             reasoning: None,
-        };
-
-        Loose {
-            value: RequestParts::chat_completion(parts),
-            errors,
-        }
+            conversation_id: None,
+        })
     }
 }
 
@@ -156,7 +149,6 @@ fn classify_message(
     msg: OpenAIMessage,
     messages: &mut Vec<GenAiInputMessage>,
     system_parts: &mut Vec<GenAiPart>,
-    errors: &mut Vec<Arc<ParseErr>>,
 ) {
     let role_str = msg
         .role
@@ -166,7 +158,7 @@ fn classify_message(
     match role_str.unwrap_or("") {
         "system" | "developer" => {
             if let Some(content) = msg.content.and_then(Fallible::into_ok) {
-                content_to_parts(content, system_parts, errors);
+                content_to_parts(content, system_parts);
             }
         }
         "tool" => {
@@ -188,14 +180,14 @@ fn classify_message(
             });
         }
         _ => {
-            let role = role_to_genai(role_str, GenAiKnownRole::User, errors);
+            let role = role_to_genai(role_str, GenAiKnownRole::User);
             let mut parts: Vec<GenAiPart> = Vec::new();
             if let Some(content) = msg.content.and_then(Fallible::into_ok) {
-                content_to_parts(content, &mut parts, errors);
+                content_to_parts(content, &mut parts);
             }
             if let Some(tool_calls) = msg.tool_calls.and_then(Fallible::into_ok) {
                 for tc in tool_calls {
-                    parts.push(convert_tool_call(tc, errors));
+                    parts.push(convert_tool_call(tc));
                 }
             }
             messages.push(GenAiInputMessage {
@@ -209,16 +201,12 @@ fn classify_message(
 
 /// Append converted parts to `out`. Single-string content becomes one `Text`
 /// part; array content becomes one part per entry.
-fn content_to_parts(
-    content: OpenAIMessageContent,
-    out: &mut Vec<GenAiPart>,
-    errors: &mut Vec<Arc<ParseErr>>,
-) {
+fn content_to_parts(content: OpenAIMessageContent, out: &mut Vec<GenAiPart>) {
     match content {
         OpenAIMessageContent::Text(s) => out.push(GenAiPart::Text { content: s }),
         OpenAIMessageContent::Parts(parts) => {
             for part in parts {
-                out.push(convert_content_part(part, errors));
+                out.push(convert_content_part(part));
             }
         }
     }
@@ -245,7 +233,7 @@ fn content_to_value(content: OpenAIMessageContent) -> Value {
     }
 }
 
-fn convert_content_part(part: OpenAIContentPart, errors: &mut Vec<Arc<ParseErr>>) -> GenAiPart {
+fn convert_content_part(part: OpenAIContentPart) -> GenAiPart {
     let type_owned = opt_into_ok(part.r#type).unwrap_or_default();
     let type_str = type_owned.as_str();
     match type_str {
@@ -272,10 +260,7 @@ fn convert_content_part(part: OpenAIContentPart, errors: &mut Vec<Arc<ParseErr>>
             }
         }
         other => {
-            errors.push(ParseErr::with_context(
-                ParseErrorKind::UnknownContentBlock,
-                other.to_owned(),
-            ));
+            ParseErr::capture_with_context(ParseErrorKind::UnknownContentBlock, other.to_owned());
             // Preserve the original shape (including the `type` tag) so
             // downstream consumers can inspect it.
             let mut obj = part.extra;
@@ -289,7 +274,7 @@ fn convert_content_part(part: OpenAIContentPart, errors: &mut Vec<Arc<ParseErr>>
     }
 }
 
-fn convert_tool_call(tc: OpenAIToolCall, errors: &mut Vec<Arc<ParseErr>>) -> GenAiPart {
+fn convert_tool_call(tc: OpenAIToolCall) -> GenAiPart {
     let (name, arguments_str) = tc
         .function
         .and_then(Fallible::into_ok)
@@ -305,10 +290,10 @@ fn convert_tool_call(tc: OpenAIToolCall, errors: &mut Vec<Arc<ParseErr>>) -> Gen
         Some(s) => match serde_json::from_str::<Value>(s) {
             Ok(v) => v,
             Err(_) => {
-                errors.push(ParseErr::with_context(
+                ParseErr::capture_with_context(
                     ParseErrorKind::ToolCallArgumentsNotJson,
                     s.to_owned(),
-                ));
+                );
                 Value::String(s.to_owned())
             }
         },
@@ -320,17 +305,11 @@ fn convert_tool_call(tc: OpenAIToolCall, errors: &mut Vec<Arc<ParseErr>>) -> Gen
     }
 }
 
-fn convert_tools(
-    tools: Vec<OpenAITool>,
-    errors: &mut Vec<Arc<ParseErr>>,
-) -> Vec<GenAiToolDefinition> {
-    tools
-        .into_iter()
-        .filter_map(|t| convert_one_tool(t, errors))
-        .collect()
+fn convert_tools(tools: Vec<OpenAITool>) -> Vec<GenAiToolDefinition> {
+    tools.into_iter().filter_map(convert_one_tool).collect()
 }
 
-fn convert_one_tool(t: OpenAITool, errors: &mut Vec<Arc<ParseErr>>) -> Option<GenAiToolDefinition> {
+fn convert_one_tool(t: OpenAITool) -> Option<GenAiToolDefinition> {
     let type_str = t
         .r#type
         .as_ref()
@@ -347,34 +326,27 @@ fn convert_one_tool(t: OpenAITool, errors: &mut Vec<Arc<ParseErr>>) -> Option<Ge
                 })
         }
         Some(other) => {
-            errors.push(ParseErr::with_context(
+            ParseErr::capture_with_context(
                 ParseErrorKind::UnknownContentBlock,
                 format!("unrecognized tool type `{other}`"),
-            ));
+            );
             None
         }
     }
 }
 
-fn role_to_genai(
-    role: Option<&str>,
-    default: GenAiKnownRole,
-    errors: &mut Vec<Arc<ParseErr>>,
-) -> GenAiRole {
+fn role_to_genai(role: Option<&str>, default: GenAiKnownRole) -> GenAiRole {
     match role {
         Some("user") => GenAiKnownRole::User.into(),
         Some("assistant") => GenAiKnownRole::Assistant.into(),
         Some("tool") => GenAiKnownRole::Tool.into(),
         Some("system") => GenAiKnownRole::System.into(),
         None | Some("") => {
-            errors.push(ParseErr::kind(ParseErrorKind::MissingRequiredField));
+            ParseErr::capture_with_kind(ParseErrorKind::MissingRequiredField);
             default.into()
         }
         Some(other) => {
-            errors.push(ParseErr::with_context(
-                ParseErrorKind::UnknownRole,
-                other.to_owned(),
-            ));
+            ParseErr::capture_with_context(ParseErrorKind::UnknownRole, other.to_owned());
             GenAiRole::Custom(other.to_owned())
         }
     }
@@ -384,7 +356,12 @@ fn role_to_genai(
 /// Delegates to [`loose_extract`], which wraps the two stages in a
 /// `ParseErrorScope` so per-field `Fallible` failures merge into
 /// `Loose<T>.errors`.
-pub fn parse_request(bytes: &[u8]) -> Loose<RequestParts> {
+///
+/// The `_parts` argument is unused by OpenAI's parser — it exists to match
+/// the shared [`crate::parsers::RequestParser`] signature, which carries
+/// the request head so provider parsers that need header-level signals
+/// (e.g. Anthropic's `X-Claude-Code-Session-Id`) can read them.
+pub fn parse_request(_parts: &http::request::Parts, bytes: &[u8]) -> Loose<RequestParts> {
     loose_extract::<OpenAIChatCompletionsRequest, RequestParts>(bytes)
 }
 
@@ -393,9 +370,7 @@ pub fn parse_request(bytes: &[u8]) -> Loose<RequestParts> {
 // =============================================================================
 
 impl IntoGenAi<ResponseParts> for OpenAIChatCompletionsResponse {
-    fn into_gen_ai(self) -> Loose<ResponseParts> {
-        let mut errors = Vec::new();
-
+    fn into_gen_ai(self, _scope: &ParseErrorScope) -> ResponseParts {
         let usage: TokenUsage = match self.usage.and_then(Fallible::into_ok) {
             Some(u) => TokenUsage {
                 input: u.prompt_tokens,
@@ -424,12 +399,12 @@ impl IntoGenAi<ResponseParts> for OpenAIChatCompletionsResponse {
                         .and_then(Fallible::as_ok)
                         .map(String::as_str)
                     {
-                        Some(s) => finish_reason_to_genai(s, &mut errors),
+                        Some(s) => finish_reason_to_genai(s),
                         None => {
                             // Mirror the missing-role handling: surface a parse signal
                             // rather than fabricating a benign `Stop`. The default
                             // remains `Stop` so the field stays populated.
-                            errors.push(ParseErr::kind(ParseErrorKind::MissingRequiredField));
+                            ParseErr::capture_with_kind(ParseErrorKind::MissingRequiredField);
                             GenAiKnownFinishReason::Stop.into()
                         }
                     };
@@ -441,14 +416,14 @@ impl IntoGenAi<ResponseParts> for OpenAIChatCompletionsResponse {
                             .as_ref()
                             .and_then(Fallible::as_ok)
                             .map(String::as_str);
-                        let role = role_to_genai(role_str, GenAiKnownRole::Assistant, &mut errors);
+                        let role = role_to_genai(role_str, GenAiKnownRole::Assistant);
                         let mut parts: Vec<GenAiPart> = Vec::new();
                         if let Some(content) = msg.content.and_then(Fallible::into_ok) {
-                            content_to_parts(content, &mut parts, &mut errors);
+                            content_to_parts(content, &mut parts);
                         }
                         if let Some(tool_calls) = msg.tool_calls.and_then(Fallible::into_ok) {
                             for tc in tool_calls {
-                                parts.push(convert_tool_call(tc, &mut errors));
+                                parts.push(convert_tool_call(tc));
                             }
                         }
                         msgs.push(GenAiOutputMessage {
@@ -469,18 +444,13 @@ impl IntoGenAi<ResponseParts> for OpenAIChatCompletionsResponse {
             Fallible::Err(e) => (Some(Fallible::Err(e)), None),
         };
 
-        let parts = ChatCompletionResponseParts {
+        ResponseParts::chat_completion(ChatCompletionResponseParts {
             messages,
             response_id: self.id,
             response_model: self.model,
             finish_reasons,
             usage,
-        };
-
-        Loose {
-            value: ResponseParts::chat_completion(parts),
-            errors,
-        }
+        })
     }
 }
 
@@ -501,17 +471,12 @@ pub fn parse_response(bytes: &[u8]) -> Loose<ResponseParts> {
 #[derive(Debug, Default)]
 pub struct OpenAIChatCompletionsStream {
     pub chunks: Vec<OpenAIChatCompletionChunk>,
-    /// Errors collected from individual `data:` payloads that failed to
-    /// JSON-parse. We don't fail the whole parse — partial streams are
-    /// recoverable (e.g. a client disconnect mid-event).
-    pub stage1_errors: Vec<Arc<ParseErr>>,
 }
 
 impl LooseParseFromBytes for OpenAIChatCompletionsStream {
-    fn loose_parse(bytes: &[u8]) -> Loose<Self> {
+    fn loose_parse(bytes: &[u8], _scope: &ParseErrorScope) -> Self {
         let events = sse::parse_events(bytes);
         let mut chunks = Vec::new();
-        let mut errors = Vec::new();
 
         for event in events {
             // OpenAI signals end-of-stream with `data: [DONE]`. Skip it
@@ -527,35 +492,23 @@ impl LooseParseFromBytes for OpenAIChatCompletionsStream {
             }
             match serde_json::from_str::<OpenAIChatCompletionChunk>(&event.data) {
                 Ok(chunk) => chunks.push(chunk),
-                Err(e) => errors.push(ParseErr::with_context(
-                    ParseErrorKind::InvalidJson,
-                    format!("openai chat completions chunk: {e}"),
-                )),
+                Err(e) => {
+                    ParseErr::capture_with_context(
+                        ParseErrorKind::InvalidJson,
+                        format!("openai chat completions chunk: {e}"),
+                    );
+                }
             }
         }
 
-        Loose {
-            value: Self {
-                chunks,
-                stage1_errors: errors,
-            },
-            errors: Vec::new(),
-        }
+        Self { chunks }
     }
 }
 
 impl IntoGenAi<ResponseParts> for OpenAIChatCompletionsStream {
-    fn into_gen_ai(self) -> Loose<ResponseParts> {
-        let stage1_errors = self.stage1_errors;
+    fn into_gen_ai(self, scope: &ParseErrorScope) -> ResponseParts {
         let aggregated = aggregate_chunks(self.chunks);
-        let mut downstream = aggregated.into_gen_ai();
-        // Prepend stage-1 errors so failure-attribution preserves order.
-        let mut errors = stage1_errors;
-        errors.append(&mut downstream.errors);
-        Loose {
-            value: downstream.value,
-            errors,
-        }
+        aggregated.into_gen_ai(scope)
     }
 }
 
@@ -728,7 +681,7 @@ fn aggregate_chunks(chunks: Vec<OpenAIChatCompletionChunk>) -> OpenAIChatComplet
 }
 
 /// Map OpenAI's `finish_reason` strings to the OTel-blessed enum.
-fn finish_reason_to_genai(s: &str, errors: &mut Vec<Arc<ParseErr>>) -> GenAiFinishReason {
+fn finish_reason_to_genai(s: &str) -> GenAiFinishReason {
     match s {
         "stop" => GenAiKnownFinishReason::Stop.into(),
         "length" => GenAiKnownFinishReason::Length.into(),
@@ -737,10 +690,7 @@ fn finish_reason_to_genai(s: &str, errors: &mut Vec<Arc<ParseErr>>) -> GenAiFini
         // responses; treat as `tool_call` per intent.
         "tool_calls" | "function_call" => GenAiKnownFinishReason::ToolCall.into(),
         other => {
-            errors.push(ParseErr::with_context(
-                ParseErrorKind::UnknownFinishReason,
-                other.to_owned(),
-            ));
+            ParseErr::capture_with_context(ParseErrorKind::UnknownFinishReason, other.to_owned());
             GenAiFinishReason::Custom(other.to_owned())
         }
     }
@@ -759,6 +709,7 @@ fn _import_anchor_for_json_macro() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extractor::with_scope;
     use crate::loose::ParseErrorScope;
     use crate::parsers::shared::test_helpers::{
         loose_chat, loose_chat_response, opt_ok, unwrap_ok,
@@ -776,15 +727,26 @@ mod tests {
         o.as_ref().and_then(Fallible::as_ok)
     }
 
+    /// Shadow the module-level [`parse_request`] inside tests so the existing
+    /// assertions can keep their `parse_request(bytes)` shape — header
+    /// signals don't matter to OpenAI's parser, so we synthesize an empty
+    /// `http::request::Parts`.
+    fn parse_request(bytes: &[u8]) -> Loose<RequestParts> {
+        let parts = http::Request::new(()).into_parts().0;
+        super::parse_request(&parts, bytes)
+    }
+
     // ---- Stage 1: byte-level (LooseParseFromBytes) -----------------------
 
     #[test]
     fn stage1_minimal_request_parses() {
         let bytes = br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
-        let loose = OpenAIChatCompletionsRequest::loose_parse(bytes);
-        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
-        assert_eq!(opt_ok(&loose.value.model), "gpt-4o");
-        assert_eq!(unwrap_ok(loose.value.messages).len(), 1);
+        let scope = ParseErrorScope::enter();
+        let req = OpenAIChatCompletionsRequest::loose_parse(bytes, &scope);
+        let errors = scope.drain();
+        assert!(errors.is_empty(), "errors: {errors:?}");
+        assert_eq!(opt_ok(&req.model), "gpt-4o");
+        assert_eq!(unwrap_ok(req.messages).len(), 1);
     }
 
     #[test]
@@ -796,26 +758,31 @@ mod tests {
             "user": "u-1",
             "service_tier": "default"
         }"#;
-        let loose = OpenAIChatCompletionsRequest::loose_parse(bytes);
-        assert!(loose.is_ok());
-        assert_eq!(opt_ok(&loose.value.model), "gpt-4o");
+        let scope = ParseErrorScope::enter();
+        let req = OpenAIChatCompletionsRequest::loose_parse(bytes, &scope);
+        let errors = scope.drain();
+        assert!(errors.is_empty());
+        assert_eq!(opt_ok(&req.model), "gpt-4o");
     }
 
     #[test]
     fn stage1_invalid_json_yields_default_with_error() {
-        let loose = OpenAIChatCompletionsRequest::loose_parse(b"not json at all");
-        assert!(!loose.is_ok());
-        assert_eq!(loose.errors.len(), 1);
-        assert_eq!(loose.errors[0].kind, ParseErrorKind::InvalidJson);
-        assert!(loose.value.model.is_none());
+        let scope = ParseErrorScope::enter();
+        let req = OpenAIChatCompletionsRequest::loose_parse(b"not json at all", &scope);
+        let errors = scope.drain();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind, ParseErrorKind::InvalidJson);
+        assert!(req.model.is_none());
         // `messages` is a `Fallible<Vec<_>>`; default is `Fallible::Ok(vec![])`.
-        assert!(unwrap_ok(loose.value.messages).is_empty());
+        assert!(unwrap_ok(req.messages).is_empty());
     }
 
     #[test]
     fn stage1_empty_body_invalid_json() {
-        let loose = OpenAIChatCompletionsRequest::loose_parse(b"");
-        assert_eq!(loose.errors[0].kind, ParseErrorKind::InvalidJson);
+        let scope = ParseErrorScope::enter();
+        let _req = OpenAIChatCompletionsRequest::loose_parse(b"", &scope);
+        let errors = scope.drain();
+        assert_eq!(errors[0].kind, ParseErrorKind::InvalidJson);
     }
 
     #[test]
@@ -868,9 +835,11 @@ mod tests {
                 {"role":"user","content":[{"type":"text","text":"part 1"}]}
             ]
         }"#;
-        let loose = OpenAIChatCompletionsRequest::loose_parse(bytes);
-        assert!(loose.is_ok());
-        assert_eq!(unwrap_ok(loose.value.messages).len(), 2);
+        let scope = ParseErrorScope::enter();
+        let req = OpenAIChatCompletionsRequest::loose_parse(bytes, &scope);
+        let errors = scope.drain();
+        assert!(errors.is_empty());
+        assert_eq!(unwrap_ok(req.messages).len(), 2);
     }
 
     // ---- Stage 2: typed mapping (IntoGenAi) ------------------------------
@@ -889,7 +858,7 @@ mod tests {
     #[test]
     fn stage2_minimal_user_message() {
         let _scope = ParseErrorScope::enter();
-        let loose = loose_chat(req("hi").into_gen_ai());
+        let loose = loose_chat(with_scope(|s| req("hi").into_gen_ai(s)));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let msgs = unwrap_ok(loose.value.messages.expect("messages"));
         assert_eq!(msgs.len(), 1);
@@ -919,7 +888,7 @@ mod tests {
             },
         );
         request.messages = Fallible::Ok(existing);
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         let sys = unwrap_ok(
             loose
                 .value
@@ -950,7 +919,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         assert_eq!(unwrap_ok(loose.value.system_instructions.unwrap()).len(), 1);
         assert!(loose.value.messages.is_none());
     }
@@ -973,7 +942,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         let msgs = unwrap_ok(loose.value.messages.unwrap());
         assert_eq!(msgs[0].role, GenAiKnownRole::Assistant.into());
         match &msgs[0].parts[0] {
@@ -1008,7 +977,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         assert_eq!(loose.errors.len(), 1);
         assert_eq!(
             loose.errors[0].kind,
@@ -1047,7 +1016,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         let msgs = unwrap_ok(loose.value.messages.unwrap());
         let parts = &msgs[0].parts;
         assert_eq!(parts.len(), 2);
@@ -1078,7 +1047,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let msgs = unwrap_ok(loose.value.messages.unwrap());
         match &msgs[0].parts[0] {
@@ -1107,7 +1076,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         let msgs = unwrap_ok(loose.value.messages.unwrap());
         assert_eq!(msgs[0].role, GenAiKnownRole::Tool.into());
         match &msgs[0].parts[0] {
@@ -1140,7 +1109,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         let msgs = unwrap_ok(loose.value.messages.unwrap());
         match &msgs[0].parts[0] {
             GenAiPart::Uri { modality, uri, .. } => {
@@ -1177,7 +1146,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         assert!(
             loose
                 .errors
@@ -1209,7 +1178,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         assert!(
             loose
                 .errors
@@ -1230,7 +1199,7 @@ mod tests {
             n: Some(Fallible::Ok(1)),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         assert!(loose.value.choice_count.is_none());
     }
 
@@ -1241,7 +1210,7 @@ mod tests {
             n: Some(Fallible::Ok(3)),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         assert_eq!(opt_ok(&loose.value.choice_count), &3u32);
     }
 
@@ -1254,7 +1223,7 @@ mod tests {
             })),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         assert_eq!(opt_ok(&loose.value.output_type), "json");
     }
 
@@ -1265,7 +1234,7 @@ mod tests {
             stop: Some(Fallible::Ok(OpenAIStop::Single("end".into()))),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         let stops = unwrap_ok(loose.value.stop_sequences.expect("stops"));
         assert_eq!(stops.len(), 1);
         assert_eq!(stops[0], "end");
@@ -1281,7 +1250,7 @@ mod tests {
             ]))),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         let stops = unwrap_ok(loose.value.stop_sequences.expect("stops"));
         assert_eq!(stops.len(), 2);
     }
@@ -1347,7 +1316,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         let r = loose.value;
         assert_eq!(ok_val(&r.sampling.temperature).copied(), Some(0.7));
         assert_eq!(ok_val(&r.sampling.top_p).copied(), Some(0.9));
@@ -1379,7 +1348,7 @@ mod tests {
             }])),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         let tools = loose.value.tool_definitions.unwrap().into_ok().unwrap();
         assert_eq!(tools.len(), 1);
         match &tools[0] {
@@ -1429,7 +1398,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         let msgs = loose.value.messages.unwrap().into_ok().unwrap();
         let parts = &msgs[0].parts;
         assert_eq!(parts.len(), 2);
@@ -1466,7 +1435,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let msgs = loose.value.messages.unwrap().into_ok().unwrap();
         match &msgs[0].parts[0] {
@@ -1501,7 +1470,7 @@ mod tests {
             }]),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         let msgs = loose.value.messages.unwrap().into_ok().unwrap();
         match &msgs[0].parts[0] {
             GenAiPart::ToolCallResponse { id, response } => {
@@ -1538,7 +1507,7 @@ mod tests {
             ])),
             ..Default::default()
         };
-        let loose = loose_chat(request.into_gen_ai());
+        let loose = loose_chat(with_scope(|s| request.into_gen_ai(s)));
         assert_eq!(loose.errors.len(), 1);
         assert_eq!(loose.errors[0].kind, ParseErrorKind::UnknownContentBlock);
         let tools = loose.value.tool_definitions.unwrap().into_ok().unwrap();
@@ -2027,8 +1996,10 @@ mod tests {
             r#"{"choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}"#,
             "[DONE]",
         ]);
-        let stream = OpenAIChatCompletionsStream::loose_parse(&bytes);
-        let aggregated = aggregate_chunks(stream.value.chunks);
+        let scope = ParseErrorScope::enter();
+        let stream = OpenAIChatCompletionsStream::loose_parse(&bytes, &scope);
+        let _ = scope.drain();
+        let aggregated = aggregate_chunks(stream.chunks);
         let choices = aggregated.choices.into_ok().expect("choices Ok");
         let choice = &choices[0];
         let msg = choice

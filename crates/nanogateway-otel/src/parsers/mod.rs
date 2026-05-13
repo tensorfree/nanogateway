@@ -25,7 +25,13 @@ use nanogateway_config::SpecialRoute;
 pub type ResponseParser = fn(&[u8]) -> Loose<ResponseParts>;
 
 /// Function pointer type for request-body parsers.
-pub type RequestParser = fn(&[u8]) -> Loose<RequestParts>;
+///
+/// Receives the request head ([`http::request::Parts`]) alongside the
+/// buffered body so per-provider parsers can lift header-level signals
+/// (currently `X-Claude-Code-Session-Id` → `gen_ai.conversation.id`)
+/// into [`RequestParts`] in the same pass as body parsing. Providers
+/// that don't need headers ignore the first argument.
+pub type RequestParser = fn(&http::request::Parts, &[u8]) -> Loose<RequestParts>;
 
 /// Returns `true` if a request-body parser exists for this route variant.
 /// `proxy_handler` consults this before reading the request body — for
@@ -49,9 +55,13 @@ pub fn request_parser_for(route: &SpecialRoute) -> Option<RequestParser> {
 /// Dispatch table for request-body parsing. Routes without a parser yield
 /// an empty `Loose` (no value, no errors) — the caller decides whether to
 /// skip the body read entirely via [`has_request_parser`].
-pub fn parse_request_for(route: &SpecialRoute, bytes: &[u8]) -> Loose<RequestParts> {
+pub fn parse_request_for(
+    route: &SpecialRoute,
+    parts: &http::request::Parts,
+    bytes: &[u8],
+) -> Loose<RequestParts> {
     match request_parser_for(route) {
-        Some(p) => p(bytes),
+        Some(p) => p(parts, bytes),
         None => Loose::ok(RequestParts::default()),
     }
 }
@@ -118,6 +128,19 @@ mod tests {
         LiteralOrRegex::Literal(s.into())
     }
 
+    fn empty_parts() -> http::request::Parts {
+        http::Request::new(()).into_parts().0
+    }
+
+    fn parts_with_header(name: &'static str, value: &str) -> http::request::Parts {
+        let mut req = http::Request::new(());
+        req.headers_mut().insert(
+            http::HeaderName::from_static(name),
+            http::HeaderValue::from_str(value).unwrap(),
+        );
+        req.into_parts().0
+    }
+
     #[test]
     fn has_request_parser_for_supported_routes() {
         assert!(has_request_parser(&SpecialRoute::OpenaiV1ChatCompletions {
@@ -143,7 +166,8 @@ mod tests {
             credential: None,
         };
         let bytes = br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
-        let loose = loose_chat(parse_request_for(&route, bytes));
+        let parts = empty_parts();
+        let loose = loose_chat(parse_request_for(&route, &parts, bytes));
         assert!(loose.is_ok());
         assert_eq!(opt_ok(&loose.value.model), "gpt-4o");
     }
@@ -155,7 +179,8 @@ mod tests {
             credential: None,
         };
         let bytes = br#"{"model":"claude-3-5-sonnet","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#;
-        let loose = loose_chat(parse_request_for(&route, bytes));
+        let parts = empty_parts();
+        let loose = loose_chat(parse_request_for(&route, &parts, bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         assert_eq!(opt_ok(&loose.value.model), "claude-3-5-sonnet");
     }
@@ -175,7 +200,8 @@ mod tests {
             credential: None,
         };
         let bytes = br#"{"model":"text-embedding-3-small","input":"hello"}"#;
-        let loose = loose_embeddings(parse_request_for(&route, bytes));
+        let parts = empty_parts();
+        let loose = loose_embeddings(parse_request_for(&route, &parts, bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         assert_eq!(opt_ok(&loose.value.model), "text-embedding-3-small");
     }
@@ -186,12 +212,79 @@ mod tests {
             route: lit("/x"),
             credential: None,
         };
+        let parts = empty_parts();
         // Unmapped routes get the default RequestParts, which is the
         // ChatCompletion variant with no fields set.
-        let loose = loose_chat(parse_request_for(&route, b"any bytes"));
+        let loose = loose_chat(parse_request_for(&route, &parts, b"any bytes"));
         assert!(loose.is_ok());
         assert!(loose.value.model.is_none());
         assert!(loose.value.messages.is_none());
+        assert!(loose.value.conversation_id.is_none());
+    }
+
+    #[test]
+    fn parse_request_for_anthropic_lifts_claude_code_session_header() {
+        let route = SpecialRoute::AnthropicV1Messages {
+            route: lit("/v1/messages"),
+            credential: None,
+        };
+        let bytes = br#"{"model":"claude-3-5-sonnet","max_tokens":1,"messages":[]}"#;
+        let parts = parts_with_header("x-claude-code-session-id", "session-abc-123");
+        let loose = loose_chat(parse_request_for(&route, &parts, bytes));
+        assert_eq!(opt_ok(&loose.value.conversation_id), "session-abc-123");
+    }
+
+    #[test]
+    fn parse_request_for_anthropic_non_utf8_session_header_records_err() {
+        use crate::loose::{Fallible, ParseErrorKind};
+
+        let route = SpecialRoute::AnthropicV1Messages {
+            route: lit("/v1/messages"),
+            credential: None,
+        };
+        let bytes = br#"{"model":"claude-3-5-sonnet","max_tokens":1,"messages":[]}"#;
+        let mut req = http::Request::new(());
+        // 0xFF is not valid in HTTP header `Visible-Ascii` ranges; insert
+        // raw bytes through `HeaderValue::from_bytes` to bypass the str-only
+        // builder and exercise the `to_str()` failure path.
+        req.headers_mut().insert(
+            http::HeaderName::from_static("x-claude-code-session-id"),
+            http::HeaderValue::from_bytes(&[0xFF, 0xFE]).unwrap(),
+        );
+        let parts = req.into_parts().0;
+        let loose = loose_chat(parse_request_for(&route, &parts, bytes));
+        assert!(matches!(
+            loose.value.conversation_id,
+            Some(Fallible::Err(_))
+        ));
+        // Exact match — `extract_conversation_id` formats the context as
+        // `"<header-name>: <ToStrError display>"`. The Display impl on
+        // `http::header::ToStrError` is the literal string below; if the
+        // `http` crate ever changes it this assertion catches the drift.
+        let err = loose
+            .errors
+            .iter()
+            .find(|e| e.kind == ParseErrorKind::UnexpectedShape)
+            .unwrap_or_else(|| panic!("no UnexpectedShape error, got {:?}", loose.errors));
+        assert_eq!(
+            err.context.as_deref(),
+            Some("x-claude-code-session-id: failed to convert header to a str"),
+        );
+    }
+
+    #[test]
+    fn parse_request_for_openai_ignores_claude_code_session_header() {
+        // The Claude Code session header is Anthropic-specific. OpenAI
+        // requests must leave `conversation_id` untouched even when the
+        // header happens to be present.
+        let route = SpecialRoute::OpenaiV1ChatCompletions {
+            route: lit("/v1/chat/completions"),
+            credential: None,
+        };
+        let bytes = br#"{"model":"gpt-4o","messages":[]}"#;
+        let parts = parts_with_header("x-claude-code-session-id", "session-xyz");
+        let loose = loose_chat(parse_request_for(&route, &parts, bytes));
+        assert!(loose.value.conversation_id.is_none());
     }
 
     #[test]

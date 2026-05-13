@@ -140,27 +140,29 @@ pub struct ParseErr {
     pub field_name: Mutex<Option<String>>,
 }
 
-/// Backwards-compatible alias for the renamed struct. Existing callers that
-/// referred to `ParseError` keep working without churn.
-pub type ParseError = ParseErr;
-
 impl ParseErr {
     /// Construct a shared `ParseErr` with a kind and no context.
-    pub fn kind(kind: ParseErrorKind) -> Arc<Self> {
-        Arc::new(Self {
+    /// Pushes the error to the active `ParseErrorScope`
+    pub fn capture_with_kind(kind: ParseErrorKind) -> Arc<Self> {
+        let this = Arc::new(Self {
             kind,
             context: None,
             field_name: Mutex::new(None),
-        })
+        });
+        push_parse_err(Arc::clone(&this));
+        this
     }
 
     /// Construct a shared `ParseErr` with a kind and a context string.
-    pub fn with_context(kind: ParseErrorKind, context: impl Into<String>) -> Arc<Self> {
-        Arc::new(Self {
+    /// Pushes the error to the active `ParseErrorScope`
+    pub fn capture_with_context(kind: ParseErrorKind, context: impl Into<String>) -> Arc<Self> {
+        let this = Arc::new(Self {
             kind,
             context: Some(context.into()),
             field_name: Mutex::new(None),
-        })
+        });
+        push_parse_err(Arc::clone(&this));
+        this
     }
 
     /// Read the lazily-attached field name. Cheap; clones the inner `String`
@@ -402,8 +404,8 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for Fallible<T> {
         match serde_json::from_value::<T>(value) {
             Ok(v) => Ok(Self::Ok(v)),
             Err(e) => {
-                let err = ParseErr::with_context(ParseErrorKind::UnexpectedShape, e.to_string());
-                push_parse_err(Arc::clone(&err));
+                let err =
+                    ParseErr::capture_with_context(ParseErrorKind::UnexpectedShape, e.to_string());
                 Ok(Self::Err(err))
             }
         }
@@ -456,10 +458,7 @@ impl Drop for ParseErrorScope {
     }
 }
 
-/// Append a parse error to the active scope, if any. No-op when no scope is
-/// active — used both by `Fallible<T>::deserialize` and by stage-2 mapping
-/// code that wants its errors to flow through the same channel.
-pub fn push_parse_err(err: Arc<ParseErr>) {
+fn push_parse_err(err: Arc<ParseErr>) {
     PARSE_ERRORS.with(|cell| {
         if let Some(top) = cell.borrow_mut().last_mut() {
             top.push(err);
@@ -483,9 +482,25 @@ mod tests {
         assert!(l.is_ok());
     }
 
+    fn err(kind: ParseErrorKind) -> Arc<ParseErr> {
+        Arc::new(ParseErr {
+            kind,
+            context: None,
+            field_name: Mutex::new(None),
+        })
+    }
+
+    fn err_with_context(kind: ParseErrorKind, context: &str) -> Arc<ParseErr> {
+        Arc::new(ParseErr {
+            kind,
+            context: Some(context.to_owned()),
+            field_name: Mutex::new(None),
+        })
+    }
+
     #[test]
     fn map_preserves_errors() {
-        let l = Loose::with_error(1u32, ParseErr::kind(ParseErrorKind::Other));
+        let l = Loose::with_error(1u32, err(ParseErrorKind::Other));
         let mapped = l.map(|x| x + 1);
         assert_eq!(mapped.value, 2);
         assert_eq!(mapped.errors.len(), 1);
@@ -494,14 +509,11 @@ mod tests {
 
     #[test]
     fn and_then_merges_errors_in_order() {
-        let l = Loose::with_error(
-            1u32,
-            ParseErr::with_context(ParseErrorKind::InvalidJson, "first"),
-        );
+        let l = Loose::with_error(1u32, err_with_context(ParseErrorKind::InvalidJson, "first"));
         let chained = l.and_then(|x| {
             Loose::with_error(
                 x.to_string(),
-                ParseErr::with_context(ParseErrorKind::UnknownRole, "second"),
+                err_with_context(ParseErrorKind::UnknownRole, "second"),
             )
         });
         assert_eq!(chained.value, "1");
@@ -514,7 +526,7 @@ mod tests {
 
     #[test]
     fn and_then_runs_even_when_prior_stage_had_errors() {
-        let l: Loose<u32> = Loose::empty_with_error(ParseErr::kind(ParseErrorKind::InvalidJson));
+        let l: Loose<u32> = Loose::empty_with_error(err(ParseErrorKind::InvalidJson));
         let chained = l.and_then(|x| Loose::ok(x + 100));
         assert_eq!(chained.value, 100);
         assert_eq!(chained.errors.len(), 1);
@@ -524,16 +536,15 @@ mod tests {
     #[test]
     fn push_error_appends() {
         let l = Loose::ok(0u32)
-            .push_error(ParseErr::kind(ParseErrorKind::Other))
-            .push_error(ParseErr::kind(ParseErrorKind::UnknownRole));
+            .push_error(err(ParseErrorKind::Other))
+            .push_error(err(ParseErrorKind::UnknownRole));
         assert_eq!(l.errors.len(), 2);
         assert!(!l.is_ok());
     }
 
     #[test]
     fn empty_with_error_uses_default_value() {
-        let l: Loose<Vec<u32>> =
-            Loose::empty_with_error(ParseErr::kind(ParseErrorKind::InvalidJson));
+        let l: Loose<Vec<u32>> = Loose::empty_with_error(err(ParseErrorKind::InvalidJson));
         assert!(l.value.is_empty());
         assert_eq!(l.errors.len(), 1);
     }
@@ -604,16 +615,16 @@ mod tests {
     #[test]
     fn push_outside_scope_is_noop() {
         // No scope active; pushing must not panic.
-        push_parse_err(ParseErr::kind(ParseErrorKind::Other));
+        push_parse_err(err(ParseErrorKind::Other));
     }
 
     #[test]
     fn nested_scopes_route_to_innermost() {
         let outer = ParseErrorScope::enter();
-        push_parse_err(ParseErr::kind(ParseErrorKind::Other));
+        push_parse_err(err(ParseErrorKind::Other));
         {
             let inner = ParseErrorScope::enter();
-            push_parse_err(ParseErr::kind(ParseErrorKind::InvalidJson));
+            push_parse_err(err(ParseErrorKind::InvalidJson));
             let inner_errs = inner.drain();
             assert_eq!(inner_errs.len(), 1);
             assert_eq!(inner_errs[0].kind, ParseErrorKind::InvalidJson);

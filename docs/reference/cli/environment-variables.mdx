@@ -1,0 +1,42 @@
+---
+title: "Environment Variables"
+description: "Environment variables read by the gateway at startup."
+---
+
+## Gateway Behavior
+
+The gateway uses the following environment variables:
+
+<ParamField path="NANOGATEWAY_ADMIN_API_KEY">
+
+Bearer token used to authenticate requests to the [Admin API](/reference/api/admin). Only read when `auth.enabled = true` in the configuration file. When set, the admin REST API is exposed on the `--admin-bind-address` port; when unset, the admin REST API is disabled (proxy authentication still runs against Postgres).
+
+</ParamField>
+
+<ParamField path="NANOGATEWAY_POSTGRES_URL">
+
+Postgres connection string used by features like auth. Required when `auth.enabled = true` in the configuration file; otherwise ignored.
+
+**Example:** `postgres://user:password@host:5432/dbname`
+
+</ParamField>
+
+<ParamField path="NANOGATEWAY_POSTGRES_MIGRATIONS_URL">
+
+Postgres connection string used to run the Postgres migrations. Defaults to the value of `NANOGATEWAY_POSTGRES_URL`. Set this to a different URL if you want migrations to run with separate credentials (e.g. a higher-privilege migrator role).
+
+**Example:** `postgres://migrator:password@host:5432/dbname`
+
+</ParamField>
+
+<ParamField path="NANOGATEWAY_POSTGRES_CONNECTION_POOL_SIZE" default="10">
+
+Maximum number of connections in the Postgres pool used by the gateway.
+
+**Example:** `NANOGATEWAY_POSTGRES_CONNECTION_POOL_SIZE=20`
+
+</ParamField>
+
+## Provider Credentials
+
+TODO

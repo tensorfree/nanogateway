@@ -1,8 +1,9 @@
 use axum::body::Body;
 use axum::extract::{Extension, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, StatusCode};
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HeaderName};
+use http::request::Parts;
 use metrics::counter;
 use nanogateway_aws::{ResolvedAwsCredential, sign_request};
 use nanogateway_config::{
@@ -327,6 +328,10 @@ fn record_request_parts(
 
     let any_value_set = match &loose.value {
         nanogateway_otel::RequestParts::ChatCompletion(parts) => {
+            // Header-sourced conversation id (Anthropic's
+            // `X-Claude-Code-Session-Id`). `Fallible` because the header
+            // value can fail UTF-8 conversion.
+            report_fallible(span, "gen_ai.conversation.id", &parts.conversation_id);
             report_fallible(
                 span,
                 "gen_ai.request.temperature",
@@ -378,6 +383,7 @@ fn record_request_parts(
                 || parts.stop_sequences.is_some()
                 || parts.choice_count.is_some()
                 || parts.output_type.is_some()
+                || parts.conversation_id.is_some()
         }
         nanogateway_otel::RequestParts::Embeddings(parts) => {
             report_fallible(
@@ -424,18 +430,20 @@ fn parse_provider_from_path(path: &str) -> Option<(&str, &str)> {
 /// identified by the first path segment.
 ///
 /// The `request_api_key` extractor is `Option`-wrapped because the auth
-/// middleware only inserts `RequestApiKeyExtension` when `[auth] enabled =
+/// middleware only inserts `RequestApiKeyExtension` when `auth.required =
 /// true`. When auth is disabled the extension is absent and the workspace
 /// allowlist check is skipped.
 pub async fn proxy_handler(
     State(state): State<Arc<AppState>>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
     request_api_key: Option<Extension<RequestApiKeyExtension>>,
+    parts: Parts,
     body: Bytes,
 ) -> Result<axum::response::Response, StatusCode> {
     counter!("nanogateway_request_total").increment(1);
+
+    let method = &parts.method;
+    let uri = &parts.uri;
+    let headers = &parts.headers;
 
     // Parse provider from path.
     let Some((provider_name, path_without_provider)) = parse_provider_from_path(uri.path()) else {
@@ -584,7 +592,7 @@ pub async fn proxy_handler(
     // and reqwest derives `Host` (HTTP/1.1) or `:authority` (HTTP/2) from the request URL.
     // Setting `host` explicitly conflicts with `:authority` over HTTP/2 and some upstreams
     // (notably Google's) respond with PROTOCOL_ERROR.
-    let mut upstream_headers = filter_proxy_headers(&headers, state.config.auth.enabled);
+    let mut upstream_headers = filter_proxy_headers(headers, state.config.auth.required);
 
     // Inject credential (insert overrides any matching downstream header).
     match credential {
@@ -702,6 +710,7 @@ pub async fn proxy_handler(
         otel.status_code = field::Empty,
         gen_ai.provider.name = %gen_ai_provider_name,
         gen_ai.operation.name = %operation_name,
+        gen_ai.conversation.id = field::Empty,
         gen_ai.request.model = field::Empty,
         gen_ai.request.stream = field::Empty,
         gen_ai.request.seed = field::Empty,
@@ -754,7 +763,7 @@ pub async fn proxy_handler(
     if let Some(idx) = matched_special_route_index {
         let route = &provider.special_routes[idx];
         if has_request_parser(route) {
-            let loose = parse_request_for(route, &body);
+            let loose = parse_request_for(route, &parts, &body);
             record_request_parts(&inner_span, &loose);
         }
     }
@@ -767,7 +776,7 @@ pub async fn proxy_handler(
 
     let upstream_req = state
         .http_client
-        .request(method, &upstream_url)
+        .request(method.clone(), &upstream_url)
         .headers(upstream_headers);
 
     let send_span = inner_span.clone();

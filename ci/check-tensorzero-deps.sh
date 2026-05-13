@@ -24,7 +24,7 @@ for i in "${!REPO_NAMES[@]}"; do
     repo_url="${REPO_URLS[$i]}"
     repo_dir="$TEMP_DIR/${repo_name//\//_}"
     echo "Cloning $repo_name..."
-    git clone --quiet "$repo_url" "$repo_dir"
+    git clone --filter=blob:none --no-checkout --quiet "$repo_url" "$repo_dir"
 done
 
 # Track if we found any issues.

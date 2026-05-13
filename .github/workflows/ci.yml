@@ -7,6 +7,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_INCREMENTAL: 0
 
@@ -46,6 +50,7 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.rust == 'true' || github.event_name == 'merge_group' }}
     runs-on: namespace-profile-tensorzero-1x2
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write  # OIDC token for Namespace runner auth
@@ -70,6 +75,7 @@ jobs:
       - run: cargo deny check
         working-directory: crates
       - run: ./ci/check-tensorzero-deps.sh
+        timeout-minutes: 3
 
   build-gateway-container:
     needs: changes
@@ -125,6 +131,7 @@ jobs:
       - build-test-container
       - test
     runs-on: ubuntu-latest
+    timeout-minutes: 2
     steps:
       - name: Print all job results
         env:
