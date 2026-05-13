@@ -86,6 +86,36 @@ where
     }
 }
 
+/// Loose-parse from a pre-parsed [`serde_json::Value`] into a typed Rust
+/// mirror. Mirrors [`LooseParseFromBytes`] for callers that have already
+/// converted the body to a `Value` (e.g. `proxy_handler` parses the request
+/// body once for both model extraction and OTel parsing).
+///
+/// The blanket impl below covers every JSON-shaped mirror, so providers don't
+/// write a body for this trait either — request parsers just declare the
+/// usual serde derives.
+pub trait LooseParseFromValue: Sized {
+    fn loose_parse_from_value(value: &serde_json::Value, scope: &ParseErrorScope) -> Self;
+}
+
+/// `Value → Self` only — the caller has already validated the JSON syntax, so
+/// failures here are exclusively shape mismatches and surface as
+/// [`ParseErrorKind::UnexpectedShape`].
+impl<T> LooseParseFromValue for T
+where
+    T: Default + DeserializeOwned,
+{
+    fn loose_parse_from_value(value: &serde_json::Value, _scope: &ParseErrorScope) -> Self {
+        match T::deserialize(value) {
+            Ok(v) => v,
+            Err(e) => {
+                ParseErr::capture_with_context(ParseErrorKind::UnexpectedShape, e.to_string());
+                Self::default()
+            }
+        }
+    }
+}
+
 // =============================================================================
 // Stage 2: typed Rust mirror -> OTel-shaped output
 // =============================================================================
@@ -195,6 +225,15 @@ where
     Wire: LooseParseFromBytes + IntoGenAi<Out>,
 {
     with_scope(|scope| Wire::loose_parse(bytes, scope).into_gen_ai(scope))
+}
+
+/// `Value` variant of [`loose_extract`]. Used by the request-side dispatch
+/// where `proxy_handler` has already parsed the body into a `Value`.
+pub fn loose_extract_from_value<Wire, Out>(value: &serde_json::Value) -> Loose<Out>
+where
+    Wire: LooseParseFromValue + IntoGenAi<Out>,
+{
+    with_scope(|scope| Wire::loose_parse_from_value(value, scope).into_gen_ai(scope))
 }
 
 impl<Req, Resp, Stream> LooseExtractor for TypedExtractor<Req, Resp, Stream>

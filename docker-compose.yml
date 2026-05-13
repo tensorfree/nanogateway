@@ -1,5 +1,10 @@
 services:
+  # Profile-gated so `docker compose up` brings up only the supporting
+  # services (postgres, valkey) for host-side `cargo nextest run`. CI and
+  # anyone wanting the fully containerized run opts in with `--profile
+  # tests`.
   test:
+    profiles: ["tests"]
     image: tensorzero/nanogateway-test:${NANOGATEWAY_TEST_TAG:-local}
     build:
       context: crates/
@@ -15,9 +20,10 @@ services:
       GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT:-}
       # When set, the gateway's reqwest client routes outbound provider calls
       # through the MITM cache (gated by the `e2e_tests` feature, which is on
-      # for nextest archive builds). Default empty so `docker compose run
-      # --rm test` works locally without spinning up the proxy; CI sets this
-      # to `http://provider-proxy:3003` and runs `--profile provider-proxy`.
+      # for nextest archive builds). Default empty so `docker compose
+      # --profile tests run --rm test` works locally without spinning up the
+      # proxy; CI sets this to `http://provider-proxy:3003` and additionally
+      # passes `--profile provider-proxy`.
       NANOGATEWAY_E2E_PROXY: ${NANOGATEWAY_E2E_PROXY:-}
       # Auth-enabled e2e tests connect to the postgres service below via this
       # URL. The auth tests skip themselves when the var is unset, so this
@@ -72,8 +78,8 @@ services:
       retries: 30
 
   # Caching MITM proxy that records (and replays) provider HTTPS calls made by
-  # the gateway during e2e tests. Profile-gated so `docker compose run --rm
-  # test` still works locally without it. Pinned to a tensorzero/tensorzero
+  # the gateway during e2e tests. Profile-gated so `docker compose --profile
+  # tests run --rm test` still works locally without it. Pinned to a tensorzero/tensorzero
   # SHA: the provider-proxy crate lives there and is not republished under a
   # stable tag. Cache mode is configurable via PROVIDER_PROXY_CACHE_MODE
   # (read-old-write-new | read-only | read-write).

@@ -10,4 +10,5 @@ mod models;
 mod otel;
 mod providers;
 mod proxy;
+mod rate_limiting;
 mod routes;

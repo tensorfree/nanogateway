@@ -523,6 +523,56 @@ pub fn postgres_url() -> String {
     url
 }
 
+/// Reads `NANOGATEWAY_VALKEY_URL`, panicking with a helpful message if it's
+/// unset or empty. Rate-limit e2e tests require Valkey — run
+/// `docker compose up valkey -d` (or point the env var at any reachable
+/// Valkey/Redis 7+ instance) before running them.
+pub fn valkey_url() -> String {
+    let url = std::env::var("NANOGATEWAY_VALKEY_URL").unwrap_or_default();
+    assert!(
+        !url.is_empty(),
+        "NANOGATEWAY_VALKEY_URL must be set for rate-limit e2e tests \
+         (e.g. `docker compose up valkey -d` then \
+         NANOGATEWAY_VALKEY_URL=redis://localhost:6379)",
+    );
+    url
+}
+
+/// Connect to Valkey and run `FLUSHDB`. Called by each rate-limit test to
+/// isolate from other runs and from earlier test cases — bucket keys would
+/// otherwise persist across tests and produce surprising 429s.
+///
+/// Note: `FLUSHDB` only clears the *currently selected* logical database, so
+/// pairing each test with its own DB via [`valkey_url_with_db`] keeps
+/// concurrent tests from clobbering each other's state.
+pub async fn flush_valkey(url: &str) {
+    let client = redis::Client::open(url).expect("open redis client");
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect to valkey");
+    let _: () = redis::cmd("FLUSHDB")
+        .query_async(&mut conn)
+        .await
+        .expect("FLUSHDB");
+}
+
+/// Returns the configured Valkey URL with its logical-database number forced
+/// to `db`. `cargo test` runs tests in parallel by default, and `FLUSHDB`
+/// scoped to a shared database would have one test wipe another's seeded
+/// state mid-run; assigning every rate-limit test its own DB number (0–15
+/// are available by default on both Valkey and Redis) restores isolation.
+///
+/// Strips a trailing `/<digits>` from the env-supplied URL so callers can
+/// pass `redis://host:6379`, `redis://host:6379/`, or `redis://host:6379/0`
+/// interchangeably; in all three cases the result is `redis://host:6379/<db>`.
+pub fn valkey_url_with_db(db: u8) -> String {
+    let base = valkey_url();
+    let trimmed = base.trim_end_matches(|c: char| c.is_ascii_digit());
+    let trimmed = trimmed.trim_end_matches('/');
+    format!("{trimmed}/{db}")
+}
+
 /// Auth-enabled gateway subprocess holding both the proxy port and the
 /// admin port the binary discovered at startup. Like [`GatewayProcess`],
 /// the child is killed on drop.

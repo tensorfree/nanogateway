@@ -475,28 +475,3 @@ async fn test_google_stream_generate_content_model_denied() {
         .expect("request failed");
     assert_eq!(resp.status(), 200);
 }
-
-#[tokio::test]
-async fn test_google_no_body_buffering_needed() {
-    // Google routes extract model from URL, not body. Non-JSON body should not cause errors.
-    let mock_port = start_mock_upstream();
-    let tmp = write_config(&format!(
-        r#"
-        [providers.mock]
-        hostname = "127.0.0.1:{mock_port}"
-        use_tls = false
-        special_routes = [{{ type = "google_v1beta_models_generate_content", route = "regex::/v1beta/models/([^/:]+):generateContent" }}]
-        model_denylist = ["gemini-2.5-flash"]
-        "#
-    ));
-    let gw = start_gateway(Some(tmp.path()), vec![]);
-
-    // Allowed model with non-JSON body — should pass through (no body parsing needed).
-    let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1beta/models/gemini-2.5-pro:generateContent"))
-        .body("not json at all")
-        .send()
-        .await
-        .expect("request failed");
-    assert_eq!(resp.status(), 200);
-}

@@ -14,6 +14,7 @@
 //! `~/.claude/plans/i-want-to-implement-serene-abelson.md` for the full
 //! edit-semantics rationale.
 
+use crate::error::RateLimitError;
 use nanogateway_config::{
     ApiKeyValue, Interval, LiteralOrRegex, RateLimitingScope, Resource, SpecialRouteKind, TagValue,
     WorkspaceValue,
@@ -27,7 +28,7 @@ pub const KEY_PREFIX: &str = "nanogateway_rl";
 /// life of one pre-check call; never stored.
 #[derive(Debug, Clone)]
 pub struct ScopeInfo<'a> {
-    /// Workspace as resolved from auth, or `"default"` for anonymous traffic.
+    /// Workspace as resolved from auth, or "tensorzero::unauthenticated" for anonymous traffic.
     pub workspace: &'a str,
     /// Public id of the API key on the request, if any.
     pub api_key_public_id: Option<&'a str>,
@@ -97,33 +98,47 @@ impl ResolvedScopeEntry {
     }
 }
 
-/// Try to match every scope in `rule_scope` against `info`. Returns `None`
-/// as soon as any scope fails to match. On success, returns a
-/// [`ResolvedScope`] whose entries are sorted into canonical order.
+/// Try to match every scope in `rule_scope` against `info`. Returns
+/// `Ok(None)` as soon as any scope fails to match. On success, returns a
+/// [`ResolvedScope`] whose entries are sorted into canonical order. Returns
+/// `Err` when a scope requires authentication context the request lacks —
+/// the fail-closed path that should not be reached if config validation ran.
 pub fn resolve_rule_scope(
+    rule_name: &str,
     rule_scope: &[RateLimitingScope],
     info: &ScopeInfo,
-) -> Option<ResolvedScope> {
+) -> Result<Option<ResolvedScope>, RateLimitError> {
     let mut entries = Vec::with_capacity(rule_scope.len());
     for s in rule_scope {
-        entries.push(resolve_one(s, info)?);
+        match resolve_one(rule_name, s, info)? {
+            Some(entry) => entries.push(entry),
+            None => return Ok(None),
+        }
     }
     entries.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
-    Some(ResolvedScope { entries })
+    Ok(Some(ResolvedScope { entries }))
 }
 
-fn resolve_one(s: &RateLimitingScope, info: &ScopeInfo) -> Option<ResolvedScopeEntry> {
-    match s {
+fn resolve_one(
+    rule_name: &str,
+    s: &RateLimitingScope,
+    info: &ScopeInfo,
+) -> Result<Option<ResolvedScopeEntry>, RateLimitError> {
+    Ok(match s {
         RateLimitingScope::Tag { tag_key, tag_value } => match tag_value {
             TagValue::Concrete(v) => {
-                let actual = info.tags.get(tag_key)?;
+                let Some(actual) = info.tags.get(tag_key) else {
+                    return Ok(None);
+                };
                 (actual == v).then(|| ResolvedScopeEntry::Tag {
                     key: tag_key.clone(),
                     value: Some(actual.clone()),
                 })
             }
             TagValue::Each => {
-                let actual = info.tags.get(tag_key)?;
+                let Some(actual) = info.tags.get(tag_key) else {
+                    return Ok(None);
+                };
                 Some(ResolvedScopeEntry::Tag {
                     key: tag_key.clone(),
                     value: Some(actual.clone()),
@@ -133,7 +148,9 @@ fn resolve_one(s: &RateLimitingScope, info: &ScopeInfo) -> Option<ResolvedScopeE
                 // ::total still requires the tag to be present; without it
                 // the rule is logically "scoped to requests carrying this
                 // tag, all collapsed into one bucket."
-                info.tags.get(tag_key)?;
+                if info.tags.get(tag_key).is_none() {
+                    return Ok(None);
+                }
                 Some(ResolvedScopeEntry::Tag {
                     key: tag_key.clone(),
                     value: None,
@@ -151,8 +168,12 @@ fn resolve_one(s: &RateLimitingScope, info: &ScopeInfo) -> Option<ResolvedScopeE
             }),
         },
         RateLimitingScope::ApiKey { api_key_public_id } => {
-            // Anonymous requests (no api_key) never match an api_key scope.
-            let actual = info.api_key_public_id?;
+            // Unauthenticated requests must NOT silently bypass an api_key
+            // scope. `RateLimitingConfig::validate` rejects this combination
+            // at startup; if we get here at runtime, fail closed.
+            let Some(actual) = info.api_key_public_id else {
+                return Err(RateLimitError::MissingApiKeyForScope(rule_name.to_owned()));
+            };
             match api_key_public_id {
                 ApiKeyValue::Concrete(v) => (actual == v).then(|| ResolvedScopeEntry::ApiKey {
                     value: actual.to_owned(),
@@ -164,7 +185,7 @@ fn resolve_one(s: &RateLimitingScope, info: &ScopeInfo) -> Option<ResolvedScopeE
         }
         RateLimitingScope::Provider { provider, model } => {
             if info.provider != provider {
-                return None;
+                return Ok(None);
             }
             match model {
                 None => Some(ResolvedScopeEntry::Provider {
@@ -187,7 +208,7 @@ fn resolve_one(s: &RateLimitingScope, info: &ScopeInfo) -> Option<ResolvedScopeE
             .then(|| ResolvedScopeEntry::CustomRoute {
                 value: pattern_id(custom_route),
             }),
-    }
+    })
 }
 
 /// Canonical identifier for a `custom_route` pattern. Two rules with the
@@ -240,7 +261,9 @@ mod tests {
     fn empty_scope_matches_anything() {
         let tags = HashMap::new();
         let i = info("default", &tags);
-        let resolved = resolve_rule_scope(&[], &i).expect("empty scope matches");
+        let resolved = resolve_rule_scope("r", &[], &i)
+            .expect("ok")
+            .expect("empty scope matches");
         assert!(resolved.entries.is_empty());
     }
 
@@ -251,7 +274,9 @@ mod tests {
         let scope = [RateLimitingScope::Workspace {
             workspace: WorkspaceValue::Concrete("prod".into()),
         }];
-        let resolved = resolve_rule_scope(&scope, &i).expect("match");
+        let resolved = resolve_rule_scope("r", &scope, &i)
+            .expect("ok")
+            .expect("match");
         assert_eq!(
             resolved.entries,
             vec![ResolvedScopeEntry::Workspace {
@@ -267,7 +292,7 @@ mod tests {
         let scope = [RateLimitingScope::Workspace {
             workspace: WorkspaceValue::Concrete("prod".into()),
         }];
-        assert!(resolve_rule_scope(&scope, &i).is_none());
+        assert!(resolve_rule_scope("r", &scope, &i).expect("ok").is_none());
     }
 
     #[test]
@@ -277,7 +302,9 @@ mod tests {
         let scope = [RateLimitingScope::Workspace {
             workspace: WorkspaceValue::Each,
         }];
-        let resolved = resolve_rule_scope(&scope, &i).expect("match");
+        let resolved = resolve_rule_scope("r", &scope, &i)
+            .expect("ok")
+            .expect("match");
         assert_eq!(
             resolved.entries,
             vec![ResolvedScopeEntry::Workspace {
@@ -287,14 +314,31 @@ mod tests {
     }
 
     #[test]
-    fn api_key_each_skips_anonymous() {
+    fn api_key_scope_on_anonymous_request_fails_closed() {
         let tags = HashMap::new();
         let i = info("default", &tags);
-        // No api_key on request; api_key scope cannot resolve.
+        // No api_key on request; api_key scope cannot resolve. With startup
+        // validation this should be unreachable, so the runtime guard
+        // returns a fail-closed error rather than silently skipping.
         let scope = [RateLimitingScope::ApiKey {
             api_key_public_id: ApiKeyValue::Each,
         }];
-        assert!(resolve_rule_scope(&scope, &i).is_none());
+        let err = resolve_rule_scope("my_rule", &scope, &i).expect_err("fail closed");
+        match err {
+            RateLimitError::MissingApiKeyForScope(rule) => assert_eq!(rule, "my_rule"),
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn api_key_concrete_mismatch_on_anonymous_still_fails_closed() {
+        let tags = HashMap::new();
+        let i = info("default", &tags);
+        let scope = [RateLimitingScope::ApiKey {
+            api_key_public_id: ApiKeyValue::Concrete("pk_xyz".into()),
+        }];
+        let err = resolve_rule_scope("my_rule", &scope, &i).expect_err("fail closed");
+        assert!(matches!(err, RateLimitError::MissingApiKeyForScope(_)));
     }
 
     #[test]
@@ -305,7 +349,9 @@ mod tests {
         let scope = [RateLimitingScope::ApiKey {
             api_key_public_id: ApiKeyValue::Each,
         }];
-        let resolved = resolve_rule_scope(&scope, &i).expect("match");
+        let resolved = resolve_rule_scope("r", &scope, &i)
+            .expect("ok")
+            .expect("match");
         assert_eq!(
             resolved.entries,
             vec![ResolvedScopeEntry::ApiKey {
@@ -324,13 +370,13 @@ mod tests {
             tag_key: "user_id".into(),
             tag_value: TagValue::Concrete("alice".into()),
         }];
-        assert!(resolve_rule_scope(&ok, &i).is_some());
+        assert!(resolve_rule_scope("r", &ok, &i).expect("ok").is_some());
 
         let bad = [RateLimitingScope::Tag {
             tag_key: "user_id".into(),
             tag_value: TagValue::Concrete("bob".into()),
         }];
-        assert!(resolve_rule_scope(&bad, &i).is_none());
+        assert!(resolve_rule_scope("r", &bad, &i).expect("ok").is_none());
     }
 
     #[test]
@@ -342,7 +388,9 @@ mod tests {
             tag_key: "user_id".into(),
             tag_value: TagValue::Each,
         }];
-        let resolved = resolve_rule_scope(&scope, &i).expect("match");
+        let resolved = resolve_rule_scope("r", &scope, &i)
+            .expect("ok")
+            .expect("match");
         assert_eq!(
             resolved.entries,
             vec![ResolvedScopeEntry::Tag {
@@ -361,7 +409,9 @@ mod tests {
             tag_key: "feature".into(),
             tag_value: TagValue::Total,
         }];
-        let resolved = resolve_rule_scope(&scope, &i).expect("match");
+        let resolved = resolve_rule_scope("r", &scope, &i)
+            .expect("ok")
+            .expect("match");
         assert_eq!(
             resolved.entries,
             vec![ResolvedScopeEntry::Tag {
@@ -379,7 +429,7 @@ mod tests {
             tag_key: "feature".into(),
             tag_value: TagValue::Total,
         }];
-        assert!(resolve_rule_scope(&scope, &i).is_none());
+        assert!(resolve_rule_scope("r", &scope, &i).expect("ok").is_none());
     }
 
     #[test]
@@ -390,7 +440,7 @@ mod tests {
             provider: "openai".into(),
             model: None,
         }];
-        assert!(resolve_rule_scope(&scope, &i).is_some());
+        assert!(resolve_rule_scope("r", &scope, &i).expect("ok").is_some());
     }
 
     #[test]
@@ -401,7 +451,9 @@ mod tests {
             provider: "openai".into(),
             model: Some("gpt-5".into()),
         }];
-        let resolved = resolve_rule_scope(&scope, &i).expect("match");
+        let resolved = resolve_rule_scope("r", &scope, &i)
+            .expect("ok")
+            .expect("match");
         assert_eq!(
             resolved.entries,
             vec![ResolvedScopeEntry::Provider {
@@ -420,7 +472,7 @@ mod tests {
             provider: "openai".into(),
             model: Some("gpt-5".into()),
         }];
-        assert!(resolve_rule_scope(&scope, &i).is_none());
+        assert!(resolve_rule_scope("r", &scope, &i).expect("ok").is_none());
     }
 
     #[test]
@@ -430,7 +482,7 @@ mod tests {
         let scope = [RateLimitingScope::SpecialRoute {
             special_route: SpecialRouteKind::OpenaiV1ChatCompletions,
         }];
-        assert!(resolve_rule_scope(&scope, &i).is_some());
+        assert!(resolve_rule_scope("r", &scope, &i).expect("ok").is_some());
     }
 
     #[test]
@@ -441,7 +493,7 @@ mod tests {
         let scope = [RateLimitingScope::SpecialRoute {
             special_route: SpecialRouteKind::OpenaiV1ChatCompletions,
         }];
-        assert!(resolve_rule_scope(&scope, &i).is_none());
+        assert!(resolve_rule_scope("r", &scope, &i).expect("ok").is_none());
     }
 
     #[test]
@@ -453,17 +505,21 @@ mod tests {
         let lit = [RateLimitingScope::CustomRoute {
             custom_route: LiteralOrRegex::Literal("/v1/embeddings".into()),
         }];
-        assert!(resolve_rule_scope(&lit, &i).is_some());
+        assert!(resolve_rule_scope("r", &lit, &i).expect("ok").is_some());
 
         let rx = [RateLimitingScope::CustomRoute {
             custom_route: LiteralOrRegex::regex("^/v1/.*").expect("valid"),
         }];
-        assert!(resolve_rule_scope(&rx, &i).is_some());
+        assert!(resolve_rule_scope("r", &rx, &i).expect("ok").is_some());
 
         let no_match = [RateLimitingScope::CustomRoute {
             custom_route: LiteralOrRegex::Literal("/v1/chat/completions".into()),
         }];
-        assert!(resolve_rule_scope(&no_match, &i).is_none());
+        assert!(
+            resolve_rule_scope("r", &no_match, &i)
+                .expect("ok")
+                .is_none()
+        );
     }
 
     #[test]
@@ -486,7 +542,7 @@ mod tests {
                 model: None,
             },
         ];
-        assert!(resolve_rule_scope(&scope, &i).is_none());
+        assert!(resolve_rule_scope("r", &scope, &i).expect("ok").is_none());
     }
 
     #[test]
@@ -514,7 +570,9 @@ mod tests {
                 tag_value: TagValue::Each,
             },
         ];
-        let r = resolve_rule_scope(&scope, &i).expect("match");
+        let r = resolve_rule_scope("r", &scope, &i)
+            .expect("ok")
+            .expect("match");
         // Tag entries (kind=0) come first, sorted by key (project < user_id),
         // then Workspace (kind=1), then Provider (kind=3).
         let labels: Vec<_> = r
@@ -547,7 +605,9 @@ mod tests {
                 tag_value: TagValue::Each,
             },
         ];
-        let r = resolve_rule_scope(&scope, &i).expect("match");
+        let r = resolve_rule_scope("r", &scope, &i)
+            .expect("ok")
+            .expect("match");
         let k1 =
             bucket_key("my_rule", Resource::Requests, Interval::Minute, &r).expect("serialize");
         let k2 =
@@ -569,8 +629,12 @@ mod tests {
             tag_key: "user_id".into(),
             tag_value: TagValue::Each,
         }];
-        let ra = resolve_rule_scope(&scope, &ia).expect("match");
-        let rb = resolve_rule_scope(&scope, &ib).expect("match");
+        let ra = resolve_rule_scope("r", &scope, &ia)
+            .expect("ok")
+            .expect("match");
+        let rb = resolve_rule_scope("r", &scope, &ib)
+            .expect("ok")
+            .expect("match");
         let ka = bucket_key("r", Resource::Requests, Interval::Minute, &ra).expect("serialize");
         let kb = bucket_key("r", Resource::Requests, Interval::Minute, &rb).expect("serialize");
         assert_ne!(ka, kb);
@@ -588,8 +652,12 @@ mod tests {
             tag_key: "feature".into(),
             tag_value: TagValue::Total,
         }];
-        let ra = resolve_rule_scope(&scope, &ia).expect("match");
-        let rb = resolve_rule_scope(&scope, &ib).expect("match");
+        let ra = resolve_rule_scope("r", &scope, &ia)
+            .expect("ok")
+            .expect("match");
+        let rb = resolve_rule_scope("r", &scope, &ib)
+            .expect("ok")
+            .expect("match");
         assert_eq!(
             bucket_key("r", Resource::Requests, Interval::Minute, &ra).expect("serialize"),
             bucket_key("r", Resource::Requests, Interval::Minute, &rb).expect("serialize"),
@@ -600,7 +668,9 @@ mod tests {
     fn bucket_key_differs_when_rule_or_resource_or_interval_differs() {
         let tags = HashMap::new();
         let i = info("default", &tags);
-        let r = resolve_rule_scope(&[], &i).expect("match");
+        let r = resolve_rule_scope("r", &[], &i)
+            .expect("ok")
+            .expect("match");
         let k1 = bucket_key("rule_a", Resource::Requests, Interval::Minute, &r).expect("serialize");
         let k2 = bucket_key("rule_b", Resource::Requests, Interval::Minute, &r).expect("serialize");
         let k3 = bucket_key("rule_a", Resource::Tokens, Interval::Minute, &r).expect("serialize");

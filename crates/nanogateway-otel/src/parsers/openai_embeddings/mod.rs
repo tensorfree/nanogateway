@@ -7,11 +7,12 @@
 
 pub mod types;
 
-use crate::extractor::{IntoGenAi, loose_extract};
+use crate::extractor::{IntoGenAi, loose_extract, loose_extract_from_value};
 use crate::loose::{Fallible, Loose, ParseErrorScope};
 use crate::parts::{
     EmbeddingsRequestParts, EmbeddingsResponseParts, RequestParts, ResponseParts, TokenUsage,
 };
+use serde_json::Value;
 pub use types::{OpenAIEmbeddingsRequest, OpenAIEmbeddingsResponse, OpenAIEmbeddingsUsage};
 
 impl IntoGenAi<RequestParts> for OpenAIEmbeddingsRequest {
@@ -49,10 +50,12 @@ impl IntoGenAi<ResponseParts> for OpenAIEmbeddingsResponse {
     }
 }
 
-/// The `_parts` argument is unused by OpenAI's embeddings parser — it
-/// exists to match the shared [`crate::parsers::RequestParser`] signature.
-pub fn parse_request(_parts: &http::request::Parts, bytes: &[u8]) -> Loose<RequestParts> {
-    loose_extract::<OpenAIEmbeddingsRequest, RequestParts>(bytes)
+/// Takes a pre-parsed [`Value`] so the proxy can share its single body
+/// parse with model extraction. The `_parts` argument is unused by
+/// OpenAI's embeddings parser — it exists to match the shared
+/// [`crate::parsers::RequestParser`] signature.
+pub fn parse_request(_parts: &http::request::Parts, value: &Value) -> Loose<RequestParts> {
+    loose_extract_from_value::<OpenAIEmbeddingsRequest, RequestParts>(value)
 }
 
 pub fn parse_response(bytes: &[u8]) -> Loose<ResponseParts> {
@@ -66,17 +69,21 @@ mod tests {
         loose_embeddings, loose_embeddings_response, opt_ok,
     };
 
-    /// Shadow [`parse_request`] inside tests so existing assertions keep
-    /// their `parse_request(bytes)` shape — embeddings ignores headers.
-    fn parse_request(bytes: &[u8]) -> Loose<RequestParts> {
+    /// Test helper: parse bytes into a `Value` and dispatch to
+    /// [`super::parse_request`] with an empty `http::request::Parts`.
+    /// The production parser takes both a request head (unused for
+    /// embeddings) and a pre-parsed `Value`, so test inputs need a
+    /// bytes → Value step.
+    fn parse_request_from_bytes(bytes: &[u8]) -> Loose<RequestParts> {
+        let v: serde_json::Value = serde_json::from_slice(bytes).expect("test json");
         let parts = http::Request::new(()).into_parts().0;
-        super::parse_request(&parts, bytes)
+        super::parse_request(&parts, &v)
     }
 
     #[test]
     fn parse_request_extracts_model() {
         let bytes = br#"{"model":"text-embedding-3-small","input":"hello"}"#;
-        let loose = loose_embeddings(parse_request(bytes));
+        let loose = loose_embeddings(parse_request_from_bytes(bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         assert_eq!(opt_ok(&loose.value.model), "text-embedding-3-small");
         // Without `encoding_format` in the body, the spec attribute stays unset.
@@ -87,7 +94,7 @@ mod tests {
     fn parse_request_wraps_encoding_format_in_vec() {
         let bytes =
             br#"{"model":"text-embedding-3-small","input":"hello","encoding_format":"base64"}"#;
-        let loose = loose_embeddings(parse_request(bytes));
+        let loose = loose_embeddings(parse_request_from_bytes(bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         assert_eq!(
             opt_ok(&loose.value.encoding_formats).as_slice(),
@@ -102,7 +109,7 @@ mod tests {
         // `dimensions` and `user` are also ignored. `encoding_format` is
         // captured into the OTel attribute.
         let bytes = br#"{"model":"text-embedding-3-large","input":["a","b"],"dimensions":512,"encoding_format":"float","user":"u-1"}"#;
-        let loose = loose_embeddings(parse_request(bytes));
+        let loose = loose_embeddings(parse_request_from_bytes(bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         assert_eq!(opt_ok(&loose.value.model), "text-embedding-3-large");
         assert_eq!(

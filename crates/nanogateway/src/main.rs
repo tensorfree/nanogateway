@@ -8,7 +8,7 @@ mod router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware::from_fn_with_state;
 use clap::Parser;
-use nanogateway::proxy;
+use nanogateway::{proxy, rate_limiting};
 use nanogateway_otel::{
     HttpTraceState, Identity, LogFormat, ObservabilityHandle, http_trace_middleware,
     setup_observability,
@@ -104,7 +104,20 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
     };
 
     let auth_required = config.auth.required;
-    let state = match proxy::AppState::new(config, &user_specified_providers).await {
+
+    // When `[rate_limiting] enabled = true`, connect to Redis and build a
+    // [`RateLimitManager`] keyed off the configured rules. Disabled by
+    // default; if Redis is unreachable at startup we fail fast — same
+    // posture as the auth Postgres pool.
+    let rate_limit = match rate_limiting::init(&config.rate_limiting).await {
+        Ok(rl) => rl,
+        Err(e) => {
+            tracing::error!("failed to initialize rate limiting: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let state = match proxy::AppState::new(config, &user_specified_providers, rate_limit).await {
         Ok(s) => Arc::new(s),
         Err(errors) => {
             for e in &errors {

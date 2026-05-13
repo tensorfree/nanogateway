@@ -14,7 +14,7 @@ pub use backend::{
     BackendError, BucketParams, ConsumeLabel, ConsumeReceipt, ConsumeRequest, RateLimitBackend,
 };
 pub use error::{Exceeded, RateLimitError};
-pub use manager::{RateLimitManager, Ticket};
+pub use manager::{RateLimitManager, ResponseTokenUsage, Ticket};
 pub use scope::{
     KEY_PREFIX, ResolvedScope, ResolvedScopeEntry, ScopeInfo, bucket_key, resolve_rule_scope,
 };

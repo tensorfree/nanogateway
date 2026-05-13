@@ -23,6 +23,16 @@ pub enum RateLimitError {
     /// circumvent rate limits.
     #[error("rate-limit backend unavailable: {0}")]
     BackendUnavailable(String),
+
+    /// A rule's scope required an `api_key_public_id` on the request, but
+    /// the request was unauthenticated. Startup validation in
+    /// `RateLimitingConfig::validate` is meant to prevent this configuration
+    /// from launching; this runtime guard is defence-in-depth. Fails closed
+    /// (503) rather than silently skipping the rule.
+    #[error(
+        "rate-limiting rule `{0}` requires an authenticated request (api_key scope), but the request had no api_key"
+    )]
+    MissingApiKeyForScope(String),
 }
 
 /// Details of an [`RateLimitError::Exceeded`]. Boxed because it carries
@@ -66,7 +76,7 @@ impl RateLimitError {
     pub fn status_code(&self) -> u16 {
         match self {
             RateLimitError::Exceeded(_) => 429,
-            RateLimitError::BackendUnavailable(_) => 503,
+            RateLimitError::BackendUnavailable(_) | RateLimitError::MissingApiKeyForScope(_) => 503,
         }
     }
 
@@ -75,7 +85,9 @@ impl RateLimitError {
     pub fn retry_after_secs(&self) -> Option<u64> {
         match self {
             RateLimitError::Exceeded(e) => Some(e.retry_after_secs),
-            RateLimitError::BackendUnavailable(_) => None,
+            RateLimitError::BackendUnavailable(_) | RateLimitError::MissingApiKeyForScope(_) => {
+                None
+            }
         }
     }
 
@@ -93,6 +105,10 @@ impl RateLimitError {
             RateLimitError::BackendUnavailable(msg) => serde_json::json!({
                 "error": "rate_limit_backend_unavailable",
                 "message": msg,
+            }),
+            RateLimitError::MissingApiKeyForScope(rule) => serde_json::json!({
+                "error": "rate_limit_auth_required",
+                "rule": rule,
             }),
         }
     }
@@ -147,6 +163,16 @@ mod tests {
         let rl: RateLimitError = be.into();
         assert!(matches!(rl, RateLimitError::BackendUnavailable(_)));
         assert_eq!(rl.status_code(), 503);
+    }
+
+    #[test]
+    fn missing_api_key_for_scope_is_503() {
+        let err = RateLimitError::MissingApiKeyForScope("my_rule".into());
+        assert_eq!(err.status_code(), 503);
+        assert_eq!(err.retry_after_secs(), None);
+        let body = err.body_json();
+        assert_eq!(body["error"], "rate_limit_auth_required");
+        assert_eq!(body["rule"], "my_rule");
     }
 
     #[test]

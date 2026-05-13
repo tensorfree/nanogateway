@@ -22,7 +22,7 @@
 
 pub mod types;
 
-use crate::extractor::{IntoGenAi, LooseParseFromBytes, loose_extract};
+use crate::extractor::{IntoGenAi, LooseParseFromBytes, loose_extract, loose_extract_from_value};
 use crate::loose::{Fallible, Loose, ParseErr, ParseErrorKind, ParseErrorScope};
 use crate::parts::{
     ChatCompletionRequestParts, ChatCompletionResponseParts, RequestParts, ResponseParts,
@@ -357,12 +357,14 @@ fn role_to_genai(role: Option<&str>, default: GenAiKnownRole) -> GenAiRole {
 /// `ParseErrorScope` so per-field `Fallible` failures merge into
 /// `Loose<T>.errors`.
 ///
-/// The `_parts` argument is unused by OpenAI's parser — it exists to match
-/// the shared [`crate::parsers::RequestParser`] signature, which carries
-/// the request head so provider parsers that need header-level signals
+/// Takes a pre-parsed [`Value`] so the proxy can share its single body
+/// parse with model extraction. The `_parts` argument is unused by
+/// OpenAI's parser — it exists to match the shared
+/// [`crate::parsers::RequestParser`] signature, which carries the
+/// request head so provider parsers that need header-level signals
 /// (e.g. Anthropic's `X-Claude-Code-Session-Id`) can read them.
-pub fn parse_request(_parts: &http::request::Parts, bytes: &[u8]) -> Loose<RequestParts> {
-    loose_extract::<OpenAIChatCompletionsRequest, RequestParts>(bytes)
+pub fn parse_request(_parts: &http::request::Parts, value: &Value) -> Loose<RequestParts> {
+    loose_extract_from_value::<OpenAIChatCompletionsRequest, RequestParts>(value)
 }
 
 // =============================================================================
@@ -721,19 +723,21 @@ mod tests {
         Some(Fallible::Ok(v))
     }
 
+    /// Test helper: parse bytes into a `Value` and dispatch to
+    /// [`super::parse_request`] with an empty `http::request::Parts`. The
+    /// production parser takes both a request head (unused for OpenAI)
+    /// and a pre-parsed `Value` (so proxy.rs shares its single body parse
+    /// with model extraction), so test inputs need a bytes → Value step.
+    fn parse_request_from_bytes(bytes: &[u8]) -> Loose<RequestParts> {
+        let v: serde_json::Value = serde_json::from_slice(bytes).expect("test json");
+        let parts = http::Request::new(()).into_parts().0;
+        super::parse_request(&parts, &v)
+    }
+
     /// Pull `Option<&T>` out of `Option<Fallible<T>>` for assertions that
     /// also need to handle the `None` case without panicking.
     fn ok_val<T>(o: &Option<Fallible<T>>) -> Option<&T> {
         o.as_ref().and_then(Fallible::as_ok)
-    }
-
-    /// Shadow the module-level [`parse_request`] inside tests so the existing
-    /// assertions can keep their `parse_request(bytes)` shape — header
-    /// signals don't matter to OpenAI's parser, so we synthesize an empty
-    /// `http::request::Parts`.
-    fn parse_request(bytes: &[u8]) -> Loose<RequestParts> {
-        let parts = http::Request::new(()).into_parts().0;
-        super::parse_request(&parts, bytes)
     }
 
     // ---- Stage 1: byte-level (LooseParseFromBytes) -----------------------
@@ -791,7 +795,7 @@ mod tests {
         // outer `Fallible<Vec<OpenAIMessage>>` catches it as a single Err
         // without sinking the rest of the request.
         let bytes = br#"{"model":"gpt-4o","messages":42}"#;
-        let loose = loose_chat(parse_request(bytes));
+        let loose = loose_chat(parse_request_from_bytes(bytes));
         // Sibling field `model` survived.
         assert_eq!(opt_ok(&loose.value.model), "gpt-4o");
         // Output `messages` carries the Err.
@@ -810,7 +814,7 @@ mod tests {
         // sink the rest of the request — sibling fields still land. The
         // captured error reaches the scope and is exposed via parse_request.
         let bytes = br#"{"model":"gpt-4o","temperature":"hot","top_p":0.9,"messages":[]}"#;
-        let loose = loose_chat(parse_request(bytes));
+        let loose = loose_chat(parse_request_from_bytes(bytes));
         assert_eq!(opt_ok(&loose.value.model), "gpt-4o");
         // top_p still came through.
         assert!(loose.value.sampling.top_p.is_some());
@@ -1265,7 +1269,7 @@ mod tests {
             "temperature":"hot",
             "top_p":0.9
         }"#;
-        let loose = loose_chat(parse_request(bytes));
+        let loose = loose_chat(parse_request_from_bytes(bytes));
         // top_p is Ok.
         assert!(loose.value.sampling.top_p.as_ref().unwrap().is_ok());
         // temperature is Err.
@@ -1282,7 +1286,7 @@ mod tests {
     #[test]
     fn parse_request_field_name_propagates_via_arc() {
         let bytes = br#"{"temperature":"hot","messages":[]}"#;
-        let loose = loose_chat(parse_request(bytes));
+        let loose = loose_chat(parse_request_from_bytes(bytes));
         // Mutate the field name on the embedded Fallible::Err.
         let Fallible::Err(embedded) = loose.value.sampling.temperature.as_ref().unwrap() else {
             panic!("expected Err")
@@ -1530,7 +1534,7 @@ mod tests {
             ],
             "temperature": 0.5
         }"#;
-        let loose = loose_chat(parse_request(bytes));
+        let loose = loose_chat(parse_request_from_bytes(bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let r = loose.value;
         assert_eq!(

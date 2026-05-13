@@ -20,18 +20,20 @@ pub mod shared;
 use crate::loose::Loose;
 use crate::parts::{RequestParts, ResponseParts};
 use nanogateway_config::SpecialRoute;
+use serde_json::Value;
 
 /// Function pointer type for non-streaming response parsers.
 pub type ResponseParser = fn(&[u8]) -> Loose<ResponseParts>;
 
 /// Function pointer type for request-body parsers.
 ///
-/// Receives the request head ([`http::request::Parts`]) alongside the
-/// buffered body so per-provider parsers can lift header-level signals
-/// (currently `X-Claude-Code-Session-Id` → `gen_ai.conversation.id`)
-/// into [`RequestParts`] in the same pass as body parsing. Providers
-/// that don't need headers ignore the first argument.
-pub type RequestParser = fn(&http::request::Parts, &[u8]) -> Loose<RequestParts>;
+/// Receives the request head ([`http::request::Parts`]) alongside a
+/// pre-parsed [`Value`] body so per-provider parsers can lift
+/// header-level signals (currently `X-Claude-Code-Session-Id` →
+/// `gen_ai.conversation.id`) into [`RequestParts`] in the same pass as
+/// body parsing, while sharing the proxy's single body parse with model
+/// extraction. Providers that don't need headers ignore the first argument.
+pub type RequestParser = fn(&http::request::Parts, &Value) -> Loose<RequestParts>;
 
 /// Returns `true` if a request-body parser exists for this route variant.
 /// `proxy_handler` consults this before reading the request body — for
@@ -58,10 +60,10 @@ pub fn request_parser_for(route: &SpecialRoute) -> Option<RequestParser> {
 pub fn parse_request_for(
     route: &SpecialRoute,
     parts: &http::request::Parts,
-    bytes: &[u8],
+    value: &Value,
 ) -> Loose<RequestParts> {
     match request_parser_for(route) {
-        Some(p) => p(parts, bytes),
+        Some(p) => p(parts, value),
         None => Loose::ok(RequestParts::default()),
     }
 }
@@ -165,9 +167,12 @@ mod tests {
             route: lit("/v1/chat/completions"),
             credential: None,
         };
-        let bytes = br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#;
+        let value: serde_json::Value = serde_json::from_slice(
+            br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .expect("valid json");
         let parts = empty_parts();
-        let loose = loose_chat(parse_request_for(&route, &parts, bytes));
+        let loose = loose_chat(parse_request_for(&route, &parts, &value));
         assert!(loose.is_ok());
         assert_eq!(opt_ok(&loose.value.model), "gpt-4o");
     }
@@ -178,9 +183,11 @@ mod tests {
             route: lit("/v1/messages"),
             credential: None,
         };
-        let bytes = br#"{"model":"claude-3-5-sonnet","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#;
+        let value: serde_json::Value =
+            serde_json::from_slice(br#"{"model":"claude-3-5-sonnet","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#)
+                .expect("valid json");
         let parts = empty_parts();
-        let loose = loose_chat(parse_request_for(&route, &parts, bytes));
+        let loose = loose_chat(parse_request_for(&route, &parts, &value));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         assert_eq!(opt_ok(&loose.value.model), "claude-3-5-sonnet");
     }
@@ -199,9 +206,11 @@ mod tests {
             route: lit("/v1/embeddings"),
             credential: None,
         };
-        let bytes = br#"{"model":"text-embedding-3-small","input":"hello"}"#;
+        let value: serde_json::Value =
+            serde_json::from_slice(br#"{"model":"text-embedding-3-small","input":"hello"}"#)
+                .expect("valid json");
         let parts = empty_parts();
-        let loose = loose_embeddings(parse_request_for(&route, &parts, bytes));
+        let loose = loose_embeddings(parse_request_for(&route, &parts, &value));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         assert_eq!(opt_ok(&loose.value.model), "text-embedding-3-small");
     }
@@ -215,7 +224,8 @@ mod tests {
         let parts = empty_parts();
         // Unmapped routes get the default RequestParts, which is the
         // ChatCompletion variant with no fields set.
-        let loose = loose_chat(parse_request_for(&route, &parts, b"any bytes"));
+        let value = serde_json::Value::Object(serde_json::Map::new());
+        let loose = loose_chat(parse_request_for(&route, &parts, &value));
         assert!(loose.is_ok());
         assert!(loose.value.model.is_none());
         assert!(loose.value.messages.is_none());
@@ -228,9 +238,12 @@ mod tests {
             route: lit("/v1/messages"),
             credential: None,
         };
-        let bytes = br#"{"model":"claude-3-5-sonnet","max_tokens":1,"messages":[]}"#;
+        let value: serde_json::Value = serde_json::from_slice(
+            br#"{"model":"claude-3-5-sonnet","max_tokens":1,"messages":[]}"#,
+        )
+        .expect("valid json");
         let parts = parts_with_header("x-claude-code-session-id", "session-abc-123");
-        let loose = loose_chat(parse_request_for(&route, &parts, bytes));
+        let loose = loose_chat(parse_request_for(&route, &parts, &value));
         assert_eq!(opt_ok(&loose.value.conversation_id), "session-abc-123");
     }
 
@@ -242,7 +255,10 @@ mod tests {
             route: lit("/v1/messages"),
             credential: None,
         };
-        let bytes = br#"{"model":"claude-3-5-sonnet","max_tokens":1,"messages":[]}"#;
+        let value: serde_json::Value = serde_json::from_slice(
+            br#"{"model":"claude-3-5-sonnet","max_tokens":1,"messages":[]}"#,
+        )
+        .expect("valid json");
         let mut req = http::Request::new(());
         // 0xFF is not valid in HTTP header `Visible-Ascii` ranges; insert
         // raw bytes through `HeaderValue::from_bytes` to bypass the str-only
@@ -252,7 +268,7 @@ mod tests {
             http::HeaderValue::from_bytes(&[0xFF, 0xFE]).unwrap(),
         );
         let parts = req.into_parts().0;
-        let loose = loose_chat(parse_request_for(&route, &parts, bytes));
+        let loose = loose_chat(parse_request_for(&route, &parts, &value));
         assert!(matches!(
             loose.value.conversation_id,
             Some(Fallible::Err(_))
@@ -281,9 +297,10 @@ mod tests {
             route: lit("/v1/chat/completions"),
             credential: None,
         };
-        let bytes = br#"{"model":"gpt-4o","messages":[]}"#;
+        let value: serde_json::Value =
+            serde_json::from_slice(br#"{"model":"gpt-4o","messages":[]}"#).expect("valid json");
         let parts = parts_with_header("x-claude-code-session-id", "session-xyz");
-        let loose = loose_chat(parse_request_for(&route, &parts, bytes));
+        let loose = loose_chat(parse_request_for(&route, &parts, &value));
         assert!(loose.value.conversation_id.is_none());
     }
 

@@ -12,12 +12,17 @@ use nanogateway_config::{
 };
 use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_otel::{
-    CapturedBody, ParseSide, ResponseParser, UNKNOWN_OPERATION, finish_parse_errors,
+    CapturedBody, Fallible, ParseSide, ResponseParser, UNKNOWN_OPERATION, finish_parse_errors,
     has_request_parser, inject_traceparent, inner_span_name, is_content_suppressed,
     operation_name_for, parse_request_for, parse_server_address, parse_server_port,
     provider_name_for, report_fallible, response_parser_for, streaming_response_parser_for,
     tee_stream, unmapped_span_name,
 };
+use nanogateway_rate_limiting::{
+    RateLimitManager, ResponseTokenUsage, backend::valkey::ValkeyBackend,
+};
+
+use crate::rate_limiting;
 use tensorzero_auth::middleware::RequestApiKeyExtension;
 use tensorzero_http::{DEFAULT_HTTP_CLIENT_TIMEOUT, HttpClientError, TensorzeroHttpClient};
 
@@ -27,10 +32,15 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tracing::{Instrument, field};
 
+pub const UNAUTHENTICATED_WORKSPACE: &str = "tensorzero::unauthenticated";
+
 pub struct AppState {
     pub config: Config,
     pub resolved_credentials: HashMap<String, ResolvedProviderCredentials>,
     pub http_client: TensorzeroHttpClient,
+    /// Rate-limit manager wired up at startup when `[rate_limiting] enabled = true`.
+    /// `None` when rate limiting is disabled (the common dev/test path).
+    pub rate_limit: Option<Arc<RateLimitManager<ValkeyBackend>>>,
 }
 
 /// A credential that has been resolved at startup: either a simple header-based
@@ -172,6 +182,7 @@ impl AppState {
     pub async fn new(
         mut config: Config,
         user_specified_providers: &HashSet<String>,
+        rate_limit: Option<Arc<RateLimitManager<ValkeyBackend>>>,
     ) -> Result<Self, Vec<CredentialError>> {
         let mut errors = Vec::new();
         let mut resolved_credentials = HashMap::new();
@@ -210,6 +221,7 @@ impl AppState {
             config,
             resolved_credentials,
             http_client,
+            rate_limit,
         })
     }
 }
@@ -244,7 +256,7 @@ fn record_captured_response(
     span: &tracing::Span,
     captured: CapturedBody,
     parser: Option<ResponseParser>,
-) {
+) -> Option<ResponseTokenUsage> {
     // Record both lifecycle markers up front: over-cap and client-
     // disconnect aren't mutually exclusive (the tee can hit cap *and* be
     // dropped before end-of-stream), so the disconnect signal must
@@ -270,17 +282,39 @@ fn record_captured_response(
 
     if captured.was_dropped() {
         // Don't attempt to parse — buffer is empty by design.
-        return;
+        return None;
     }
 
-    let Some(parser) = parser else { return };
+    let parser = parser?;
     let bytes = captured.bytes();
     if bytes.is_empty() {
-        return;
+        return None;
     }
 
     let loose = parser(bytes);
     record_response_parts(span, &loose);
+    let usage = loose.value.usage();
+    let input = token_count(usage.input.as_ref())?;
+    let output = token_count(usage.output.as_ref())?;
+    let total_tokens = match (input, output) {
+        (Some(i), Some(o)) => i.saturating_add(o),
+        (Some(v), None) | (None, Some(v)) => v,
+        (None, None) => return None,
+    };
+    Some(ResponseTokenUsage { total_tokens })
+}
+
+/// Resolve a token-count field to a `u64`. Three outcomes:
+/// - `Some(Some(n))`: present and valid.
+/// - `Some(None)`: absent (field not reported by the provider).
+/// - `None`: Fallible parse error or non-representable value (e.g. negative
+///   count); the caller should abort token-usage reporting entirely rather
+///   than silently undercount.
+fn token_count(field: Option<&Fallible<i64>>) -> Option<Option<u64>> {
+    match field {
+        None => Some(None),
+        Some(f) => Some(Some(u64::try_from(*f.as_ok()?).ok()?)),
+    }
 }
 
 /// Drain a parsed `Loose<ResponseParts>` onto the inner CLIENT span. Non-
@@ -543,15 +577,48 @@ pub async fn proxy_handler(
         .iter()
         .position(|sr| sr.route().matches(path_without_provider));
 
-    // Check model allowlist/denylist.
-    if (provider.model_allowlist.is_some() || provider.model_denylist.is_some())
-        && let Some(idx) = matched_special_route_index
-    {
+    // Parse the request body once, up front, so downstream consumers
+    // (model extraction, OTel request-side parsing, etc.) share a single
+    // `serde_json::Value`. Empty bodies (e.g. GETs) yield `None`; a
+    // non-empty body that isn't valid JSON is a hard 400 — the gateway only
+    // proxies JSON LLM APIs, and we want the failure to surface here rather
+    // than as a confusing downstream error.
+    let parsed_body: Option<serde_json::Value> = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => Some(v),
+            Err(_) => {
+                return Ok(error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid JSON body\n",
+                ));
+            }
+        }
+    };
+
+    let needs_model_for_allowlist =
+        provider.model_allowlist.is_some() || provider.model_denylist.is_some();
+
+    let extracted_model: Option<&str> = if let Some(idx) = matched_special_route_index {
+        let sr = &provider.special_routes[idx];
+        if sr.must_check_model_in_url() {
+            sr.check_model_in_url(path_without_provider)
+        } else if let Some(parsed) = parsed_body.as_ref() {
+            parsed.get("model").and_then(|v| v.as_str())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Check model allowlist/denylist using the already-extracted value.
+    if needs_model_for_allowlist && let Some(idx) = matched_special_route_index {
         let special_route = &provider.special_routes[idx];
 
-        // URL-based model extraction.
         if special_route.must_check_model_in_url() {
-            match special_route.check_model_in_url(path_without_provider) {
+            match extracted_model {
                 Some(model)
                     if !is_allowed(
                         model,
@@ -574,19 +641,8 @@ pub async fn proxy_handler(
             }
         }
 
-        // Body-based model extraction.
         if special_route.must_check_model_in_body() {
-            let parsed: serde_json::Value = match serde_json::from_slice(&body) {
-                Ok(v) => v,
-                Err(_) => {
-                    return Ok(error_response(
-                        StatusCode::BAD_REQUEST,
-                        "invalid JSON body\n",
-                    ));
-                }
-            };
-
-            let Some(model) = parsed.get("model").and_then(|v| v.as_str()) else {
+            let Some(model) = extracted_model else {
                 return Ok(error_response(
                     StatusCode::BAD_REQUEST,
                     "missing `model` field in request body\n",
@@ -605,6 +661,36 @@ pub async fn proxy_handler(
             }
         }
     }
+
+    // ---- Rate limiting (pre-check) ----------------------------------------
+    // Match all configured rules against the request and run an atomic
+    // consume across every `requests_per_X` bucket / balance check against
+    // every `tokens_per_X` bucket. On failure we short-circuit with 429 /
+    // 503; on success we keep the ticket so the response-parse task can
+    // debit actual token usage post-flight.
+    let workspace = request_api_key
+        .as_ref()
+        .map(|ext| ext.key_info.workspace.as_str())
+        .unwrap_or(UNAUTHENTICATED_WORKSPACE);
+    let api_key_public_id = request_api_key
+        .as_ref()
+        .map(|ext| ext.key_info.public_id.as_str());
+    let special_route_kind =
+        matched_special_route_index.map(|idx| provider.special_routes[idx].kind());
+    let rate_limit_ticket = match rate_limiting::pre_check(
+        state.rate_limit.clone(),
+        workspace,
+        api_key_public_id,
+        provider_name,
+        extracted_model,
+        special_route_kind,
+        path_without_provider,
+    )
+    .await
+    {
+        Ok(ticket) => ticket,
+        Err(e) => return Ok(rate_limiting::error_response(&e)),
+    };
 
     // Resolve the credential for this request (may be a special-route override).
     let credential = state
@@ -803,15 +889,18 @@ pub async fn proxy_handler(
     }
 
     // ---- Request-body parsing (§6, §13) -----------------------------------
-    // Run when a parser exists for the matched route. Sampling parameters
-    // and `gen_ai.request.model` (body-extracted) always land on the span;
+    // Run when a parser exists for the matched route AND the body parsed
+    // upstream into a `Value`. Sampling parameters and
+    // `gen_ai.request.model` (body-extracted) always land on the span;
     // content fields (`gen_ai.input.messages`, `gen_ai.system_instructions`,
     // `gen_ai.tool.definitions`) gate on the §10.1 capture-content opt-out
     // marker the middleware may have attached.
-    if let Some(idx) = matched_special_route_index {
+    if let Some(idx) = matched_special_route_index
+        && let Some(parsed) = parsed_body.as_ref()
+    {
         let route = &provider.special_routes[idx];
         if has_request_parser(route) {
-            let loose = parse_request_for(route, &parts, &body);
+            let loose = parse_request_for(route, &parts, parsed);
             record_request_parts(&inner_span, &loose);
         }
     }
@@ -893,7 +982,8 @@ pub async fn proxy_handler(
             tokio::spawn(
                 async move {
                     if let Ok(captured) = captured_rx.await {
-                        record_captured_response(&parse_span, captured, Some(parser));
+                        let usage = record_captured_response(&parse_span, captured, Some(parser));
+                        rate_limiting::post_consume(rate_limit_ticket, usage).await;
                     }
                     // Sender dropped without firing is unreachable —
                     // TeeStream::Drop fires unconditionally. If it
@@ -903,7 +993,16 @@ pub async fn proxy_handler(
             );
             Body::from_stream(forwarded)
         }
-        None => Body::from_stream(resp_body),
+        None => {
+            // No response parser → we can't extract token usage. Surface
+            // any tokens_per_X reservation via `post_consume`'s skipped-no-
+            // usage metric + warn (a no-op when the ticket has no token
+            // borrows, so requests-only rules stay silent). Without this
+            // the ticket falls out of scope and the bucket is never
+            // debited.
+            rate_limiting::post_consume(rate_limit_ticket, None).await;
+            Body::from_stream(resp_body)
+        }
     };
 
     let filtered_resp_headers = filter_proxy_headers(&resp_headers, false);

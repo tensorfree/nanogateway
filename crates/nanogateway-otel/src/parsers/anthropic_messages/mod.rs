@@ -15,7 +15,9 @@
 
 pub mod types;
 
-use crate::extractor::{IntoGenAi, LooseParseFromBytes, loose_extract, with_scope};
+use crate::extractor::{
+    IntoGenAi, LooseParseFromBytes, LooseParseFromValue, loose_extract, with_scope,
+};
 use crate::loose::{Fallible, Loose, ParseErr, ParseErrorKind, ParseErrorScope};
 use crate::parsers::shared::{ok_nonempty, opt_into_ok, role_to_genai, sse, wrap_ok};
 use crate::parts::{
@@ -256,11 +258,13 @@ fn extract_conversation_id(parts: &http::request::Parts) -> Option<Fallible<Stri
 }
 
 /// Anthropic Messages request parser. Parses the body via the shared
-/// two-stage pipeline, then lifts `X-Claude-Code-Session-Id` off the
-/// request head into [`ChatCompletionRequestParts::conversation_id`].
-pub fn parse_request(parts: &http::request::Parts, bytes: &[u8]) -> Loose<RequestParts> {
+/// two-stage pipeline (from a pre-parsed [`Value`] so the proxy shares
+/// its single body parse with model extraction), then lifts
+/// `X-Claude-Code-Session-Id` off the request head into
+/// [`ChatCompletionRequestParts::conversation_id`].
+pub fn parse_request(parts: &http::request::Parts, value: &Value) -> Loose<RequestParts> {
     with_scope(|scope| {
-        let mirror = AnthropicMessagesRequest::loose_parse(bytes, scope);
+        let mirror = AnthropicMessagesRequest::loose_parse_from_value(value, scope);
         let mut out = mirror.into_gen_ai(scope);
         if let RequestParts::ChatCompletion(chat) = &mut out {
             chat.conversation_id = extract_conversation_id(parts);
@@ -699,13 +703,17 @@ mod tests {
     use nanogateway_genai_types::GenAiKnownRole;
     use serde_json::json;
 
-    /// Shadow [`parse_request`] inside tests so the existing assertions
-    /// keep their `parse_request(bytes)` shape. Header-aware tests build
-    /// their own `http::request::Parts` and call `super::parse_request`
-    /// directly.
-    fn parse_request(bytes: &[u8]) -> Loose<RequestParts> {
+    /// Test helper: parse bytes into a `Value` and dispatch to
+    /// [`super::parse_request`] with an empty `http::request::Parts`. The
+    /// production parser now takes both a request head (for header-derived
+    /// signals like `X-Claude-Code-Session-Id`) and a pre-parsed `Value`
+    /// (so proxy.rs shares its single body parse with model extraction);
+    /// header-aware tests build their own `Parts` and call
+    /// `super::parse_request` directly.
+    fn parse_request_from_bytes(bytes: &[u8]) -> Loose<RequestParts> {
+        let v: serde_json::Value = serde_json::from_slice(bytes).expect("test json");
         let parts = http::Request::new(()).into_parts().0;
-        super::parse_request(&parts, bytes)
+        super::parse_request(&parts, &v)
     }
 
     // ---- Request ----------------------------------------------------------
@@ -717,7 +725,7 @@ mod tests {
             "max_tokens": 1024,
             "messages": [{"role":"user","content":"hi"}]
         }"#;
-        let loose = loose_chat(parse_request(bytes));
+        let loose = loose_chat(parse_request_from_bytes(bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let r = loose.value;
         assert_eq!(opt_ok(&r.model), "claude-3-5-sonnet-20241022");
@@ -736,7 +744,7 @@ mod tests {
     #[test]
     fn request_system_string() {
         let bytes = br#"{"model":"x","max_tokens":1,"system":"be terse","messages":[]}"#;
-        let loose = loose_chat(parse_request(bytes));
+        let loose = loose_chat(parse_request_from_bytes(bytes));
         let sys = ok(loose.value.system_instructions.unwrap());
         assert_eq!(sys.len(), 1);
         assert_eq!(
@@ -757,7 +765,7 @@ mod tests {
             ],
             "messages":[]
         }"#;
-        let loose = loose_chat(parse_request(bytes));
+        let loose = loose_chat(parse_request_from_bytes(bytes));
         let sys = ok(loose.value.system_instructions.unwrap());
         assert_eq!(sys.len(), 2);
     }
@@ -774,7 +782,7 @@ mod tests {
                 ]
             }]
         }"#;
-        let loose = loose_chat(parse_request(bytes));
+        let loose = loose_chat(parse_request_from_bytes(bytes));
         let msgs = ok(loose.value.messages.unwrap());
         let m0 = &msgs[0];
         assert_eq!(m0.parts.len(), 2);
@@ -803,7 +811,7 @@ mod tests {
                 ]
             }]
         }"#;
-        let loose = loose_chat(parse_request(bytes));
+        let loose = loose_chat(parse_request_from_bytes(bytes));
         let msgs = ok(loose.value.messages.unwrap());
         let parts = &msgs[0].parts;
         match &parts[0] {
@@ -827,7 +835,7 @@ mod tests {
                 }]
             }]
         }"#;
-        let loose = loose_chat(parse_request(bytes));
+        let loose = loose_chat(parse_request_from_bytes(bytes));
         let msgs = ok(loose.value.messages.unwrap());
         let parts = &msgs[0].parts;
         match &parts[0] {
@@ -859,7 +867,7 @@ mod tests {
                 }]
             }]
         }"#;
-        let loose = loose_chat(parse_request(bytes));
+        let loose = loose_chat(parse_request_from_bytes(bytes));
         let msgs = ok(loose.value.messages.unwrap());
         let parts = &msgs[0].parts;
         match &parts[0] {
@@ -877,7 +885,7 @@ mod tests {
                 {"name":"get_weather","description":"Get weather","input_schema":{"type":"object"}}
             ]
         }"#;
-        let loose = loose_chat(parse_request(bytes));
+        let loose = loose_chat(parse_request_from_bytes(bytes));
         let tools = ok(loose.value.tool_definitions.unwrap());
         assert_eq!(tools.len(), 1);
         match &tools[0] {
@@ -911,7 +919,7 @@ mod tests {
                 }
             ]
         }"#;
-        let loose = loose_chat(parse_request(bytes));
+        let loose = loose_chat(parse_request_from_bytes(bytes));
         let tools = ok(loose.value.tool_definitions.unwrap());
         assert_eq!(tools.len(), 1);
         match &tools[0] {
@@ -943,7 +951,7 @@ mod tests {
                 {"type":"custom","name":"f","description":"d","input_schema":{"type":"object"}}
             ]
         }"#;
-        let loose = loose_chat(parse_request(bytes));
+        let loose = loose_chat(parse_request_from_bytes(bytes));
         let tools = ok(loose.value.tool_definitions.unwrap());
         match &tools[0] {
             GenAiToolDefinition::Function { name, .. } => assert_eq!(name, "f"),
@@ -960,7 +968,7 @@ mod tests {
             "metadata":{"user_id":"abc-123"},
             "tool_choice":{"type":"tool","name":"get_weather"}
         }"#;
-        let loose = loose_chat(parse_request(bytes));
+        let loose = loose_chat(parse_request_from_bytes(bytes));
         let r = loose.value;
         assert_eq!(
             opt_ok(&r.reasoning),
@@ -976,7 +984,7 @@ mod tests {
     #[test]
     fn request_top_k_promotes_to_f64() {
         let bytes = br#"{"model":"x","max_tokens":1,"top_k":40,"messages":[]}"#;
-        let loose = loose_chat(parse_request(bytes));
+        let loose = loose_chat(parse_request_from_bytes(bytes));
         assert_eq!(opt_ok(&loose.value.sampling.top_k), &40.0f64);
     }
 
@@ -989,20 +997,13 @@ mod tests {
                 "content":[{"type":"document","source":{}}]
             }]
         }"#;
-        let loose = loose_chat(parse_request(bytes));
+        let loose = loose_chat(parse_request_from_bytes(bytes));
         assert!(
             loose
                 .errors
                 .iter()
                 .any(|e| e.kind == ParseErrorKind::UnknownContentBlock)
         );
-    }
-
-    #[test]
-    fn request_invalid_json_yields_default_with_error() {
-        let loose = loose_chat(parse_request(b"not json"));
-        assert!(!loose.is_ok());
-        assert_eq!(loose.errors[0].kind, ParseErrorKind::InvalidJson);
     }
 
     // ---- Response ---------------------------------------------------------
@@ -1410,7 +1411,7 @@ mod tests {
                 }]
             }]
         }"#;
-        let loose = loose_chat(parse_request(bytes));
+        let loose = loose_chat(parse_request_from_bytes(bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         let msgs = ok(loose.value.messages.unwrap());
         let parts = &msgs[0].parts;

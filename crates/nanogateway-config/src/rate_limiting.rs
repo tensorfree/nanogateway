@@ -23,6 +23,7 @@
 //! Missing URL or initial-connect failure is a hard startup error (fail-closed).
 
 use crate::SpecialRouteKind;
+use crate::auth::AuthConfig;
 use crate::literal_or_regex::LiteralOrRegex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -205,6 +206,23 @@ impl RateLimitingScope {
             RateLimitingScope::Provider { .. } => ScopeKind::Provider,
             RateLimitingScope::SpecialRoute { .. } => ScopeKind::SpecialRoute,
             RateLimitingScope::CustomRoute { .. } => ScopeKind::CustomRoute,
+        }
+    }
+
+    /// If this scope can only be evaluated for an authenticated request,
+    /// returns the TOML field name used inside the scope entry (e.g.
+    /// `"api_key_public_id"`); returns `None` otherwise. The exhaustive
+    /// match forces every new variant to opt in or out explicitly, and the
+    /// returned string drives `validate`'s error message so the field name
+    /// stays in sync with the data.
+    pub fn auth_required_field(&self) -> Option<&'static str> {
+        match self {
+            RateLimitingScope::ApiKey { .. } => Some("api_key_public_id"),
+            RateLimitingScope::Tag { .. }
+            | RateLimitingScope::Workspace { .. }
+            | RateLimitingScope::Provider { .. }
+            | RateLimitingScope::SpecialRoute { .. }
+            | RateLimitingScope::CustomRoute { .. } => None,
         }
     }
 }
@@ -633,7 +651,14 @@ impl RateLimitingConfig {
     /// Backend reachability (i.e. that `NANOGATEWAY_VALKEY_URL` is set and
     /// the gateway can connect) is checked separately during startup, in
     /// `nanogateway::main`, so this stays a pure-config validation here.
-    pub fn validate(&self) -> Result<(), String> {
+    ///
+    /// Cross-section invariants checked here:
+    /// - Any rule whose scope can only be evaluated for authenticated
+    ///   requests (see [`RateLimitingScope::auth_required_field`]) requires
+    ///   `auth.required = true`. The matching runtime guard in
+    ///   `nanogateway-rate-limiting::scope` fails closed if this invariant
+    ///   is ever violated.
+    pub fn validate(&self, auth: &AuthConfig) -> Result<(), String> {
         if !self.enabled {
             // Rules can be present but inert; skip strict validation.
             return Ok(());
@@ -643,6 +668,25 @@ impl RateLimitingConfig {
                 return Err(format!(
                     "rate-limiting rule `{name}` has no resource limits (set at least one `requests_per_X` or `tokens_per_X`)",
                 ));
+            }
+            if !auth.required {
+                let mut fields: Vec<&'static str> = rule
+                    .scope
+                    .iter()
+                    .filter_map(RateLimitingScope::auth_required_field)
+                    .collect();
+                fields.sort_unstable();
+                fields.dedup();
+                if !fields.is_empty() {
+                    let list = fields
+                        .iter()
+                        .map(|f| format!("`{f}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(format!(
+                        "rate-limiting rule `{name}` has scope entries that require an authenticated request ({list}), but `auth.required` is false; set `auth.required = true` or remove those scope entries",
+                    ));
+                }
             }
         }
         Ok(())
@@ -657,12 +701,24 @@ mod tests {
         toml::from_str(toml_str).expect("parse")
     }
 
+    fn auth_required() -> AuthConfig {
+        AuthConfig {
+            required: true,
+            ..AuthConfig::default()
+        }
+    }
+
+    fn auth_unrequired() -> AuthConfig {
+        AuthConfig::default()
+    }
+
     #[test]
     fn defaults() {
         let cfg: RateLimitingConfig = toml::from_str("").expect("empty parses");
         assert!(!cfg.enabled);
         assert!(cfg.rules.is_empty());
-        cfg.validate().expect("disabled config is always valid");
+        cfg.validate(&auth_unrequired())
+            .expect("disabled config is always valid");
     }
 
     #[test]
@@ -670,7 +726,7 @@ mod tests {
         // Backend reachability is enforced at startup (env var present +
         // initial connect succeeds), not here at config-parse time.
         let cfg = parse("enabled = true");
-        cfg.validate()
+        cfg.validate(&auth_unrequired())
             .expect("enabled with no rules is parse-valid");
     }
 
@@ -750,7 +806,7 @@ mod tests {
             [rules.empty]
             "#,
         );
-        let err = cfg.validate().unwrap_err();
+        let err = cfg.validate(&auth_required()).unwrap_err();
         assert!(err.contains("empty"), "got: {err}");
     }
 
@@ -761,7 +817,61 @@ mod tests {
             [rules.empty]
             "#,
         );
-        cfg.validate().expect("disabled validates");
+        cfg.validate(&auth_unrequired())
+            .expect("disabled validates");
+    }
+
+    #[test]
+    fn api_key_scope_requires_auth_required() {
+        // A rule scoped by api_key cannot work for unauthenticated requests
+        // — there is no key to bucket against. Reject this combination at
+        // startup rather than silently letting the rule never fire (or, post
+        // runtime-guard, rather than failing every anonymous request 503).
+        let cfg = parse(
+            r#"
+            enabled = true
+            [rules.per_key]
+            requests_per_minute = 100
+            scope = [{ api_key_public_id = "tensorzero::each" }]
+            "#,
+        );
+        let err = cfg.validate(&auth_unrequired()).unwrap_err();
+        assert!(err.contains("per_key"), "rule name in message: {err}");
+        assert!(err.contains("api_key"), "scope kind in message: {err}");
+        assert!(
+            err.contains("auth.required"),
+            "remediation in message: {err}"
+        );
+    }
+
+    #[test]
+    fn api_key_scope_ok_when_auth_required() {
+        let cfg = parse(
+            r#"
+            enabled = true
+            [rules.per_key]
+            requests_per_minute = 100
+            scope = [{ api_key_public_id = "tensorzero::each" }]
+            "#,
+        );
+        cfg.validate(&auth_required())
+            .expect("api_key scope is fine when auth is required");
+    }
+
+    #[test]
+    fn api_key_scope_ignored_when_rate_limiting_disabled() {
+        // Rules are inert when `enabled = false`; cross-validation is
+        // suppressed to match the existing skip-on-disabled behavior for the
+        // empty-bucket check.
+        let cfg = parse(
+            r#"
+            [rules.per_key]
+            requests_per_minute = 100
+            scope = [{ api_key_public_id = "tensorzero::each" }]
+            "#,
+        );
+        cfg.validate(&auth_unrequired())
+            .expect("disabled config skips cross-validation");
     }
 
     #[test]

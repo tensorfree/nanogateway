@@ -20,6 +20,7 @@ nanogateway-aws = { path = "../nanogateway-aws" }
 nanogateway-config = { path = "../nanogateway-config" }
 nanogateway-gcp = { path = "../nanogateway-gcp" }
 nanogateway-otel = { path = "../nanogateway-otel" }
+nanogateway-rate-limiting = { path = "../nanogateway-rate-limiting" }
 secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -44,6 +45,8 @@ opentelemetry-proto = { workspace = true }
 # Needed for `prost::Message::encode`/`decode` when the e2e otel tests
 # hand-build / verify protobuf payloads.
 prost = { workspace = true }
+# Rate-limit e2e tests FLUSHDB the Valkey instance between cases.
+redis = { workspace = true }
 tempfile = { workspace = true }
 tokio-stream = { workspace = true }
 

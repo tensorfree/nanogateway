@@ -38,7 +38,8 @@ pub use capture_content::{
     is_content_suppressed_in,
 };
 pub use extractor::{
-    IntoGenAi, LooseExtractor, LooseParseFromBytes, TypedExtractor, loose_extract, with_scope,
+    IntoGenAi, LooseExtractor, LooseParseFromBytes, LooseParseFromValue, TypedExtractor,
+    loose_extract, loose_extract_from_value, with_scope,
 };
 pub use genai_attrs::{
     UNKNOWN_OPERATION, inject_traceparent, inner_span_name, operation_name_for, provider_name_for,

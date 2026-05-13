@@ -10,7 +10,9 @@ use crate::align::{retry_after_secs, window_index};
 use crate::backend::{BackendError, BucketParams, ConsumeLabel, ConsumeRequest, RateLimitBackend};
 use crate::error::{Exceeded, RateLimitError};
 use crate::scope::{ResolvedScope, ScopeInfo, bucket_key, resolve_rule_scope};
-use nanogateway_config::{Interval, RateLimitingConfig, RateLimitingRule, Resource, RuleBucket};
+use nanogateway_config::{
+    Interval, RateLimitingConfig, RateLimitingRule, RateLimitingScope, Resource, RuleBucket,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -60,7 +62,7 @@ impl<B: RateLimitBackend> RateLimitManager<B> {
         let mut token_borrows = Vec::new();
 
         for (rule_name, rule) in self.rules.iter() {
-            let Some(resolved_scope) = resolve_rule_scope(&rule.scope, info) else {
+            let Some(resolved_scope) = resolve_rule_scope(rule_name, &rule.scope, info)? else {
                 continue;
             };
             for bucket in &rule.buckets {
@@ -113,17 +115,17 @@ impl<B: RateLimitBackend> RateLimitManager<B> {
         Ok(Ticket { token_borrows })
     }
 
-    /// After the upstream call, debit `actual_tokens` from each
+    /// After the upstream call, debit `usage.total_tokens` from each
     /// `tokens_per_X` bucket the ticket reserved. Allowed to overdraw —
     /// the bucket simply goes negative and refills back toward zero on the
     /// next aligned boundary.
     pub async fn post_consume(
         &self,
         ticket: &Ticket,
-        actual_tokens: u64,
+        usage: ResponseTokenUsage,
         now_micros: i64,
     ) -> Result<(), BackendError> {
-        if ticket.token_borrows.is_empty() || actual_tokens == 0 {
+        if ticket.token_borrows.is_empty() || usage.total_tokens == 0 {
             return Ok(());
         }
         let force_requests = ticket
@@ -132,7 +134,7 @@ impl<B: RateLimitBackend> RateLimitManager<B> {
             .map(|b| {
                 Ok(ConsumeRequest {
                     key: b.key.clone(),
-                    requested: actual_tokens,
+                    requested: usage.total_tokens,
                     bucket: BucketParams {
                         capacity: b.capacity,
                         refill_rate: b.refill_rate,
@@ -152,6 +154,19 @@ impl<B: RateLimitBackend> RateLimitManager<B> {
         Ok(())
     }
 
+    /// Returns `true` if any configured rule has a `Provider { model: Some(_), .. }`
+    /// scope. The proxy uses this to decide whether to pay the JSON body parse
+    /// for body-extracted-model routes when no provider `model_allowlist` /
+    /// `model_denylist` is set: when no rule cares about the model, the parse
+    /// is pure overhead.
+    pub fn has_provider_with_model_scope(&self) -> bool {
+        self.rules.values().any(|rule| {
+            rule.scope
+                .iter()
+                .any(|s| matches!(s, RateLimitingScope::Provider { model: Some(_), .. }))
+        })
+    }
+
     fn lookup_capacity(&self, label: &ConsumeLabel) -> Option<u64> {
         let rule = self.rules.get(&label.rule_name)?;
         rule.buckets
@@ -166,6 +181,14 @@ impl<B: RateLimitBackend> RateLimitManager<B> {
 #[derive(Debug, Clone, Default)]
 pub struct Ticket {
     token_borrows: Vec<TokenBorrow>,
+}
+
+/// Token usage extracted from a parsed response body. `total_tokens` is the
+/// input + output sum the rate-limit manager debits against each matching
+/// `tokens_per_X` bucket in [`RateLimitManager::post_consume`].
+#[derive(Debug, Clone, Copy)]
+pub struct ResponseTokenUsage {
+    pub total_tokens: u64,
 }
 
 impl Ticket {
@@ -510,7 +533,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anonymous_does_not_match_api_key_rule() {
+    async fn anonymous_request_against_api_key_rule_fails_closed() {
         let mut rules = HashMap::new();
         rules.insert(
             "per_key".into(),
@@ -526,9 +549,15 @@ mod tests {
         let mgr = RateLimitManager::new(backend, &cfg);
 
         let tags = HashMap::new();
-        // No api_key_public_id on info.
+        // No api_key_public_id on info. Startup validation should keep this
+        // configuration from launching; the runtime guard makes the
+        // invariant hard rather than silently exempting the request.
         let info = empty_info("default", &tags);
-        mgr.pre_check(&info, 0).await.expect("ok");
+        let err = mgr.pre_check(&info, 0).await.unwrap_err();
+        match err {
+            RateLimitError::MissingApiKeyForScope(rule) => assert_eq!(rule, "per_key"),
+            other => panic!("expected MissingApiKeyForScope, got {other:?}"),
+        }
 
         let log = mgr.backend.consume_log.lock().unwrap();
         assert!(log.is_empty());
@@ -552,7 +581,9 @@ mod tests {
         let tags = HashMap::new();
         let info = empty_info("default", &tags);
         let ticket = mgr.pre_check(&info, 0).await.expect("ok");
-        mgr.post_consume(&ticket, 250, 0).await.expect("ok");
+        mgr.post_consume(&ticket, ResponseTokenUsage { total_tokens: 250 }, 0)
+            .await
+            .expect("ok");
 
         let log = mgr.backend.force_log.lock().unwrap();
         assert_eq!(log.len(), 1);
@@ -577,7 +608,15 @@ mod tests {
         let info = empty_info("default", &tags);
         let ticket = mgr.pre_check(&info, 0).await.expect("ok");
         // Requests-only rule → no token borrows → post_consume no-ops.
-        mgr.post_consume(&ticket, 9_999, 0).await.expect("ok");
+        mgr.post_consume(
+            &ticket,
+            ResponseTokenUsage {
+                total_tokens: 9_999,
+            },
+            0,
+        )
+        .await
+        .expect("ok");
 
         let log = mgr.backend.force_log.lock().unwrap();
         assert!(log.is_empty());
@@ -668,5 +707,41 @@ mod tests {
         let log = mgr.backend.consume_log.lock().unwrap();
         assert_eq!(log.len(), 1);
         assert!(log[0][0].key.contains("alice"));
+    }
+
+    #[test]
+    fn has_provider_with_model_scope_detects_provider_plus_model() {
+        let no_rules = cfg_with_rules(HashMap::new());
+        assert!(
+            !RateLimitManager::new(SpyBackend::new(), &no_rules).has_provider_with_model_scope()
+        );
+
+        let mut rules = HashMap::new();
+        rules.insert(
+            "provider_only".into(),
+            mk_rule(
+                vec![mk_bucket(Resource::Requests, Interval::Minute, 1)],
+                vec![RateLimitingScope::Provider {
+                    provider: "openai".into(),
+                    model: None,
+                }],
+            ),
+        );
+        let cfg = cfg_with_rules(rules);
+        assert!(!RateLimitManager::new(SpyBackend::new(), &cfg).has_provider_with_model_scope());
+
+        let mut rules = HashMap::new();
+        rules.insert(
+            "provider_and_model".into(),
+            mk_rule(
+                vec![mk_bucket(Resource::Requests, Interval::Minute, 1)],
+                vec![RateLimitingScope::Provider {
+                    provider: "openai".into(),
+                    model: Some("gpt-5".into()),
+                }],
+            ),
+        );
+        let cfg = cfg_with_rules(rules);
+        assert!(RateLimitManager::new(SpyBackend::new(), &cfg).has_provider_with_model_scope());
     }
 }

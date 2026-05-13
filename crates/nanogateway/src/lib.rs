@@ -7,3 +7,4 @@
 //! works when the test is in the same process as the request handler.
 
 pub mod proxy;
+pub mod rate_limiting;

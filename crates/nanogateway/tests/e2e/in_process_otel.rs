@@ -104,7 +104,7 @@ async fn test_in_process_no_span_leak_after_clean_shutdown() {
     let loaded = Config::from_file(config_file.path()).expect("parse config");
     let user_specified: HashSet<String> = loaded.user_specified_providers;
     let state = Arc::new(
-        proxy::AppState::new(loaded.config, &user_specified)
+        proxy::AppState::new(loaded.config, &user_specified, None)
             .await
             .expect("AppState::new"),
     );

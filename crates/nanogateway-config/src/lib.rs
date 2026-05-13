@@ -210,6 +210,41 @@ pub enum SpecialRoute {
 }
 
 impl SpecialRoute {
+    /// Discriminant of this variant, used by the rate-limiter to match
+    /// `special_route` scopes. The string spelling is guaranteed to match
+    /// the `serde(rename_all = "snake_case")` tag this enum serializes with,
+    /// so it stays in lockstep with [`SpecialRouteKind`].
+    pub fn kind(&self) -> SpecialRouteKind {
+        match self {
+            SpecialRoute::AnthropicV1Messages { .. } => SpecialRouteKind::AnthropicV1Messages,
+            SpecialRoute::AwsBedrockConverse { .. } => SpecialRouteKind::AwsBedrockConverse,
+            SpecialRoute::AwsBedrockConverseStream { .. } => {
+                SpecialRouteKind::AwsBedrockConverseStream
+            }
+            SpecialRoute::AwsBedrockInvokeModel { .. } => SpecialRouteKind::AwsBedrockInvokeModel,
+            SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. } => {
+                SpecialRouteKind::AwsBedrockInvokeModelWithResponseStream
+            }
+            SpecialRoute::GcpVertexV1ModelsGenerateContent { .. } => {
+                SpecialRouteKind::GcpVertexV1ModelsGenerateContent
+            }
+            SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. } => {
+                SpecialRouteKind::GcpVertexV1ModelsStreamGenerateContent
+            }
+            SpecialRoute::GoogleV1betaModelsGenerateContent { .. } => {
+                SpecialRouteKind::GoogleV1betaModelsGenerateContent
+            }
+            SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => {
+                SpecialRouteKind::GoogleV1betaModelsStreamGenerateContent
+            }
+            SpecialRoute::OpenaiV1ChatCompletions { .. } => {
+                SpecialRouteKind::OpenaiV1ChatCompletions
+            }
+            SpecialRoute::OpenaiV1Embeddings { .. } => SpecialRouteKind::OpenaiV1Embeddings,
+            SpecialRoute::OpenaiV1Responses { .. } => SpecialRouteKind::OpenaiV1Responses,
+        }
+    }
+
     /// Returns the route pattern for this special route.
     pub fn route(&self) -> &LiteralOrRegex {
         match self {
@@ -364,7 +399,7 @@ impl Config {
             .map_err(|e| ConfigError::ParseToml(path.to_path_buf(), e))?;
         config
             .rate_limiting
-            .validate()
+            .validate(&config.auth)
             .map_err(|e| ConfigError::RateLimiting(path.to_path_buf(), e))?;
         Ok(LoadedConfig {
             config,
