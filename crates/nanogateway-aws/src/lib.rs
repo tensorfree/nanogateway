@@ -5,7 +5,7 @@ use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, si
 use aws_sigv4::sign::v4;
 use aws_smithy_runtime_api::client::identity::Identity;
 use aws_types::SdkConfig;
-use nanogateway_config::{Credential, CredentialError, LiteralOrCredentialSource};
+use nanogateway_config::{AwsCred, CredentialError, LiteralOrCredentialSource};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
@@ -58,29 +58,24 @@ impl ResolvedAwsCredential {
     }
 }
 
-/// Resolve a `Credential::Aws` into a `ResolvedAwsCredential`.
+/// Resolve an [`AwsCred`] into a [`ResolvedAwsCredential`].
 ///
 /// For env-based credentials (access_key_id + secret_access_key present),
 /// reads the env vars immediately. For SDK mode (keys absent), builds
-/// an `SdkConfig` using the AWS default credential chain.
-///
-/// Returns `Err` if the credential is not an `Aws` variant.
-pub async fn resolve_aws_credential(
-    credential: &Credential,
-) -> Result<ResolvedAwsCredential, Vec<CredentialError>> {
-    let Credential::Aws {
+/// an `SdkConfig` using the AWS default credential chain. Chain walking (the
+/// `Credential::fallback` field) is handled by the caller.
+pub async fn resolve(aws: &AwsCred) -> Result<ResolvedAwsCredential, Vec<CredentialError>> {
+    // Exhaustive destructure of `AwsCred` (no `..`): adding a field to the
+    // struct will force a compile error here, so this resolver stays in lockstep
+    // with the config schema.
+    let AwsCred {
         access_key_id,
         secret_access_key,
         session_token,
         region,
         service_name,
         service_subdomain,
-    } = credential
-    else {
-        return Err(vec![CredentialError::AwsResolve(
-            "expected Credential::Aws variant".to_owned(),
-        )]);
-    };
+    } = aws;
 
     // Resolve the region: env var, literal, or SDK auto-detect.
     let use_sdk_region = matches!(region, LiteralOrCredentialSource::Literal(v) if v == "sdk");

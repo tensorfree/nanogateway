@@ -7,7 +7,8 @@ use http::request::Parts;
 use metrics::counter;
 use nanogateway_aws::{ResolvedAwsCredential, sign_request};
 use nanogateway_config::{
-    Config, Credential, CredentialError, ProviderConfig, ResolvedCredential, is_allowed,
+    Config, Credential, CredentialError, CredentialKind, ProviderConfig, ResolvedCredentialKind,
+    is_allowed,
 };
 use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_otel::{
@@ -34,8 +35,12 @@ pub struct AppState {
 
 /// A credential that has been resolved at startup: either a simple header-based
 /// credential, an AWS SigV4 credential, or a GCP ADC-backed credential.
+///
+/// `Credential::fallback` chains are collapsed at startup — the chain is
+/// walked once, and the first level that resolves successfully becomes this
+/// flat `ProviderCredential`. There is no runtime retry across the chain.
 pub enum ProviderCredential {
-    Simple(ResolvedCredential),
+    Simple(ResolvedCredentialKind),
     Aws(ResolvedAwsCredential),
     Gcp(ResolvedGcpCredential),
 }
@@ -54,22 +59,65 @@ impl ResolvedProviderCredentials {
     }
 }
 
+/// Resolve a `Credential` chain at startup.
+///
+/// Validates the entire chain first (every level must be syntactically valid),
+/// then walks the chain trying each level in order. Per-level resolution
+/// dispatches on the `CredentialKind` to either the AWS, GCP, or simple
+/// resolver. The first level that resolves successfully is returned; the rest
+/// of the chain is discarded. If *every* level fails, all collected errors
+/// bubble up.
 async fn resolve_credential(
     credential: &Credential,
 ) -> Result<ProviderCredential, Vec<CredentialError>> {
-    if credential.is_aws() {
-        credential.validate().map_err(|e| vec![e])?;
-        let resolved = nanogateway_aws::resolve_aws_credential(credential).await?;
-        Ok(ProviderCredential::Aws(resolved))
-    } else if credential.is_gcp() {
-        credential.validate().map_err(|e| vec![e])?;
-        let resolved = nanogateway_gcp::resolve_gcp_credential(credential).await?;
-        Ok(ProviderCredential::Gcp(resolved))
-    } else {
-        credential
+    credential.validate().map_err(|e| vec![e])?;
+
+    let mut errors: Vec<CredentialError> = Vec::new();
+    let mut current: Option<&Credential> = Some(credential);
+    let mut tried_fallback = false;
+
+    while let Some(level) = current {
+        match resolve_kind(&level.kind).await {
+            Ok(resolved) => {
+                if tried_fallback {
+                    tracing::info!(
+                        "primary credential failed to resolve; using fallback ({} prior error(s))",
+                        errors.len(),
+                    );
+                }
+                return Ok(resolved);
+            }
+            Err(errs) => {
+                for err in &errs {
+                    tracing::info!("skipping unresolvable credential: {err}");
+                }
+                errors.extend(errs);
+            }
+        }
+        current = level.fallback.as_deref();
+        tried_fallback = true;
+    }
+
+    Err(errors)
+}
+
+async fn resolve_kind(kind: &CredentialKind) -> Result<ProviderCredential, Vec<CredentialError>> {
+    match kind {
+        CredentialKind::None(n) => Ok(ProviderCredential::Simple(n.resolve())),
+        CredentialKind::Bearer(b) => b
             .resolve()
             .map(ProviderCredential::Simple)
-            .map_err(|e| vec![e])
+            .map_err(|e| vec![e]),
+        CredentialKind::Header(h) => h
+            .resolve()
+            .map(ProviderCredential::Simple)
+            .map_err(|e| vec![e]),
+        CredentialKind::Aws(aws) => nanogateway_aws::resolve(aws)
+            .await
+            .map(ProviderCredential::Aws),
+        CredentialKind::Gcp(gcp) => nanogateway_gcp::resolve(gcp)
+            .await
+            .map(ProviderCredential::Gcp),
     }
 }
 
@@ -110,12 +158,12 @@ async fn resolve_provider_credentials(
     Err(errors)
 }
 
-fn credential_header(credential: &ResolvedCredential) -> Option<(String, String)> {
-    match credential {
-        ResolvedCredential::Header { value, header } => {
+fn credential_header(kind: &ResolvedCredentialKind) -> Option<(String, String)> {
+    match kind {
+        ResolvedCredentialKind::Header { value, header } => {
             Some((header.clone(), value.expose_secret().to_string()))
         }
-        ResolvedCredential::None => None,
+        ResolvedCredentialKind::None => None,
     }
 }
 
@@ -897,7 +945,7 @@ const PROXY_SKIP_HEADERS: &[&str] = &[
 /// When `strip_authorization` is true the client's `authorization` header is
 /// also removed. Set this when auth is enabled, because that header carries
 /// the client's nanogateway key and would otherwise leak upstream for
-/// providers configured with `ResolvedCredential::None`. With auth disabled
+/// providers configured with `ResolvedCredentialKind::None`. With auth disabled
 /// there is no gateway key, so the client's `authorization` is passed
 /// through to support local LLMs and BYO-key setups.
 fn filter_proxy_headers(headers: &HeaderMap, strip_authorization: bool) -> HeaderMap {
@@ -1004,7 +1052,7 @@ mod tests {
     #[test]
     fn test_filter_proxy_headers_strips_authorization_when_auth_enabled() {
         // With auth enabled, the client's `authorization` is their nanogateway
-        // key and must not leak upstream for `ResolvedCredential::None`
+        // key and must not leak upstream for `ResolvedCredentialKind::None`
         // providers (the provider credential, if any, is injected by the
         // caller after this filter runs).
         let headers = header_map(&[

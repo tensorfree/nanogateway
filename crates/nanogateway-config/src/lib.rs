@@ -7,8 +7,8 @@ mod rate_limiting;
 
 pub use auth::{AuthCacheConfig, AuthConfig};
 pub use credential::{
-    Credential, CredentialError, CredentialSource, GcpCredential, LiteralOrCredentialSource,
-    ResolvedCredential,
+    AwsCred, BearerCred, Credential, CredentialError, CredentialKind, CredentialSource,
+    GcpCredential, HeaderCred, LiteralOrCredentialSource, NoneCred, ResolvedCredentialKind,
 };
 pub use literal_or_regex::{LiteralOrRegex, is_allowed};
 pub use observability::{
@@ -547,29 +547,29 @@ mod tests {
 
         // OpenAI: bearer credential set
         let openai = &config.providers["openai"];
-        match &openai.credential {
-            Credential::Bearer { source } => {
-                assert_eq!(*source, CredentialSource::Env("MY_API_KEY".into()));
+        match &openai.credential.kind {
+            CredentialKind::Bearer(b) => {
+                assert_eq!(b.source, CredentialSource::Env("MY_API_KEY".into()));
             }
             other => panic!("expected Bearer, got {other:?}"),
         }
         assert!(matches!(
-            openai.special_routes[0].credential(),
-            Some(Credential::None)
+            openai.special_routes[0].credential().map(|c| &c.kind),
+            Some(CredentialKind::None(_))
         ));
         assert!(openai.special_routes[1].credential().is_none());
 
         // nocred: explicit none
         assert!(matches!(
-            config.providers["nocred"].credential,
-            Credential::None
+            config.providers["nocred"].credential.kind,
+            CredentialKind::None(_)
         ));
 
         // custom_header: header credential
-        match &config.providers["custom_header"].credential {
-            Credential::Header { source, header } => {
-                assert_eq!(*source, CredentialSource::Env("CUSTOM_KEY".into()));
-                assert_eq!(header, "X-Custom-Key");
+        match &config.providers["custom_header"].credential.kind {
+            CredentialKind::Header(h) => {
+                assert_eq!(h.source, CredentialSource::Env("CUSTOM_KEY".into()));
+                assert_eq!(h.header, "X-Custom-Key");
             }
             other => panic!("expected Header, got {other:?}"),
         }
@@ -577,15 +577,15 @@ mod tests {
         // Default config: OpenAI has bearer credential from defaults.toml
         let default_config = Config::default();
         assert!(matches!(
-            default_config.providers["openai"].credential,
-            Credential::Bearer { .. }
+            default_config.providers["openai"].credential.kind,
+            CredentialKind::Bearer(_)
         ));
 
         // Default config: Anthropic has header credential from defaults.toml
-        match &default_config.providers["anthropic"].credential {
-            Credential::Header { source, header } => {
-                assert_eq!(*source, CredentialSource::Env("ANTHROPIC_API_KEY".into()));
-                assert_eq!(header, "X-API-Key");
+        match &default_config.providers["anthropic"].credential.kind {
+            CredentialKind::Header(h) => {
+                assert_eq!(h.source, CredentialSource::Env("ANTHROPIC_API_KEY".into()));
+                assert_eq!(h.header, "X-API-Key");
             }
             other => panic!("expected Header for anthropic, got {other:?}"),
         }
@@ -593,10 +593,10 @@ mod tests {
         // Default config: Google AI Studio uses header auth by default, but the
         // OpenAI-compatible route overrides to Bearer auth.
         let google = &default_config.providers["google_ai_studio"];
-        match &google.credential {
-            Credential::Header { source, header } => {
-                assert_eq!(*source, CredentialSource::Env("GEMINI_API_KEY".into()));
-                assert_eq!(header, "x-goog-api-key");
+        match &google.credential.kind {
+            CredentialKind::Header(h) => {
+                assert_eq!(h.source, CredentialSource::Env("GEMINI_API_KEY".into()));
+                assert_eq!(h.header, "x-goog-api-key");
             }
             other => panic!("expected Header for google_ai_studio, got {other:?}"),
         }
@@ -605,9 +605,9 @@ mod tests {
             .iter()
             .find(|route| route.route().matches("/v1beta/openai/chat/completions"))
             .expect("google openai-compatible route should exist");
-        match openai_compat_route.credential() {
-            Some(Credential::Bearer { source }) => {
-                assert_eq!(*source, CredentialSource::Env("GEMINI_API_KEY".into()));
+        match openai_compat_route.credential().map(|c| &c.kind) {
+            Some(CredentialKind::Bearer(b)) => {
+                assert_eq!(b.source, CredentialSource::Env("GEMINI_API_KEY".into()));
             }
             other => {
                 panic!("expected Bearer override for google openai-compatible route, got {other:?}")

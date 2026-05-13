@@ -352,6 +352,83 @@ async fn test_credential_overrides_client_header() {
     );
 }
 
+/// Fallback credential is used when the primary's env var is unset.
+#[tokio::test]
+async fn test_credential_fallback_used_when_primary_unset() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            credential = {{ type = "bearer", source = "env::NANOGATEWAY_FB_PRIMARY_UNSET", fallback = {{ type = "bearer", source = "env::NANOGATEWAY_FB_FALLBACK_SET" }} }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    // Only the fallback env var is set — primary is intentionally absent.
+    let gw = start_gateway(
+        Some(tmp.path()),
+        vec![("NANOGATEWAY_FB_FALLBACK_SET", "fallback-token")],
+    );
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/mock/headers"))
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(
+        body["authorization"], "Bearer fallback-token",
+        "expected fallback credential to be used, got: {body}"
+    );
+}
+
+/// Primary credential wins when both primary and fallback can resolve.
+#[tokio::test]
+async fn test_credential_primary_wins_when_both_resolvable() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            credential = {{ type = "bearer", source = "env::NANOGATEWAY_FB_PRIMARY_OK", fallback = {{ type = "bearer", source = "env::NANOGATEWAY_FB_FALLBACK_OK" }} }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(
+        Some(tmp.path()),
+        vec![
+            ("NANOGATEWAY_FB_PRIMARY_OK", "primary-token"),
+            ("NANOGATEWAY_FB_FALLBACK_OK", "fallback-token"),
+        ],
+    );
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/mock/headers"))
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(body["authorization"], "Bearer primary-token");
+}
+
 /// User overrides a builtin provider — missing credential becomes a hard error.
 #[tokio::test]
 async fn test_user_override_of_builtin_fails_when_credential_missing() {
