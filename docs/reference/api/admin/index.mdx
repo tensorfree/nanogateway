@@ -1,6 +1,19 @@
 ---
 title: "Overview"
-description: "TODO"
+description: "Endpoints for managing API keys and other admin-only resources."
 ---
 
-## TODO
+The admin API runs on a separate listener from gateway endpoints, defaulting to port `3001`.
+
+## Authenticate your admin API requests
+
+These endpoints are only available when `NANOGATEWAY_ADMIN_API_KEY` is set.
+Every request must include an `Authorization: Bearer <token>` header matching that value.
+
+<Tip>You can generate a secure admin API key with `openssl rand -hex 32`.</Tip>
+
+<Warning>Regular API keys don't work for the admin endpoints.</Warning>
+
+## Customize the admin bind address
+
+You can override the bind address with the `--admin-bind-address` CLI flag (e.g. `--admin-bind-address "[::]:4001"`). See the [CLI reference](/reference/cli) for more details.
