@@ -15,7 +15,7 @@
 
 pub mod types;
 
-use crate::extractor::{IntoGenAi, LooseParseFromBytes, loose_extract};
+use crate::extractor::{IntoGenAi, LooseParseFromBytes, loose_extract, with_scope};
 use crate::loose::{Fallible, Loose, ParseErr, ParseErrorKind, ParseErrorScope};
 use crate::parsers::shared::{ok_nonempty, opt_into_ok, role_to_genai, sse, wrap_ok};
 use crate::parts::{
@@ -120,6 +120,9 @@ impl IntoGenAi<RequestParts> for AnthropicMessagesRequest {
             tool_choice: self.tool_choice,
             request_metadata: self.metadata,
             reasoning: self.thinking,
+            // Filled in by [`parse_request`] from the
+            // `X-Claude-Code-Session-Id` request header.
+            conversation_id: None,
         })
     }
 }
@@ -226,11 +229,44 @@ impl IntoGenAi<ResponseParts> for AnthropicMessagesStream {
     }
 }
 
-/// Two-stage convenience entry points used by `parsers/mod.rs`. Delegate to
-/// [`loose_extract`], which wraps the two stages in a `ParseErrorScope` so
-/// per-field `Fallible` failures merge into `Loose<T>.errors`.
-pub fn parse_request(bytes: &[u8]) -> Loose<RequestParts> {
-    loose_extract::<AnthropicMessagesRequest, RequestParts>(bytes)
+/// Header name carrying the Claude Code session identifier. Lifted from
+/// the request head into `gen_ai.conversation.id`. Anthropic-only: Claude
+/// Code targets the Messages API, so the mapping doesn't belong in
+/// provider-agnostic code.
+pub const CLAUDE_CODE_SESSION_ID_HEADER: &str = "x-claude-code-session-id";
+
+/// Returns the Claude Code session id as `Fallible::Ok` when the header
+/// is present and valid UTF-8, or `Fallible::Err` when present but not
+/// convertible — `HeaderValue::to_str` rejects bytes outside the
+/// visible-ASCII range. The captured err lands in both the `Fallible`
+/// slot and the active [`ParseErrorScope`] so the surrounding `with_scope`
+/// drain merges it onto `Loose<RequestParts>.errors`.
+fn extract_conversation_id(parts: &http::request::Parts) -> Option<Fallible<String>> {
+    let value = parts.headers.get(CLAUDE_CODE_SESSION_ID_HEADER)?;
+    match value.to_str() {
+        Ok(s) => Some(Fallible::Ok(s.to_owned())),
+        Err(e) => {
+            let err = ParseErr::capture_with_context(
+                ParseErrorKind::UnexpectedShape,
+                format!("{CLAUDE_CODE_SESSION_ID_HEADER}: {e}"),
+            );
+            Some(Fallible::Err(err))
+        }
+    }
+}
+
+/// Anthropic Messages request parser. Parses the body via the shared
+/// two-stage pipeline, then lifts `X-Claude-Code-Session-Id` off the
+/// request head into [`ChatCompletionRequestParts::conversation_id`].
+pub fn parse_request(parts: &http::request::Parts, bytes: &[u8]) -> Loose<RequestParts> {
+    with_scope(|scope| {
+        let mirror = AnthropicMessagesRequest::loose_parse(bytes, scope);
+        let mut out = mirror.into_gen_ai(scope);
+        if let RequestParts::ChatCompletion(chat) = &mut out {
+            chat.conversation_id = extract_conversation_id(parts);
+        }
+        out
+    })
 }
 
 pub fn parse_response(bytes: &[u8]) -> Loose<ResponseParts> {
@@ -662,6 +698,15 @@ mod tests {
     };
     use nanogateway_genai_types::GenAiKnownRole;
     use serde_json::json;
+
+    /// Shadow [`parse_request`] inside tests so the existing assertions
+    /// keep their `parse_request(bytes)` shape. Header-aware tests build
+    /// their own `http::request::Parts` and call `super::parse_request`
+    /// directly.
+    fn parse_request(bytes: &[u8]) -> Loose<RequestParts> {
+        let parts = http::Request::new(()).into_parts().0;
+        super::parse_request(&parts, bytes)
+    }
 
     // ---- Request ----------------------------------------------------------
 

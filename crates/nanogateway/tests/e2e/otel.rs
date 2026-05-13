@@ -533,6 +533,55 @@ async fn test_otel_anthropic_messages_inference_emits_gen_ai_attributes() {
 }
 
 #[tokio::test]
+async fn test_otel_anthropic_messages_lifts_claude_code_session_header() {
+    // Header → attribute mapping exercised end-to-end: the Anthropic
+    // request parser pulls `X-Claude-Code-Session-Id` off the request
+    // head and lands it on the CLIENT span as `gen_ai.conversation.id`.
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "anthropic"
+        special_routes = [{{ type = "anthropic_v1_messages", route = "/v1/messages" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let session_id = "session-e2e-abc-123";
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/mock/v1/messages"))
+        .header("x-claude-code-session-id", session_id)
+        .json(&serde_json::json!({
+            "model": "claude-3-5-sonnet",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "ping"}],
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.conversation.id"),
+        Some(session_id),
+        "gen_ai.conversation.id missing or wrong on CLIENT span: {client:#?}",
+    );
+}
+
+#[tokio::test]
 async fn test_otel_upstream_response_stream_error_records_on_span() {
     // Drive the tee's error-capture path end-to-end. The upstream returns
     // a 200 (so the gateway already wrote the response head) and then

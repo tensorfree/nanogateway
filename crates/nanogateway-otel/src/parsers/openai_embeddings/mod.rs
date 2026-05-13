@@ -49,7 +49,9 @@ impl IntoGenAi<ResponseParts> for OpenAIEmbeddingsResponse {
     }
 }
 
-pub fn parse_request(bytes: &[u8]) -> Loose<RequestParts> {
+/// The `_parts` argument is unused by OpenAI's embeddings parser — it
+/// exists to match the shared [`crate::parsers::RequestParser`] signature.
+pub fn parse_request(_parts: &http::request::Parts, bytes: &[u8]) -> Loose<RequestParts> {
     loose_extract::<OpenAIEmbeddingsRequest, RequestParts>(bytes)
 }
 
@@ -63,6 +65,13 @@ mod tests {
     use crate::parsers::shared::test_helpers::{
         loose_embeddings, loose_embeddings_response, opt_ok,
     };
+
+    /// Shadow [`parse_request`] inside tests so existing assertions keep
+    /// their `parse_request(bytes)` shape — embeddings ignores headers.
+    fn parse_request(bytes: &[u8]) -> Loose<RequestParts> {
+        let parts = http::Request::new(()).into_parts().0;
+        super::parse_request(&parts, bytes)
+    }
 
     #[test]
     fn parse_request_extracts_model() {

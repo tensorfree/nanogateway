@@ -134,6 +134,7 @@ impl IntoGenAi<RequestParts> for OpenAIChatCompletionsRequest {
             tool_choice: None,
             request_metadata: None,
             reasoning: None,
+            conversation_id: None,
         })
     }
 }
@@ -355,7 +356,12 @@ fn role_to_genai(role: Option<&str>, default: GenAiKnownRole) -> GenAiRole {
 /// Delegates to [`loose_extract`], which wraps the two stages in a
 /// `ParseErrorScope` so per-field `Fallible` failures merge into
 /// `Loose<T>.errors`.
-pub fn parse_request(bytes: &[u8]) -> Loose<RequestParts> {
+///
+/// The `_parts` argument is unused by OpenAI's parser — it exists to match
+/// the shared [`crate::parsers::RequestParser`] signature, which carries
+/// the request head so provider parsers that need header-level signals
+/// (e.g. Anthropic's `X-Claude-Code-Session-Id`) can read them.
+pub fn parse_request(_parts: &http::request::Parts, bytes: &[u8]) -> Loose<RequestParts> {
     loose_extract::<OpenAIChatCompletionsRequest, RequestParts>(bytes)
 }
 
@@ -719,6 +725,15 @@ mod tests {
     /// also need to handle the `None` case without panicking.
     fn ok_val<T>(o: &Option<Fallible<T>>) -> Option<&T> {
         o.as_ref().and_then(Fallible::as_ok)
+    }
+
+    /// Shadow the module-level [`parse_request`] inside tests so the existing
+    /// assertions can keep their `parse_request(bytes)` shape — header
+    /// signals don't matter to OpenAI's parser, so we synthesize an empty
+    /// `http::request::Parts`.
+    fn parse_request(bytes: &[u8]) -> Loose<RequestParts> {
+        let parts = http::Request::new(()).into_parts().0;
+        super::parse_request(&parts, bytes)
     }
 
     // ---- Stage 1: byte-level (LooseParseFromBytes) -----------------------
