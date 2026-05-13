@@ -23,7 +23,7 @@ permissions:
 jobs:
   analyze:
     name: Analyze (rust)
-    runs-on: namespace-profile-tensorzero-1x2
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       actions: read # codeql-action reads workflow run metadata for SARIF context
