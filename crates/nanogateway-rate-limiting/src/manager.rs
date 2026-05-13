@@ -33,7 +33,7 @@ impl<B: RateLimitBackend> RateLimitManager<B> {
             .iter()
             .map(|(name, rule)| {
                 (
-                    name.clone(),
+                    name.as_str().to_owned(),
                     RateLimitingRule {
                         buckets: rule.buckets.clone(),
                         scope: rule.scope.clone(),
@@ -260,9 +260,14 @@ mod tests {
     use super::*;
     use crate::backend::{BackendError, ConsumeReceipt};
     use nanogateway_config::{
-        ApiKeyValue, BucketSpec, ExpandedBucket, RateLimitingScope, TagValue, WorkspaceValue,
+        ApiKeyValue, BucketSpec, ExpandedBucket, RateLimitingScope, TagValue, UserIdentifier,
+        WorkspaceValue,
     };
     use std::sync::Mutex;
+
+    fn uid(s: &str) -> UserIdentifier {
+        UserIdentifier::try_from(s).expect("test identifier is valid")
+    }
 
     /// Spy backend: records every `consume` / `force_consume` call and lets
     /// tests script the receipts returned.
@@ -350,7 +355,7 @@ mod tests {
     fn cfg_with_rules(rules: HashMap<String, RateLimitingRule>) -> RateLimitingConfig {
         RateLimitingConfig {
             enabled: true,
-            rules,
+            rules: rules.into_iter().map(|(k, v)| (uid(&k), v)).collect(),
         }
     }
 

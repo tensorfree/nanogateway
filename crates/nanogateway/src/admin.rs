@@ -10,6 +10,7 @@ use axum::http::{self, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
+use nanogateway_config::UserIdentifier;
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
@@ -79,7 +80,10 @@ pub(crate) async fn admin_not_found() -> Response {
 
 #[derive(Deserialize)]
 pub(crate) struct CreateBody {
-    workspace: Option<String>,
+    /// Workspace name to associate the new key with. Banned from starting with
+    /// `tensorzero::` since this is a fresh user-defined identifier; the
+    /// reserved prefix is for built-in workspaces (e.g. `tensorzero::system`).
+    workspace: Option<UserIdentifier>,
     description: Option<String>,
     /// RFC3339 timestamp; rejected if it's in the past. `chrono`'s serde
     /// impl handles the parsing; serde returns a 400 with the parse error

@@ -25,6 +25,7 @@
 use crate::SpecialRouteKind;
 use crate::auth::AuthConfig;
 use crate::literal_or_regex::LiteralOrRegex;
+use crate::user_identifier::UserIdentifier;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -41,7 +42,7 @@ pub struct RateLimitingConfig {
     /// Named rules: `[rate_limiting.rules.<name>]`. Each entry is independent;
     /// all matching rules are evaluated together at request time.
     #[serde(default)]
-    pub rules: HashMap<String, RateLimitingRule>,
+    pub rules: HashMap<UserIdentifier, RateLimitingRule>,
 }
 
 /// A single named rule. At least one resource field must be set when the rule
@@ -1202,6 +1203,20 @@ mod tests {
             "#,
         );
         assert_eq!(cfg.rules["r"].scope.len(), 2);
+    }
+
+    #[test]
+    fn rule_name_rejects_reserved_prefix() {
+        // Rule names live in a user-owned namespace; banning `tensorzero::`
+        // keeps the prefix free for built-in rules.
+        let err = toml::from_str::<RateLimitingConfig>(
+            r#"
+            [rules."tensorzero::reserved"]
+            requests_per_minute = 1
+            "#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("tensorzero::"));
     }
 
     #[test]

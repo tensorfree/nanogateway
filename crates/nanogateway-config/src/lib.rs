@@ -4,6 +4,7 @@ mod deep_merge;
 mod literal_or_regex;
 mod observability;
 mod rate_limiting;
+mod user_identifier;
 
 pub use auth::{AuthCacheConfig, AuthConfig};
 pub use credential::{
@@ -19,6 +20,7 @@ pub use rate_limiting::{
     ApiKeyValue, Bucket, BucketSpec, ExpandedBucket, Interval, RateLimitingConfig,
     RateLimitingRule, RateLimitingScope, Resource, RuleBucket, ScopeKind, TagValue, WorkspaceValue,
 };
+pub use user_identifier::{RESERVED_PREFIX, UserIdentifier, UserIdentifierError};
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -29,7 +31,7 @@ const DEFAULT_CONFIG_TOML: &str = include_str!("../builtin/defaults.toml");
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
-    pub providers: HashMap<String, ProviderConfig>,
+    pub providers: HashMap<UserIdentifier, ProviderConfig>,
 
     /// `[observability]` section — optional. If absent, trace export is
     /// disabled unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set in the environment.
@@ -770,6 +772,23 @@ mod tests {
             "#,
         );
         assert!(Config::from_file(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn test_config_rejects_reserved_provider_name() {
+        // `tensorzero::` is reserved for built-in resources; a user-defined
+        // provider key may not collide with that namespace.
+        let tmp = write_temp_config(
+            r#"
+            [providers."tensorzero::ghost"]
+            hostname = "api.example.com"
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("tensorzero::"),
+            "expected reserved-prefix error, got: {err}"
+        );
     }
 
     #[test]

@@ -8,7 +8,7 @@ use metrics::counter;
 use nanogateway_aws::{ResolvedAwsCredential, sign_request};
 use nanogateway_config::{
     Config, Credential, CredentialError, CredentialKind, ProviderConfig, ResolvedCredentialKind,
-    is_allowed,
+    UserIdentifier, is_allowed,
 };
 use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_otel::{
@@ -36,7 +36,7 @@ pub const UNAUTHENTICATED_WORKSPACE: &str = "tensorzero::unauthenticated";
 
 pub struct AppState {
     pub config: Config,
-    pub resolved_credentials: HashMap<String, ResolvedProviderCredentials>,
+    pub resolved_credentials: HashMap<UserIdentifier, ResolvedProviderCredentials>,
     pub http_client: TensorzeroHttpClient,
     /// Rate-limit manager wired up at startup when `[rate_limiting] enabled = true`.
     /// `None` when rate limiting is disabled (the common dev/test path).
@@ -194,7 +194,7 @@ impl AppState {
                     resolved_credentials.insert(name.clone(), resolved);
                 }
                 Err(provider_errors) => {
-                    if user_specified_providers.contains(name) {
+                    if user_specified_providers.contains(name.as_str()) {
                         errors.extend(provider_errors);
                     } else {
                         for error in provider_errors {
