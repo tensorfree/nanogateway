@@ -718,3 +718,92 @@ async fn test_otel_anthropic_messages_streaming_aggregates_into_gen_ai_attribute
         Some("msg_mock-stream"),
     );
 }
+
+// Image redaction (issue #69): when a multimodal request includes a
+// base64-encoded image part, the gateway must not emit the raw bytes on
+// the exported OTel span. The blob payload is replaced with
+// `<redacted: N bytes>` so operators still see that an image was
+// present and how large it was, without storing the content.
+//
+// Anthropic's wire shape for an image part:
+//   {"type":"image","source":{"type":"base64","media_type":"image/png","data":"<base64>"}}
+// The parser maps that to a `GenAiPart::Blob { modality: image, mime_type,
+// content: <base64> }`. The `content` field is what we expect to see
+// redacted on `gen_ai.input.messages`.
+#[tokio::test]
+async fn test_otel_request_image_content_is_redacted_in_span_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "anthropic"
+        special_routes = [{{ type = "anthropic_v1_messages", route = "/v1/messages" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    // A distinctive base64 string that would never appear in a redaction
+    // marker — we'll assert it is *not* substring-present on the span.
+    let raw_image_b64 = "AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHH";
+    let expected_marker = format!("<redacted: {} bytes>", raw_image_b64.len());
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/mock/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "claude-3-5-sonnet",
+            "max_tokens": 64,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "what's in this image?"},
+                    {"type": "image", "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": raw_image_b64,
+                    }}
+                ]
+            }],
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    let input_messages = string_attr(&client.attributes, "gen_ai.input.messages")
+        .unwrap_or_else(|| panic!("no gen_ai.input.messages: {client:#?}"));
+
+    // The base64 bytes must not appear anywhere on the span attribute.
+    assert!(
+        !input_messages.contains(raw_image_b64),
+        "raw image base64 leaked into gen_ai.input.messages: {input_messages}",
+    );
+    // The redaction marker must appear in place of the content.
+    assert!(
+        input_messages.contains(&expected_marker),
+        "expected redaction marker '{expected_marker}' in gen_ai.input.messages: {input_messages}",
+    );
+    // Structural signal preserved — observers should still see "image"
+    // somewhere on the messages payload (modality is kept).
+    assert!(
+        input_messages.contains("\"image\""),
+        "image modality marker missing — redactor stripped too much: {input_messages}",
+    );
+    // The accompanying text part must pass through untouched.
+    assert!(
+        input_messages.contains("what's in this image?"),
+        "text part lost during redaction: {input_messages}",
+    );
+}

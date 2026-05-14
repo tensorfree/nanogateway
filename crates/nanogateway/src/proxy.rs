@@ -15,8 +15,8 @@ use nanogateway_otel::{
     CapturedBody, Fallible, ParseSide, ResponseParser, UNKNOWN_OPERATION, finish_parse_errors,
     has_request_parser, inject_traceparent, inner_span_name, is_content_suppressed,
     operation_name_for, parse_request_for, parse_server_address, parse_server_port,
-    provider_name_for, report_fallible, response_parser_for, streaming_response_parser_for,
-    tee_stream, unmapped_span_name,
+    provider_name_for, report_fallible, report_fallible_redact_blobs, response_parser_for,
+    streaming_response_parser_for, tee_stream, unmapped_span_name,
 };
 use nanogateway_rate_limiting::{
     RateLimitManager, ResponseTokenUsage, backend::valkey::ValkeyBackend,
@@ -381,9 +381,10 @@ fn record_response_parts(
                 &parts.usage.cache_creation,
             );
 
-            // Content field — gated on the §10.1 opt-out marker.
+            // Content field — gated on the §10.1 opt-out marker. Blob
+            // payloads are redacted (see request-side comment).
             if !is_content_suppressed() {
-                report_fallible(span, "gen_ai.output.messages", &parts.messages);
+                report_fallible_redact_blobs(span, "gen_ai.output.messages", &parts.messages);
             }
 
             parts.response_id.is_some()
@@ -473,9 +474,13 @@ fn record_request_parts(
             report_fallible(span, "gen_ai.output.type", &parts.output_type);
 
             // Content fields — gated on the §10.1 opt-out marker.
+            // Blob payloads (base64 image / audio / video) are stripped
+            // from `gen_ai.input.messages` / `gen_ai.system_instructions`
+            // before recording so multimodal inputs don't bloat (or leak
+            // raw bytes into) the OTel export. See `redact_blob_content`.
             if !is_content_suppressed() {
-                report_fallible(span, "gen_ai.input.messages", &parts.messages);
-                report_fallible(
+                report_fallible_redact_blobs(span, "gen_ai.input.messages", &parts.messages);
+                report_fallible_redact_blobs(
                     span,
                     "gen_ai.system_instructions",
                     &parts.system_instructions,
