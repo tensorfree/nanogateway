@@ -161,27 +161,32 @@ mod tests {
         assert!(has_request_parser(&SpecialRoute::OpenaiV1ChatCompletions {
             route: lit("/v1/chat/completions"),
             credential: None,
+            region_capture_group: None,
         }));
         assert!(has_request_parser(&SpecialRoute::AnthropicV1Messages {
             route: lit("/v1/messages"),
             credential: None,
+            region_capture_group: None,
         }));
         assert!(has_request_parser(
             &SpecialRoute::GoogleV1betaModelsGenerateContent {
                 route: lit("/v1beta/models/gemini-2.5-flash:generateContent"),
                 credential: None,
+                region_capture_group: None,
             }
         ));
         assert!(has_request_parser(
             &SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
                 route: lit("/v1beta/models/gemini-2.5-flash:streamGenerateContent"),
                 credential: None,
+                region_capture_group: None,
             }
         ));
         // Bedrock has SpecialRoute variants but no parser yet (#72).
         assert!(!has_request_parser(&SpecialRoute::AwsBedrockConverse {
             route: lit("/converse"),
             credential: None,
+            region_capture_group: None,
         }));
     }
 
@@ -190,6 +195,7 @@ mod tests {
         let route = SpecialRoute::OpenaiV1ChatCompletions {
             route: lit("/v1/chat/completions"),
             credential: None,
+            region_capture_group: None,
         };
         let value: serde_json::Value = serde_json::from_slice(
             br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
@@ -206,6 +212,7 @@ mod tests {
         let route = SpecialRoute::AnthropicV1Messages {
             route: lit("/v1/messages"),
             credential: None,
+            region_capture_group: None,
         };
         let value: serde_json::Value =
             serde_json::from_slice(br#"{"model":"claude-3-5-sonnet","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#)
@@ -221,6 +228,7 @@ mod tests {
         assert!(has_request_parser(&SpecialRoute::OpenaiV1Embeddings {
             route: lit("/v1/embeddings"),
             credential: None,
+            region_capture_group: None,
         }));
     }
 
@@ -229,6 +237,7 @@ mod tests {
         let route = SpecialRoute::OpenaiV1Embeddings {
             route: lit("/v1/embeddings"),
             credential: None,
+            region_capture_group: None,
         };
         let value: serde_json::Value =
             serde_json::from_slice(br#"{"model":"text-embedding-3-small","input":"hello"}"#)
@@ -245,6 +254,7 @@ mod tests {
         let route = SpecialRoute::AwsBedrockConverse {
             route: lit("/converse"),
             credential: None,
+            region_capture_group: None,
         };
         let parts = empty_parts();
         // Unmapped routes get the default RequestParts, which is the
@@ -262,6 +272,7 @@ mod tests {
         let route = SpecialRoute::AnthropicV1Messages {
             route: lit("/v1/messages"),
             credential: None,
+            region_capture_group: None,
         };
         let value: serde_json::Value = serde_json::from_slice(
             br#"{"model":"claude-3-5-sonnet","max_tokens":1,"messages":[]}"#,
@@ -279,6 +290,7 @@ mod tests {
         let route = SpecialRoute::AnthropicV1Messages {
             route: lit("/v1/messages"),
             credential: None,
+            region_capture_group: None,
         };
         let value: serde_json::Value = serde_json::from_slice(
             br#"{"model":"claude-3-5-sonnet","max_tokens":1,"messages":[]}"#,
@@ -321,6 +333,7 @@ mod tests {
         let route = SpecialRoute::OpenaiV1ChatCompletions {
             route: lit("/v1/chat/completions"),
             credential: None,
+            region_capture_group: None,
         };
         let value: serde_json::Value =
             serde_json::from_slice(br#"{"model":"gpt-4o","messages":[]}"#).expect("valid json");
@@ -334,6 +347,7 @@ mod tests {
         let route = SpecialRoute::GoogleV1betaModelsGenerateContent {
             route: lit("/v1beta/models/gemini-2.5-flash:generateContent"),
             credential: None,
+            region_capture_group: None,
         };
         let value: serde_json::Value = serde_json::from_slice(
             br#"{
@@ -358,6 +372,7 @@ mod tests {
         let route = SpecialRoute::GoogleV1betaModelsGenerateContent {
             route: lit("/v1beta/models/gemini-2.5-flash:generateContent"),
             credential: None,
+            region_capture_group: None,
         };
         let bytes = br#"{
             "candidates":[{
@@ -380,6 +395,7 @@ mod tests {
         let route = SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
             route: lit("/v1beta/models/gemini-2.5-flash:streamGenerateContent"),
             credential: None,
+            region_capture_group: None,
         };
         let bytes = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Tok\"}]},\"index\":0}]}\n\ndata: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"yo\"}]},\"index\":0}]}\n\ndata: {\"candidates\":[{\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":1,\"totalTokenCount\":6}}\n\n";
         let loose = loose_chat_response(parse_streaming_response_for(&route, bytes));
@@ -392,11 +408,13 @@ mod tests {
             &SpecialRoute::OpenaiV1ChatCompletions {
                 route: lit("/v1/chat/completions"),
                 credential: None,
+                region_capture_group: None,
             }
         ));
         assert!(has_response_parser(&SpecialRoute::AnthropicV1Messages {
             route: lit("/v1/messages"),
             credential: None,
+            region_capture_group: None,
         }));
     }
 
@@ -405,6 +423,7 @@ mod tests {
         let route = SpecialRoute::OpenaiV1ChatCompletions {
             route: lit("/v1/chat/completions"),
             credential: None,
+            region_capture_group: None,
         };
         let bytes = br#"{
             "id": "chatcmpl-1",
@@ -421,6 +440,7 @@ mod tests {
         let route = SpecialRoute::AnthropicV1Messages {
             route: lit("/v1/messages"),
             credential: None,
+            region_capture_group: None,
         };
         let bytes = br#"{
             "id": "msg_1",
@@ -440,6 +460,7 @@ mod tests {
         assert!(has_response_parser(&SpecialRoute::OpenaiV1Embeddings {
             route: lit("/v1/embeddings"),
             credential: None,
+            region_capture_group: None,
         }));
     }
 
@@ -448,6 +469,7 @@ mod tests {
         let route = SpecialRoute::OpenaiV1Embeddings {
             route: lit("/v1/embeddings"),
             credential: None,
+            region_capture_group: None,
         };
         let bytes = br#"{
             "object":"list",
@@ -469,6 +491,7 @@ mod tests {
             streaming_response_parser_for(&SpecialRoute::OpenaiV1Embeddings {
                 route: lit("/v1/embeddings"),
                 credential: None,
+                region_capture_group: None,
             })
             .is_none()
         );
@@ -480,6 +503,7 @@ mod tests {
             streaming_response_parser_for(&SpecialRoute::OpenaiV1ChatCompletions {
                 route: lit("/v1/chat/completions"),
                 credential: None,
+                region_capture_group: None,
             })
             .is_some()
         );
@@ -487,6 +511,7 @@ mod tests {
             streaming_response_parser_for(&SpecialRoute::AnthropicV1Messages {
                 route: lit("/v1/messages"),
                 credential: None,
+                region_capture_group: None,
             })
             .is_some()
         );
@@ -497,6 +522,7 @@ mod tests {
         let route = SpecialRoute::OpenaiV1ChatCompletions {
             route: lit("/v1/chat/completions"),
             credential: None,
+            region_capture_group: None,
         };
         let bytes = b"data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
         let parser = streaming_response_parser_for(&route).expect("parser exists");
@@ -510,6 +536,7 @@ mod tests {
         let route = SpecialRoute::AnthropicV1Messages {
             route: lit("/v1/messages"),
             credential: None,
+            region_capture_group: None,
         };
         let bytes = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"claude-3-5-sonnet\"}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
         let loose = loose_chat_response(parse_streaming_response_for(&route, bytes));

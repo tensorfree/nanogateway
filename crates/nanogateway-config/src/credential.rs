@@ -50,6 +50,13 @@ impl Default for CredentialKind {
 pub struct NoneCred {}
 
 /// AWS SigV4 credential configuration.
+///
+/// The region is **not** configured here. It is sourced per-request from either
+/// the inbound `Authorization` SigV4 header or a `region_capture_group` named
+/// capture in the matching `special_route` regex (if configured) — whichever is
+/// present. When both produce a region they must agree; otherwise the request
+/// is rejected. This keeps the gateway region-agnostic and lets clients target
+/// multiple regions through a single provider.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AwsCred {
@@ -59,16 +66,11 @@ pub struct AwsCred {
     pub secret_access_key: Option<CredentialSource>,
     #[serde(default)]
     pub session_token: Option<CredentialSource>,
-    /// AWS region source. Supports:
-    /// - `"env::AWS_REGION"` — read from env var (default)
-    /// - `"sdk"` — auto-detect from `~/.aws/config`, IMDS, etc.
-    /// - `"us-east-1"` — use literal region
-    #[serde(default = "default_aws_region")]
-    pub region: LiteralOrCredentialSource,
     /// The SigV4 signing service name (e.g. `bedrock`).
     pub service_name: String,
     /// The hostname subdomain prefix (e.g. `bedrock-runtime`).
-    /// Used for hostname derivation: `{service_subdomain}.{region}.{hostname}`.
+    /// Used for hostname derivation: `{service_subdomain}.{region}.{hostname}`,
+    /// where `region` comes from the inbound request's SigV4 `Authorization`.
     pub service_subdomain: String,
 }
 
@@ -320,9 +322,8 @@ impl Serialize for CredentialSource {
 
 /// A value that is either a literal string or an env-var reference.
 ///
-/// - `"env::AWS_REGION"` → read from the `AWS_REGION` environment variable
-/// - `"us-east-1"` → literal value
-/// - `"sdk"` → literal (interpreted by the consumer)
+/// - `"env::SOME_VAR"` → read from the `SOME_VAR` environment variable
+/// - `"some-literal"` → literal value (interpreted by the consumer)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiteralOrCredentialSource {
     Literal(String),
@@ -365,10 +366,6 @@ impl Serialize for LiteralOrCredentialSource {
     {
         serializer.serialize_str(&self.to_string())
     }
-}
-
-fn default_aws_region() -> LiteralOrCredentialSource {
-    LiteralOrCredentialSource::Env("AWS_REGION".to_owned())
 }
 
 #[cfg(test)]
@@ -563,7 +560,6 @@ mod tests {
             type = "aws"
             access_key_id = "env::AWS_ACCESS_KEY_ID"
             secret_access_key = "env::AWS_SECRET_ACCESS_KEY"
-            region = "env::AWS_REGION"
             service_name = "bedrock"
             service_subdomain = "bedrock-runtime"
         "#;
@@ -579,10 +575,6 @@ mod tests {
                     Some(CredentialSource::Env("AWS_SECRET_ACCESS_KEY".into()))
                 );
                 assert!(aws.session_token.is_none());
-                assert_eq!(
-                    aws.region,
-                    LiteralOrCredentialSource::Env("AWS_REGION".into())
-                );
                 assert_eq!(aws.service_name, "bedrock");
             }
             other => panic!("expected Aws, got {other:?}"),
@@ -607,15 +599,28 @@ mod tests {
                     aws.session_token,
                     Some(CredentialSource::Env("AWS_SESSION_TOKEN".into()))
                 );
-                // No region set — defaults to env::AWS_REGION.
-                assert_eq!(
-                    aws.region,
-                    LiteralOrCredentialSource::Env("AWS_REGION".into())
-                );
             }
             other => panic!("expected Aws, got {other:?}"),
         }
         cred.validate().expect("validation should pass");
+    }
+
+    #[test]
+    fn test_deserialize_credential_aws_rejects_region_field() {
+        // `region` was removed; the field now triggers `deny_unknown_fields`.
+        let toml_str = r#"
+            type = "aws"
+            access_key_id = "env::AWS_ACCESS_KEY_ID"
+            secret_access_key = "env::AWS_SECRET_ACCESS_KEY"
+            region = "us-east-1"
+            service_name = "bedrock"
+            service_subdomain = "bedrock-runtime"
+        "#;
+        let err = toml::from_str::<Credential>(toml_str).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field `region`"),
+            "expected unknown-field error on `region`, got: {err}"
+        );
     }
 
     #[test]
@@ -885,7 +890,7 @@ unexpected = true
              |\n\
              1 | type = \"aws\"\n  \
              | ^\n\
-             unknown field `unexpected`, expected one of `access_key_id`, `secret_access_key`, `session_token`, `region`, `service_name`, `service_subdomain`\n",
+             unknown field `unexpected`, expected one of `access_key_id`, `secret_access_key`, `session_token`, `service_name`, `service_subdomain`\n",
         );
     }
 
@@ -954,7 +959,6 @@ source = "env::TOKEN"
 type = "aws"
 service_name = "bedrock"
 service_subdomain = "bedrock-runtime"
-region = "us-east-1"
 bogus_aws_field = true
 "#;
         let err = toml::from_str::<Credential>(toml_str).unwrap_err();
@@ -964,7 +968,7 @@ bogus_aws_field = true
              |\n\
              7 | [fallback.fallback]\n  \
              | ^^^^^^^^^^^^^^^^^^^\n\
-             unknown field `bogus_aws_field`, expected one of `access_key_id`, `secret_access_key`, `session_token`, `region`, `service_name`, `service_subdomain`\n",
+             unknown field `bogus_aws_field`, expected one of `access_key_id`, `secret_access_key`, `session_token`, `service_name`, `service_subdomain`\n",
         );
     }
 
@@ -1055,7 +1059,6 @@ source = "env::FALLBACK"
                     access_key_id: Some(CredentialSource::Env("AK".to_owned())),
                     secret_access_key: None,
                     session_token: None,
-                    region: LiteralOrCredentialSource::Literal("us-east-1".to_owned()),
                     service_name: "bedrock".to_owned(),
                     service_subdomain: "bedrock-runtime".to_owned(),
                 }),

@@ -5,7 +5,7 @@ use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HeaderName};
 use http::request::Parts;
 use metrics::counter;
-use nanogateway_aws::{ResolvedAwsCredential, sign_request};
+use nanogateway_aws::{ResolvedAwsCredential, region_from_sigv4_auth_header, sign_request};
 use nanogateway_config::{
     Config, Credential, CredentialError, CredentialKind, ProviderConfig, ResolvedCredentialKind,
     UserIdentifier, is_allowed,
@@ -704,21 +704,62 @@ pub async fn proxy_handler(
         .get(provider_name)
         .map(|creds| creds.for_request(matched_special_route_index));
 
-    // Region allowlist/denylist. Only applies when the resolved credential
-    // carries a region (AWS). Non-AWS credentials have no region to check
-    // and pass through.
-    if let Some(ProviderCredential::Aws(aws_cred)) = credential {
-        let region = aws_cred.region();
-        if !is_allowed(
+    // For AWS credentials, derive the upstream region from two possible
+    // sources and reconcile them:
+    //   1. A named regex capture group in the matched `special_route`'s URL
+    //      pattern (`region_capture_group`).
+    //   2. The inbound SigV4 `Authorization` header's credential scope.
+    //
+    // If both produce a region they must match. If only one produces a region
+    // we use it. If neither does, AWS providers cannot proceed.
+    let route_region: Option<&str> = matched_special_route_index.and_then(|idx| {
+        let sr = &provider.special_routes[idx];
+        sr.region_capture_group()
+            .and_then(|name| sr.route().capture_named(path_without_provider, name))
+    });
+
+    let aws_region: Option<String> = match credential {
+        Some(ProviderCredential::Aws(_)) => {
+            let header_region: Option<String> = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| region_from_sigv4_auth_header(v).ok());
+
+            match (route_region, header_region) {
+                (Some(r), Some(h)) if r != h => {
+                    return Ok(error_response(
+                        StatusCode::BAD_REQUEST,
+                        &format!(
+                            "AWS region mismatch: URL says '{r}', SigV4 `Authorization` header says '{h}'\n",
+                        ),
+                    ));
+                }
+                (Some(r), _) => Some(r.to_owned()),
+                (None, Some(h)) => Some(h),
+                (None, None) => {
+                    return Ok(error_response(
+                        StatusCode::BAD_REQUEST,
+                        "AWS providers require either a SigV4 `Authorization: AWS4-HMAC-SHA256 ...` header on the inbound request or a `region_capture_group` URL match\n",
+                    ));
+                }
+            }
+        }
+        _ => None,
+    };
+
+    // Region allowlist/denylist. Only applies for AWS credentials, where the
+    // region was derived above from the URL capture and/or SigV4 header.
+    if let Some(region) = aws_region.as_deref()
+        && !is_allowed(
             region,
             provider.region_allowlist.as_deref(),
             provider.region_denylist.as_deref(),
-        ) {
-            return Ok(error_response(
-                StatusCode::FORBIDDEN,
-                &format!("region not allowed: {region}\n"),
-            ));
-        }
+        )
+    {
+        return Ok(error_response(
+            StatusCode::FORBIDDEN,
+            &format!("region not allowed: {region}\n"),
+        ));
     }
 
     // ---- Rate limiting (pre-check) ----------------------------------------
@@ -752,13 +793,14 @@ pub async fn proxy_handler(
     };
 
     // For AWS credentials, derive the full hostname from the credential's
-    // service_subdomain and region. This must happen per-request because
-    // special routes can override the credential (and thus region).
-    let hostname = match credential {
-        Some(ProviderCredential::Aws(aws_cred)) => format!(
+    // service_subdomain and the per-request region resolved above. This must
+    // happen per-request because special routes can override the credential
+    // and the region comes from the URL/SigV4 header rather than the credential.
+    let hostname = match (credential, aws_region.as_deref()) {
+        (Some(ProviderCredential::Aws(aws_cred)), Some(region)) => format!(
             "{}.{}.{}",
             aws_cred.service_subdomain(),
-            aws_cred.region(),
+            region,
             provider.hostname,
         ),
         _ => provider.hostname.clone(),
@@ -821,8 +863,15 @@ pub async fn proxy_handler(
                 ("content-type".to_owned(), content_type),
             ];
 
+            // When we have an AWS credential, we either set `aws_region` or bail out before
+            // getting here.
+            let region = aws_region.as_deref().ok_or_else(|| {
+                tracing::error!("aws_region was not set - this should never happen");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
             let signed = sign_request(
                 aws_credential,
+                region,
                 method.as_str(),
                 &downstream_path,
                 &signing_headers,
