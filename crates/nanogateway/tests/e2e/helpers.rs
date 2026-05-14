@@ -486,10 +486,20 @@ pub fn start_canned_genai_upstream() -> u16 {
         .route("/v1/responses", responses_handler)
         .route(
             "/v1beta/models/gemini-mock:generateContent",
-            generate_handler,
+            generate_handler.clone(),
         )
         .route(
             "/v1beta/models/gemini-mock:streamGenerateContent",
+            stream_generate_handler.clone(),
+        )
+        // Vertex shares the Gemini wire format, served at the canonical
+        // Vertex URL shape: `/v1/projects/.../locations/.../publishers/google/models/{model}:{generate,streamGenerate}Content`.
+        .route(
+            "/v1/projects/{project}/locations/{location}/publishers/google/models/gemini-mock:generateContent",
+            generate_handler,
+        )
+        .route(
+            "/v1/projects/{project}/locations/{location}/publishers/google/models/gemini-mock:streamGenerateContent",
             stream_generate_handler,
         );
 

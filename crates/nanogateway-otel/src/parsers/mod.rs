@@ -53,8 +53,14 @@ pub fn request_parser_for(route: &SpecialRoute) -> Option<RequestParser> {
         SpecialRoute::OpenaiV1Embeddings { .. } => Some(openai_embeddings::parse_request),
         SpecialRoute::OpenaiV1Responses { .. } => Some(openai_responses::parse_request),
         SpecialRoute::AnthropicV1Messages { .. } => Some(anthropic_messages::parse_request),
+        // Both Google AI Studio and Vertex use the same Gemini wire format
+        // for {stream,}generateContent — request bodies are byte-identical
+        // (system_instruction, contents, tools, generation_config, ...).
+        // Reuse the AI Studio parser for both providers.
         SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
-        | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => {
+        | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. }
+        | SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
+        | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. } => {
             Some(google_ai_studio::parse_request)
         }
         _ => None,
@@ -93,7 +99,9 @@ pub fn response_parser_for(route: &SpecialRoute) -> Option<ResponseParser> {
         SpecialRoute::OpenaiV1Responses { .. } => Some(openai_responses::parse_response),
         SpecialRoute::AnthropicV1Messages { .. } => Some(anthropic_messages::parse_response),
         SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
-        | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => {
+        | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. }
+        | SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
+        | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. } => {
             Some(google_ai_studio::parse_response)
         }
         _ => None,
@@ -120,7 +128,9 @@ pub fn streaming_response_parser_for(route: &SpecialRoute) -> Option<ResponsePar
             Some(anthropic_messages::parse_streaming_response)
         }
         SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
-        | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => {
+        | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. }
+        | SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
+        | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. } => {
             Some(google_ai_studio::parse_streaming_response)
         }
         _ => None,
@@ -404,6 +414,90 @@ mod tests {
         let bytes = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Tok\"}]},\"index\":0}]}\n\ndata: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"yo\"}]},\"index\":0}]}\n\ndata: {\"candidates\":[{\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":1,\"totalTokenCount\":6}}\n\n";
         let loose = loose_chat_response(parse_streaming_response_for(&route, bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+    }
+
+    // ----- Vertex shares the Gemini parsers ---------------------------------
+
+    #[test]
+    fn parse_request_for_vertex_routes_through() {
+        let route = SpecialRoute::GcpVertexV1ModelsGenerateContent {
+            route: lit(
+                "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent",
+            ),
+            credential: None,
+            region_capture_group: None,
+        };
+        let value: serde_json::Value = serde_json::from_slice(
+            br#"{
+            "contents":[{"role":"user","parts":[{"text":"hi"}]}],
+            "generationConfig":{"temperature":0.5,"maxOutputTokens":256}
+        }"#,
+        )
+        .expect("valid json");
+        let parts = empty_parts();
+        let loose = loose_chat(parse_request_for(&route, &parts, &value));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        let msgs = opt_ok(&loose.value.messages);
+        assert_eq!(msgs.len(), 1);
+        assert!(loose.value.sampling.temperature.is_some());
+        assert!(loose.value.sampling.max_tokens.is_some());
+    }
+
+    #[test]
+    fn parse_response_for_vertex_routes_through() {
+        let route = SpecialRoute::GcpVertexV1ModelsGenerateContent {
+            route: lit(
+                "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent",
+            ),
+            credential: None,
+            region_capture_group: None,
+        };
+        let bytes = br#"{
+            "candidates":[{
+                "content":{"role":"model","parts":[{"text":"Tokyo"}]},
+                "finishReason":"STOP",
+                "index":0
+            }],
+            "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1,"totalTokenCount":11},
+            "modelVersion":"gemini-2.5-flash-001",
+            "responseId":"resp-1"
+        }"#;
+        let loose = loose_chat_response(parse_response_for(&route, bytes));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        assert_eq!(opt_ok(&loose.value.response_id), "resp-1");
+        assert_eq!(opt_ok(&loose.value.response_model), "gemini-2.5-flash-001");
+    }
+
+    #[test]
+    fn parse_streaming_response_for_vertex_routes_through() {
+        let route = SpecialRoute::GcpVertexV1ModelsStreamGenerateContent {
+            route: lit(
+                "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:streamGenerateContent",
+            ),
+            credential: None,
+            region_capture_group: None,
+        };
+        let bytes = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Tok\"}]},\"index\":0}]}\n\ndata: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"yo\"}]},\"index\":0}]}\n\ndata: {\"candidates\":[{\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":1,\"totalTokenCount\":6}}\n\n";
+        let loose = loose_chat_response(parse_streaming_response_for(&route, bytes));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+    }
+
+    #[test]
+    fn has_request_parser_for_vertex_routes() {
+        assert!(has_request_parser(
+            &SpecialRoute::GcpVertexV1ModelsGenerateContent {
+                route: lit("/x"),
+                credential: None,
+                region_capture_group: None,
+            }
+        ));
+        assert!(has_request_parser(
+            &SpecialRoute::GcpVertexV1ModelsStreamGenerateContent {
+                route: lit("/x"),
+                credential: None,
+                region_capture_group: None,
+            }
+        ));
     }
 
     #[test]
