@@ -356,7 +356,11 @@ impl SamplingParams {
 /// Token-usage breakdown matching `gen_ai.usage.*`.
 ///
 /// `input` SHOULD include all input-token types (per spec note); the cache
-/// fields are sub-counts also included in `input`.
+/// fields are sub-counts also included in `input`. `reasoning` is similarly
+/// a sub-count of `output` — providers that emit a reasoning breakdown (e.g.
+/// OpenAI Chat Completions `usage.completion_tokens_details.reasoning_tokens`
+/// or the Responses API `usage.output_tokens_details.reasoning_tokens`)
+/// surface it here without double-counting against `output`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct TokenUsage {
     /// `gen_ai.usage.input_tokens`.
@@ -371,6 +375,10 @@ pub struct TokenUsage {
     /// `gen_ai.usage.cache_read.input_tokens`. Sub-count of `input`.
     #[serde(default)]
     pub cache_read: Option<Fallible<i64>>,
+    /// `gen_ai.usage.reasoning.output_tokens` (spec name; development
+    /// stability as of 2026-05). Sub-count of `output`.
+    #[serde(default)]
+    pub reasoning: Option<Fallible<i64>>,
 }
 
 impl TokenUsage {
@@ -384,6 +392,7 @@ impl TokenUsage {
                 .and_then(Fallible::as_ok)
                 .is_none()
             && self.cache_read.as_ref().and_then(Fallible::as_ok).is_none()
+            && self.reasoning.as_ref().and_then(Fallible::as_ok).is_none()
     }
 }
 

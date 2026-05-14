@@ -137,6 +137,10 @@ impl IntoGenAi<ResponseParts> for AnthropicMessagesResponse {
                 output: u.output_tokens,
                 cache_creation: u.cache_creation_input_tokens,
                 cache_read: u.cache_read_input_tokens,
+                // Anthropic reports extended-thinking tokens inside
+                // `output_tokens`; the response envelope has no separate
+                // reasoning breakdown.
+                reasoning: None,
             },
             None => TokenUsage::default(),
         };

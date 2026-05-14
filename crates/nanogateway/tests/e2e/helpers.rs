@@ -287,6 +287,9 @@ pub fn start_mock_upstream() -> u16 {
 ///
 /// - `POST /v1/chat/completions` — OpenAI Chat Completions (non-streaming).
 /// - `POST /v1/chat/completions/stream` — OpenAI streaming (SSE).
+/// - `POST /v1/responses` — OpenAI Responses API (non-streaming). Returns a
+///   `usage.output_tokens_details.reasoning_tokens` breakdown so the
+///   `gen_ai.usage.reasoning.output_tokens` span attribute lands.
 /// - `POST /v1/messages` — Anthropic Messages (non-streaming). Switches to
 ///   SSE when the request body sets `"stream": true`.
 /// - `POST /v1beta/models/gemini-mock:generateContent` — Gemini (Google
@@ -349,6 +352,43 @@ pub fn start_canned_genai_upstream() -> u16 {
             [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
             Body::from_stream(stream),
         )
+    });
+
+    let responses_handler = post(|Json(body): Json<serde_json::Value>| async move {
+        let req_model = body
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("gpt-5")
+            .to_owned();
+        // Mirror the OpenAI Responses-API shape closely enough that
+        // `openai_responses::parse_response` populates response_id / model
+        // / output messages / status -> finish_reason / usage including
+        // the reasoning-tokens breakdown.
+        Json(serde_json::json!({
+            "id": "resp_mock-001",
+            "object": "response",
+            "created_at": 1_700_000_000,
+            "model": req_model,
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "id": "msg_mock-001",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{
+                    "type": "output_text",
+                    "text": "Hi from the canned mock.",
+                    "annotations": [],
+                }],
+            }],
+            "usage": {
+                "input_tokens": 11,
+                "output_tokens": 9,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 4},
+                "total_tokens": 20,
+            },
+        }))
     });
 
     let messages_handler = post(|Json(body): Json<serde_json::Value>| async move {
@@ -443,6 +483,7 @@ pub fn start_canned_genai_upstream() -> u16 {
         .route("/v1/chat/completions", chat_handler)
         .route("/v1/chat/completions/stream", chat_stream_handler)
         .route("/v1/messages", messages_handler)
+        .route("/v1/responses", responses_handler)
         .route(
             "/v1beta/models/gemini-mock:generateContent",
             generate_handler,

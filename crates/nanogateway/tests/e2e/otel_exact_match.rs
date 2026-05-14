@@ -366,6 +366,7 @@ async fn test_otel_exact_match_openai_chat() {
                     "gen_ai.usage.cache_read.input_tokens": 0,
                     "gen_ai.usage.input_tokens": 14,
                     "gen_ai.usage.output_tokens": 9,
+                    "gen_ai.usage.reasoning.output_tokens": 0,
                     "http.request.method": "POST",
                     "http.response.status_code": "200",
                     "idle_ns": "<REDACTED>",

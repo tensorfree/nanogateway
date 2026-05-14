@@ -16,6 +16,7 @@ pub mod anthropic_messages;
 pub mod google_ai_studio;
 pub mod openai_chat;
 pub mod openai_embeddings;
+pub mod openai_responses;
 pub mod shared;
 
 use crate::loose::Loose;
@@ -50,6 +51,7 @@ pub fn request_parser_for(route: &SpecialRoute) -> Option<RequestParser> {
     match route {
         SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_request),
         SpecialRoute::OpenaiV1Embeddings { .. } => Some(openai_embeddings::parse_request),
+        SpecialRoute::OpenaiV1Responses { .. } => Some(openai_responses::parse_request),
         SpecialRoute::AnthropicV1Messages { .. } => Some(anthropic_messages::parse_request),
         SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
         | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => {
@@ -88,6 +90,7 @@ pub fn response_parser_for(route: &SpecialRoute) -> Option<ResponseParser> {
     match route {
         SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_response),
         SpecialRoute::OpenaiV1Embeddings { .. } => Some(openai_embeddings::parse_response),
+        SpecialRoute::OpenaiV1Responses { .. } => Some(openai_responses::parse_response),
         SpecialRoute::AnthropicV1Messages { .. } => Some(anthropic_messages::parse_response),
         SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
         | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => {
@@ -112,6 +115,7 @@ pub fn parse_response_for(route: &SpecialRoute, bytes: &[u8]) -> Loose<ResponseP
 pub fn streaming_response_parser_for(route: &SpecialRoute) -> Option<ResponseParser> {
     match route {
         SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_streaming_response),
+        SpecialRoute::OpenaiV1Responses { .. } => Some(openai_responses::parse_streaming_response),
         SpecialRoute::AnthropicV1Messages { .. } => {
             Some(anthropic_messages::parse_streaming_response)
         }

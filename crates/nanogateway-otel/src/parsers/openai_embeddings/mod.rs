@@ -40,6 +40,7 @@ impl IntoGenAi<ResponseParts> for OpenAIEmbeddingsResponse {
                 output: None,
                 cache_creation: None,
                 cache_read: None,
+                reasoning: None,
             },
             None => TokenUsage::default(),
         };

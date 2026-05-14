@@ -380,6 +380,11 @@ fn record_response_parts(
                 "gen_ai.usage.cache_creation.input_tokens",
                 &parts.usage.cache_creation,
             );
+            report_fallible(
+                span,
+                "gen_ai.usage.reasoning.output_tokens",
+                &parts.usage.reasoning,
+            );
 
             // Content field — gated on the §10.1 opt-out marker. Blob
             // payloads are redacted (see request-side comment).
@@ -974,6 +979,7 @@ pub async fn proxy_handler(
         gen_ai.usage.output_tokens = field::Empty,
         gen_ai.usage.cache_creation.input_tokens = field::Empty,
         gen_ai.usage.cache_read.input_tokens = field::Empty,
+        gen_ai.usage.reasoning.output_tokens = field::Empty,
         nanogateway.otel.request_parse_status = field::Empty,
         nanogateway.otel.request_parse_error_kind = field::Empty,
         nanogateway.otel.request_parse_errors = field::Empty,

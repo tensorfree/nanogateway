@@ -382,6 +382,16 @@ impl IntoGenAi<ResponseParts> for OpenAIChatCompletionsResponse {
                     .prompt_tokens_details
                     .and_then(Fallible::into_ok)
                     .and_then(|d| d.cached_tokens),
+                // o-series / gpt-5 reasoning models report
+                // `usage.completion_tokens_details.reasoning_tokens` on the
+                // chat-completions endpoint too. Always a sub-count of
+                // `completion_tokens` (the spec note for
+                // `gen_ai.usage.reasoning.output_tokens` makes this
+                // explicit), so surfacing both is safe.
+                reasoning: u
+                    .completion_tokens_details
+                    .and_then(Fallible::into_ok)
+                    .and_then(|d| d.reasoning_tokens),
             },
             None => TokenUsage::default(),
         };

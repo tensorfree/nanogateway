@@ -186,7 +186,7 @@ better mapping is identified.
 | `promptTokenCount` | `TokenUsage.input` | |
 | `candidatesTokenCount` | `TokenUsage.output` | |
 | `cachedContentTokenCount` | `TokenUsage.cache_read` | sub-count of `input` per OTel spec |
-| `thoughtsTokenCount` | _(unmapped)_ | no first-class OTel slot; surfaces in raw JSON only |
+| `thoughtsTokenCount` | `TokenUsage.reasoning` | sub-count of `output` per OTel spec |
 | `toolUsePromptTokenCount` | _(unmapped)_ | same |
 | `totalTokenCount` | _(derived)_ | OTel spec computes it; we don't carry it explicitly |
 

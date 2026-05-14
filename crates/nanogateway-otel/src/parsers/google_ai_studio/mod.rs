@@ -200,6 +200,7 @@ impl IntoGenAi<ResponseParts> for GeminiGenerateContentResponse {
                 output: u.candidates_token_count,
                 cache_creation: None,
                 cache_read: u.cached_content_token_count,
+                reasoning: u.thoughts_token_count,
             },
             None => TokenUsage::default(),
         };
