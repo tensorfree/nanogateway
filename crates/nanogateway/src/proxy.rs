@@ -1105,7 +1105,12 @@ pub async fn proxy_handler(
             // borrows, so requests-only rules stay silent). Without this
             // the ticket falls out of scope and the bucket is never
             // debited.
-            rate_limiting::post_consume(rate_limit_ticket, None).await;
+            tokio::spawn(
+                async move {
+                    rate_limiting::post_consume(rate_limit_ticket, None).await;
+                }
+                .instrument(inner_span.clone()),
+            );
             Body::from_stream(resp_body)
         }
     };
