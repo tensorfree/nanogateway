@@ -123,6 +123,49 @@ async fn test_client_authorization_passes_through_when_auth_disabled() {
     );
 }
 
+/// Generalizes the `Authorization`-specific override guarantee in
+/// [`test_credential_overrides_client_header`] to a non-`Authorization`
+/// credential header: when the provider injects `X-API-Key` and the
+/// client also sends `X-API-Key`, upstream receives only the gateway's
+/// value — never a comma-appended `client, server`.
+#[tokio::test]
+async fn test_credential_header_overrides_client_supplied_same_header() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            credential = {{ type = "header", source = "env::NANOGATEWAY_TEST_SECRET", header = "X-API-Key" }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(
+        Some(tmp.path()),
+        vec![("NANOGATEWAY_TEST_SECRET", "server-side-key")],
+    );
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/mock/headers"))
+        .header("X-API-Key", "client-supplied-key")
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(
+        body["x-api-key"], "server-side-key",
+        "expected gateway credential to replace client X-API-Key, got: {body}"
+    );
+}
+
 #[tokio::test]
 async fn test_special_route_credential_overrides_top_level() {
     let mock_port = start_mock_upstream();
