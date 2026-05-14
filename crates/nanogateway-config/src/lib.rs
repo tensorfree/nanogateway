@@ -102,6 +102,12 @@ pub struct ProviderConfig {
     /// load time — omit the field instead of supplying a blank value.
     #[serde(default, deserialize_with = "deserialize_non_empty_optional_string")]
     pub otel_provider_name: Option<String>,
+    /// Allowlist/denylist against the region extracted from an AWS credential.
+    /// Skipped when the resolved credential is not AWS (no region to check).
+    #[serde(default)]
+    pub region_allowlist: Option<Vec<LiteralOrRegex>>,
+    #[serde(default)]
+    pub region_denylist: Option<Vec<LiteralOrRegex>>,
     #[serde(default)]
     pub route_allowlist: Option<Vec<LiteralOrRegex>>,
     #[serde(default)]
@@ -326,6 +332,27 @@ impl SpecialRoute {
         }
     }
 
+    /// Returns `true` if this route type has the concept of a region(and is thus
+    /// compatible with a provider-level `region_allowlist` / `region_denylist`).
+    /// Currently only the AWS Bedrock route types qualify.
+    pub fn is_region_compatible(&self) -> bool {
+        match self {
+            SpecialRoute::AwsBedrockConverse { .. }
+            | SpecialRoute::AwsBedrockConverseStream { .. }
+            | SpecialRoute::AwsBedrockInvokeModel { .. }
+            | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. } => true,
+
+            SpecialRoute::AnthropicV1Messages { .. }
+            | SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. }
+            | SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
+            | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. }
+            | SpecialRoute::OpenaiV1ChatCompletions { .. }
+            | SpecialRoute::OpenaiV1Embeddings { .. }
+            | SpecialRoute::OpenaiV1Responses { .. } => false,
+        }
+    }
+
     /// Returns `true` if this route type extracts the model from the JSON request body.
     pub fn must_check_model_in_body(&self) -> bool {
         match self {
@@ -403,6 +430,28 @@ impl Config {
             .rate_limiting
             .validate(&config.auth)
             .map_err(|e| ConfigError::RateLimiting(path.to_path_buf(), e))?;
+
+        // Providers with region_allowlist/denylist may only configure
+        // region-compatible special routes (AWS Bedrock variants). A non-AWS
+        // special route on such a provider would silently bypass the region
+        // check, so reject the config at load time.
+        for (name, provider) in &config.providers {
+            let has_region_list =
+                provider.region_allowlist.is_some() || provider.region_denylist.is_some();
+            if !has_region_list {
+                continue;
+            }
+            for route in &provider.special_routes {
+                if !route.is_region_compatible() {
+                    return Err(ConfigError::ProviderRegionIncompatibleRoute {
+                        path: path.to_path_buf(),
+                        provider: name.to_string(),
+                        route_kind: route.kind(),
+                    });
+                }
+            }
+        }
+
         Ok(LoadedConfig {
             config,
             user_specified_providers,
@@ -418,6 +467,14 @@ pub enum ConfigError {
     ParseToml(std::path::PathBuf, toml::de::Error),
     #[error("invalid `[rate_limiting]` in config file {0}: {1}")]
     RateLimiting(std::path::PathBuf, String),
+    #[error(
+        "provider `{provider}` in {path} sets `region_allowlist`/`region_denylist` but has a special route of type `{route_kind:?}` which does not support region checks"
+    )]
+    ProviderRegionIncompatibleRoute {
+        path: std::path::PathBuf,
+        provider: String,
+        route_kind: SpecialRouteKind,
+    },
 }
 
 #[cfg(test)]
@@ -560,6 +617,40 @@ mod tests {
     }
 
     #[test]
+    fn test_config_from_file_good_with_region_allowlist_denylist() {
+        let tmp = write_temp_config(
+            r#"
+            [providers.aws_bedrock]
+            region_allowlist = ["us-east-1", "regex::^us-west-.*"]
+            region_denylist = ["us-west-1"]
+            "#,
+        );
+
+        let config = Config::from_file(tmp.path()).expect("parse config").config;
+        let aws = &config.providers["aws_bedrock"];
+        assert_eq!(
+            aws.region_allowlist.as_deref(),
+            Some(
+                vec![
+                    LiteralOrRegex::Literal("us-east-1".into()),
+                    LiteralOrRegex::regex("^us-west-.*").expect("valid regex"),
+                ]
+                .as_slice()
+            )
+        );
+        assert_eq!(
+            aws.region_denylist.as_deref(),
+            Some(vec![LiteralOrRegex::Literal("us-west-1".into())].as_slice())
+        );
+
+        // Defaults: providers without explicit region lists leave them as None.
+        let default_config = Config::default();
+        let default_aws = &default_config.providers["aws_bedrock"];
+        assert!(default_aws.region_allowlist.is_none());
+        assert!(default_aws.region_denylist.is_none());
+    }
+
+    #[test]
     fn test_config_from_file_good_with_credential() {
         let tmp = write_temp_config(
             r#"
@@ -650,6 +741,107 @@ mod tests {
                 panic!("expected Bearer override for google openai-compatible route, got {other:?}")
             }
         }
+    }
+
+    #[test]
+    fn test_region_list_with_only_bedrock_routes_is_accepted() {
+        let tmp = write_temp_config(
+            r#"
+            [providers.aws_bedrock]
+            region_allowlist = ["us-east-1"]
+            "#,
+        );
+        // Default aws_bedrock provider's special_routes are all AwsBedrock*
+        // variants, so the validation passes.
+        let _ = Config::from_file(tmp.path()).expect("parse config");
+    }
+
+    #[test]
+    fn test_region_list_with_non_bedrock_route_is_rejected() {
+        // openai provider's defaults include openai_v1_chat_completions, which
+        // is not region-compatible. Adding a region list must error.
+        let tmp = write_temp_config(
+            r#"
+            [providers.openai]
+            region_allowlist = ["us-east-1"]
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::ProviderRegionIncompatibleRoute { ref provider, .. }
+                    if provider == "openai"
+            ),
+            "expected ProviderRegionIncompatibleRoute, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_region_denylist_alone_triggers_validation() {
+        // Same check but via region_denylist on a brand-new provider that
+        // explicitly declares a non-bedrock special route.
+        let tmp = write_temp_config(
+            r#"
+            [providers.custom]
+            hostname = "api.example.com"
+            region_denylist = ["us-west-1"]
+            special_routes = [
+              { type = "anthropic_v1_messages", route = "/v1/messages" },
+            ]
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::ProviderRegionIncompatibleRoute {
+                    route_kind: SpecialRouteKind::AnthropicV1Messages,
+                    ..
+                }
+            ),
+            "expected ProviderRegionIncompatibleRoute for anthropic_v1_messages, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_region_list_with_mixed_routes_is_rejected() {
+        // Both bedrock-compatible and non-bedrock routes — the non-bedrock
+        // one must trip the validation.
+        let tmp = write_temp_config(
+            r#"
+            [providers.custom]
+            hostname = "amazonaws.com"
+            region_allowlist = ["us-east-1"]
+            credential = { type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime" }
+            special_routes = [
+              { type = "aws_bedrock_converse", route = "regex::/model/([^/]+)/converse$" },
+              { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
+            ]
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::ProviderRegionIncompatibleRoute {
+                    route_kind: SpecialRouteKind::OpenaiV1ChatCompletions,
+                    ..
+                }
+            ),
+            "expected ProviderRegionIncompatibleRoute for openai_v1_chat_completions, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_no_region_list_allows_any_special_routes() {
+        // Without region_allowlist/denylist set, the validation is skipped.
+        let tmp = write_temp_config(
+            r#"
+            [providers.openai]
+            "#,
+        );
+        let _ = Config::from_file(tmp.path()).expect("parse config");
     }
 
     #[test]

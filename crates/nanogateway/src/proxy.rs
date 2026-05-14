@@ -693,6 +693,29 @@ pub async fn proxy_handler(
         }
     }
 
+    // Resolve the credential for this request (may be a special-route override).
+    let credential = state
+        .resolved_credentials
+        .get(provider_name)
+        .map(|creds| creds.for_request(matched_special_route_index));
+
+    // Region allowlist/denylist. Only applies when the resolved credential
+    // carries a region (AWS). Non-AWS credentials have no region to check
+    // and pass through.
+    if let Some(ProviderCredential::Aws(aws_cred)) = credential {
+        let region = aws_cred.region();
+        if !is_allowed(
+            region,
+            provider.region_allowlist.as_deref(),
+            provider.region_denylist.as_deref(),
+        ) {
+            return Ok(error_response(
+                StatusCode::FORBIDDEN,
+                &format!("region not allowed: {region}\n"),
+            ));
+        }
+    }
+
     // ---- Rate limiting (pre-check) ----------------------------------------
     // Match all configured rules against the request and run an atomic
     // consume across every `requests_per_X` bucket / balance check against
@@ -722,12 +745,6 @@ pub async fn proxy_handler(
         Ok(ticket) => ticket,
         Err(e) => return Ok(rate_limiting::error_response(&e)),
     };
-
-    // Resolve the credential for this request (may be a special-route override).
-    let credential = state
-        .resolved_credentials
-        .get(provider_name)
-        .map(|creds| creds.for_request(matched_special_route_index));
 
     // For AWS credentials, derive the full hostname from the credential's
     // service_subdomain and region. This must happen per-request because

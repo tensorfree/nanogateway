@@ -12,4 +12,5 @@ mod otel_exact_match;
 mod providers;
 mod proxy;
 mod rate_limiting;
+mod regions;
 mod routes;
