@@ -93,8 +93,8 @@ async fn test_credential_none_no_auth_header() {
     );
 }
 
-/// With auth disabled and no provider credential, the client's `Authorization`
-/// header must be forwarded upstream — supports local LLMs and BYO-key setups
+/// With auth disabled and no provider credential, the client's auth headers
+/// must be forwarded upstream — supports local LLMs and BYO-key setups
 /// (e.g. coding agent subscriptions where the client supplies its own token).
 #[tokio::test]
 async fn test_client_authorization_passes_through_when_auth_disabled() {
@@ -106,6 +106,7 @@ async fn test_client_authorization_passes_through_when_auth_disabled() {
     let resp = crate::helpers::http_client()
         .get(gw.url("/mock/headers"))
         .header("Authorization", "Bearer client-supplied-token")
+        .header("X-API-Key", "client-anthropic-key")
         .send()
         .await
         .expect("request failed");
@@ -115,6 +116,10 @@ async fn test_client_authorization_passes_through_when_auth_disabled() {
     assert_eq!(
         body["authorization"], "Bearer client-supplied-token",
         "client Authorization should pass through when auth is disabled, got: {body}"
+    );
+    assert_eq!(
+        body["x-api-key"], "client-anthropic-key",
+        "client x-api-key should pass through in BYO-key mode, got: {body}"
     );
 }
 
@@ -349,6 +354,109 @@ async fn test_credential_overrides_client_header() {
     assert!(
         !auth_value.contains("client-token"),
         "client token should not appear: {auth_value}"
+    );
+}
+
+/// Sensitive auth headers from inbound must be stripped before forwarding
+/// — otherwise a client-supplied `x-api-key` would leak to OpenAI when the
+/// gateway is configured with a bearer credential (or a stray `Authorization`
+/// would leak to Anthropic). The credential's own header is re-inserted
+/// after the strip.
+#[tokio::test]
+async fn test_sensitive_auth_headers_are_stripped() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            credential = {{ type = "bearer", source = "env::NANOGATEWAY_TEST_SECRET" }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(
+        Some(tmp.path()),
+        vec![("NANOGATEWAY_TEST_SECRET", "gateway-token")],
+    );
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/mock/headers"))
+        .header("X-API-Key", "client-anthropic-secret")
+        .header("x-goog-api-key", "client-google-secret")
+        .header("api-key", "client-azure-secret")
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    // Bearer credential injects Authorization — that one is intentional.
+    assert_eq!(body["authorization"], "Bearer gateway-token");
+    // The other sensitive auth headers must NOT have reached upstream.
+    assert!(
+        body.get("x-api-key").is_none(),
+        "x-api-key must not leak upstream, got: {body}"
+    );
+    assert!(
+        body.get("x-goog-api-key").is_none(),
+        "x-goog-api-key must not leak upstream, got: {body}"
+    );
+    assert!(
+        body.get("api-key").is_none(),
+        "api-key must not leak upstream, got: {body}"
+    );
+}
+
+/// Mirror of the above for a `header` credential: client-supplied
+/// `Authorization` (and other sensitive headers) must not leak upstream when
+/// the configured credential is `x-api-key`.
+#[tokio::test]
+async fn test_authorization_stripped_when_credential_is_header() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            credential = {{ type = "header", source = "env::NANOGATEWAY_TEST_SECRET", header = "X-API-Key" }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(
+        Some(tmp.path()),
+        vec![("NANOGATEWAY_TEST_SECRET", "anthropic-token")],
+    );
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/mock/headers"))
+        .header("Authorization", "Bearer client-token")
+        .header("x-goog-api-key", "client-google-secret")
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(body["x-api-key"], "anthropic-token");
+    assert!(
+        body.get("authorization").is_none(),
+        "Authorization must not leak upstream when credential is `header`, got: {body}"
+    );
+    assert!(
+        body.get("x-goog-api-key").is_none(),
+        "x-goog-api-key must not leak upstream, got: {body}"
     );
 }
 

@@ -181,6 +181,30 @@ fn credential_header(kind: &ResolvedCredentialKind) -> Option<(String, String)> 
     }
 }
 
+/// The set of inbound auth headers to strip before forwarding upstream.
+///
+/// Returns the full [`SENSITIVE_AUTH_HEADERS`] set in the default case —
+/// credential injection happens after the strip and uses `insert()`, so any
+/// inbound copy of an injected header would have been overwritten anyway.
+///
+/// BYO-key carve-out: when `auth.required = false` AND the provider has no
+/// credential, returns an empty slice so the client's own auth headers pass
+/// through (local LLMs, OpenRouter-style BYO key, etc.).
+fn strip_auth_headers_for(
+    auth_required: bool,
+    credential: Option<&ProviderCredential>,
+) -> &'static [&'static str] {
+    let no_credential = matches!(
+        credential,
+        None | Some(ProviderCredential::Simple(ResolvedCredentialKind::None))
+    );
+    if !auth_required && no_credential {
+        &[]
+    } else {
+        SENSITIVE_AUTH_HEADERS
+    }
+}
+
 impl AppState {
     /// Creates a new app state, resolving all provider credentials eagerly.
     pub async fn new(
@@ -733,7 +757,10 @@ pub async fn proxy_handler(
     // and reqwest derives `Host` (HTTP/1.1) or `:authority` (HTTP/2) from the request URL.
     // Setting `host` explicitly conflicts with `:authority` over HTTP/2 and some upstreams
     // (notably Google's) respond with PROTOCOL_ERROR.
-    let mut upstream_headers = filter_proxy_headers(headers, state.config.auth.required);
+    let mut upstream_headers = filter_proxy_headers(
+        headers,
+        strip_auth_headers_for(state.config.auth.required, credential),
+    );
 
     // Inject credential (insert overrides any matching downstream header).
     match credential {
@@ -1012,7 +1039,7 @@ pub async fn proxy_handler(
         }
     };
 
-    let filtered_resp_headers = filter_proxy_headers(&resp_headers, false);
+    let filtered_resp_headers = filter_proxy_headers(&resp_headers, &[]);
     let mut response = axum::response::Response::builder().status(status);
     for (name, value) in &filtered_resp_headers {
         response = response.header(name, value);
@@ -1030,7 +1057,9 @@ const RESPONSE_BODY_CAP_BYTES: usize = 4 * 1024 * 1024;
 /// Headers that a proxy must not forward (RFC 7230 §6.1 hop-by-hop headers,
 /// plus `host` and `content-length` which the proxy sets itself).
 ///
-/// `authorization` is handled separately — see [`filter_proxy_headers`].
+/// Sensitive auth headers (e.g. `authorization`, `x-api-key`) are handled
+/// separately via `strip_auth_headers` — see [`filter_proxy_headers`] and
+/// [`SENSITIVE_AUTH_HEADERS`].
 const PROXY_SKIP_HEADERS: &[&str] = &[
     "host",
     "content-length",
@@ -1045,16 +1074,33 @@ const PROXY_SKIP_HEADERS: &[&str] = &[
     "upgrade",
 ];
 
+/// Auth-bearing headers used by mainstream LLM providers. By default these are
+/// stripped from inbound requests before forwarding upstream — operators
+/// configure the upstream credential out-of-band, so any inbound copy is at
+/// best redundant and at worst a leak (the client's nanogateway key, an
+/// unrelated tool's token, or another provider's secret reaching this
+/// provider's logs).
+///
+/// Credential injection runs after the strip and uses `HeaderMap::insert()`,
+/// so any of these the configured credential supplies gets re-inserted with
+/// the gateway's own value. BYO-key mode (`auth.required = false` with a
+/// `none` credential) opts out entirely — see [`strip_auth_headers_for`].
+///
+/// Names are lowercase to match `HeaderName::as_str()`.
+const SENSITIVE_AUTH_HEADERS: &[&str] = &[
+    "authorization",  // OpenAI, OpenRouter, AWS SigV4, GCP
+    "x-api-key",      // Anthropic
+    "x-goog-api-key", // Google AI Studio / Gemini
+    "api-key",        // Azure OpenAI
+];
+
 /// Filters headers for proxying: removes hop-by-hop headers (RFC 7230 §6.1),
 /// `host`, `content-length`, and any headers listed in the `Connection` header.
 ///
-/// When `strip_authorization` is true the client's `authorization` header is
-/// also removed. Set this when auth is enabled, because that header carries
-/// the client's nanogateway key and would otherwise leak upstream for
-/// providers configured with `ResolvedCredentialKind::None`. With auth disabled
-/// there is no gateway key, so the client's `authorization` is passed
-/// through to support local LLMs and BYO-key setups.
-fn filter_proxy_headers(headers: &HeaderMap, strip_authorization: bool) -> HeaderMap {
+/// `strip_auth_headers` lists header names (lowercase) to additionally remove —
+/// typically [`SENSITIVE_AUTH_HEADERS`], or empty in BYO-key mode.
+/// See [`strip_auth_headers_for`].
+fn filter_proxy_headers(headers: &HeaderMap, strip_auth_headers: &[&str]) -> HeaderMap {
     // The `Connection` header may list additional per-connection headers to strip.
     let connection_headers: Vec<String> = headers
         .get_all("connection")
@@ -1068,7 +1114,9 @@ fn filter_proxy_headers(headers: &HeaderMap, strip_authorization: bool) -> Heade
     for (name, value) in headers {
         let name_str = name.as_str();
         let skip = PROXY_SKIP_HEADERS.contains(&name_str)
-            || (strip_authorization && name_str == "authorization")
+            || strip_auth_headers
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(name_str))
             || connection_headers.iter().any(|h| h == name_str);
         if !skip && let Ok(n) = HeaderName::from_bytes(name_str.as_bytes()) {
             filtered.append(n, value.clone());
@@ -1131,7 +1179,7 @@ mod tests {
             ("accept", "*/*"),
             ("x-custom", "value"),
         ]);
-        let filtered = filter_proxy_headers(&headers, true);
+        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
         assert_eq!(filtered.get("content-type").unwrap(), "application/json");
         assert_eq!(filtered.get("accept").unwrap(), "*/*");
         assert_eq!(filtered.get("x-custom").unwrap(), "value");
@@ -1150,37 +1198,56 @@ mod tests {
             ("proxy-authenticate", "Basic"),
             ("proxy-authorization", "Basic abc"),
         ]);
-        let filtered = filter_proxy_headers(&headers, true);
+        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered.get("content-type").unwrap(), "application/json");
     }
 
     #[test]
-    fn test_filter_proxy_headers_strips_authorization_when_auth_enabled() {
-        // With auth enabled, the client's `authorization` is their nanogateway
-        // key and must not leak upstream for `ResolvedCredentialKind::None`
-        // providers (the provider credential, if any, is injected by the
-        // caller after this filter runs).
+    fn test_filter_proxy_headers_strips_all_sensitive_auth_headers() {
+        // With the full strip set (the default once auth is required or any
+        // credential is configured), every sensitive auth header in the
+        // inbound request is removed so it cannot leak upstream.
         let headers = header_map(&[
             ("authorization", "Bearer sk-t0-secret"),
+            ("x-api-key", "sk-anthropic-secret"),
+            ("x-goog-api-key", "AIzaSy-google-secret"),
+            ("api-key", "azure-secret"),
             ("content-type", "application/json"),
         ]);
-        let filtered = filter_proxy_headers(&headers, true);
+        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
         assert!(filtered.get("authorization").is_none());
+        assert!(filtered.get("x-api-key").is_none());
+        assert!(filtered.get("x-goog-api-key").is_none());
+        assert!(filtered.get("api-key").is_none());
         assert_eq!(filtered.get("content-type").unwrap(), "application/json");
     }
 
     #[test]
-    fn test_filter_proxy_headers_passes_authorization_when_auth_disabled() {
-        // With auth disabled, there's no gateway key — the client's
-        // `authorization` header is meant for the upstream (e.g. local LLMs,
-        // BYO-key setups) and must be forwarded.
+    fn test_filter_proxy_headers_strip_set_is_case_insensitive() {
+        // Inbound header casing is normalized by HeaderMap, but the strip set
+        // entries themselves should match case-insensitively too.
+        let headers = header_map(&[
+            ("X-API-KEY", "leak-me-not"),
+            ("Authorization", "Bearer leak-me-not"),
+        ]);
+        let filtered = filter_proxy_headers(&headers, &["AUTHORIZATION", "x-API-key"]);
+        assert!(filtered.get("authorization").is_none());
+        assert!(filtered.get("x-api-key").is_none());
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_passes_auth_headers_when_strip_set_empty() {
+        // With an empty strip set (BYO-key mode), every sensitive auth header
+        // is forwarded as-is.
         let headers = header_map(&[
             ("authorization", "Bearer client-key"),
+            ("x-api-key", "client-anthropic-key"),
             ("content-type", "application/json"),
         ]);
-        let filtered = filter_proxy_headers(&headers, false);
+        let filtered = filter_proxy_headers(&headers, &[]);
         assert_eq!(filtered.get("authorization").unwrap(), "Bearer client-key");
+        assert_eq!(filtered.get("x-api-key").unwrap(), "client-anthropic-key");
         assert_eq!(filtered.get("content-type").unwrap(), "application/json");
     }
 
@@ -1191,7 +1258,7 @@ mod tests {
             ("content-length", "42"),
             ("accept", "*/*"),
         ]);
-        let filtered = filter_proxy_headers(&headers, true);
+        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
         assert!(filtered.get("host").is_none());
         assert!(filtered.get("content-length").is_none());
         assert_eq!(filtered.get("accept").unwrap(), "*/*");
@@ -1204,7 +1271,7 @@ mod tests {
             ("x-custom-hop", "secret"),
             ("x-other", "keep"),
         ]);
-        let filtered = filter_proxy_headers(&headers, true);
+        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
         assert!(filtered.get("connection").is_none());
         assert!(filtered.get("x-custom-hop").is_none());
         assert_eq!(filtered.get("x-other").unwrap(), "keep");
@@ -1218,7 +1285,7 @@ mod tests {
             ("set-cookie", "c=3"),
             ("x-single", "only-one"),
         ]);
-        let filtered = filter_proxy_headers(&headers, true);
+        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
         let cookies: Vec<&str> = filtered
             .get_all("set-cookie")
             .iter()
@@ -1236,7 +1303,7 @@ mod tests {
             ("x-custom-hop", "secret"),
             ("x-other", "keep"),
         ]);
-        let filtered = filter_proxy_headers(&headers, true);
+        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
         assert!(filtered.get("connection").is_none());
         assert!(filtered.get("x-custom-hop").is_none());
         assert_eq!(filtered.get("x-other").unwrap(), "keep");
@@ -1245,8 +1312,33 @@ mod tests {
     #[test]
     fn test_filter_proxy_headers_empty() {
         let headers = HeaderMap::new();
-        let filtered = filter_proxy_headers(&headers, true);
+        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
         assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn test_strip_auth_headers_for_byo_key_mode() {
+        // auth.required = false + no credential → forward everything.
+        assert!(strip_auth_headers_for(false, None).is_empty());
+        let none_cred = ProviderCredential::Simple(ResolvedCredentialKind::None);
+        assert!(strip_auth_headers_for(false, Some(&none_cred)).is_empty());
+    }
+
+    #[test]
+    fn test_strip_auth_headers_for_strips_all_when_auth_required() {
+        // With auth required, every sensitive header is stripped — even ones
+        // a `header` credential will re-insert (the strip-then-insert order
+        // makes the carve-out unnecessary).
+        use secrecy::SecretString;
+        let cred = ProviderCredential::Simple(ResolvedCredentialKind::Header {
+            value: SecretString::from("secret"),
+            header: "X-API-Key".to_owned(),
+        });
+        assert_eq!(strip_auth_headers_for(true, None), SENSITIVE_AUTH_HEADERS);
+        assert_eq!(
+            strip_auth_headers_for(true, Some(&cred)),
+            SENSITIVE_AUTH_HEADERS
+        );
     }
 
     #[test]
