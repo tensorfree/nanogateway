@@ -85,11 +85,15 @@ pub const UNKNOWN_OPERATION: &str = "unknown";
 /// | `AwsBedrockConverse{,Stream}` | `chat` |
 /// | `AwsBedrockInvokeModel{,WithResponseStream}` | `chat` |
 /// | `AzureOpenaiV1ChatCompletions` | `chat` |
+/// | `AzureOpenaiV1Responses` | `chat` (closest predefined value) |
+/// | `AzureOpenaiV1Embeddings` | `embeddings` |
 /// | `GoogleV1betaModels{,Stream}GenerateContent` | `generate_content` |
 /// | `GcpVertexV1Models{,Stream}GenerateContent` | `generate_content` |
 pub fn operation_name_for(route: &SpecialRoute) -> &'static str {
     match route {
-        SpecialRoute::OpenaiV1Embeddings { .. } => "embeddings",
+        SpecialRoute::OpenaiV1Embeddings { .. } | SpecialRoute::AzureOpenaiV1Embeddings { .. } => {
+            "embeddings"
+        }
         SpecialRoute::OpenaiV1ChatCompletions { .. }
         | SpecialRoute::OpenaiV1Responses { .. }
         | SpecialRoute::AnthropicV1Messages { .. }
@@ -97,7 +101,8 @@ pub fn operation_name_for(route: &SpecialRoute) -> &'static str {
         | SpecialRoute::AwsBedrockConverseStream { .. }
         | SpecialRoute::AwsBedrockInvokeModel { .. }
         | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. }
-        | SpecialRoute::AzureOpenaiV1ChatCompletions { .. } => "chat",
+        | SpecialRoute::AzureOpenaiV1ChatCompletions { .. }
+        | SpecialRoute::AzureOpenaiV1Responses { .. } => "chat",
         SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
         | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. }
         | SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
@@ -269,6 +274,11 @@ mod tests {
                 credential: None,
                 region_capture_group: None,
             },
+            SpecialRoute::AzureOpenaiV1Responses {
+                route: route("/openai/deployments/my-deployment/responses"),
+                credential: None,
+                region_capture_group: None,
+            },
         ] {
             assert_eq!(operation_name_for(&sr), "chat", "wrong op for {sr:?}");
         }
@@ -308,12 +318,20 @@ mod tests {
 
     #[test]
     fn operation_name_for_embeddings_route() {
-        let sr = SpecialRoute::OpenaiV1Embeddings {
-            route: route("/v1/embeddings"),
-            credential: None,
-            region_capture_group: None,
-        };
-        assert_eq!(operation_name_for(&sr), "embeddings");
+        for sr in [
+            SpecialRoute::OpenaiV1Embeddings {
+                route: route("/v1/embeddings"),
+                credential: None,
+                region_capture_group: None,
+            },
+            SpecialRoute::AzureOpenaiV1Embeddings {
+                route: route("/openai/deployments/text-embedding-3-small/embeddings"),
+                credential: None,
+                region_capture_group: None,
+            },
+        ] {
+            assert_eq!(operation_name_for(&sr), "embeddings", "wrong op for {sr:?}");
+        }
     }
 
     // --- inner_span_name -----------------------------------------------------

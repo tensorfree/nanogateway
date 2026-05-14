@@ -135,6 +135,8 @@ pub enum SpecialRouteKind {
     AwsBedrockInvokeModel,
     AwsBedrockInvokeModelWithResponseStream,
     AzureOpenaiV1ChatCompletions,
+    AzureOpenaiV1Embeddings,
+    AzureOpenaiV1Responses,
     GcpVertexV1ModelsGenerateContent,
     GcpVertexV1ModelsStreamGenerateContent,
     GoogleV1betaModelsGenerateContent,
@@ -220,6 +222,34 @@ pub enum SpecialRoute {
     /// OpenAI's convention — clients that want the Azure deployment
     /// name surfaced on the span should put it in `body.model` too.
     AzureOpenaiV1ChatCompletions {
+        route: LiteralOrRegex,
+        #[serde(default)]
+        credential: Option<Credential>,
+        /// Optional name of a regex capture group in `route` whose value is the
+        /// AWS region for the request. Reconciled with the inbound SigV4
+        /// `Authorization` header region at request time. Only valid on routes
+        /// whose parent provider uses an AWS credential — validated at startup.
+        #[serde(default)]
+        region_capture_group: Option<String>,
+    },
+    /// Azure OpenAI Service Embeddings endpoint
+    /// (`/openai/deployments/{deployment-id}/embeddings`). Reuses the
+    /// openai_embeddings parser — wire format is byte-identical to OpenAI.
+    AzureOpenaiV1Embeddings {
+        route: LiteralOrRegex,
+        #[serde(default)]
+        credential: Option<Credential>,
+        /// Optional name of a regex capture group in `route` whose value is the
+        /// AWS region for the request. Reconciled with the inbound SigV4
+        /// `Authorization` header region at request time. Only valid on routes
+        /// whose parent provider uses an AWS credential — validated at startup.
+        #[serde(default)]
+        region_capture_group: Option<String>,
+    },
+    /// Azure OpenAI Service Responses endpoint
+    /// (`/openai/deployments/{deployment-id}/responses`). Reuses the
+    /// openai_responses parser — wire format is byte-identical to OpenAI.
+    AzureOpenaiV1Responses {
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
@@ -325,6 +355,10 @@ impl SpecialRoute {
             SpecialRoute::AzureOpenaiV1ChatCompletions { .. } => {
                 SpecialRouteKind::AzureOpenaiV1ChatCompletions
             }
+            SpecialRoute::AzureOpenaiV1Embeddings { .. } => {
+                SpecialRouteKind::AzureOpenaiV1Embeddings
+            }
+            SpecialRoute::AzureOpenaiV1Responses { .. } => SpecialRouteKind::AzureOpenaiV1Responses,
             SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. } => {
                 SpecialRouteKind::AwsBedrockInvokeModelWithResponseStream
             }
@@ -357,6 +391,8 @@ impl SpecialRoute {
             | SpecialRoute::AwsBedrockInvokeModel { route, .. }
             | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { route, .. }
             | SpecialRoute::AzureOpenaiV1ChatCompletions { route, .. }
+            | SpecialRoute::AzureOpenaiV1Embeddings { route, .. }
+            | SpecialRoute::AzureOpenaiV1Responses { route, .. }
             | SpecialRoute::GcpVertexV1ModelsGenerateContent { route, .. }
             | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { route, .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { route, .. }
@@ -376,6 +412,8 @@ impl SpecialRoute {
             | SpecialRoute::AwsBedrockInvokeModel { credential, .. }
             | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { credential, .. }
             | SpecialRoute::AzureOpenaiV1ChatCompletions { credential, .. }
+            | SpecialRoute::AzureOpenaiV1Embeddings { credential, .. }
+            | SpecialRoute::AzureOpenaiV1Responses { credential, .. }
             | SpecialRoute::GcpVertexV1ModelsGenerateContent { credential, .. }
             | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { credential, .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { credential, .. }
@@ -412,6 +450,14 @@ impl SpecialRoute {
                 ..
             }
             | SpecialRoute::AzureOpenaiV1ChatCompletions {
+                region_capture_group,
+                ..
+            }
+            | SpecialRoute::AzureOpenaiV1Embeddings {
+                region_capture_group,
+                ..
+            }
+            | SpecialRoute::AzureOpenaiV1Responses {
                 region_capture_group,
                 ..
             }
@@ -469,6 +515,8 @@ impl SpecialRoute {
             // model identifiers).
             SpecialRoute::AnthropicV1Messages { .. }
             | SpecialRoute::AzureOpenaiV1ChatCompletions { .. }
+            | SpecialRoute::AzureOpenaiV1Embeddings { .. }
+            | SpecialRoute::AzureOpenaiV1Responses { .. }
             | SpecialRoute::OpenaiV1ChatCompletions { .. }
             | SpecialRoute::OpenaiV1Embeddings { .. }
             | SpecialRoute::OpenaiV1Responses { .. } => None,
@@ -489,6 +537,8 @@ impl SpecialRoute {
 
             SpecialRoute::AnthropicV1Messages { .. }
             | SpecialRoute::AzureOpenaiV1ChatCompletions { .. }
+            | SpecialRoute::AzureOpenaiV1Embeddings { .. }
+            | SpecialRoute::AzureOpenaiV1Responses { .. }
             | SpecialRoute::OpenaiV1ChatCompletions { .. }
             | SpecialRoute::OpenaiV1Embeddings { .. }
             | SpecialRoute::OpenaiV1Responses { .. } => false,
@@ -507,6 +557,8 @@ impl SpecialRoute {
 
             SpecialRoute::AnthropicV1Messages { .. }
             | SpecialRoute::AzureOpenaiV1ChatCompletions { .. }
+            | SpecialRoute::AzureOpenaiV1Embeddings { .. }
+            | SpecialRoute::AzureOpenaiV1Responses { .. }
             | SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
             | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
@@ -522,6 +574,8 @@ impl SpecialRoute {
         match self {
             SpecialRoute::AnthropicV1Messages { .. }
             | SpecialRoute::AzureOpenaiV1ChatCompletions { .. }
+            | SpecialRoute::AzureOpenaiV1Embeddings { .. }
+            | SpecialRoute::AzureOpenaiV1Responses { .. }
             | SpecialRoute::OpenaiV1ChatCompletions { .. }
             | SpecialRoute::OpenaiV1Embeddings { .. }
             | SpecialRoute::OpenaiV1Responses { .. } => true,
@@ -1423,6 +1477,14 @@ mod tests {
             (
                 "azure_openai_v1_chat_completions",
                 SpecialRouteKind::AzureOpenaiV1ChatCompletions,
+            ),
+            (
+                "azure_openai_v1_embeddings",
+                SpecialRouteKind::AzureOpenaiV1Embeddings,
+            ),
+            (
+                "azure_openai_v1_responses",
+                SpecialRouteKind::AzureOpenaiV1Responses,
             ),
             (
                 "gcp_vertex_v1_models_generate_content",
