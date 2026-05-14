@@ -289,6 +289,10 @@ pub fn start_mock_upstream() -> u16 {
 /// - `POST /v1/chat/completions/stream` — OpenAI streaming (SSE).
 /// - `POST /v1/messages` — Anthropic Messages (non-streaming). Switches to
 ///   SSE when the request body sets `"stream": true`.
+/// - `POST /v1beta/models/gemini-mock:generateContent` — Gemini (Google
+///   AI Studio), non-streaming.
+/// - `POST /v1beta/models/gemini-mock:streamGenerateContent` — Gemini
+///   streaming (SSE; each event is a partial GenerateContentResponse).
 pub fn start_canned_genai_upstream() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind canned upstream");
     let port = listener.local_addr().expect("local addr").port();
@@ -392,10 +396,61 @@ pub fn start_canned_genai_upstream() -> u16 {
             .into_response()
     });
 
+    // Gemini handler — `:generateContent` returns a non-streaming
+    // GenerateContentResponse; `:streamGenerateContent` returns an SSE
+    // stream of partial GenerateContentResponse payloads. We hardcode
+    // `gemini-mock` as the model in the path so the gateway's
+    // SpecialRoute pattern can match a literal route.
+    let generate_handler = post(|Json(body): Json<serde_json::Value>| async move {
+        let req_model = body
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("gemini-mock")
+            .to_owned();
+        Json(serde_json::json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "Hi from the canned mock."}]},
+                "finishReason": "STOP",
+                "index": 0,
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 9,
+                "candidatesTokenCount": 6,
+                "totalTokenCount": 15,
+            },
+            "modelVersion": format!("{req_model}-001"),
+            "responseId": "resp_mock-001",
+        }))
+    });
+
+    let stream_generate_handler = post(|_body: Json<serde_json::Value>| async move {
+        // Gemini streaming: each `data:` event is a partial
+        // GenerateContentResponse. Three text chunks then a final event
+        // with finishReason + usageMetadata.
+        let chunks: Vec<Result<String, std::io::Error>> = vec![
+            Ok("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hi \"}]},\"index\":0}]}\n\n".to_owned()),
+            Ok("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"streaming.\"}]},\"index\":0}]}\n\n".to_owned()),
+            Ok("data: {\"candidates\":[{\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":4,\"totalTokenCount\":13},\"modelVersion\":\"gemini-mock-001\",\"responseId\":\"resp_mock-stream\"}\n\n".to_owned()),
+        ];
+        let stream = stream::iter(chunks);
+        (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            Body::from_stream(stream),
+        )
+    });
+
     let app = axum::Router::new()
         .route("/v1/chat/completions", chat_handler)
         .route("/v1/chat/completions/stream", chat_stream_handler)
-        .route("/v1/messages", messages_handler);
+        .route("/v1/messages", messages_handler)
+        .route(
+            "/v1beta/models/gemini-mock:generateContent",
+            generate_handler,
+        )
+        .route(
+            "/v1beta/models/gemini-mock:streamGenerateContent",
+            stream_generate_handler,
+        );
 
     listener
         .set_nonblocking(true)

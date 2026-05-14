@@ -719,6 +719,168 @@ async fn test_otel_anthropic_messages_streaming_aggregates_into_gen_ai_attribute
     );
 }
 
+#[tokio::test]
+async fn test_otel_google_ai_studio_inference_emits_gen_ai_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "google_ai_studio"
+        special_routes = [{{ type = "google_v1beta_models_generate_content", route = "/v1beta/models/gemini-mock:generateContent" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/mock/v1beta/models/gemini-mock:generateContent"))
+        .json(&serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+            "systemInstruction": {"parts": [{"text": "Be concise."}]},
+            "generationConfig": {"temperature": 0.5, "maxOutputTokens": 64},
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    // Provider + operation tagging.
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.provider.name"),
+        Some("google_ai_studio"),
+    );
+    // Gemini's `:generateContent` endpoint maps to the OTel GenAI
+    // `operation.name = "generate_content"` (per the spec; distinct
+    // from OpenAI/Anthropic's `chat` operation).
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.operation.name"),
+        Some("generate_content"),
+    );
+
+    // Sampling — generationConfig should flatten into the GenAI attrs.
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.request.max_tokens"),
+        Some(64),
+    );
+
+    // System instructions — from top-level systemInstruction.
+    let system = string_attr(&client.attributes, "gen_ai.system_instructions")
+        .unwrap_or_else(|| panic!("no gen_ai.system_instructions: {client:#?}"));
+    assert!(
+        system.contains("Be concise."),
+        "system instructions missing: {system}",
+    );
+
+    // Response: canned mock returned promptTokenCount=9, candidatesTokenCount=6,
+    // modelVersion="gemini-mock-001", responseId="resp_mock-001", finishReason="STOP".
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.response.id"),
+        Some("resp_mock-001"),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.response.model"),
+        Some("gemini-mock-001"),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.input_tokens"),
+        Some(9),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.output_tokens"),
+        Some(6),
+    );
+    assert!(
+        string_attr(&client.attributes, "gen_ai.response.finish_reasons")
+            .map(|s| s.contains("stop"))
+            .unwrap_or(false),
+        "finish_reasons missing 'stop' (mapped from STOP): {client:#?}",
+    );
+}
+
+#[tokio::test]
+async fn test_otel_google_ai_studio_streaming_aggregates_into_gen_ai_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "google_ai_studio"
+        special_routes = [{{ type = "google_v1beta_models_stream_generate_content", route = "/v1beta/models/gemini-mock:streamGenerateContent" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/mock/v1beta/models/gemini-mock:streamGenerateContent"))
+        .json(&serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "stream please"}]}],
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    let _body = resp.bytes().await.expect("read stream");
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    // The streaming aggregator should have concatenated the two text
+    // partials into a single output message.
+    let output_msgs = string_attr(&client.attributes, "gen_ai.output.messages")
+        .unwrap_or_else(|| panic!("no gen_ai.output.messages: {client:#?}"));
+    assert!(
+        output_msgs.contains("Hi streaming."),
+        "Gemini streaming aggregation lost text deltas: {output_msgs}",
+    );
+
+    // Usage: canned mock's final event carried promptTokenCount=9,
+    // candidatesTokenCount=4. The aggregator's "latest non-empty wins"
+    // policy should surface those.
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.input_tokens"),
+        Some(9),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.output_tokens"),
+        Some(4),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.response.id"),
+        Some("resp_mock-stream"),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.response.model"),
+        Some("gemini-mock-001"),
+    );
+    assert!(
+        string_attr(&client.attributes, "gen_ai.response.finish_reasons")
+            .map(|s| s.contains("stop"))
+            .unwrap_or(false),
+        "finish_reasons missing 'stop': {client:#?}",
+    );
+}
+
 // Image redaction (issue #69): when a multimodal request includes a
 // base64-encoded image part, the gateway must not emit the raw bytes on
 // the exported OTel span. The blob payload is replaced with

@@ -13,6 +13,7 @@
 //! §12's best-effort path.
 
 pub mod anthropic_messages;
+pub mod google_ai_studio;
 pub mod openai_chat;
 pub mod openai_embeddings;
 pub mod shared;
@@ -50,6 +51,10 @@ pub fn request_parser_for(route: &SpecialRoute) -> Option<RequestParser> {
         SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_request),
         SpecialRoute::OpenaiV1Embeddings { .. } => Some(openai_embeddings::parse_request),
         SpecialRoute::AnthropicV1Messages { .. } => Some(anthropic_messages::parse_request),
+        SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
+        | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => {
+            Some(google_ai_studio::parse_request)
+        }
         _ => None,
     }
 }
@@ -84,6 +89,10 @@ pub fn response_parser_for(route: &SpecialRoute) -> Option<ResponseParser> {
         SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_response),
         SpecialRoute::OpenaiV1Embeddings { .. } => Some(openai_embeddings::parse_response),
         SpecialRoute::AnthropicV1Messages { .. } => Some(anthropic_messages::parse_response),
+        SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
+        | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => {
+            Some(google_ai_studio::parse_response)
+        }
         _ => None,
     }
 }
@@ -105,6 +114,10 @@ pub fn streaming_response_parser_for(route: &SpecialRoute) -> Option<ResponsePar
         SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_streaming_response),
         SpecialRoute::AnthropicV1Messages { .. } => {
             Some(anthropic_messages::parse_streaming_response)
+        }
+        SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
+        | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => {
+            Some(google_ai_studio::parse_streaming_response)
         }
         _ => None,
     }
@@ -153,12 +166,23 @@ mod tests {
             route: lit("/v1/messages"),
             credential: None,
         }));
-        assert!(!has_request_parser(
+        assert!(has_request_parser(
             &SpecialRoute::GoogleV1betaModelsGenerateContent {
-                route: lit("/x"),
+                route: lit("/v1beta/models/gemini-2.5-flash:generateContent"),
                 credential: None,
             }
         ));
+        assert!(has_request_parser(
+            &SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
+                route: lit("/v1beta/models/gemini-2.5-flash:streamGenerateContent"),
+                credential: None,
+            }
+        ));
+        // Bedrock has SpecialRoute variants but no parser yet (#72).
+        assert!(!has_request_parser(&SpecialRoute::AwsBedrockConverse {
+            route: lit("/converse"),
+            credential: None,
+        }));
     }
 
     #[test]
@@ -217,8 +241,9 @@ mod tests {
 
     #[test]
     fn parse_request_for_unmapped_route_returns_empty() {
-        let route = SpecialRoute::GoogleV1betaModelsGenerateContent {
-            route: lit("/x"),
+        // Bedrock has no parser yet (#72) — use it as the "no parser" case.
+        let route = SpecialRoute::AwsBedrockConverse {
+            route: lit("/converse"),
             credential: None,
         };
         let parts = empty_parts();
@@ -302,6 +327,63 @@ mod tests {
         let parts = parts_with_header("x-claude-code-session-id", "session-xyz");
         let loose = loose_chat(parse_request_for(&route, &parts, &value));
         assert!(loose.value.conversation_id.is_none());
+    }
+
+    #[test]
+    fn parse_request_for_google_ai_studio_routes_through() {
+        let route = SpecialRoute::GoogleV1betaModelsGenerateContent {
+            route: lit("/v1beta/models/gemini-2.5-flash:generateContent"),
+            credential: None,
+        };
+        let value: serde_json::Value = serde_json::from_slice(
+            br#"{
+            "contents":[{"role":"user","parts":[{"text":"hi"}]}],
+            "generationConfig":{"temperature":0.5,"maxOutputTokens":256}
+        }"#,
+        )
+        .expect("valid json");
+        let parts = empty_parts();
+        let loose = loose_chat(parse_request_for(&route, &parts, &value));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        // One user message with one text part.
+        let msgs = opt_ok(&loose.value.messages);
+        assert_eq!(msgs.len(), 1);
+        // Sampling propagated from generationConfig.
+        assert!(loose.value.sampling.temperature.is_some());
+        assert!(loose.value.sampling.max_tokens.is_some());
+    }
+
+    #[test]
+    fn parse_response_for_google_ai_studio_routes_through() {
+        let route = SpecialRoute::GoogleV1betaModelsGenerateContent {
+            route: lit("/v1beta/models/gemini-2.5-flash:generateContent"),
+            credential: None,
+        };
+        let bytes = br#"{
+            "candidates":[{
+                "content":{"role":"model","parts":[{"text":"Tokyo"}]},
+                "finishReason":"STOP",
+                "index":0
+            }],
+            "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1,"totalTokenCount":11},
+            "modelVersion":"gemini-2.5-flash-001",
+            "responseId":"resp-1"
+        }"#;
+        let loose = loose_chat_response(parse_response_for(&route, bytes));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        assert_eq!(opt_ok(&loose.value.response_id), "resp-1");
+        assert_eq!(opt_ok(&loose.value.response_model), "gemini-2.5-flash-001");
+    }
+
+    #[test]
+    fn parse_streaming_response_for_google_ai_studio_routes_through() {
+        let route = SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
+            route: lit("/v1beta/models/gemini-2.5-flash:streamGenerateContent"),
+            credential: None,
+        };
+        let bytes = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Tok\"}]},\"index\":0}]}\n\ndata: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"yo\"}]},\"index\":0}]}\n\ndata: {\"candidates\":[{\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":1,\"totalTokenCount\":6}}\n\n";
+        let loose = loose_chat_response(parse_streaming_response_for(&route, bytes));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
     }
 
     #[test]
