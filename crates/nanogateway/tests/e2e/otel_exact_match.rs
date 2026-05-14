@@ -327,6 +327,96 @@ async fn run_otel_python_exact_match(case: ExactMatchCase<'_>) {
     );
 }
 
+/// GCP Vertex variant of [`run_otel_python_exact_match`]. Forwards the
+/// caller's GCP env (ADC / project) to the gateway so it can resolve a
+/// real Vertex credential, drives a `:generateContent` call against the
+/// configured `region` + `model`, then exact-matches the captured span
+/// tree against `expected_template`.
+///
+/// `expected_template` is a literal `&str` with the project ID stamped
+/// out as `<PROJECT>` — the actual project is read from
+/// `GOOGLE_CLOUD_PROJECT` per-process and substituted into the *actual*
+/// rendered tree before comparison, so the asserted expectation stays
+/// stable across developer machines and CI.
+async fn run_otel_vertex_exact_match(region: &str, model: &str, expected_template: &str) {
+    // Same env-forwarding set as `providers/gcp_vertex.rs`: ADC file
+    // location, project, quota project, and HOME (for the well-known ADC
+    // path when GOOGLE_APPLICATION_CREDENTIALS is unset).
+    const GCP_ENV_VARS: &[&str] = &[
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_QUOTA_PROJECT",
+        "HOME",
+    ];
+    let project = std::env::var("GOOGLE_CLOUD_PROJECT")
+        .expect("GOOGLE_CLOUD_PROJECT must be set for the otel exact-match Vertex test");
+    let gcp_env: Vec<(String, String)> = GCP_ENV_VARS
+        .iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| ((*k).to_owned(), v)))
+        .collect();
+
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mut env: Vec<(&str, &str)> = vec![
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", traces_url.as_str()),
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+        ("OTEL_SERVICE_NAME", "nanogateway-otel-e2e"),
+    ];
+    for (k, v) in &gcp_env {
+        env.push((k.as_str(), v.as_str()));
+    }
+    let gw = start_gateway(None, env);
+
+    // The Python script appends `/v1/projects/...:generateContent` onto
+    // the base, so the gateway sees `/gcp_vertex/v1/projects/...` and
+    // routes it through the builtin `gcp_vertex` provider.
+    let base_url = gw.url("/gcp_vertex");
+    let python_path = python_dir().join("gcp_vertex_generate_content.py");
+    let project_for_py = project.clone();
+    let region_for_py = region.to_owned();
+    let model_for_py = model.to_owned();
+    let py_output = tokio::task::spawn_blocking(move || {
+        Command::new("python3")
+            .arg(&python_path)
+            .env("GATEWAY_BASE_URL", &base_url)
+            .env("GCP_PROJECT", &project_for_py)
+            .env("GCP_REGION", &region_for_py)
+            .env("GCP_MODEL", &model_for_py)
+            .output()
+            .expect("spawn python3")
+    })
+    .await
+    .expect("python task panicked");
+    assert!(
+        py_output.status.success(),
+        "python script failed (status {:?})\nstdout: {}\nstderr: {}",
+        py_output.status,
+        String::from_utf8_lossy(&py_output.stdout),
+        String::from_utf8_lossy(&py_output.stderr),
+    );
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+    assert!(
+        collector.wait_for_spans(1, Duration::from_secs(5)).await,
+        "no spans received from gateway",
+    );
+
+    let captured = collector.captured_spans();
+    let tree = build_tree(&captured);
+    let actual = serde_json::to_string_pretty(&tree).expect("serialize tree");
+    // Replace the test-time project ID with the stable placeholder so the
+    // asserted expectation can be a static template.
+    let normalized = actual.replace(&project, "<PROJECT>");
+
+    assert_eq!(
+        normalized.trim(),
+        expected_template.trim(),
+        "span tree did not match expected.\n--- actual (project replaced with <PROJECT>) ---\n{normalized}\n--- expected ---\n{expected_template}",
+    );
+}
+
 #[tokio::test]
 async fn test_otel_exact_match_openai_chat() {
     // The OpenAI SDK appends `/chat/completions` to whatever `base_url`
@@ -526,4 +616,191 @@ async fn test_otel_exact_match_anthropic_messages() {
         expected,
     })
     .await;
+}
+
+// =============================================================================
+// GCP Vertex `:generateContent`
+// =============================================================================
+//
+// These two tests exercise the GCP Vertex region-selection path that the
+// `aaron/gcp-region` branch adds: the matched special route's
+// `region_capture_group` resolves the per-request region, and
+// `SpecialRouteGroup::GcpVertex::hostname` rewrites the upstream host
+// accordingly. The pair pins both regional shapes:
+//
+//   - `locations/global` → `aiplatform.googleapis.com` (unprefixed).
+//   - `locations/us-central1` → `us-central1-aiplatform.googleapis.com`
+//     (region-prefixed).
+//
+// `server.address` on the inner CLIENT span is the single attribute that
+// differs in shape between the two; everything else is identical because
+// the request body and response shape are otherwise the same.
+//
+// The Vertex routes do not (yet) have OTel request/response parsers
+// wired up in `nanogateway-otel::parsers::mod`, so the inner span carries
+// only the request-time attributes the proxy records unconditionally
+// (operation, provider, URL-extracted model) plus the framework HTTP /
+// thread / code attributes — no `gen_ai.input.messages`,
+// `gen_ai.output.messages`, `gen_ai.usage.*`, or `gen_ai.response.*`.
+
+// `locations/global` accepts the preview model the `providers/gcp_vertex.rs`
+// tests use; the regional endpoints don't always carry preview SKUs, so the
+// us-central1 test pins a separate, broadly-available stable snapshot.
+const VERTEX_MODEL_GLOBAL: &str = "gemini-3-flash-preview";
+const VERTEX_MODEL_US_CENTRAL1: &str = "gemini-2.5-flash";
+
+#[tokio::test]
+async fn test_otel_exact_match_gcp_vertex_generate_content_global() {
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.instance.id": "<REDACTED>",
+          "service.name": "nanogateway-otel-e2e",
+          "service.version": "0.0.0",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.31.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway-otel",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /gcp_vertex",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "nanogateway_otel::middleware",
+                "http.request.method": "POST",
+                "http.response.status_code": "200",
+                "http.route": "/gcp_vertex",
+                "idle_ns": "<REDACTED>",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1",
+                "target": "nanogateway",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/gcp_vertex/v1/projects/<PROJECT>/locations/global/publishers/google/models/gemini-3-flash-preview:generateContent",
+                "url.query": "",
+                "url.scheme": "http",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "generate_content gemini-3-flash-preview",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "nanogateway/src/proxy.rs",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::proxy",
+                    "gen_ai.operation.name": "generate_content",
+                    "gen_ai.provider.name": "gcp.vertex_ai",
+                    "gen_ai.request.model": "gemini-3-flash-preview",
+                    "http.request.method": "POST",
+                    "http.response.status_code": "200",
+                    "idle_ns": "<REDACTED>",
+                    "server.address": "aiplatform.googleapis.com",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    run_otel_vertex_exact_match("global", VERTEX_MODEL_GLOBAL, expected).await;
+}
+
+#[tokio::test]
+async fn test_otel_exact_match_gcp_vertex_generate_content_us_central1() {
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.instance.id": "<REDACTED>",
+          "service.name": "nanogateway-otel-e2e",
+          "service.version": "0.0.0",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.31.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway-otel",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /gcp_vertex",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "nanogateway_otel::middleware",
+                "http.request.method": "POST",
+                "http.response.status_code": "200",
+                "http.route": "/gcp_vertex",
+                "idle_ns": "<REDACTED>",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1",
+                "target": "nanogateway",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/gcp_vertex/v1/projects/<PROJECT>/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent",
+                "url.query": "",
+                "url.scheme": "http",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "generate_content gemini-2.5-flash",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "nanogateway/src/proxy.rs",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::proxy",
+                    "gen_ai.operation.name": "generate_content",
+                    "gen_ai.provider.name": "gcp.vertex_ai",
+                    "gen_ai.request.model": "gemini-2.5-flash",
+                    "http.request.method": "POST",
+                    "http.response.status_code": "200",
+                    "idle_ns": "<REDACTED>",
+                    "server.address": "us-central1-aiplatform.googleapis.com",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    run_otel_vertex_exact_match("us-central1", VERTEX_MODEL_US_CENTRAL1, expected).await;
 }
