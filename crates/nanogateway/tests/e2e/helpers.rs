@@ -480,8 +480,20 @@ pub fn start_canned_genai_upstream() -> u16 {
     });
 
     let app = axum::Router::new()
-        .route("/v1/chat/completions", chat_handler)
-        .route("/v1/chat/completions/stream", chat_stream_handler)
+        .route("/v1/chat/completions", chat_handler.clone())
+        .route("/v1/chat/completions/stream", chat_stream_handler.clone())
+        // Azure OpenAI uses the same chat-completions wire format but a
+        // different URL shape: deployment name in path. Hardcode
+        // `azure-mock` as the deployment so the e2e config can use a
+        // literal `SpecialRoute`.
+        .route(
+            "/openai/deployments/azure-mock/chat/completions",
+            chat_handler,
+        )
+        .route(
+            "/openai/deployments/azure-mock/chat/completions/stream",
+            chat_stream_handler,
+        )
         .route("/v1/messages", messages_handler)
         .route("/v1/responses", responses_handler)
         .route(

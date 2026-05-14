@@ -49,7 +49,14 @@ pub fn has_request_parser(route: &SpecialRoute) -> bool {
 /// without cloning the entire `SpecialRoute` (which contains a `Regex`).
 pub fn request_parser_for(route: &SpecialRoute) -> Option<RequestParser> {
     match route {
-        SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_request),
+        // Azure OpenAI Chat Completions uses the OpenAI Chat Completions
+        // wire format byte-for-byte; the URL shape and auth header
+        // differ but the body schema is identical. Reuse the parser.
+        // `gen_ai.request.model` comes from `body.model` — the URL
+        // deployment name is an operator-defined alias and isn't
+        // surfaced as a portable model identifier.
+        SpecialRoute::OpenaiV1ChatCompletions { .. }
+        | SpecialRoute::AzureOpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_request),
         SpecialRoute::OpenaiV1Embeddings { .. } => Some(openai_embeddings::parse_request),
         SpecialRoute::OpenaiV1Responses { .. } => Some(openai_responses::parse_request),
         SpecialRoute::AnthropicV1Messages { .. } => Some(anthropic_messages::parse_request),
@@ -88,7 +95,8 @@ pub fn has_response_parser(route: &SpecialRoute) -> bool {
 /// Streaming response parsing (different wire format) lands in PR 9.
 pub fn response_parser_for(route: &SpecialRoute) -> Option<ResponseParser> {
     match route {
-        SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_response),
+        SpecialRoute::OpenaiV1ChatCompletions { .. }
+        | SpecialRoute::AzureOpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_response),
         SpecialRoute::OpenaiV1Embeddings { .. } => Some(openai_embeddings::parse_response),
         SpecialRoute::OpenaiV1Responses { .. } => Some(openai_responses::parse_response),
         SpecialRoute::AnthropicV1Messages { .. } => Some(anthropic_messages::parse_response),
@@ -114,7 +122,10 @@ pub fn parse_response_for(route: &SpecialRoute, bytes: &[u8]) -> Loose<ResponseP
 /// Function-pointer return so the parser can move into a spawned task.
 pub fn streaming_response_parser_for(route: &SpecialRoute) -> Option<ResponseParser> {
     match route {
-        SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_streaming_response),
+        SpecialRoute::OpenaiV1ChatCompletions { .. }
+        | SpecialRoute::AzureOpenaiV1ChatCompletions { .. } => {
+            Some(openai_chat::parse_streaming_response)
+        }
         SpecialRoute::OpenaiV1Responses { .. } => Some(openai_responses::parse_streaming_response),
         SpecialRoute::AnthropicV1Messages { .. } => {
             Some(anthropic_messages::parse_streaming_response)
@@ -546,5 +557,65 @@ mod tests {
         let loose = loose_chat_response(parse_streaming_response_for(&route, bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         assert_eq!(opt_ok(&loose.value.response_id), "msg_1");
+    }
+
+    // ----- Azure OpenAI Chat Completions reuses the OpenAI parser -----
+
+    #[test]
+    fn azure_openai_chat_dispatches_through_openai_chat_parser() {
+        // Azure's URL shape differs from OpenAI's, but the JSON wire
+        // format is byte-identical — dispatch routes through the same
+        // openai_chat parser for request, response, and streaming.
+        let route = SpecialRoute::AzureOpenaiV1ChatCompletions {
+            route: lit("/openai/deployments/my-deployment/chat/completions"),
+            credential: None,
+            region_capture_group: None,
+        };
+        assert!(has_request_parser(&route));
+        let value: serde_json::Value = serde_json::from_slice(
+            br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .expect("valid json");
+        let parts = empty_parts();
+        let loose = loose_chat(parse_request_for(&route, &parts, &value));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        // body.model wins for OTel (operator-defined Azure deployment
+        // names aren't portable model identifiers — see comment in
+        // `request_parser_for`).
+        assert_eq!(opt_ok(&loose.value.model), "gpt-4o");
+    }
+
+    #[test]
+    fn parse_response_for_azure_openai_chat_routes_through() {
+        let route = SpecialRoute::AzureOpenaiV1ChatCompletions {
+            route: lit("/openai/deployments/my-deployment/chat/completions"),
+            credential: None,
+            region_capture_group: None,
+        };
+        let bytes = br#"{
+            "id":"chatcmpl-azure-1",
+            "object":"chat.completion",
+            "model":"gpt-4o-2024-08-06",
+            "choices":[{"index":0,"message":{"role":"assistant","content":"Tokyo"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}
+        }"#;
+        let loose = loose_chat_response(parse_response_for(&route, bytes));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        assert_eq!(opt_ok(&loose.value.response_id), "chatcmpl-azure-1");
+        assert_eq!(opt_ok(&loose.value.response_model), "gpt-4o-2024-08-06");
+        assert_eq!(*opt_ok(&loose.value.usage.input), 5);
+    }
+
+    #[test]
+    fn parse_streaming_response_for_azure_openai_chat_routes_through() {
+        let route = SpecialRoute::AzureOpenaiV1ChatCompletions {
+            route: lit("/openai/deployments/my-deployment/chat/completions"),
+            credential: None,
+            region_capture_group: None,
+        };
+        let bytes = b"data: {\"id\":\"chatcmpl-azure-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let loose = loose_chat_response(parse_streaming_response_for(&route, bytes));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        assert_eq!(opt_ok(&loose.value.response_id), "chatcmpl-azure-1");
     }
 }

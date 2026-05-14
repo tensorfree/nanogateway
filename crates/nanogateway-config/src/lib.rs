@@ -134,6 +134,7 @@ pub enum SpecialRouteKind {
     AwsBedrockConverseStream,
     AwsBedrockInvokeModel,
     AwsBedrockInvokeModelWithResponseStream,
+    AzureOpenaiV1ChatCompletions,
     GcpVertexV1ModelsGenerateContent,
     GcpVertexV1ModelsStreamGenerateContent,
     GoogleV1betaModelsGenerateContent,
@@ -200,6 +201,25 @@ pub enum SpecialRoute {
         region_capture_group: Option<String>,
     },
     AwsBedrockInvokeModelWithResponseStream {
+        route: LiteralOrRegex,
+        #[serde(default)]
+        credential: Option<Credential>,
+        /// Optional name of a regex capture group in `route` whose value is the
+        /// AWS region for the request. Reconciled with the inbound SigV4
+        /// `Authorization` header region at request time. Only valid on routes
+        /// whose parent provider uses an AWS credential — validated at startup.
+        #[serde(default)]
+        region_capture_group: Option<String>,
+    },
+    /// Azure OpenAI Service Chat Completions endpoint
+    /// (`/openai/deployments/{deployment-id}/chat/completions`). The wire
+    /// format is byte-identical to OpenAI's; the difference is the URL
+    /// shape (deployment name in path) and auth (`api-key` header vs
+    /// `Authorization: Bearer`). The OTel layer reuses the openai_chat
+    /// parser. `model` is extracted from the JSON body, matching
+    /// OpenAI's convention — clients that want the Azure deployment
+    /// name surfaced on the span should put it in `body.model` too.
+    AzureOpenaiV1ChatCompletions {
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
@@ -302,6 +322,9 @@ impl SpecialRoute {
                 SpecialRouteKind::AwsBedrockConverseStream
             }
             SpecialRoute::AwsBedrockInvokeModel { .. } => SpecialRouteKind::AwsBedrockInvokeModel,
+            SpecialRoute::AzureOpenaiV1ChatCompletions { .. } => {
+                SpecialRouteKind::AzureOpenaiV1ChatCompletions
+            }
             SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. } => {
                 SpecialRouteKind::AwsBedrockInvokeModelWithResponseStream
             }
@@ -333,6 +356,7 @@ impl SpecialRoute {
             | SpecialRoute::AwsBedrockConverseStream { route, .. }
             | SpecialRoute::AwsBedrockInvokeModel { route, .. }
             | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { route, .. }
+            | SpecialRoute::AzureOpenaiV1ChatCompletions { route, .. }
             | SpecialRoute::GcpVertexV1ModelsGenerateContent { route, .. }
             | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { route, .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { route, .. }
@@ -351,6 +375,7 @@ impl SpecialRoute {
             | SpecialRoute::AwsBedrockConverseStream { credential, .. }
             | SpecialRoute::AwsBedrockInvokeModel { credential, .. }
             | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { credential, .. }
+            | SpecialRoute::AzureOpenaiV1ChatCompletions { credential, .. }
             | SpecialRoute::GcpVertexV1ModelsGenerateContent { credential, .. }
             | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { credential, .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { credential, .. }
@@ -383,6 +408,10 @@ impl SpecialRoute {
                 ..
             }
             | SpecialRoute::AwsBedrockInvokeModelWithResponseStream {
+                region_capture_group,
+                ..
+            }
+            | SpecialRoute::AzureOpenaiV1ChatCompletions {
                 region_capture_group,
                 ..
             }
@@ -433,8 +462,13 @@ impl SpecialRoute {
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { route, .. } => {
                 route.capture(path)
             }
-            // Body-based model extraction — no URL extraction.
+            // Body-based model extraction — no URL extraction. Azure's
+            // URL includes the deployment name, but the OpenAI body's
+            // `"model"` field is the canonical OTel value (deployment
+            // names in URL are operator-defined aliases, not portable
+            // model identifiers).
             SpecialRoute::AnthropicV1Messages { .. }
+            | SpecialRoute::AzureOpenaiV1ChatCompletions { .. }
             | SpecialRoute::OpenaiV1ChatCompletions { .. }
             | SpecialRoute::OpenaiV1Embeddings { .. }
             | SpecialRoute::OpenaiV1Responses { .. } => None,
@@ -454,6 +488,7 @@ impl SpecialRoute {
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => true,
 
             SpecialRoute::AnthropicV1Messages { .. }
+            | SpecialRoute::AzureOpenaiV1ChatCompletions { .. }
             | SpecialRoute::OpenaiV1ChatCompletions { .. }
             | SpecialRoute::OpenaiV1Embeddings { .. }
             | SpecialRoute::OpenaiV1Responses { .. } => false,
@@ -471,6 +506,7 @@ impl SpecialRoute {
             | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. } => true,
 
             SpecialRoute::AnthropicV1Messages { .. }
+            | SpecialRoute::AzureOpenaiV1ChatCompletions { .. }
             | SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
             | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
@@ -485,6 +521,7 @@ impl SpecialRoute {
     pub fn must_check_model_in_body(&self) -> bool {
         match self {
             SpecialRoute::AnthropicV1Messages { .. }
+            | SpecialRoute::AzureOpenaiV1ChatCompletions { .. }
             | SpecialRoute::OpenaiV1ChatCompletions { .. }
             | SpecialRoute::OpenaiV1Embeddings { .. }
             | SpecialRoute::OpenaiV1Responses { .. } => true,
@@ -1382,6 +1419,10 @@ mod tests {
             (
                 "aws_bedrock_invoke_model_with_response_stream",
                 SpecialRouteKind::AwsBedrockInvokeModelWithResponseStream,
+            ),
+            (
+                "azure_openai_v1_chat_completions",
+                SpecialRouteKind::AzureOpenaiV1ChatCompletions,
             ),
             (
                 "gcp_vertex_v1_models_generate_content",

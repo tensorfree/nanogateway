@@ -45,6 +45,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 ///    | `google_ai_studio` | `gcp.gemini` |
 ///    | `gcp_vertex` | `gcp.vertex_ai` |
 ///    | `aws_bedrock` | `aws.bedrock` |
+///    | `azure_openai` | `azure.ai.openai` |
 ///
 /// 3. The TOML key itself.
 pub fn provider_name_for<'a>(toml_key: &'a str, override_value: Option<&'a str>) -> &'a str {
@@ -57,6 +58,7 @@ pub fn provider_name_for<'a>(toml_key: &'a str, override_value: Option<&'a str>)
         "google_ai_studio" => "gcp.gemini",
         "gcp_vertex" => "gcp.vertex_ai",
         "aws_bedrock" => "aws.bedrock",
+        "azure_openai" => "azure.ai.openai",
         other => other,
     }
 }
@@ -82,6 +84,7 @@ pub const UNKNOWN_OPERATION: &str = "unknown";
 /// | `AnthropicV1Messages` | `chat` |
 /// | `AwsBedrockConverse{,Stream}` | `chat` |
 /// | `AwsBedrockInvokeModel{,WithResponseStream}` | `chat` |
+/// | `AzureOpenaiV1ChatCompletions` | `chat` |
 /// | `GoogleV1betaModels{,Stream}GenerateContent` | `generate_content` |
 /// | `GcpVertexV1Models{,Stream}GenerateContent` | `generate_content` |
 pub fn operation_name_for(route: &SpecialRoute) -> &'static str {
@@ -93,7 +96,8 @@ pub fn operation_name_for(route: &SpecialRoute) -> &'static str {
         | SpecialRoute::AwsBedrockConverse { .. }
         | SpecialRoute::AwsBedrockConverseStream { .. }
         | SpecialRoute::AwsBedrockInvokeModel { .. }
-        | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. } => "chat",
+        | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. }
+        | SpecialRoute::AzureOpenaiV1ChatCompletions { .. } => "chat",
         SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
         | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. }
         | SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
@@ -190,6 +194,7 @@ mod tests {
         assert_eq!(provider_name_for("google_ai_studio", None), "gcp.gemini");
         assert_eq!(provider_name_for("gcp_vertex", None), "gcp.vertex_ai");
         assert_eq!(provider_name_for("aws_bedrock", None), "aws.bedrock");
+        assert_eq!(provider_name_for("azure_openai", None), "azure.ai.openai");
     }
 
     #[test]
@@ -254,6 +259,13 @@ mod tests {
             },
             SpecialRoute::AwsBedrockInvokeModelWithResponseStream {
                 route: route("/invoke-with-response-stream"),
+                credential: None,
+                region_capture_group: None,
+            },
+            SpecialRoute::AzureOpenaiV1ChatCompletions {
+                route: route(
+                    "/openai/deployments/my-deployment/chat/completions",
+                ),
                 credential: None,
                 region_capture_group: None,
             },

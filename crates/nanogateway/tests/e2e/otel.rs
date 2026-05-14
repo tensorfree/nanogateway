@@ -969,3 +969,152 @@ async fn test_otel_request_image_content_is_redacted_in_span_attributes() {
         "text part lost during redaction: {input_messages}",
     );
 }
+
+// Azure OpenAI Chat Completions — same wire format as OpenAI, different
+// URL shape. These tests pin that the gateway dispatches Azure-shaped
+// requests through the same openai_chat parser pipeline and emits the
+// expected `gen_ai.*` attributes on the inner CLIENT span.
+
+#[tokio::test]
+async fn test_otel_azure_openai_chat_inference_emits_gen_ai_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "azure_openai"
+        special_routes = [{{ type = "azure_openai_v1_chat_completions", route = "/openai/deployments/azure-mock/chat/completions" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/mock/openai/deployments/azure-mock/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "ping"}],
+            "temperature": 0.5,
+            "max_tokens": 64,
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    // Provider + operation tagging.
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.provider.name"),
+        Some("azure_openai"),
+    );
+    // Azure Chat Completions maps to the OTel GenAI `chat` operation
+    // (same as OpenAI / Anthropic).
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.operation.name"),
+        Some("chat"),
+    );
+
+    // Request-side: model from body wins (the URL deployment name is an
+    // operator-defined alias, not surfaced as the GenAi model id).
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.request.model"),
+        Some("gpt-4o-mini"),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.request.max_tokens"),
+        Some(64),
+    );
+
+    // Response-side: canned mock returned prompt_tokens=11, completion_tokens=7.
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.response.id"),
+        Some("chatcmpl-mock-001"),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.input_tokens"),
+        Some(11),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.output_tokens"),
+        Some(7),
+    );
+}
+
+#[tokio::test]
+async fn test_otel_azure_openai_chat_streaming_aggregates_into_gen_ai_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "azure_openai"
+        special_routes = [{{ type = "azure_openai_v1_chat_completions", route = "/openai/deployments/azure-mock/chat/completions/stream" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/mock/openai/deployments/azure-mock/chat/completions/stream"))
+        .json(&serde_json::json!({
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "stream please"}],
+            "stream": true,
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    let _body = resp.bytes().await.expect("read stream");
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    // Azure's streaming wire format matches OpenAI's — chunks aggregate
+    // the same way through openai_chat's streaming parser.
+    let output_msgs = string_attr(&client.attributes, "gen_ai.output.messages")
+        .unwrap_or_else(|| panic!("no gen_ai.output.messages: {client:#?}"));
+    assert!(
+        output_msgs.contains("Hi streaming."),
+        "Azure streaming aggregation lost chunks: {output_msgs}",
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.input_tokens"),
+        Some(11),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.output_tokens"),
+        Some(4),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.response.id"),
+        Some("chatcmpl-mock-stream"),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.provider.name"),
+        Some("azure_openai"),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.operation.name"),
+        Some("chat"),
+    );
+}
