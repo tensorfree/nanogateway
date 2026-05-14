@@ -8,6 +8,7 @@ mod in_process_otel;
 mod metrics;
 mod models;
 mod otel;
+mod otel_exact_match;
 mod providers;
 mod proxy;
 mod rate_limiting;

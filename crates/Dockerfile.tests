@@ -2,7 +2,14 @@ FROM rust:1.93.0-slim AS base
 
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 
-RUN apt-get update && apt-get install -y curl ca-certificates git && rm -rf /var/lib/apt/lists/*
+# `python3` + the `openai` package are required by the otel-exact-match
+# e2e test, which drives a real OpenAI request through the gateway using
+# the SDK as a subprocess. `--break-system-packages` is the documented
+# way to install pip packages in the Debian-derived rust:slim base —
+# venvs aren't worth the complexity for a one-package test dependency.
+RUN apt-get update && apt-get install -y curl ca-certificates git python3 python3-pip \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip3 install --no-cache-dir --break-system-packages 'openai>=1.66,<2'
 
 RUN curl -LsSf https://get.nexte.st/latest/linux-musl | tar zxf - -C /usr/local/cargo/bin
 

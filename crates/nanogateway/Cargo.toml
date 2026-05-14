@@ -34,6 +34,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
+# We explicitly depend on 'reqwest' to make sure that we get all of the decompression features.
+# (e.g. 'gzip') that we enable in our workspace 'Cargo.toml'
+reqwest = { workspace = true }
 
 [dev-dependencies]
 futures-util = { workspace = true }
