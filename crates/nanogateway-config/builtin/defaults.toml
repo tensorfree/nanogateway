@@ -17,11 +17,11 @@ special_routes = [
 ]
 
 [providers.gcp_vertex]
-hostname = "aiplatform.googleapis.com"
+hostname = "googleapis.com"
 credential = { type = "gcp" }
 special_routes = [
-    { type = "gcp_vertex_v1_models_generate_content", route = "regex::/publishers/[^/]+/models/([^/:]+):generateContent" },
-    { type = "gcp_vertex_v1_models_stream_generate_content", route = "regex::/publishers/[^/]+/models/([^/:]+):streamGenerateContent" },
+    { type = "gcp_vertex_v1_models_generate_content", route = "regex::/v1/projects/[^/]+/locations/(?<region>[^/]+)/publishers/[^/]+/models/(?<model>[^/:]+):generateContent", region_capture_group = "region" },
+    { type = "gcp_vertex_v1_models_stream_generate_content", route = "regex::/v1/projects/[^/]+/locations/(?<region>[^/]+)/publishers/[^/]+/models/(?<model>[^/:]+):streamGenerateContent", region_capture_group = "region" },
 ]
 
 [providers.google_ai_studio]

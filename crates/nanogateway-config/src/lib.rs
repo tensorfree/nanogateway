@@ -150,6 +150,99 @@ pub enum SpecialRouteKind {
     OpenaiV1Responses,
 }
 
+/// Coarse-grained grouping of [`SpecialRouteKind`] variants by upstream
+/// provider family. Variants of the same group share an upstream API surface
+/// (auth shape, hostname-construction rule, etc.), so logic that only needs
+/// "which provider family is this" can dispatch on the group instead of
+/// enumerating every kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpecialRouteGroup {
+    Anthropic,
+    AwsBedrock,
+    GcpVertex,
+    GoogleAiStudio,
+    Openai,
+}
+
+impl SpecialRouteKind {
+    /// Collapse this variant to its provider-family group.
+    pub fn group(&self) -> SpecialRouteGroup {
+        match self {
+            SpecialRouteKind::AnthropicV1Messages => SpecialRouteGroup::Anthropic,
+            SpecialRouteKind::AwsBedrockConverse
+            | SpecialRouteKind::AwsBedrockConverseStream
+            | SpecialRouteKind::AwsBedrockInvokeModel
+            | SpecialRouteKind::AwsBedrockInvokeModelWithResponseStream => {
+                SpecialRouteGroup::AwsBedrock
+            }
+            SpecialRouteKind::GcpVertexV1ModelsGenerateContent
+            | SpecialRouteKind::GcpVertexV1ModelsStreamGenerateContent => {
+                SpecialRouteGroup::GcpVertex
+            }
+            SpecialRouteKind::GoogleV1betaModelsGenerateContent
+            | SpecialRouteKind::GoogleV1betaModelsStreamGenerateContent => {
+                SpecialRouteGroup::GoogleAiStudio
+            }
+            SpecialRouteKind::OpenaiV1ChatCompletions
+            | SpecialRouteKind::OpenaiV1Embeddings
+            | SpecialRouteKind::OpenaiV1Responses => SpecialRouteGroup::Openai,
+        }
+    }
+}
+
+impl SpecialRouteGroup {
+    /// Compute the upstream hostname for a request whose matched special route
+    /// belongs to this group.
+    ///
+    /// - [`SpecialRouteGroup::AwsBedrock`]: prepends `{service_subdomain}.{region}.`
+    ///   to `base_hostname`. Both `region` and `aws_service_subdomain` are
+    ///   required; the proxy guarantees both are present before calling, so a
+    ///   missing input here is a caller bug and is surfaced as a
+    ///   [`HostnameError`] rather than silently degrading to the bare base
+    ///   hostname (which would route the request to the wrong endpoint).
+    /// - [`SpecialRouteGroup::GcpVertex`]: prepends `{region}-aiplatform.` to
+    ///   `base_hostname`. The single exception is `region == "global"`, which
+    ///   uses the un-prefixed `aiplatform.{base_hostname}` form. When no
+    ///   region is supplied the bare base hostname is returned (the caller
+    ///   has chosen not to override the upstream endpoint).
+    /// - Everything else: `base_hostname` unchanged.
+    pub fn hostname(
+        &self,
+        base_hostname: &str,
+        region: Option<&str>,
+        aws_service_subdomain: Option<&str>,
+    ) -> Result<String, HostnameError> {
+        match self {
+            SpecialRouteGroup::AwsBedrock => match (region, aws_service_subdomain) {
+                (Some(r), Some(sub)) => Ok(format!("{sub}.{r}.{base_hostname}")),
+                (None, _) => Err(HostnameError::AwsBedrockMissingRegion),
+                (_, None) => Err(HostnameError::AwsBedrockMissingServiceSubdomain),
+            },
+            SpecialRouteGroup::GcpVertex => match region {
+                Some("global") => Ok(format!("aiplatform.{base_hostname}")),
+                Some(r) => Ok(format!("{r}-aiplatform.{base_hostname}")),
+                None => Ok(base_hostname.to_owned()),
+            },
+            SpecialRouteGroup::Anthropic
+            | SpecialRouteGroup::GoogleAiStudio
+            | SpecialRouteGroup::Openai => Ok(base_hostname.to_owned()),
+        }
+    }
+}
+
+/// Error returned by [`SpecialRouteGroup::hostname`] when its inputs do not
+/// satisfy the invariants for the matched route group. These are caller bugs:
+/// the proxy reconciles the region (URL capture + SigV4 header) and reads the
+/// service subdomain off the resolved AWS credential before calling, so a
+/// missing input here indicates a code path that bypassed that reconciliation.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum HostnameError {
+    #[error("AWS Bedrock hostname requires a region, but none was provided")]
+    AwsBedrockMissingRegion,
+    #[error("AWS Bedrock hostname requires a service_subdomain, but none was provided")]
+    AwsBedrockMissingServiceSubdomain,
+}
+
 /// A special route that triggers model extraction and allowlist/denylist checking.
 ///
 /// The `type` determines how the model is extracted:
@@ -424,9 +517,12 @@ impl SpecialRoute {
         }
     }
 
-    /// Tries to extract the model from the URL path using the route's regex capture group.
-    /// Returns `Some(model)` if extracted, `None` if this route type doesn't use URL extraction
-    /// or the capture failed.
+    /// Tries to extract the model from the URL path using the route's regex
+    /// capture group. Prefers a named `model` capture group (so a route can
+    /// declare other captures earlier in the path, e.g. `region` for GCP
+    /// Vertex), and falls back to the first positional group for legacy
+    /// single-capture regexes. Returns `None` if this route type doesn't use
+    /// URL extraction or the capture failed.
     pub fn check_model_in_url<'a>(&self, path: &'a str) -> Option<&'a str> {
         match self {
             // URL-based model extraction (model is in the path).
@@ -437,9 +533,9 @@ impl SpecialRoute {
             | SpecialRoute::GcpVertexV1ModelsGenerateContent { route, .. }
             | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { route, .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { route, .. }
-            | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { route, .. } => {
-                route.capture(path)
-            }
+            | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { route, .. } => route
+                .capture_named(path, "model")
+                .or_else(|| route.capture(path)),
             // Body-based model extraction — no URL extraction.
             SpecialRoute::AnthropicV1Messages { .. }
             | SpecialRoute::OpenaiV1ChatCompletions { .. }
@@ -467,19 +563,19 @@ impl SpecialRoute {
         }
     }
 
-    /// Returns `true` if this route type has the concept of a region(and is thus
+    /// Returns `true` if this route type has the concept of a region (and is thus
     /// compatible with a provider-level `region_allowlist` / `region_denylist`).
-    /// Currently only the AWS Bedrock route types qualify.
+    /// Currently the AWS Bedrock route types and the GCP Vertex route types qualify.
     pub fn is_region_compatible(&self) -> bool {
         match self {
             SpecialRoute::AwsBedrockConverse { .. }
             | SpecialRoute::AwsBedrockConverseStream { .. }
             | SpecialRoute::AwsBedrockInvokeModel { .. }
-            | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. } => true,
+            | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. }
+            | SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. } => true,
 
             SpecialRoute::AnthropicV1Messages { .. }
-            | SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
-            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. }
             | SpecialRoute::OpenaiV1ChatCompletions { .. }
@@ -598,9 +694,9 @@ impl Config {
 
 /// Cross-field validation between providers and their `special_routes`.
 ///
-/// Currently checks `region_capture_group`:
-/// - The parent provider must use an AWS credential (only AWS supports per-request
-///   region selection).
+/// Checks `region_capture_group`:
+/// - The parent provider must use a credential that supports per-request region
+///   selection (AWS or GCP).
 /// - The named capture group must exist in the route's regex.
 fn validate_special_routes(config: &Config) -> Result<(), String> {
     for (provider_name, provider) in &config.providers {
@@ -608,10 +704,13 @@ fn validate_special_routes(config: &Config) -> Result<(), String> {
             let Some(name) = special_route.region_capture_group() else {
                 continue;
             };
-            if !matches!(provider.credential.kind, CredentialKind::Aws(_)) {
+            if !matches!(
+                provider.credential.kind,
+                CredentialKind::Aws(_) | CredentialKind::Gcp(_)
+            ) {
                 return Err(format!(
-                    "provider '{provider_name}' is not region-capable (only AWS providers \
-                     support `region_capture_group`), but a special_route declares \
+                    "provider '{provider_name}' is not region-capable (only AWS and GCP \
+                     providers support `region_capture_group`), but a special_route declares \
                      `region_capture_group = \"{name}\"`"
                 ));
             }
@@ -1244,6 +1343,141 @@ mod tests {
             special.check_model_in_url(claude_path),
             Some("claude-sonnet-4-5@20250929")
         );
+    }
+
+    #[test]
+    fn test_gcp_vertex_default_route_captures_region_and_model() {
+        // Mirrors the built-in defaults regex: both `region` and `model` are
+        // declared as named capture groups, with `model` appearing second.
+        // `check_model_in_url` prefers the named `model` group so it still
+        // picks up the model even though group-1 is `region`.
+        let cfg = default_config();
+        let provider = cfg
+            .providers
+            .get("gcp_vertex")
+            .expect("gcp_vertex provider missing from defaults");
+
+        let generate_route = provider
+            .special_routes
+            .iter()
+            .find(|sr| matches!(sr, SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }))
+            .expect("gcp_vertex generate route present");
+
+        assert_eq!(generate_route.region_capture_group(), Some("region"));
+
+        let global_path = "/v1/projects/my-proj/locations/global/publishers/google/models/gemini-3-flash-preview:generateContent";
+        assert!(generate_route.route().matches(global_path));
+        assert_eq!(
+            generate_route.check_model_in_url(global_path),
+            Some("gemini-3-flash-preview")
+        );
+        assert_eq!(
+            generate_route.route().capture_named(global_path, "region"),
+            Some("global")
+        );
+
+        let regional_path = "/v1/projects/my-proj/locations/us-central1/publishers/anthropic/models/claude-sonnet-4-5@20250929:generateContent";
+        assert_eq!(
+            generate_route.check_model_in_url(regional_path),
+            Some("claude-sonnet-4-5@20250929")
+        );
+        assert_eq!(
+            generate_route
+                .route()
+                .capture_named(regional_path, "region"),
+            Some("us-central1")
+        );
+    }
+
+    #[test]
+    fn test_special_route_group_hostname_aws_bedrock() {
+        let group = SpecialRouteKind::AwsBedrockConverse.group();
+        assert_eq!(group, SpecialRouteGroup::AwsBedrock);
+        assert_eq!(
+            group
+                .hostname("amazonaws.com", Some("us-east-1"), Some("bedrock-runtime"))
+                .expect("valid"),
+            "bedrock-runtime.us-east-1.amazonaws.com"
+        );
+    }
+
+    #[test]
+    fn test_special_route_group_hostname_aws_bedrock_missing_inputs_error() {
+        let group = SpecialRouteKind::AwsBedrockConverse.group();
+        assert_eq!(
+            group.hostname("amazonaws.com", None, Some("bedrock-runtime")),
+            Err(HostnameError::AwsBedrockMissingRegion)
+        );
+        assert_eq!(
+            group.hostname("amazonaws.com", Some("us-east-1"), None),
+            Err(HostnameError::AwsBedrockMissingServiceSubdomain)
+        );
+        // Region check fires first when both are missing.
+        assert_eq!(
+            group.hostname("amazonaws.com", None, None),
+            Err(HostnameError::AwsBedrockMissingRegion)
+        );
+    }
+
+    #[test]
+    fn test_special_route_group_hostname_gcp_vertex_regional() {
+        let group = SpecialRouteKind::GcpVertexV1ModelsGenerateContent.group();
+        assert_eq!(group, SpecialRouteGroup::GcpVertex);
+        assert_eq!(
+            group
+                .hostname("googleapis.com", Some("us-central1"), None)
+                .expect("valid"),
+            "us-central1-aiplatform.googleapis.com"
+        );
+    }
+
+    #[test]
+    fn test_special_route_group_hostname_gcp_vertex_global_unprefixed() {
+        let group = SpecialRouteKind::GcpVertexV1ModelsStreamGenerateContent.group();
+        assert_eq!(
+            group
+                .hostname("googleapis.com", Some("global"), None)
+                .expect("valid"),
+            "aiplatform.googleapis.com"
+        );
+    }
+
+    #[test]
+    fn test_special_route_group_hostname_gcp_vertex_no_region_passthrough() {
+        let group = SpecialRouteKind::GcpVertexV1ModelsGenerateContent.group();
+        assert_eq!(
+            group.hostname("googleapis.com", None, None).expect("valid"),
+            "googleapis.com"
+        );
+    }
+
+    #[test]
+    fn test_special_route_group_hostname_passthrough_groups() {
+        for kind in [
+            SpecialRouteKind::OpenaiV1ChatCompletions,
+            SpecialRouteKind::AnthropicV1Messages,
+            SpecialRouteKind::GoogleV1betaModelsGenerateContent,
+        ] {
+            let host = kind
+                .group()
+                .hostname("api.example.com", Some("ignored"), None)
+                .expect("valid");
+            assert_eq!(host, "api.example.com", "kind: {kind:?}");
+        }
+    }
+
+    #[test]
+    fn test_region_capture_group_accepted_on_gcp_provider() {
+        // The builtin `gcp_vertex` provider declares `region_capture_group` on
+        // both special routes; the cross-field validation must accept it.
+        let cfg = default_config();
+        let provider = cfg
+            .providers
+            .get("gcp_vertex")
+            .expect("gcp_vertex provider missing from defaults");
+        for sr in &provider.special_routes {
+            assert_eq!(sr.region_capture_group(), Some("region"));
+        }
     }
 
     #[test]

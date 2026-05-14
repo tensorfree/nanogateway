@@ -720,21 +720,25 @@ pub async fn proxy_handler(
         .get(provider_name)
         .map(|creds| creds.for_request(matched_special_route_index));
 
-    // For AWS credentials, derive the upstream region from two possible
-    // sources and reconcile them:
-    //   1. A named regex capture group in the matched `special_route`'s URL
-    //      pattern (`region_capture_group`).
-    //   2. The inbound SigV4 `Authorization` header's credential scope.
+    // Derive the upstream region for credential families that select a
+    // per-request region.
     //
-    // If both produce a region they must match. If only one produces a region
-    // we use it. If neither does, AWS providers cannot proceed.
+    // - AWS: reconcile a named regex capture group in the matched
+    //   `special_route`'s URL pattern (`region_capture_group`) with the
+    //   inbound SigV4 `Authorization` header's credential scope. If both
+    //   produce a region they must match; if only one produces a region we
+    //   use it; if neither does, AWS providers cannot proceed.
+    // - GCP: the region comes solely from the URL capture group on the
+    //   matched special route (e.g. `/locations/{region}/`). When no capture
+    //   group is configured (or matched), `resolved_region` stays `None` and
+    //   the hostname falls back to the bare `provider.hostname`.
     let route_region: Option<&str> = matched_special_route_index.and_then(|idx| {
         let sr = &provider.special_routes[idx];
         sr.region_capture_group()
             .and_then(|name| sr.route().capture_named(path_without_provider, name))
     });
 
-    let aws_region: Option<String> = match credential {
+    let resolved_region: Option<String> = match credential {
         Some(ProviderCredential::Aws(_)) => {
             let header_region: Option<String> = headers
                 .get("authorization")
@@ -760,12 +764,13 @@ pub async fn proxy_handler(
                 }
             }
         }
+        Some(ProviderCredential::Gcp(_)) => route_region.map(str::to_owned),
         _ => None,
     };
 
-    // Region allowlist/denylist. Only applies for AWS credentials, where the
-    // region was derived above from the URL capture and/or SigV4 header.
-    if let Some(region) = aws_region.as_deref()
+    // Region allowlist/denylist. Applies for credentials that produce a
+    // per-request region (AWS, GCP).
+    if let Some(region) = resolved_region.as_deref()
         && !is_allowed(
             region,
             provider.region_allowlist.as_deref(),
@@ -808,18 +813,29 @@ pub async fn proxy_handler(
         Err(e) => return Ok(rate_limiting::error_response(&e)),
     };
 
-    // For AWS credentials, derive the full hostname from the credential's
-    // service_subdomain and the per-request region resolved above. This must
-    // happen per-request because special routes can override the credential
-    // and the region comes from the URL/SigV4 header rather than the credential.
-    let hostname = match (credential, aws_region.as_deref()) {
-        (Some(ProviderCredential::Aws(aws_cred)), Some(region)) => format!(
-            "{}.{}.{}",
-            aws_cred.service_subdomain(),
-            region,
-            provider.hostname,
-        ),
-        _ => provider.hostname.clone(),
+    // Derive the upstream hostname. For credential families that select a
+    // per-request region the matched special route's group owns the
+    // construction rule (AWS: `{subdomain}.{region}.{base}`; GCP Vertex:
+    // `{region}-aiplatform.{base}`, or `aiplatform.{base}` for `global`).
+    // When no special route matched we fall back to the bare base hostname.
+    let aws_service_subdomain = match credential {
+        Some(ProviderCredential::Aws(aws_cred)) => Some(aws_cred.service_subdomain()),
+        _ => None,
+    };
+    let hostname = match matched_special_route_index {
+        Some(idx) => provider.special_routes[idx]
+            .kind()
+            .group()
+            .hostname(
+                &provider.hostname,
+                resolved_region.as_deref(),
+                aws_service_subdomain,
+            )
+            .map_err(|e| {
+                tracing::error!("hostname construction failed: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?,
+        None => provider.hostname.clone(),
     };
 
     // Build upstream URL.
@@ -879,10 +895,10 @@ pub async fn proxy_handler(
                 ("content-type".to_owned(), content_type),
             ];
 
-            // When we have an AWS credential, we either set `aws_region` or bail out before
+            // When we have an AWS credential, we either set `resolved_region` or bail out before
             // getting here.
-            let region = aws_region.as_deref().ok_or_else(|| {
-                tracing::error!("aws_region was not set - this should never happen");
+            let region = resolved_region.as_deref().ok_or_else(|| {
+                tracing::error!("resolved_region was not set - this should never happen");
                 StatusCode::INTERNAL_SERVER_ERROR
             })?;
             let signed = sign_request(
