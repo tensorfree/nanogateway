@@ -259,14 +259,21 @@ async fn test_aws_bedrock_region_capture_group_mismatch_returns_400() {
         [providers.aws_bedrock]
         special_routes = [
             { type = "aws_bedrock_converse",
-              route = "regex::/in-region/(?<region>[^/]+)/model/([^/]+)/converse$",
-              region_capture_group = "region" },
-            { type = "aws_bedrock_converse", route = "regex::/model/([^/]+)/converse$" },
+              route = "regex::/in-region/(?<region>[^/]+)/model/(?<model>[^/]+)/converse$",
+              region_capture_group = "region",
+              model_capture_group = "model" },
+            { type = "aws_bedrock_converse",
+              route = "regex::/model/(?<model>[^/]+)/converse$",
+              model_capture_group = "model" },
             { type = "aws_bedrock_converse_stream",
-              route = "regex::/model/([^/]+)/converse-stream$" },
-            { type = "aws_bedrock_invoke_model", route = "regex::/model/([^/]+)/invoke$" },
+              route = "regex::/model/(?<model>[^/]+)/converse-stream$",
+              model_capture_group = "model" },
+            { type = "aws_bedrock_invoke_model",
+              route = "regex::/model/(?<model>[^/]+)/invoke$",
+              model_capture_group = "model" },
             { type = "aws_bedrock_invoke_model_with_response_stream",
-              route = "regex::/model/([^/]+)/invoke-with-response-stream$" },
+              route = "regex::/model/(?<model>[^/]+)/invoke-with-response-stream$",
+              model_capture_group = "model" },
         ]
         "#;
     let cfg = write_config(config_toml);
