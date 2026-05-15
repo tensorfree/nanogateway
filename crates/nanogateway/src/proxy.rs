@@ -8,7 +8,7 @@ use metrics::counter;
 use nanogateway_aws::{ResolvedAwsCredential, region_from_sigv4_auth_header, sign_request};
 use nanogateway_config::{
     Config, Credential, CredentialError, CredentialKind, GatewayConfig, ProviderConfig,
-    ResolvedCredentialKind, UserIdentifier, is_allowed,
+    ResolvedCredentialKind, SpecialRoute, UserIdentifier, is_allowed,
 };
 use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_otel::{
@@ -1081,15 +1081,26 @@ pub async fn proxy_handler(
             let media_type = s.split(';').next().unwrap_or("").trim();
             media_type.eq_ignore_ascii_case("text/event-stream")
         });
-    let response_parser = matched_special_route_index
-        .map(|idx| &provider.special_routes[idx])
-        .and_then(|route| {
-            if is_event_stream {
-                streaming_response_parser_for(route)
-            } else {
-                response_parser_for(route)
-            }
-        });
+    let matched_route = matched_special_route_index.map(|idx| &provider.special_routes[idx]);
+    // Vertex/AI Studio `:streamGenerateContent` ships its body as either
+    // SSE (`text/event-stream`, with `?alt=sse`) or a JSON array
+    // (`application/json`, the default). The route variant is the
+    // authoritative streaming signal for these — Content-Type alone
+    // misclassifies the JSON-array variant as non-streaming.
+    let is_explicit_streaming_route = matches!(
+        matched_route,
+        Some(
+            SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. }
+                | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. }
+        )
+    );
+    let response_parser = matched_route.and_then(|route| {
+        if is_event_stream || is_explicit_streaming_route {
+            streaming_response_parser_for(route)
+        } else {
+            response_parser_for(route)
+        }
+    });
 
     let response_body = match response_parser {
         Some(parser) => {

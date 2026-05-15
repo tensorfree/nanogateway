@@ -483,6 +483,48 @@ mod tests {
     }
 
     #[test]
+    fn parse_streaming_response_for_vertex_json_array_variant() {
+        // Vertex `streamGenerateContent` without `?alt=sse` returns a
+        // JSON array of partial responses. Dispatch must route through
+        // the same parser and produce the same aggregated result.
+        let route = SpecialRoute::GcpVertexV1ModelsStreamGenerateContent {
+            route: lit(
+                "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:streamGenerateContent",
+            ),
+            credential: None,
+            region_capture_group: None,
+        };
+        let bytes = br#"[
+            {"candidates":[{"content":{"role":"model","parts":[{"text":"Tok"}]},"index":0}]},
+            {"candidates":[{"content":{"role":"model","parts":[{"text":"yo"}]},"index":0}]},
+            {"candidates":[{"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":1,"totalTokenCount":6}}
+        ]"#;
+        let loose = loose_chat_response(parse_streaming_response_for(&route, bytes));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        let msgs = opt_ok(&loose.value.messages);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(*opt_ok(&loose.value.usage.input), 5);
+    }
+
+    #[test]
+    fn parse_streaming_response_for_ai_studio_json_array_variant() {
+        // AI Studio also returns JSON array without `?alt=sse`; same
+        // parser, same expectation.
+        let route = SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
+            route: lit("/v1beta/models/gemini-2.5-flash:streamGenerateContent"),
+            credential: None,
+            region_capture_group: None,
+        };
+        let bytes = br#"[
+            {"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP","index":0}]}
+        ]"#;
+        let loose = loose_chat_response(parse_streaming_response_for(&route, bytes));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        let msgs = opt_ok(&loose.value.messages);
+        assert_eq!(msgs.len(), 1);
+    }
+
+    #[test]
     fn has_request_parser_for_vertex_routes() {
         assert!(has_request_parser(
             &SpecialRoute::GcpVertexV1ModelsGenerateContent {

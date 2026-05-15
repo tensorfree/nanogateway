@@ -476,6 +476,20 @@ pub fn start_canned_genai_upstream() -> u16 {
         )
     });
 
+    // JSON-array streaming variant — both AI Studio and Vertex's
+    // streamGenerateContent return this format when `?alt=sse` is not
+    // set: a single JSON-array body whose elements are partial
+    // GenerateContentResponses. Same content as the SSE handler,
+    // re-shaped as an array, served with Content-Type application/json.
+    let stream_generate_jsonarray_handler = post(|_body: Json<serde_json::Value>| async move {
+        let body = serde_json::json!([
+            {"candidates":[{"content":{"role":"model","parts":[{"text":"Hi "}]},"index":0}]},
+            {"candidates":[{"content":{"role":"model","parts":[{"text":"streaming."}]},"index":0}]},
+            {"candidates":[{"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":4,"totalTokenCount":13},"modelVersion":"gemini-mock-001","responseId":"resp_mock-stream"},
+        ]);
+        Json(body)
+    });
+
     let app = axum::Router::new()
         .route("/v1/chat/completions", chat_handler)
         .route("/v1/chat/completions/stream", chat_stream_handler)
@@ -489,6 +503,12 @@ pub fn start_canned_genai_upstream() -> u16 {
             "/v1beta/models/gemini-mock:streamGenerateContent",
             stream_generate_handler.clone(),
         )
+        // JSON-array streaming variant under a distinct model name so the
+        // SSE-shaped routes above keep their existing test coverage.
+        .route(
+            "/v1beta/models/gemini-mock-jsonarray:streamGenerateContent",
+            stream_generate_jsonarray_handler.clone(),
+        )
         // Vertex shares the Gemini wire format, served at the canonical
         // Vertex URL shape: `/v1/projects/.../locations/.../publishers/google/models/{model}:{generate,streamGenerate}Content`.
         .route(
@@ -498,6 +518,10 @@ pub fn start_canned_genai_upstream() -> u16 {
         .route(
             "/v1/projects/{project}/locations/{location}/publishers/google/models/gemini-mock:streamGenerateContent",
             stream_generate_handler,
+        )
+        .route(
+            "/v1/projects/{project}/locations/{location}/publishers/google/models/gemini-mock-jsonarray:streamGenerateContent",
+            stream_generate_jsonarray_handler,
         );
 
     listener
