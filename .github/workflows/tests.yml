@@ -136,7 +136,7 @@ jobs:
         # Map host UID/GID into provider-proxy so cache files written by the
         # container are owned by the runner user, keeping the R2 upload step
         # (which runs on the host) able to read them.
-        run: DOCKER_UID=$(id -u) DOCKER_GID=$(id -g) docker compose --profile tests --profile provider-proxy run --rm test
+        run: DOCKER_UID=$(id -u) DOCKER_GID=$(id -g) docker compose --profile tests --profile provider-proxy run --rm -e NEXTEST_TEST_THREADS=16 test
 
       - name: Print docker compose logs on failure
         if: failure()
