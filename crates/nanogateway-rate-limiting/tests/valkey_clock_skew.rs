@@ -22,9 +22,7 @@
 
 use nanogateway_config::{Interval, Resource};
 use nanogateway_rate_limiting::backend::valkey::{ValkeyBackend, ValkeyConnectOptions};
-use nanogateway_rate_limiting::{
-    BucketParams, ConsumeLabel, ConsumeRequest, RateLimitBackend, ResolvedScope,
-};
+use nanogateway_rate_limiting::{BucketParams, ConsumeLabel, ConsumeRequest, RateLimitBackend};
 use redis::AsyncCommands;
 
 /// DB number assignments. Picked above the gateway crate's e2e tests (which
@@ -97,14 +95,11 @@ async fn read_field(
     conn.hget(key, field).await.expect("HGET")
 }
 
-fn label(rule: &str) -> ConsumeLabel {
+fn label(path: &str) -> ConsumeLabel {
     ConsumeLabel {
-        rule_name: rule.to_owned(),
+        path: path.to_owned(),
         resource: Resource::Requests,
         interval: Interval::Minute,
-        scope: ResolvedScope {
-            entries: Vec::new(),
-        },
     }
 }
 

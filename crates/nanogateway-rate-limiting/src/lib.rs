@@ -1,7 +1,7 @@
 //! Rate limiting runtime for nanogateway.
 //!
 //! Configuration types live in [`nanogateway_config`]; this crate adds the
-//! request-time matching, key serialization, storage backend trait, and
+//! request-time tree walking, key serialization, storage backend trait, and
 //! manager that orchestrates pre/post hooks.
 
 pub mod align;
@@ -15,6 +15,4 @@ pub use backend::{
 };
 pub use error::{Exceeded, RateLimitError};
 pub use manager::{RateLimitManager, ResponseTokenUsage, Ticket};
-pub use scope::{
-    KEY_PREFIX, ResolvedScope, ResolvedScopeEntry, ScopeInfo, bucket_key, resolve_rule_scope,
-};
+pub use scope::{Authenticated, KEY_PREFIX, MatchedBucket, RequestContext, applicable_buckets};

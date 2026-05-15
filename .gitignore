@@ -1,6 +1,9 @@
 .env
 .envrc
 
+# macOS finder metadata.
+.DS_Store
+
 .claude/worktrees
 .claude/settings.local.json
 
@@ -15,3 +18,4 @@ node_modules/
 # developer runs it locally. The Dockerfile installs into a venv outside
 # the repo, but a local install leaves this metadata dir behind.
 *.egg-info/
+scratch/

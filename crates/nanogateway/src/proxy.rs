@@ -779,28 +779,27 @@ pub async fn proxy_handler(
     }
 
     // ---- Rate limiting (pre-check) ----------------------------------------
-    // Match all configured rules against the request and run an atomic
-    // consume across every `requests_per_X` bucket / balance check against
-    // every `tokens_per_X` bucket. On failure we short-circuit with 429 /
-    // 503; on success we keep the ticket so the response-parse task can
-    // debit actual token usage post-flight.
-    let workspace = request_api_key
+    // Walk the configured tree for this (workspace, api_key, provider, model)
+    // and run an atomic consume across every `requests_per_X` bucket /
+    // balance check against every `tokens_per_X` bucket. On failure we
+    // short-circuit with 429 / 503; on success we keep the ticket so the
+    // response-parse task can debit actual token usage post-flight.
+    //
+    // `auth` is `None` for unauthenticated requests (only legal when
+    // `auth.required = false`); the rate-limit tree walker silently skips
+    // the workspace and api-key tiers in that case, so only
+    // `rate_limiting.rules.global` (and its provider/model children) applies.
+    let rl_auth = request_api_key
         .as_ref()
-        .map(|ext| ext.key_info.workspace.as_str())
-        .unwrap_or(UNAUTHENTICATED_WORKSPACE);
-    let api_key_public_id = request_api_key
-        .as_ref()
-        .map(|ext| ext.key_info.public_id.as_str());
-    let special_route_kind =
-        matched_special_route_index.map(|idx| provider.special_routes[idx].kind());
+        .map(|ext| nanogateway_rate_limiting::Authenticated {
+            workspace: ext.key_info.workspace.as_str(),
+            api_key_public_id: ext.key_info.public_id.as_str(),
+        });
     let rate_limit_ticket = match rate_limiting::pre_check(
         state.rate_limit.clone(),
-        workspace,
-        api_key_public_id,
+        rl_auth,
         provider_name,
         extracted_model,
-        special_route_kind,
-        path_without_provider,
     )
     .await
     {

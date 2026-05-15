@@ -1,49 +1,28 @@
-//! Orchestrates rule matching and backend calls.
+//! Orchestrates tree-walking and backend calls.
 //!
 //! [`RateLimitManager`] is parameterized on a backend, so the valkey impl
 //! (today) and a future postgres impl (follow-up) share the same matching
-//! logic. The manager owns no async state of its own — every call takes the
-//! request's [`ScopeInfo`] and a `now_micros` clock value, runs through the
-//! rules, and dispatches a single batched consume.
+//! logic. The manager owns an `Arc<RateLimitingConfig>` so per-request
+//! resolution is cheap; everything else is computed on the fly.
 
 use crate::align::{retry_after_secs, window_index};
 use crate::backend::{BackendError, BucketParams, ConsumeLabel, ConsumeRequest, RateLimitBackend};
 use crate::error::{Exceeded, RateLimitError};
-use crate::scope::{ResolvedScope, ScopeInfo, bucket_key, resolve_rule_scope};
-use nanogateway_config::{
-    Interval, RateLimitingConfig, RateLimitingRule, RateLimitingScope, Resource, RuleBucket,
-};
-use std::collections::HashMap;
+use crate::scope::{MatchedBucket, RequestContext, applicable_buckets};
+use nanogateway_config::{Interval, RateLimitingConfig, Resource};
 use std::sync::Arc;
 
 /// Pre-check pass + post-consume hook.
 pub struct RateLimitManager<B: RateLimitBackend> {
     backend: B,
-    rules: Arc<HashMap<String, RateLimitingRule>>,
+    config: Arc<RateLimitingConfig>,
 }
 
 impl<B: RateLimitBackend> RateLimitManager<B> {
     pub fn new(backend: B, cfg: &RateLimitingConfig) -> Self {
-        // Deep-clone the rules into an Arc'd HashMap so the manager can be
-        // held by app state without borrowing the original config. The clone
-        // walks every bucket/scope, but it's one-shot at startup; the Arc is
-        // what keeps runtime sharing cheap.
-        let rules = cfg
-            .rules
-            .iter()
-            .map(|(name, rule)| {
-                (
-                    name.as_str().to_owned(),
-                    RateLimitingRule {
-                        buckets: rule.buckets.clone(),
-                        scope: rule.scope.clone(),
-                    },
-                )
-            })
-            .collect();
         Self {
             backend,
-            rules: Arc::new(rules),
+            config: Arc::new(cfg.clone()),
         }
     }
 
@@ -55,55 +34,46 @@ impl<B: RateLimitBackend> RateLimitManager<B> {
     /// [`Self::post_consume`] once actual token usage is known.
     pub async fn pre_check(
         &self,
-        info: &ScopeInfo<'_>,
+        ctx: &RequestContext<'_>,
         now_micros: i64,
     ) -> Result<Ticket, RateLimitError> {
-        let mut consume_requests = Vec::new();
-        let mut token_borrows = Vec::new();
-
-        for (rule_name, rule) in self.rules.iter() {
-            let Some(resolved_scope) = resolve_rule_scope(rule_name, &rule.scope, info)? else {
-                continue;
-            };
-            for bucket in &rule.buckets {
-                let req = build_consume_request(rule_name, bucket, &resolved_scope, now_micros)?;
-                if bucket.resource == Resource::Tokens {
-                    token_borrows.push(TokenBorrow {
-                        key: req.key.clone(),
-                        rule_name: rule_name.clone(),
-                        interval: bucket.interval,
-                        scope: resolved_scope.clone(),
-                        capacity: bucket.bucket().capacity,
-                        refill_rate: bucket.bucket().refill_rate,
-                    });
-                }
-                consume_requests.push(req);
-            }
+        let matched = applicable_buckets(&self.config, ctx);
+        if matched.is_empty() {
+            return Ok(Ticket::default());
         }
 
-        if consume_requests.is_empty() {
-            return Ok(Ticket {
-                token_borrows: Vec::new(),
-            });
+        let mut consume_requests = Vec::with_capacity(matched.len());
+        let mut token_borrows = Vec::new();
+
+        for bucket in matched {
+            let req = build_consume_request(&bucket, now_micros)?;
+            if bucket.resource == Resource::Tokens {
+                token_borrows.push(TokenBorrow {
+                    key: req.key.clone(),
+                    path: bucket.path.clone(),
+                    interval: bucket.interval,
+                    capacity: bucket.capacity,
+                    refill_rate: bucket.refill_rate,
+                });
+            }
+            consume_requests.push(req);
         }
 
         let receipts = self.backend.consume(consume_requests).await?;
 
-        // If any receipt failed, build the most informative 429. We pick
-        // the lowest-remaining receipt so the message reflects the tightest
-        // limit hit; ties broken by rule_name for determinism.
+        // If any receipt failed, pick the lowest-remaining one so the message
+        // reflects the tightest limit hit; ties broken by path for determinism.
         let failing = receipts.iter().filter(|r| !r.success).min_by(|a, b| {
             a.remaining
                 .cmp(&b.remaining)
-                .then_with(|| a.label.rule_name.cmp(&b.label.rule_name))
+                .then_with(|| a.label.path.cmp(&b.label.path))
         });
 
         if let Some(receipt) = failing {
-            let limit = self
-                .lookup_capacity(&receipt.label)
-                .unwrap_or(receipt.remaining);
+            let limit =
+                lookup_capacity(&self.config, ctx, &receipt.label).unwrap_or(receipt.remaining);
             return Err(RateLimitError::Exceeded(Box::new(Exceeded {
-                rule: receipt.label.rule_name.clone(),
+                path: receipt.label.path.clone(),
                 resource: receipt.label.resource,
                 interval: receipt.label.interval,
                 limit,
@@ -142,10 +112,9 @@ impl<B: RateLimitBackend> RateLimitManager<B> {
                         ttl_secs: ttl_secs_for(b.interval),
                     },
                     label: ConsumeLabel {
-                        rule_name: b.rule_name.clone(),
+                        path: b.path.clone(),
                         resource: Resource::Tokens,
                         interval: b.interval,
-                        scope: b.scope.clone(),
                     },
                 })
             })
@@ -154,30 +123,31 @@ impl<B: RateLimitBackend> RateLimitManager<B> {
         Ok(())
     }
 
-    /// Returns `true` if any configured rule has a `Provider { model: Some(_), .. }`
-    /// scope. The proxy uses this to decide whether to pay the JSON body parse
-    /// for body-extracted-model routes when no provider `model_allowlist` /
-    /// `model_denylist` is set: when no rule cares about the model, the parse
-    /// is pure overhead.
-    pub fn has_provider_with_model_scope(&self) -> bool {
-        self.rules.values().any(|rule| {
-            rule.scope
-                .iter()
-                .any(|s| matches!(s, RateLimitingScope::Provider { model: Some(_), .. }))
-        })
-    }
-
-    fn lookup_capacity(&self, label: &ConsumeLabel) -> Option<u64> {
-        let rule = self.rules.get(&label.rule_name)?;
-        rule.buckets
-            .iter()
-            .find(|b| b.resource == label.resource && b.interval == label.interval)
-            .map(|b| b.bucket().capacity)
+    /// Returns `true` if the configured tree has any per-model leaf
+    /// (`providers.<p>.models.<m>.inference.*`). The proxy uses this to
+    /// decide whether to pay the JSON-body parse for body-extracted-model
+    /// routes when no provider `model_allowlist` / `model_denylist` is set.
+    pub fn has_model_scoped_rule(&self) -> bool {
+        fn check_set(set: &nanogateway_config::BucketSet) -> bool {
+            set.providers.values().any(|p| !p.models.is_empty())
+        }
+        let cfg = &self.config;
+        check_set(&cfg.rules.global)
+            || cfg.rules.workspaces.values().any(check_set)
+            || cfg.rules.api_keys.values().any(check_set)
+            || check_set(&cfg.defaults.workspaces.bucket_set)
+            || cfg
+                .defaults
+                .workspaces
+                .per_workspace
+                .values()
+                .any(|p| check_set(&p.api_keys))
+            || check_set(&cfg.defaults.api_keys)
     }
 }
 
 /// Hand-off from pre-check to post-consume. Carries per-token-bucket info so
-/// post_consume doesn't have to re-resolve scope.
+/// post_consume doesn't have to re-resolve the tree.
 #[derive(Debug, Clone, Default)]
 pub struct Ticket {
     token_borrows: Vec<TokenBorrow>,
@@ -200,44 +170,54 @@ impl Ticket {
 #[derive(Debug, Clone)]
 struct TokenBorrow {
     key: String,
-    rule_name: String,
+    path: String,
     interval: Interval,
-    scope: ResolvedScope,
     capacity: u64,
     refill_rate: u64,
 }
 
 fn build_consume_request(
-    rule_name: &str,
-    bucket: &RuleBucket,
-    scope: &ResolvedScope,
+    bucket: &MatchedBucket,
     now_micros: i64,
 ) -> Result<ConsumeRequest, RateLimitError> {
-    let resolved = bucket.bucket();
     let requested = match bucket.resource {
         // 1 ticket per request for `requests_per_X` buckets.
         Resource::Requests => 1,
         // `requested = 0` is the Lua sentinel for "check balance > 0 but do
-        // not debit" — token usage is consumed *after* the
-        // upstream call returns.
+        // not debit" — token usage is consumed *after* the upstream call.
         Resource::Tokens => 0,
     };
     Ok(ConsumeRequest {
-        key: bucket_key(rule_name, bucket.resource, bucket.interval, scope)?,
+        key: bucket.storage_key(),
         requested,
         bucket: BucketParams {
-            capacity: resolved.capacity,
-            refill_rate: resolved.refill_rate,
+            capacity: bucket.capacity,
+            refill_rate: bucket.refill_rate,
             now_window_index: window_index(now_micros, bucket.interval)?,
             ttl_secs: ttl_secs_for(bucket.interval),
         },
         label: ConsumeLabel {
-            rule_name: rule_name.to_owned(),
+            path: bucket.path.clone(),
             resource: bucket.resource,
             interval: bucket.interval,
-            scope: scope.clone(),
         },
     })
+}
+
+/// Re-walk the tree for the failing receipt's path to recover its configured
+/// capacity. The walk is cheap (one pass over already-matched buckets) and
+/// keeps `ConsumeLabel` free of capacity data.
+fn lookup_capacity(
+    cfg: &RateLimitingConfig,
+    ctx: &RequestContext<'_>,
+    label: &ConsumeLabel,
+) -> Option<u64> {
+    applicable_buckets(cfg, ctx)
+        .into_iter()
+        .find(|b| {
+            b.path == label.path && b.resource == label.resource && b.interval == label.interval
+        })
+        .map(|b| b.capacity)
 }
 
 /// TTL hint: at least 2× the bucket's window, never less than 48h. Bounds
@@ -258,16 +238,8 @@ fn ttl_secs_for(interval: Interval) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{BackendError, ConsumeReceipt};
-    use nanogateway_config::{
-        ApiKeyValue, BucketSpec, ExpandedBucket, RateLimitingScope, TagValue, UserIdentifier,
-        WorkspaceValue,
-    };
+    use crate::backend::ConsumeReceipt;
     use std::sync::Mutex;
-
-    fn uid(s: &str) -> UserIdentifier {
-        UserIdentifier::try_from(s).expect("test identifier is valid")
-    }
 
     /// Spy backend: records every `consume` / `force_consume` call and lets
     /// tests script the receipts returned.
@@ -340,144 +312,118 @@ mod tests {
             .collect()
     }
 
-    fn mk_rule(buckets: Vec<RuleBucket>, scope: Vec<RateLimitingScope>) -> RateLimitingRule {
-        RateLimitingRule { buckets, scope }
+    fn cfg_from(toml_str: &str) -> RateLimitingConfig {
+        toml::from_str(toml_str).expect("parse")
     }
 
-    fn mk_bucket(resource: Resource, interval: Interval, capacity: u64) -> RuleBucket {
-        RuleBucket {
-            resource,
-            interval,
-            spec: BucketSpec::Shorthand(capacity),
-        }
-    }
-
-    fn cfg_with_rules(rules: HashMap<String, RateLimitingRule>) -> RateLimitingConfig {
-        RateLimitingConfig {
-            enabled: true,
-            rules: rules.into_iter().map(|(k, v)| (uid(&k), v)).collect(),
-        }
-    }
-
-    fn empty_info<'a>(workspace: &'a str, tags: &'a HashMap<String, String>) -> ScopeInfo<'a> {
-        ScopeInfo {
-            workspace,
-            api_key_public_id: None,
-            tags,
-            provider: "openai",
-            model: Some("gpt-5"),
-            special_route: None,
-            route_path: "/v1/chat/completions",
+    fn ctx<'a>(
+        auth: Option<(&'a str, &'a str)>,
+        provider: &'a str,
+        model: Option<&'a str>,
+    ) -> RequestContext<'a> {
+        RequestContext {
+            auth: auth.map(
+                |(workspace, api_key_public_id)| crate::scope::Authenticated {
+                    workspace,
+                    api_key_public_id,
+                },
+            ),
+            provider,
+            model,
         }
     }
 
     #[tokio::test]
     async fn pre_check_no_rules_returns_empty_ticket() {
         let backend = SpyBackend::new();
-        let cfg = cfg_with_rules(HashMap::new());
+        let cfg = RateLimitingConfig::default();
         let mgr = RateLimitManager::new(backend, &cfg);
 
-        let tags = HashMap::new();
-        let info = empty_info("default", &tags);
-        let ticket = mgr.pre_check(&info, 0).await.expect("pre-check ok");
+        let ticket = mgr
+            .pre_check(&ctx(None, "openai", None), 0)
+            .await
+            .expect("ok");
         assert!(ticket.is_empty());
-
-        let log = mgr.backend.consume_log.lock().unwrap();
-        // No buckets to consume — no backend call issued at all.
-        assert!(log.is_empty());
+        assert!(mgr.backend.consume_log.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn pre_check_single_requests_rule_allows() {
-        let mut rules = HashMap::new();
-        rules.insert(
-            "r".into(),
-            mk_rule(
-                vec![mk_bucket(Resource::Requests, Interval::Minute, 10)],
-                vec![],
-            ),
+    async fn pre_check_global_requests_rule_consumes_one() {
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.requests_per_minute = 10
+            "#,
         );
         let backend = SpyBackend::new();
-        let cfg = cfg_with_rules(rules);
         let mgr = RateLimitManager::new(backend, &cfg);
 
-        let tags = HashMap::new();
-        let info = empty_info("default", &tags);
-        mgr.pre_check(&info, 0).await.expect("ok");
+        mgr.pre_check(&ctx(None, "openai", None), 0)
+            .await
+            .expect("ok");
 
         let log = mgr.backend.consume_log.lock().unwrap();
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].len(), 1);
         assert_eq!(log[0][0].requested, 1);
+        assert_eq!(
+            log[0][0].label.path,
+            "rules.global.inference.requests_per_minute",
+        );
     }
 
     #[tokio::test]
     async fn pre_check_token_pre_check_uses_zero_requested() {
-        let mut rules = HashMap::new();
-        rules.insert(
-            "r".into(),
-            mk_rule(
-                vec![mk_bucket(Resource::Tokens, Interval::Minute, 1000)],
-                vec![],
-            ),
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.tokens_per_minute = 1000
+            "#,
         );
         let backend = SpyBackend::new();
-        let cfg = cfg_with_rules(rules);
         let mgr = RateLimitManager::new(backend, &cfg);
 
-        let tags = HashMap::new();
-        let info = empty_info("default", &tags);
-        let ticket = mgr.pre_check(&info, 0).await.expect("ok");
-        // Token bucket reserved for post_consume.
+        let ticket = mgr
+            .pre_check(&ctx(None, "openai", None), 0)
+            .await
+            .expect("ok");
         assert!(!ticket.is_empty());
-
         let log = mgr.backend.consume_log.lock().unwrap();
         assert_eq!(log[0][0].requested, 0);
     }
 
     #[tokio::test]
     async fn pre_check_failure_maps_to_exceeded_with_capacity() {
-        let mut rules = HashMap::new();
-        rules.insert(
-            "r".into(),
-            mk_rule(
-                vec![RuleBucket {
-                    resource: Resource::Requests,
-                    interval: Interval::Minute,
-                    spec: BucketSpec::Expanded(ExpandedBucket {
-                        capacity: 100,
-                        refill_rate: 10,
-                    }),
-                }],
-                vec![],
-            ),
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.requests_per_minute = { capacity = 100, refill_rate = 10 }
+            "#,
         );
         let backend = SpyBackend::new();
-        // Queue a failed receipt.
         backend.queue_consume_ok(vec![ConsumeReceipt {
             key: "irrelevant".into(),
             success: false,
             remaining: 0,
             stale_clock: false,
             label: ConsumeLabel {
-                rule_name: "r".into(),
+                path: "rules.global.inference.requests_per_minute".into(),
                 resource: Resource::Requests,
                 interval: Interval::Minute,
-                scope: ResolvedScope {
-                    entries: Vec::new(),
-                },
             },
         }]);
-        let cfg = cfg_with_rules(rules);
         let mgr = RateLimitManager::new(backend, &cfg);
 
-        let tags = HashMap::new();
-        let info = empty_info("default", &tags);
-        let err = mgr.pre_check(&info, 0).await.unwrap_err();
-
+        let err = mgr
+            .pre_check(&ctx(None, "openai", None), 0)
+            .await
+            .unwrap_err();
         match err {
             RateLimitError::Exceeded(e) => {
-                assert_eq!(e.rule, "r");
+                assert_eq!(e.path, "rules.global.inference.requests_per_minute");
                 assert_eq!(e.resource, Resource::Requests);
                 assert_eq!(e.interval, Interval::Minute);
                 assert_eq!(e.limit, 100);
@@ -490,102 +436,65 @@ mod tests {
 
     #[tokio::test]
     async fn pre_check_backend_error_fails_closed() {
-        let mut rules = HashMap::new();
-        rules.insert(
-            "r".into(),
-            mk_rule(
-                vec![mk_bucket(Resource::Requests, Interval::Minute, 10)],
-                vec![],
-            ),
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.requests_per_minute = 10
+            "#,
         );
         let backend = SpyBackend::new();
         backend.queue_consume_err(BackendError::Unavailable("conn refused".into()));
-        let cfg = cfg_with_rules(rules);
         let mgr = RateLimitManager::new(backend, &cfg);
 
-        let tags = HashMap::new();
-        let info = empty_info("default", &tags);
-        let err = mgr.pre_check(&info, 0).await.unwrap_err();
-        match err {
-            RateLimitError::BackendUnavailable(_) => {}
-            other => panic!("expected BackendUnavailable, got {other:?}"),
-        }
+        let err = mgr
+            .pre_check(&ctx(None, "openai", None), 0)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RateLimitError::BackendUnavailable(_)));
     }
 
     #[tokio::test]
-    async fn rule_with_unmatched_scope_is_skipped() {
-        let mut rules = HashMap::new();
-        rules.insert(
-            "only_prod".into(),
-            mk_rule(
-                vec![mk_bucket(Resource::Requests, Interval::Minute, 10)],
-                vec![RateLimitingScope::Workspace {
-                    workspace: WorkspaceValue::Concrete("prod".into()),
-                }],
-            ),
+    async fn workspace_default_falls_back_when_no_rule() {
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [defaults.workspaces]
+            inference.requests_per_minute = 50
+            "#,
         );
         let backend = SpyBackend::new();
-        let cfg = cfg_with_rules(rules);
         let mgr = RateLimitManager::new(backend, &cfg);
 
-        // workspace=default ≠ prod, so the rule shouldn't match.
-        let tags = HashMap::new();
-        let info = empty_info("default", &tags);
-        mgr.pre_check(&info, 0).await.expect("ok");
+        mgr.pre_check(&ctx(Some(("acme", "pk_test")), "openai", None), 0)
+            .await
+            .expect("ok");
 
         let log = mgr.backend.consume_log.lock().unwrap();
-        assert!(log.is_empty());
-    }
-
-    #[tokio::test]
-    async fn anonymous_request_against_api_key_rule_fails_closed() {
-        let mut rules = HashMap::new();
-        rules.insert(
-            "per_key".into(),
-            mk_rule(
-                vec![mk_bucket(Resource::Requests, Interval::Minute, 10)],
-                vec![RateLimitingScope::ApiKey {
-                    api_key_public_id: ApiKeyValue::Each,
-                }],
-            ),
+        assert_eq!(log.len(), 1);
+        assert_eq!(
+            log[0][0].label.path,
+            "defaults.workspaces.inference.requests_per_minute",
         );
-        let backend = SpyBackend::new();
-        let cfg = cfg_with_rules(rules);
-        let mgr = RateLimitManager::new(backend, &cfg);
-
-        let tags = HashMap::new();
-        // No api_key_public_id on info. Startup validation should keep this
-        // configuration from launching; the runtime guard makes the
-        // invariant hard rather than silently exempting the request.
-        let info = empty_info("default", &tags);
-        let err = mgr.pre_check(&info, 0).await.unwrap_err();
-        match err {
-            RateLimitError::MissingApiKeyForScope(rule) => assert_eq!(rule, "per_key"),
-            other => panic!("expected MissingApiKeyForScope, got {other:?}"),
-        }
-
-        let log = mgr.backend.consume_log.lock().unwrap();
-        assert!(log.is_empty());
     }
 
     #[tokio::test]
     async fn post_consume_force_consumes_actual_tokens() {
-        let mut rules = HashMap::new();
-        rules.insert(
-            "r".into(),
-            mk_rule(
-                vec![mk_bucket(Resource::Tokens, Interval::Minute, 1000)],
-                vec![],
-            ),
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.tokens_per_minute = 1000
+            "#,
         );
         let backend = SpyBackend::new();
         backend.queue_force_ok(vec![]);
-        let cfg = cfg_with_rules(rules);
         let mgr = RateLimitManager::new(backend, &cfg);
 
-        let tags = HashMap::new();
-        let info = empty_info("default", &tags);
-        let ticket = mgr.pre_check(&info, 0).await.expect("ok");
+        let ticket = mgr
+            .pre_check(&ctx(None, "openai", None), 0)
+            .await
+            .expect("ok");
         mgr.post_consume(&ticket, ResponseTokenUsage { total_tokens: 250 }, 0)
             .await
             .expect("ok");
@@ -596,23 +505,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn post_consume_with_no_tokens_skips_call() {
-        let mut rules = HashMap::new();
-        rules.insert(
-            "r".into(),
-            mk_rule(
-                vec![mk_bucket(Resource::Requests, Interval::Minute, 10)],
-                vec![],
-            ),
+    async fn post_consume_with_no_token_borrows_skips_call() {
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.requests_per_minute = 10
+            "#,
         );
         let backend = SpyBackend::new();
-        let cfg = cfg_with_rules(rules);
         let mgr = RateLimitManager::new(backend, &cfg);
 
-        let tags = HashMap::new();
-        let info = empty_info("default", &tags);
-        let ticket = mgr.pre_check(&info, 0).await.expect("ok");
-        // Requests-only rule → no token borrows → post_consume no-ops.
+        let ticket = mgr
+            .pre_check(&ctx(None, "openai", None), 0)
+            .await
+            .expect("ok");
         mgr.post_consume(
             &ticket,
             ResponseTokenUsage {
@@ -623,26 +530,18 @@ mod tests {
         .await
         .expect("ok");
 
-        let log = mgr.backend.force_log.lock().unwrap();
-        assert!(log.is_empty());
+        assert!(mgr.backend.force_log.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn multi_rule_all_or_nothing_picks_lowest_remaining() {
-        let mut rules = HashMap::new();
-        rules.insert(
-            "small".into(),
-            mk_rule(
-                vec![mk_bucket(Resource::Requests, Interval::Minute, 1)],
-                vec![],
-            ),
-        );
-        rules.insert(
-            "big".into(),
-            mk_rule(
-                vec![mk_bucket(Resource::Requests, Interval::Minute, 1000)],
-                vec![],
-            ),
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.requests_per_minute = 1
+            providers."openai".inference.requests_per_minute = 1000
+            "#,
         );
         let backend = SpyBackend::new();
         backend.queue_consume_ok(vec![
@@ -652,12 +551,9 @@ mod tests {
                 remaining: 0,
                 stale_clock: false,
                 label: ConsumeLabel {
-                    rule_name: "small".into(),
+                    path: "rules.global.inference.requests_per_minute".into(),
                     resource: Resource::Requests,
                     interval: Interval::Minute,
-                    scope: ResolvedScope {
-                        entries: Vec::new(),
-                    },
                 },
             },
             ConsumeReceipt {
@@ -666,87 +562,239 @@ mod tests {
                 remaining: 500,
                 stale_clock: false,
                 label: ConsumeLabel {
-                    rule_name: "big".into(),
+                    path: "rules.global.providers.openai.inference.requests_per_minute".into(),
                     resource: Resource::Requests,
                     interval: Interval::Minute,
-                    scope: ResolvedScope {
-                        entries: Vec::new(),
-                    },
                 },
             },
         ]);
-        let cfg = cfg_with_rules(rules);
         let mgr = RateLimitManager::new(backend, &cfg);
 
-        let tags = HashMap::new();
-        let info = empty_info("default", &tags);
-        let err = mgr.pre_check(&info, 0).await.unwrap_err();
+        let err = mgr
+            .pre_check(&ctx(None, "openai", None), 0)
+            .await
+            .unwrap_err();
         match err {
-            RateLimitError::Exceeded(e) => assert_eq!(e.rule, "small"),
+            RateLimitError::Exceeded(e) => {
+                assert_eq!(e.path, "rules.global.inference.requests_per_minute")
+            }
             _ => panic!("expected Exceeded"),
         }
     }
 
-    #[tokio::test]
-    async fn tag_each_scoped_rule_propagates_tag_value_into_key() {
-        let mut rules = HashMap::new();
-        rules.insert(
-            "per_user".into(),
-            mk_rule(
-                vec![mk_bucket(Resource::Requests, Interval::Minute, 10)],
-                vec![RateLimitingScope::Tag {
-                    tag_key: "user_id".into(),
-                    tag_value: TagValue::Each,
-                }],
-            ),
+    #[test]
+    fn has_model_scoped_rule_detects_per_model_leaf() {
+        let no_model = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            providers."openai".inference.requests_per_minute = 10
+            "#,
         );
-        let backend = SpyBackend::new();
-        let cfg = cfg_with_rules(rules);
-        let mgr = RateLimitManager::new(backend, &cfg);
+        assert!(!RateLimitManager::new(SpyBackend::new(), &no_model).has_model_scoped_rule());
 
-        let mut tags = HashMap::new();
-        tags.insert("user_id".into(), "alice".into());
-        let info = empty_info("default", &tags);
-        mgr.pre_check(&info, 0).await.expect("ok");
-
-        let log = mgr.backend.consume_log.lock().unwrap();
-        assert_eq!(log.len(), 1);
-        assert!(log[0][0].key.contains("alice"));
+        let with_model = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            providers."openai".models."gpt-5".inference.requests_per_minute = 10
+            "#,
+        );
+        assert!(RateLimitManager::new(SpyBackend::new(), &with_model).has_model_scoped_rule());
     }
 
+    /// A per-model leaf may live under any of six sources in the tree. The
+    /// proxy fast-path depends on this method being honest about all of them
+    /// — false negatives silently disable model-scoped rate limiting for the
+    /// body-extracted-model route.
     #[test]
-    fn has_provider_with_model_scope_detects_provider_plus_model() {
-        let no_rules = cfg_with_rules(HashMap::new());
-        assert!(
-            !RateLimitManager::new(SpyBackend::new(), &no_rules).has_provider_with_model_scope()
-        );
-
-        let mut rules = HashMap::new();
-        rules.insert(
-            "provider_only".into(),
-            mk_rule(
-                vec![mk_bucket(Resource::Requests, Interval::Minute, 1)],
-                vec![RateLimitingScope::Provider {
-                    provider: "openai".into(),
-                    model: None,
-                }],
+    fn has_model_scoped_rule_covers_all_six_sources() {
+        let sources = [
+            (
+                "rules.global",
+                r#"[rules.global]
+                   providers."openai".models."gpt-5".inference.requests_per_minute = 1"#,
             ),
-        );
-        let cfg = cfg_with_rules(rules);
-        assert!(!RateLimitManager::new(SpyBackend::new(), &cfg).has_provider_with_model_scope());
-
-        let mut rules = HashMap::new();
-        rules.insert(
-            "provider_and_model".into(),
-            mk_rule(
-                vec![mk_bucket(Resource::Requests, Interval::Minute, 1)],
-                vec![RateLimitingScope::Provider {
-                    provider: "openai".into(),
-                    model: Some("gpt-5".into()),
-                }],
+            (
+                "rules.workspaces",
+                r#"[rules.workspaces."acme"]
+                   providers."openai".models."gpt-5".inference.requests_per_minute = 1"#,
             ),
+            (
+                "rules.api_keys",
+                r#"[rules.api_keys."pk_abc"]
+                   providers."openai".models."gpt-5".inference.requests_per_minute = 1"#,
+            ),
+            (
+                "defaults.workspaces (bucket_set)",
+                r#"[defaults.workspaces]
+                   providers."openai".models."gpt-5".inference.requests_per_minute = 1"#,
+            ),
+            (
+                "defaults.workspaces.<ws>.api_keys",
+                r#"[defaults.workspaces."acme".api_keys]
+                   providers."openai".models."gpt-5".inference.requests_per_minute = 1"#,
+            ),
+            (
+                "defaults.api_keys",
+                r#"[defaults.api_keys]
+                   providers."openai".models."gpt-5".inference.requests_per_minute = 1"#,
+            ),
+        ];
+        for (source_name, fragment) in sources {
+            let toml_str = format!("enabled = true\n{fragment}");
+            let cfg = cfg_from(&toml_str);
+            let mgr = RateLimitManager::new(SpyBackend::new(), &cfg);
+            assert!(
+                mgr.has_model_scoped_rule(),
+                "expected has_model_scoped_rule=true for source `{source_name}`",
+            );
+        }
+    }
+
+    /// Provider-only buckets (no per-model leaf) at every source must yield
+    /// `false`. Guards against the method confusing "any provider scope" for
+    /// "any model scope" — they're distinct branches in the tree walker.
+    #[test]
+    fn has_model_scoped_rule_false_for_provider_only_buckets() {
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            providers."openai".inference.requests_per_minute = 1
+            [rules.workspaces."acme"]
+            providers."openai".inference.requests_per_minute = 1
+            [rules.api_keys."pk_abc"]
+            providers."openai".inference.requests_per_minute = 1
+            [defaults.workspaces]
+            providers."openai".inference.requests_per_minute = 1
+            [defaults.workspaces."acme".api_keys]
+            providers."openai".inference.requests_per_minute = 1
+            [defaults.api_keys]
+            providers."openai".inference.requests_per_minute = 1
+            "#,
         );
-        let cfg = cfg_with_rules(rules);
-        assert!(RateLimitManager::new(SpyBackend::new(), &cfg).has_provider_with_model_scope());
+        let mgr = RateLimitManager::new(SpyBackend::new(), &cfg);
+        assert!(!mgr.has_model_scoped_rule());
+    }
+
+    /// All three tiers fire, all three exhaust at different remaining counts.
+    /// The error must surface the lowest-remaining one so the operator sees
+    /// the tightest limit hit, not whichever the backend happened to return
+    /// first. Two-bucket atomicity is covered above; this pins the cross-tier
+    /// case which adds the workspace and api-key paths into the mix.
+    #[tokio::test]
+    async fn three_tiers_atomicity_picks_lowest_remaining() {
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.requests_per_minute = 1000
+            [rules.workspaces."acme"]
+            inference.requests_per_minute = 100
+            [rules.api_keys."pk_abc"]
+            inference.requests_per_minute = 10
+            "#,
+        );
+        let backend = SpyBackend::new();
+        backend.queue_consume_ok(vec![
+            ConsumeReceipt {
+                key: "global".into(),
+                success: false,
+                remaining: 50,
+                stale_clock: false,
+                label: ConsumeLabel {
+                    path: "rules.global.inference.requests_per_minute".into(),
+                    resource: Resource::Requests,
+                    interval: Interval::Minute,
+                },
+            },
+            ConsumeReceipt {
+                key: "ws".into(),
+                success: false,
+                remaining: 25,
+                stale_clock: false,
+                label: ConsumeLabel {
+                    path: "rules.workspaces.acme.inference.requests_per_minute".into(),
+                    resource: Resource::Requests,
+                    interval: Interval::Minute,
+                },
+            },
+            ConsumeReceipt {
+                key: "ak".into(),
+                success: false,
+                remaining: 0,
+                stale_clock: false,
+                label: ConsumeLabel {
+                    path: "rules.api_keys.pk_abc.inference.requests_per_minute".into(),
+                    resource: Resource::Requests,
+                    interval: Interval::Minute,
+                },
+            },
+        ]);
+        let mgr = RateLimitManager::new(backend, &cfg);
+
+        let err = mgr
+            .pre_check(&ctx(Some(("acme", "pk_abc")), "openai", None), 0)
+            .await
+            .unwrap_err();
+        match err {
+            RateLimitError::Exceeded(e) => {
+                assert_eq!(
+                    e.path,
+                    "rules.api_keys.pk_abc.inference.requests_per_minute"
+                );
+                assert_eq!(e.remaining, 0);
+                assert_eq!(e.limit, 10);
+            }
+            other => panic!("expected Exceeded, got {other:?}"),
+        }
+    }
+
+    /// If the failing receipt's path no longer exists in the configured tree
+    /// (config edit after a request was in-flight, key collision, etc.),
+    /// `lookup_capacity` returns `None` and `pre_check` must fall back to the
+    /// receipt's `remaining` as the reported limit instead of panicking.
+    #[tokio::test]
+    async fn lookup_capacity_falls_back_to_remaining_when_path_missing() {
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.requests_per_minute = 100
+            "#,
+        );
+        let backend = SpyBackend::new();
+        backend.queue_consume_ok(vec![ConsumeReceipt {
+            key: "stale".into(),
+            success: false,
+            remaining: 7,
+            stale_clock: false,
+            label: ConsumeLabel {
+                // Path that the current config does not contain. Simulates a
+                // hot-reload race.
+                path: "rules.workspaces.gone.inference.requests_per_minute".into(),
+                resource: Resource::Requests,
+                interval: Interval::Minute,
+            },
+        }]);
+        let mgr = RateLimitManager::new(backend, &cfg);
+
+        let err = mgr
+            .pre_check(&ctx(None, "openai", None), 0)
+            .await
+            .unwrap_err();
+        match err {
+            RateLimitError::Exceeded(e) => {
+                assert_eq!(
+                    e.path,
+                    "rules.workspaces.gone.inference.requests_per_minute"
+                );
+                // No capacity in the tree → limit reports remaining.
+                assert_eq!(e.limit, 7);
+                assert_eq!(e.remaining, 7);
+            }
+            other => panic!("expected Exceeded, got {other:?}"),
+        }
     }
 }

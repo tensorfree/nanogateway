@@ -65,6 +65,7 @@ tensorzero-auth = { git = "https://github.com/tensorzero/tensorzero", rev = "6e2
 serde_json = "1"
 socket2 = { version = "0.5", features = ["all"] }
 tempfile = "3"
+proptest = "1"
 futures-util = "0.3"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"

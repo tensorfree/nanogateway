@@ -26,7 +26,6 @@
 pub mod valkey;
 
 use crate::align::AlignError;
-use crate::scope::ResolvedScope;
 use nanogateway_config::{Interval, Resource};
 
 /// A single bucket update inside an atomic `consume` batch.
@@ -44,15 +43,16 @@ pub struct ConsumeRequest {
     pub label: ConsumeLabel,
 }
 
-/// Identifies which rule / resource / interval / scope this consume request
-/// came from. Echoed back inside [`ConsumeReceipt`] so the manager can
-/// translate a failure into a user-facing `RateLimitError::Exceeded`.
+/// Identifies which bucket this consume request came from. Echoed back
+/// inside [`ConsumeReceipt`] so the manager can translate a failure into a
+/// user-facing `RateLimitError::Exceeded`. The `path` is the tree path
+/// returned by [`crate::scope::MatchedBucket`] (e.g.
+/// `"rules.workspaces.acme.providers.openai.inference.requests_per_minute"`).
 #[derive(Debug, Clone)]
 pub struct ConsumeLabel {
-    pub rule_name: String,
+    pub path: String,
     pub resource: Resource,
     pub interval: Interval,
-    pub scope: ResolvedScope,
 }
 
 /// Bucket parameters and time-window math.

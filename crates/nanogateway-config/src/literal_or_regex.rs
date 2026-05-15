@@ -1,5 +1,5 @@
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::fmt;
 
 /// A string that is either a literal or a regex.
@@ -130,15 +130,6 @@ impl<'de> Deserialize<'de> for LiteralOrRegex {
     }
 }
 
-impl Serialize for LiteralOrRegex {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.to_string())
-    }
-}
-
 impl PartialEq for LiteralOrRegex {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -216,29 +207,9 @@ mod tests {
         );
     }
 
-    #[derive(Debug, Serialize, Deserialize, PartialEq)]
+    #[derive(Debug, Deserialize, PartialEq)]
     struct Wrapper {
         pattern: LiteralOrRegex,
-    }
-
-    #[test]
-    fn test_serde_roundtrip_literal() {
-        let w = Wrapper {
-            pattern: LiteralOrRegex::Literal("gpt-4o".into()),
-        };
-        let serialized = toml::to_string(&w).expect("serialize");
-        let deserialized: Wrapper = toml::from_str(&serialized).expect("deserialize");
-        assert_eq!(w, deserialized);
-    }
-
-    #[test]
-    fn test_serde_roundtrip_regex() {
-        let w = Wrapper {
-            pattern: LiteralOrRegex::regex("^gpt-.*").expect("valid regex"),
-        };
-        let serialized = toml::to_string(&w).expect("serialize");
-        let deserialized: Wrapper = toml::from_str(&serialized).expect("deserialize");
-        assert_eq!(w, deserialized);
     }
 
     #[test]

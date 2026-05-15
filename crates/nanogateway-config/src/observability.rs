@@ -42,7 +42,7 @@
 
 use crate::credential::LiteralOrCredentialSource;
 use secrecy::SecretString;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 
 // =============================================================================
@@ -67,7 +67,7 @@ const ENV_CAPTURE_CONTENT: &str = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CO
 
 /// TOML shape for the `[observability]` section. All fields are optional;
 /// resolution is via [`ObservabilityConfig::resolve`].
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObservabilityConfig {
     /// Service name (Resource attribute). Falls back to `OTEL_SERVICE_NAME`,
@@ -85,7 +85,7 @@ pub struct ObservabilityConfig {
 ///
 /// Holds OTLP exporter settings shared across every signal exported via OTLP,
 /// plus per-signal subsections.
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OtlpConfig {
     /// OTLP collector endpoint. Falls back to `OTEL_EXPORTER_OTLP_ENDPOINT`.
@@ -108,7 +108,7 @@ pub struct OtlpConfig {
 }
 
 /// TOML shape for the `[observability.otlp.traces]` section.
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OtlpTracesConfig {
     /// Whether the OTLP trace exporter is wired up. If unset, defaults to
@@ -136,7 +136,7 @@ pub struct OtlpTracesConfig {
 }
 
 /// OTLP transport protocol.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 pub enum OtlpProtocol {
     /// gRPC over HTTP/2 (default port 4317).
     #[serde(rename = "grpc")]

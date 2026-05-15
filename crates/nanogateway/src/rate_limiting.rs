@@ -16,18 +16,17 @@
 //! provider-routing logic + I/O glue and the rate-limit decision/metrics
 //! plumbing is in one place.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::body::Body;
 use http::StatusCode;
 use http::header::CONTENT_TYPE;
 use metrics::counter;
-use nanogateway_config::{RateLimitingConfig, SpecialRouteKind};
+use nanogateway_config::RateLimitingConfig;
 use nanogateway_rate_limiting::backend::BackendError;
 use nanogateway_rate_limiting::backend::valkey::{ValkeyBackend, ValkeyConnectOptions};
 use nanogateway_rate_limiting::{
-    RateLimitError, RateLimitManager, ResponseTokenUsage, ScopeInfo, Ticket,
+    Authenticated, RateLimitError, RateLimitManager, RequestContext, ResponseTokenUsage, Ticket,
 };
 use thiserror::Error;
 
@@ -115,29 +114,20 @@ pub type TicketHandle = (RateLimitRuntime, Ticket);
 /// on every code path so operators can alert on enforcement drift.
 pub async fn pre_check(
     runtime: Option<RateLimitRuntime>,
-    workspace: &str,
-    api_key_public_id: Option<&str>,
+    auth: Option<Authenticated<'_>>,
     provider: &str,
     model: Option<&str>,
-    special_route: Option<SpecialRouteKind>,
-    route_path: &str,
 ) -> Result<Option<TicketHandle>, RateLimitError> {
     let Some(manager) = runtime else {
         return Ok(None);
     };
-    // TODO (#149): thread tags in from request once we have them
-    let tags: HashMap<String, String> = HashMap::new();
-    let scope_info = ScopeInfo {
-        workspace,
-        api_key_public_id,
-        tags: &tags,
+    let ctx = RequestContext {
+        auth,
         provider,
         model,
-        special_route,
-        route_path,
     };
     let now_micros = chrono::Utc::now().timestamp_micros();
-    match manager.pre_check(&scope_info, now_micros).await {
+    match manager.pre_check(&ctx, now_micros).await {
         Ok(ticket) => {
             counter!("nanogateway_rate_limit_decisions_total", "outcome" => "allowed").increment(1);
             Ok(Some((manager, ticket)))
@@ -146,7 +136,6 @@ pub async fn pre_check(
             let outcome = match &e {
                 RateLimitError::Exceeded(_) => "exceeded",
                 RateLimitError::BackendUnavailable(_) => "backend_error",
-                RateLimitError::MissingApiKeyForScope(_) => "missing_api_key_for_scope",
             };
             counter!("nanogateway_rate_limit_decisions_total", "outcome" => outcome).increment(1);
             Err(e)
@@ -235,7 +224,7 @@ mod tests {
     #[test]
     fn error_response_renders_429_with_retry_after_and_json_body() {
         let err = RateLimitError::Exceeded(Box::new(Exceeded {
-            rule: "burst_two".to_string(),
+            path: "rules.global.inference.requests_per_minute".to_string(),
             resource: Resource::Requests,
             interval: Interval::Minute,
             limit: 2,

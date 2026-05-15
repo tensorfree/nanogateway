@@ -8,7 +8,7 @@
 //! - `tokens_per_minute` post-debit overdrawing the bucket → subsequent
 //!   request returns 429 (this is the spec's "we can overconsume tokens but
 //!   the next request is rejected" guarantee);
-//! - Multi-rule atomicity: when one rule exhausts, no rule's bucket is
+//! - Multi-bucket atomicity: when one bucket exhausts, no bucket is
 //!   consumed (otherwise small-cap rules would silently eat into large-cap
 //!   ones).
 //!
@@ -82,8 +82,8 @@ async fn requests_per_minute_caps_burst_and_429s() {
     let mock_port = start_canned_genai_upstream();
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.burst_two]
-           requests_per_minute = 2
+        r#"[rate_limiting.rules.global]
+           inference.requests_per_minute = 2
         "#,
     );
     let cfg_file = write_config(&cfg);
@@ -126,7 +126,7 @@ async fn requests_per_minute_caps_burst_and_429s() {
     );
     let body: Json = resp.json().await.expect("json body");
     assert_eq!(body["error"], "rate_limit_exceeded");
-    assert_eq!(body["rule"], "burst_two");
+    assert_eq!(body["path"], "rules.global.inference.requests_per_minute");
     assert_eq!(body["resource"], "requests_per_minute");
     assert_eq!(body["limit"], 2);
 }
@@ -143,8 +143,8 @@ async fn tokens_overdraw_then_next_request_429s() {
     // request 429s because pre-check sees balance ≤ 0.
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.tiny_tokens]
-           tokens_per_minute = 1
+        r#"[rate_limiting.rules.global]
+           inference.tokens_per_minute = 1
         "#,
     );
     let cfg_file = write_config(&cfg);
@@ -182,7 +182,7 @@ async fn tokens_overdraw_then_next_request_429s() {
     );
     let body: Json = resp.json().await.expect("json body");
     assert_eq!(body["error"], "rate_limit_exceeded");
-    assert_eq!(body["rule"], "tiny_tokens");
+    assert_eq!(body["path"], "rules.global.inference.tokens_per_minute");
     assert_eq!(body["resource"], "tokens_per_minute");
 }
 
@@ -192,16 +192,16 @@ async fn multi_rule_atomicity_no_partial_consume_on_exhaustion() {
     flush_valkey(&valkey).await;
 
     let mock_port = start_canned_genai_upstream();
-    // Two rules: a tight one (cap 1) and a generous one (cap 100). Two
-    // requests in a row hit the tight rule's limit on the second call. The
-    // generous rule's bucket should NOT have been debited for the rejected
-    // call — otherwise rate limiters silently leak across rules.
+    // Two buckets in one bucket set: a tight global (cap 1) and a generous
+    // provider-scoped (cap 100). Two requests in a row hit the tight rule's
+    // limit on the second call. The generous bucket should NOT have been
+    // debited for the rejected call — otherwise rate limiters silently leak
+    // across rules.
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.tight]
-           requests_per_minute = 1
-           [rate_limiting.rules.generous]
-           requests_per_minute = 100
+        r#"[rate_limiting.rules.global]
+           inference.requests_per_minute = 1
+           providers."mock".inference.requests_per_minute = 100
         "#,
     );
     let cfg_file = write_config(&cfg);
@@ -220,8 +220,8 @@ async fn multi_rule_atomicity_no_partial_consume_on_exhaustion() {
         .expect("send");
     assert_eq!(resp.status(), 200);
 
-    // Second request: tight bucket is empty → 429 from tight. Atomic
-    // consume means generous bucket is *not* debited.
+    // Second request: tight bucket is empty → 429 from the tight rule.
+    // Atomic consume means the generous bucket is *not* debited.
     let resp = http_client()
         .post(format!("{base}/mock/v1/chat/completions"))
         .json(&chat_completion_body())
@@ -230,7 +230,7 @@ async fn multi_rule_atomicity_no_partial_consume_on_exhaustion() {
         .expect("send");
     assert_eq!(resp.status(), 429);
     let body: Json = resp.json().await.expect("json body");
-    assert_eq!(body["rule"], "tight");
+    assert_eq!(body["path"], "rules.global.inference.requests_per_minute");
 
     // Inspect generous bucket directly via Valkey to verify it still has
     // 99 tokens (capacity 100 minus the 1 we successfully consumed on call
@@ -240,14 +240,10 @@ async fn multi_rule_atomicity_no_partial_consume_on_exhaustion() {
         .get_multiplexed_async_connection()
         .await
         .expect("connect");
-    let keys: Vec<String> = redis::cmd("KEYS")
-        .arg("nanogateway_rl:generous:requests:minute:*")
-        .query_async(&mut conn)
-        .await
-        .expect("KEYS");
-    assert_eq!(keys.len(), 1, "exactly one bucket for the generous rule");
+    let generous_key =
+        "nanogateway_rl:rules.global.providers.mock.inference.requests_per_minute:requests:minute";
     let balance: String = redis::cmd("HGET")
-        .arg(&keys[0])
+        .arg(generous_key)
         .arg("balance")
         .query_async(&mut conn)
         .await
@@ -311,8 +307,8 @@ async fn refill_brings_depleted_bucket_back_when_windows_have_elapsed() {
     let mock_port = start_canned_genai_upstream();
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.refill_test]
-           requests_per_minute = 1
+        r#"[rate_limiting.rules.global]
+           inference.requests_per_minute = 1
         "#,
     );
     let cfg_file = write_config(&cfg);
@@ -325,7 +321,7 @@ async fn refill_brings_depleted_bucket_back_when_windows_have_elapsed() {
     // Pre-seed the bucket as empty, with last_window_index one window in the
     // past. The Lua script should see intervals_elapsed >= 1 and refill the
     // bucket before the consume check runs.
-    let key = "nanogateway_rl:refill_test:requests:minute:[]";
+    let key = "nanogateway_rl:rules.global.inference.requests_per_minute:requests:minute";
     let seeded_idx = current_minute_window_index() - 1;
     seed_bucket(&mut conn, key, 0, seeded_idx).await;
 
@@ -384,8 +380,8 @@ async fn refill_clamps_at_capacity_after_many_idle_intervals() {
     let mock_port = start_canned_genai_upstream();
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.clamp_test]
-           requests_per_minute = { capacity = 2, refill_rate = 1 }
+        r#"[rate_limiting.rules.global]
+           inference.requests_per_minute = { capacity = 2, refill_rate = 1 }
         "#,
     );
     let cfg_file = write_config(&cfg);
@@ -395,7 +391,7 @@ async fn refill_clamps_at_capacity_after_many_idle_intervals() {
     );
     let base = gw.url("");
 
-    let key = "nanogateway_rl:clamp_test:requests:minute:[]";
+    let key = "nanogateway_rl:rules.global.inference.requests_per_minute:requests:minute";
     seed_bucket(&mut conn, key, 0, current_minute_window_index() - 50).await;
 
     let resp = http_client()
@@ -429,19 +425,19 @@ async fn rejected_atomic_batch_still_persists_refill_on_other_buckets() {
         .await
         .expect("connect");
 
-    // Two rules. `tight` is pinned empty with a future last_window_index so
-    // refill never fires (intervals_elapsed < 0). `relaxed` is seeded empty
-    // but stale, so it *would* refill. The pre-check batch must reject
-    // because `tight` has nothing — yet `relaxed`'s refill must still be
-    // persisted, otherwise the next call would refill from the same stale
-    // index and effectively double-count.
+    // Two buckets in one bucket set. `tight` (global) is pinned empty with a
+    // future last_window_index so refill never fires (intervals_elapsed < 0).
+    // `relaxed` (provider-scoped) is seeded empty but stale, so it *would*
+    // refill. The pre-check batch must reject because the tight bucket has
+    // nothing — yet the relaxed bucket's refill must still be persisted,
+    // otherwise the next call would refill from the same stale index and
+    // effectively double-count.
     let mock_port = start_canned_genai_upstream();
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.tight]
-           requests_per_minute = 1
-           [rate_limiting.rules.relaxed]
-           requests_per_minute = { capacity = 10, refill_rate = 2 }
+        r#"[rate_limiting.rules.global]
+           inference.requests_per_minute = 1
+           providers."mock".inference.requests_per_minute = { capacity = 10, refill_rate = 2 }
         "#,
     );
     let cfg_file = write_config(&cfg);
@@ -452,8 +448,9 @@ async fn rejected_atomic_batch_still_persists_refill_on_other_buckets() {
     let base = gw.url("");
 
     let now_idx = current_minute_window_index();
-    let tight_key = "nanogateway_rl:tight:requests:minute:[]";
-    let relaxed_key = "nanogateway_rl:relaxed:requests:minute:[]";
+    let tight_key = "nanogateway_rl:rules.global.inference.requests_per_minute:requests:minute";
+    let relaxed_key =
+        "nanogateway_rl:rules.global.providers.mock.inference.requests_per_minute:requests:minute";
     // tight: last index far in the future → intervals_elapsed < 0 → no refill.
     seed_bucket(&mut conn, tight_key, 0, now_idx + 10_000).await;
     // relaxed: 3 windows stale → refill would add 3 * 2 = 6 (under capacity 10).
@@ -467,7 +464,7 @@ async fn rejected_atomic_batch_still_persists_refill_on_other_buckets() {
         .expect("send");
     assert_eq!(resp.status(), 429);
     let body: Json = resp.json().await.expect("json body");
-    assert_eq!(body["rule"], "tight");
+    assert_eq!(body["path"], "rules.global.inference.requests_per_minute");
 
     // Core assertion: relaxed's refill was persisted even though the batch
     // was rejected. Tolerant of one window drift in either direction; the
@@ -529,8 +526,8 @@ async fn stale_clock_preserves_last_window_index() {
     let mock_port = start_canned_genai_upstream();
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.stale_test]
-           requests_per_minute = 10
+        r#"[rate_limiting.rules.global]
+           inference.requests_per_minute = 10
         "#,
     );
     let cfg_file = write_config(&cfg);
@@ -543,7 +540,7 @@ async fn stale_clock_preserves_last_window_index() {
     // Pin the bucket's last_window_index five windows ahead of now. From
     // the gateway's POV this looks like a peer that ran ahead in time.
     // Balance is 3, so one request can still serve without refilling.
-    let key = "nanogateway_rl:stale_test:requests:minute:[]";
+    let key = "nanogateway_rl:rules.global.inference.requests_per_minute:requests:minute";
     let stored_idx = current_minute_window_index() + 5;
     seed_bucket(&mut conn, key, 3, stored_idx).await;
 
@@ -609,7 +606,7 @@ fn parse_decisions_counter(scrape: &str, outcome: &str) -> u64 {
     0
 }
 
-/// Arm (c) of `rate_limiting::post_consume`: a `tokens_per_X` rule matches
+/// Arm (c) of `rate_limiting::post_consume`: a `tokens_per_X` bucket matches
 /// the request — so the ticket carries a token borrow — but the route has
 /// no parser, so no usage is ever produced. Before the bypass fix the
 /// ticket was silently dropped at end-of-scope; the post-fix behavior
@@ -631,8 +628,8 @@ async fn no_parser_route_with_token_rule_emits_skipped_no_usage_metric() {
     // post-consume branch behavior, not 429 enforcement.
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.token_cap]
-           tokens_per_minute = 1000
+        r#"[rate_limiting.rules.global]
+           inference.tokens_per_minute = 1000
         "#,
     );
     let cfg_file = write_config(&cfg);
@@ -681,7 +678,7 @@ async fn no_parser_route_with_token_rule_emits_skipped_no_usage_metric() {
 }
 
 /// Arm (d) of `rate_limiting::post_consume`: ticket has no token borrows
-/// (only `requests_per_X` rules matched), so post_consume must be a silent
+/// (only `requests_per_X` buckets matched), so post_consume must be a silent
 /// no-op even on the no-parser path. Otherwise requests-only deployments
 /// would emit a misleading "skipped_no_usage" warn on every request to a
 /// route without a parser.
@@ -693,8 +690,8 @@ async fn no_parser_route_with_requests_rule_does_not_emit_skipped_metric() {
     let mock_port = start_mock_upstream();
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.requests_only]
-           requests_per_minute = 1000
+        r#"[rate_limiting.rules.global]
+           inference.requests_per_minute = 1000
         "#,
     );
     let cfg_file = write_config(&cfg);

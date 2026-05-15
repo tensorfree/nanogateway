@@ -1,6 +1,6 @@
 use http::header::HeaderName;
 use secrecy::SecretString;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -11,11 +11,11 @@ use std::path::PathBuf;
 /// `env::` source is unset), the fallback chain is tried in order until one
 /// resolves. The chain is collapsed to a single working credential at startup;
 /// the per-request runtime layer does not retry across the chain.
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct Credential {
     #[serde(flatten)]
     pub kind: CredentialKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub fallback: Option<Box<Credential>>,
 }
 
@@ -26,7 +26,7 @@ pub struct Credential {
 /// without manually implementing `Deserialize` on `Credential`, since serde
 /// rejects the combination of `#[serde(flatten)]` and
 /// `#[serde(deny_unknown_fields)]` on the outer type.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CredentialKind {
     None(NoneCred),
@@ -45,7 +45,7 @@ impl Default for CredentialKind {
 /// Marker for `type = "none"` (no upstream credential). Carries no fields;
 /// the empty struct exists so `deny_unknown_fields` rejects extras at this
 /// level too.
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NoneCred {}
 
@@ -57,7 +57,7 @@ pub struct NoneCred {}
 /// present. When both produce a region they must agree; otherwise the request
 /// is rejected. This keeps the gateway region-agnostic and lets clients target
 /// multiple regions through a single provider.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AwsCred {
     #[serde(default)]
@@ -75,14 +75,14 @@ pub struct AwsCred {
 }
 
 /// `type = "bearer"`: injects `Authorization: Bearer <token>`.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BearerCred {
     pub source: CredentialSource,
 }
 
 /// `type = "header"`: injects an arbitrary `<header>: <value>` pair.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HeaderCred {
     pub source: CredentialSource,
@@ -94,7 +94,7 @@ pub struct HeaderCred {
 /// cached `Credentials` handle per provider, whose `.headers()` method returns
 /// a ready-to-merge `HeaderMap` (including `Authorization: Bearer …` and an
 /// optional `x-goog-user-project`).
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GcpCredential {
     /// Optional. Path to an ADC-compatible credentials JSON file, equivalent
@@ -311,15 +311,6 @@ impl<'de> Deserialize<'de> for CredentialSource {
     }
 }
 
-impl Serialize for CredentialSource {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.to_string())
-    }
-}
-
 /// A value that is either a literal string or an env-var reference.
 ///
 /// - `"env::SOME_VAR"` → read from the `SOME_VAR` environment variable
@@ -356,15 +347,6 @@ impl<'de> Deserialize<'de> for LiteralOrCredentialSource {
     {
         let s = String::deserialize(deserializer)?;
         Ok(LiteralOrCredentialSource::parse(&s))
-    }
-}
-
-impl Serialize for LiteralOrCredentialSource {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.to_string())
     }
 }
 
@@ -424,21 +406,6 @@ mod tests {
     }
 
     #[test]
-    fn test_serde_roundtrip_file() {
-        #[derive(Debug, Serialize, Deserialize, PartialEq)]
-        struct Wrapper {
-            source: CredentialSource,
-        }
-
-        let w = Wrapper {
-            source: CredentialSource::File(PathBuf::from("/etc/secrets/api_key")),
-        };
-        let serialized = toml::to_string(&w).expect("serialize");
-        let deserialized: Wrapper = toml::from_str(&serialized).expect("deserialize");
-        assert_eq!(w, deserialized);
-    }
-
-    #[test]
     fn test_resolve_file_reads_and_trims() {
         use std::io::Write;
         let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
@@ -459,21 +426,6 @@ mod tests {
             }
             other => panic!("expected FileReadFailed, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn test_serde_roundtrip() {
-        #[derive(Debug, Serialize, Deserialize, PartialEq)]
-        struct Wrapper {
-            source: CredentialSource,
-        }
-
-        let w = Wrapper {
-            source: CredentialSource::Env("API_KEY".into()),
-        };
-        let serialized = toml::to_string(&w).expect("serialize");
-        let deserialized: Wrapper = toml::from_str(&serialized).expect("deserialize");
-        assert_eq!(w, deserialized);
     }
 
     #[test]
@@ -784,29 +736,6 @@ mod tests {
         assert!(cred.is_gcp());
         assert!(!cred.is_aws());
         assert!(!Credential::default().is_gcp());
-    }
-
-    #[test]
-    fn test_credential_gcp_roundtrip() {
-        let toml_str = r#"
-            type = "gcp"
-            credentials_file = "/secrets/sa.json"
-            quota_project = "env::GCP_QUOTA_PROJECT"
-        "#;
-        let cred: Credential = toml::from_str(toml_str).expect("deserialize");
-        #[derive(Serialize)]
-        struct Wrapper<'a> {
-            credential: &'a Credential,
-        }
-        let w = Wrapper { credential: &cred };
-        let serialized = toml::to_string(&w).expect("serialize");
-        let deserialized: toml::Value = toml::from_str(&serialized).expect("re-deserialize");
-        let round = deserialized
-            .get("credential")
-            .expect("credential present")
-            .clone();
-        let again: Credential = round.try_into().expect("Credential from value");
-        assert!(again.is_gcp());
     }
 
     #[test]
