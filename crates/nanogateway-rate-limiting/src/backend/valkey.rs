@@ -110,7 +110,7 @@ impl ValkeyBackend {
         {
             tracing::error!(
                 target: "nanogateway::rate_limiting",
-                rule = %first.label.rule_name,
+                path = %first.label.path,
                 resource = ?first.label.resource,
                 interval = ?first.label.interval,
                 key = %first.key,

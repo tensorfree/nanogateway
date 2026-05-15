@@ -19,17 +19,18 @@ pub use observability::{
     ResolvedOtlpTracesConfig, StdEnvSource,
 };
 pub use rate_limiting::{
-    ApiKeyValue, Bucket, BucketSpec, ExpandedBucket, Interval, RateLimitingConfig,
-    RateLimitingRule, RateLimitingScope, Resource, RuleBucket, ScopeKind, TagValue, WorkspaceValue,
+    Bucket, BucketSet, BucketSpec, ExpandedBucket, InferenceBuckets, Interval, ModelBucketSet,
+    PerWorkspaceDefaults, ProviderBucketSet, RESERVED_SUB_KEYS, RateLimitingConfig,
+    RateLimitingDefaults, RateLimitingRules, Resource, WorkspaceDefaults,
 };
 pub use user_identifier::{RESERVED_PREFIX, UserIdentifier, UserIdentifierError};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
 const DEFAULT_CONFIG_TOML: &str = include_str!("../builtin/defaults.toml");
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
@@ -89,7 +90,7 @@ impl Default for Config {
 /// Allowlists and denylists default to `None` (no restriction).
 /// `Some([])` allowlist explicitly denies all. `Some([])` denylist denies nothing.
 /// The denylist takes precedence over the allowlist.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     #[serde(default)]
@@ -133,7 +134,7 @@ pub struct ProviderConfig {
 /// selector. Variant string spellings must stay in lockstep with
 /// `SpecialRoute`'s `tag = "type"`; [`tests::special_route_kind_strings`]
 /// pins this.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum SpecialRouteKind {
     AnthropicV1Messages,
@@ -159,7 +160,7 @@ pub enum SpecialRouteKind {
 /// - URL-based types (`google_v1beta_models_generate_content`, `google_v1beta_models_stream_generate_content`,
 ///   `gcp_vertex_v1_models_generate_content`, `gcp_vertex_v1_models_stream_generate_content`):
 ///   model is extracted from the URL path between `/models/` and `:`.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SpecialRoute {
     AnthropicV1Messages {
@@ -371,8 +372,8 @@ pub enum SpecialRoute {
 impl SpecialRoute {
     /// Discriminant of this variant, used by the rate-limiter to match
     /// `special_route` scopes. The string spelling is guaranteed to match
-    /// the `serde(rename_all = "snake_case")` tag this enum serializes with,
-    /// so it stays in lockstep with [`SpecialRouteKind`].
+    /// the `serde(rename_all = "snake_case")` tag this enum deserializes
+    /// with, so it stays in lockstep with [`SpecialRouteKind`].
     pub fn kind(&self) -> SpecialRouteKind {
         match self {
             SpecialRoute::AnthropicV1Messages { .. } => SpecialRouteKind::AnthropicV1Messages,

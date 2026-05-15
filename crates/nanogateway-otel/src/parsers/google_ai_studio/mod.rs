@@ -487,8 +487,17 @@ pub fn parse_response(bytes: &[u8]) -> Loose<ResponseParts> {
 // Streaming aggregation
 // =============================================================================
 //
-// Gemini's streaming format is "each SSE `data:` event is a partial
-// `GenerateContentResponse`". The aggregator merges partials:
+// Gemini's streaming endpoint ships partial `GenerateContentResponse`s
+// in one of two wire formats:
+//
+// - **SSE** (`?alt=sse`): each `data:` event is a partial response,
+//   `data: {json}\n\n`. AI Studio + Vertex both serve this when asked.
+// - **JSON array** (default): the body is a single JSON array whose
+//   elements are partial responses, `[{partial}, {partial}, ...]`. Both
+//   APIs return this when `alt=sse` is omitted.
+//
+// We sniff the first non-whitespace byte (`[` → array; else SSE). After
+// the format is decoded, both paths merge partials the same way:
 //
 // - For each candidate (keyed by `index`):
 //   - role: take the first non-empty value
@@ -508,8 +517,8 @@ pub fn parse_streaming_response(bytes: &[u8]) -> Loose<ResponseParts> {
     loose_extract::<GeminiStreamAggregator, ResponseParts>(bytes)
 }
 
-/// Stage-1 mirror for the streaming SSE body. Collects partial
-/// `GeminiStreamEvent`s into an in-memory list; per-line JSON failures
+/// Stage-1 mirror for the streaming body. Collects partial
+/// `GeminiStreamEvent`s into an in-memory list; per-event JSON failures
 /// capture themselves via the active `ParseErrorScope`.
 #[derive(Debug, Default)]
 pub struct GeminiStreamAggregator {
@@ -518,6 +527,16 @@ pub struct GeminiStreamAggregator {
 
 impl LooseParseFromBytes for GeminiStreamAggregator {
     fn loose_parse(bytes: &[u8], _scope: &ParseErrorScope) -> Self {
+        if first_nonws_byte(bytes) == Some(b'[') {
+            Self::parse_json_array(bytes)
+        } else {
+            Self::parse_sse(bytes)
+        }
+    }
+}
+
+impl GeminiStreamAggregator {
+    fn parse_sse(bytes: &[u8]) -> Self {
         let sse_events = sse::parse_events(bytes);
         let mut events = Vec::new();
         for evt in sse_events {
@@ -540,6 +559,30 @@ impl LooseParseFromBytes for GeminiStreamAggregator {
         }
         Self { events }
     }
+
+    /// Parse the JSON-array variant. Element-by-element via `Vec<Value>`
+    /// so a single structurally-broken element doesn't sink the rest —
+    /// matches the per-event resilience of the SSE path.
+    fn parse_json_array(bytes: &[u8]) -> Self {
+        let Ok(raw): Result<Vec<Value>, _> = serde_json::from_slice(bytes) else {
+            ParseErr::capture_with_kind(ParseErrorKind::InvalidJson);
+            return Self::default();
+        };
+        let mut events = Vec::with_capacity(raw.len());
+        for elem in raw {
+            match serde_json::from_value::<GeminiStreamEvent>(elem) {
+                Ok(partial) => events.push(partial),
+                Err(_) => {
+                    ParseErr::capture_with_kind(ParseErrorKind::InvalidJson);
+                }
+            }
+        }
+        Self { events }
+    }
+}
+
+fn first_nonws_byte(bytes: &[u8]) -> Option<u8> {
+    bytes.iter().copied().find(|b| !b.is_ascii_whitespace())
 }
 
 impl IntoGenAi<ResponseParts> for GeminiStreamAggregator {
@@ -1235,6 +1278,84 @@ mod tests {
     #[test]
     fn streaming_no_events_returns_empty() {
         let loose = loose_chat_response(parse_streaming_response(b""));
+        assert!(loose.is_ok());
+        assert!(loose.value.messages.is_none());
+    }
+
+    // ---------- Streaming: JSON-array variant ----------
+    //
+    // Without `?alt=sse`, both AI Studio and Vertex's
+    // streamGenerateContent return a JSON array of partial
+    // `GenerateContentResponse`s rather than SSE events. The aggregator
+    // must merge those the same way as the SSE path.
+
+    #[test]
+    fn streaming_json_array_concatenates_text_across_elements() {
+        let bytes = br#"[
+            {"candidates":[{"content":{"role":"model","parts":[{"text":"To"}]},"index":0}]},
+            {"candidates":[{"content":{"role":"model","parts":[{"text":"kyo"}]},"index":0}]},
+            {"candidates":[{"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":1,"totalTokenCount":6}}
+        ]"#;
+        let loose = loose_chat_response(parse_streaming_response(bytes));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        let msgs = opt_ok(&loose.value.messages);
+        assert_eq!(msgs.len(), 1);
+        match &msgs[0].parts[0] {
+            GenAiPart::Text { content } => assert_eq!(content, "Tokyo"),
+            other => panic!("expected Text, got {other:?}"),
+        }
+        assert_eq!(msgs[0].finish_reason, GenAiKnownFinishReason::Stop.into());
+        assert_eq!(*opt_ok(&loose.value.usage.input), 5);
+    }
+
+    #[test]
+    fn streaming_json_array_with_leading_whitespace_still_detected() {
+        // Sniffer must skip whitespace before the `[`.
+        let bytes = b"\n  [{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\",\"index\":0}]}]";
+        let loose = loose_chat_response(parse_streaming_response(bytes));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        let msgs = opt_ok(&loose.value.messages);
+        assert_eq!(msgs.len(), 1);
+    }
+
+    #[test]
+    fn streaming_json_array_malformed_outer_records_error() {
+        // Outer body claims to be an array but isn't valid JSON.
+        let bytes = b"[ {not json} ]";
+        let loose = loose_chat_response(parse_streaming_response(bytes));
+        assert!(
+            loose
+                .errors
+                .iter()
+                .any(|e| matches!(e.kind, ParseErrorKind::InvalidJson)),
+            "expected InvalidJson, got: {:?}",
+            loose.errors
+        );
+    }
+
+    #[test]
+    fn streaming_json_array_malformed_element_records_error_but_continues() {
+        // One element is the wrong shape (a string, not an object); the
+        // other is a valid partial. Element-by-element parsing should
+        // keep the good one.
+        let bytes = br#"[
+            "not an event",
+            {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP","index":0}]}
+        ]"#;
+        let loose = loose_chat_response(parse_streaming_response(bytes));
+        let msgs = opt_ok(&loose.value.messages);
+        assert_eq!(msgs.len(), 1);
+        assert!(
+            loose
+                .errors
+                .iter()
+                .any(|e| matches!(e.kind, ParseErrorKind::InvalidJson))
+        );
+    }
+
+    #[test]
+    fn streaming_json_array_empty_returns_empty() {
+        let loose = loose_chat_response(parse_streaming_response(b"[]"));
         assert!(loose.is_ok());
         assert!(loose.value.messages.is_none());
     }

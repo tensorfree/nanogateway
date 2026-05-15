@@ -1,76 +1,246 @@
 //! `[rate_limiting]` configuration.
 //!
-//! Layout:
+//! Rate limiting is a structured tree. The position of a bucket in the
+//! tree determines what it applies to:
 //!
 //! ```text
-//! [rate_limiting]                   # top-level (enabled + rules)
-//! [rate_limiting.rules.<name>]      # one block per named rule
+//! rate_limiting
+//! ├── rules
+//! │   ├── global                  → bucket set applied to every request
+//! │   ├── workspaces.<ws>         → bucket set applied to requests from <ws>
+//! │   └── api_keys.<key>          → bucket set applied to requests using <key>
+//! └── defaults
+//!     ├── workspaces              → workspace-tier default (any unlisted ws)
+//!     │   └── <ws>.api_keys       → per-workspace api-key default
+//!     └── api_keys                → global api-key default
 //! ```
 //!
-//! Each rule lists one or more resource fields (e.g. `requests_per_minute = 100`
-//! or `tokens_per_hour = { capacity = 1_000_000, refill_rate = 100_000 }`) plus
-//! an optional `scope` array selecting which requests the rule applies to.
+//! Within any *bucket set* the keys are nested by `providers.<p>.models.<m>`,
+//! and the leaf entries live under `inference.*`:
+//!
+//! ```toml
+//! [rate_limiting.rules.global]
+//! inference.requests_per_minute = 100
+//! providers."openai".inference.tokens_per_hour = 1_000_000
+//! providers."openai".models."gpt-5-mini".inference.requests_per_day = 10
+//! ```
 //!
 //! ## Backend
 //!
 //! When `enabled = true` the gateway connects to a Valkey/Redis instance at
 //! startup using these environment variables:
 //!
-//! - `NANOGATEWAY_VALKEY_URL` &mdash; required (e.g. `redis://localhost:6379`)
-//! - `NANOGATEWAY_VALKEY_CONNECTION_POOL_SIZE` &mdash; optional, defaults to 10
-//! - `NANOGATEWAY_VALKEY_COMMAND_TIMEOUT_MS` &mdash; optional, defaults to 250
+//! - `NANOGATEWAY_VALKEY_URL` — required (e.g. `redis://localhost:6379`)
+//! - `NANOGATEWAY_VALKEY_CONNECTION_POOL_SIZE` — optional, defaults to 10
+//! - `NANOGATEWAY_VALKEY_COMMAND_TIMEOUT_MS` — optional, defaults to 250
 //!
-//! Missing URL or initial-connect failure is a hard startup error (fail-closed).
+//! Missing URL or initial-connect failure is a hard startup error
+//! (fail-closed).
 
-use crate::SpecialRouteKind;
 use crate::auth::AuthConfig;
-use crate::literal_or_regex::LiteralOrRegex;
-use crate::user_identifier::UserIdentifier;
-use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use serde::Deserialize;
+use serde::de::Error as _;
+use std::collections::HashMap;
+
+/// Reserved sub-key names that cannot be used as workspace, api-key,
+/// provider, or model names anywhere in the tree.
+pub const RESERVED_SUB_KEYS: &[&str] = &["inference", "providers", "models", "api_keys"];
 
 /// TOML shape for `[rate_limiting]`.
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RateLimitingConfig {
     /// Master switch. Off by default. Turning it on requires
     /// `NANOGATEWAY_VALKEY_URL` to be set at startup; otherwise the gateway
-    /// fails to start.
+    /// fails to start
     #[serde(default)]
     pub enabled: bool,
 
-    /// Named rules: `[rate_limiting.rules.<name>]`. Each entry is independent;
-    /// all matching rules are evaluated together at request time.
+    /// Explicit per-scope rules.
     #[serde(default)]
-    pub rules: HashMap<UserIdentifier, RateLimitingRule>,
+    pub rules: RateLimitingRules,
+
+    /// Fallback bucket sets consulted when no explicit rule applies.
+    #[serde(default)]
+    pub defaults: RateLimitingDefaults,
 }
 
-/// A single named rule. At least one resource field must be set when the rule
-/// is loaded at startup; absence of all resource fields is rejected by the
-/// validation pass in [`RateLimitingConfig::validate`].
-#[derive(Debug, Serialize)]
-pub struct RateLimitingRule {
-    pub buckets: Vec<RuleBucket>,
-    pub scope: Vec<RateLimitingScope>,
+/// `[rate_limiting.rules.*]`.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitingRules {
+    /// `rules.global` — bucket set applied to every request.
+    #[serde(default)]
+    pub global: BucketSet,
+
+    /// `rules.workspaces.<name>` — bucket sets keyed by workspace name.
+    #[serde(default)]
+    pub workspaces: HashMap<String, BucketSet>,
+
+    /// `rules.api_keys.<id>` — bucket sets keyed by api-key public id.
+    #[serde(default)]
+    pub api_keys: HashMap<String, BucketSet>,
 }
 
-/// One `(resource, interval)` slot inside a rule.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct RuleBucket {
-    pub resource: Resource,
-    pub interval: Interval,
-    pub spec: BucketSpec,
+/// `[rate_limiting.defaults.*]`.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitingDefaults {
+    /// `defaults.workspaces` — workspace-tier default plus per-workspace
+    /// api-key defaults nested below.
+    #[serde(default)]
+    pub workspaces: WorkspaceDefaults,
+
+    /// `defaults.api_keys` — global api-key default applied to any api-key
+    /// without a more specific rule or default.
+    #[serde(default)]
+    pub api_keys: BucketSet,
 }
 
-impl RuleBucket {
-    /// Resolves the bucket spec to a concrete capacity / refill rate.
-    pub fn bucket(&self) -> Bucket {
-        self.spec.resolve(self.interval)
+/// `[rate_limiting.defaults.workspaces]` is a dual-purpose node: its direct
+/// children `inference` / `providers` form a [`BucketSet`] applied to any
+/// workspace without an explicit `rules.workspaces.<ws>` entry; any other
+/// direct child is treated as a workspace name carrying per-workspace api-key
+/// defaults. [`Deserialize`] is implemented manually to split the flattened
+/// on-disk layout into the two halves.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WorkspaceDefaults {
+    /// Default workspace bucket set (from `inference.*` / `providers.*`
+    /// direct children).
+    pub bucket_set: BucketSet,
+
+    /// Per-workspace api-key default entries (other direct children).
+    pub per_workspace: HashMap<String, PerWorkspaceDefaults>,
+}
+
+/// `[rate_limiting.defaults.workspaces.<ws>.api_keys]`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PerWorkspaceDefaults {
+    /// Per-workspace api-key default bucket set.
+    #[serde(default)]
+    pub api_keys: BucketSet,
+}
+
+/// Recursive bucket set: top-level inference buckets plus per-provider /
+/// per-model sub-rules.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BucketSet {
+    /// Top-level inference buckets at this scope.
+    #[serde(default)]
+    pub inference: InferenceBuckets,
+
+    /// Per-provider sub-rules.
+    #[serde(default)]
+    pub providers: HashMap<String, ProviderBucketSet>,
+}
+
+impl BucketSet {
+    pub fn is_empty(&self) -> bool {
+        self.inference.is_empty() && self.providers.is_empty()
     }
 }
 
-/// Resource kind that a rule meters.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Hash)]
+/// One provider entry inside a [`BucketSet`].
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderBucketSet {
+    /// Provider-scoped inference buckets.
+    #[serde(default)]
+    pub inference: InferenceBuckets,
+
+    /// Per-model sub-rules.
+    #[serde(default)]
+    pub models: HashMap<String, ModelBucketSet>,
+}
+
+impl ProviderBucketSet {
+    pub fn is_empty(&self) -> bool {
+        self.inference.is_empty() && self.models.is_empty()
+    }
+}
+
+/// One model entry inside a [`ProviderBucketSet`].
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelBucketSet {
+    /// Model-scoped inference buckets.
+    #[serde(default)]
+    pub inference: InferenceBuckets,
+}
+
+impl ModelBucketSet {
+    pub fn is_empty(&self) -> bool {
+        self.inference.is_empty()
+    }
+}
+
+/// Concrete `(resource, interval)` slots. Twelve optional fields — two
+/// resources (`requests`, `tokens`) × six intervals.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InferenceBuckets {
+    #[serde(default)]
+    pub requests_per_second: Option<BucketSpec>,
+    #[serde(default)]
+    pub requests_per_minute: Option<BucketSpec>,
+    #[serde(default)]
+    pub requests_per_hour: Option<BucketSpec>,
+    #[serde(default)]
+    pub requests_per_day: Option<BucketSpec>,
+    #[serde(default)]
+    pub requests_per_week: Option<BucketSpec>,
+    #[serde(default)]
+    pub requests_per_month: Option<BucketSpec>,
+
+    #[serde(default)]
+    pub tokens_per_second: Option<BucketSpec>,
+    #[serde(default)]
+    pub tokens_per_minute: Option<BucketSpec>,
+    #[serde(default)]
+    pub tokens_per_hour: Option<BucketSpec>,
+    #[serde(default)]
+    pub tokens_per_day: Option<BucketSpec>,
+    #[serde(default)]
+    pub tokens_per_week: Option<BucketSpec>,
+    #[serde(default)]
+    pub tokens_per_month: Option<BucketSpec>,
+}
+
+impl InferenceBuckets {
+    pub fn is_empty(&self) -> bool {
+        let InferenceBuckets {
+            requests_per_second,
+            requests_per_minute,
+            requests_per_hour,
+            requests_per_day,
+            requests_per_week,
+            requests_per_month,
+            tokens_per_second,
+            tokens_per_minute,
+            tokens_per_hour,
+            tokens_per_day,
+            tokens_per_week,
+            tokens_per_month,
+        } = self;
+        requests_per_second.is_none()
+            && requests_per_minute.is_none()
+            && requests_per_hour.is_none()
+            && requests_per_day.is_none()
+            && requests_per_week.is_none()
+            && requests_per_month.is_none()
+            && tokens_per_second.is_none()
+            && tokens_per_minute.is_none()
+            && tokens_per_hour.is_none()
+            && tokens_per_day.is_none()
+            && tokens_per_week.is_none()
+            && tokens_per_month.is_none()
+    }
+}
+
+/// Resource kind that a rate-limit bucket meters.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Resource {
     Requests,
@@ -88,7 +258,7 @@ impl Resource {
 
 /// Refill interval. Time windows are aligned to wall-clock boundaries
 /// (UTC): hour=HH:00, day=00:00, week=Monday 00:00, month=1st 00:00.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Interval {
     Second,
@@ -118,14 +288,14 @@ impl Interval {
 /// and expands to `{ capacity = 100, refill_rate = 100 }`. The full table
 /// form decouples burst capacity from steady-state refill:
 /// `tokens_per_minute = { capacity = 100_000, refill_rate = 10_000 }`.
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum BucketSpec {
     Shorthand(u64),
     Expanded(ExpandedBucket),
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ExpandedBucket {
     pub capacity: u64,
@@ -155,1108 +325,894 @@ impl BucketSpec {
             },
         }
     }
-}
 
-/// One element of a rule's `scope` array. Exactly one scope kind per entry —
-/// validated at parse time via [`RawRateLimitingScope::try_into`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(untagged)]
-pub enum RateLimitingScope {
-    Tag {
-        tag_key: String,
-        tag_value: TagValue,
-    },
-    Workspace {
-        workspace: WorkspaceValue,
-    },
-    ApiKey {
-        api_key_public_id: ApiKeyValue,
-    },
-    Provider {
-        provider: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        model: Option<String>,
-    },
-    SpecialRoute {
-        special_route: SpecialRouteKind,
-    },
-    CustomRoute {
-        custom_route: LiteralOrRegex,
-    },
-}
-
-/// Discriminant identifying which scope kind a [`RateLimitingScope`] is. Used
-/// by validation to detect duplicate scope kinds within a single rule (all
-/// kinds except [`ScopeKind::Tag`] must be unique per rule).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ScopeKind {
-    Tag,
-    Workspace,
-    ApiKey,
-    Provider,
-    SpecialRoute,
-    CustomRoute,
-}
-
-impl RateLimitingScope {
-    pub fn kind(&self) -> ScopeKind {
+    pub fn capacity(&self) -> u64 {
         match self {
-            RateLimitingScope::Tag { .. } => ScopeKind::Tag,
-            RateLimitingScope::Workspace { .. } => ScopeKind::Workspace,
-            RateLimitingScope::ApiKey { .. } => ScopeKind::ApiKey,
-            RateLimitingScope::Provider { .. } => ScopeKind::Provider,
-            RateLimitingScope::SpecialRoute { .. } => ScopeKind::SpecialRoute,
-            RateLimitingScope::CustomRoute { .. } => ScopeKind::CustomRoute,
+            BucketSpec::Shorthand(n) => *n,
+            BucketSpec::Expanded(e) => e.capacity,
         }
     }
 
-    /// If this scope can only be evaluated for an authenticated request,
-    /// returns the TOML field name used inside the scope entry (e.g.
-    /// `"api_key_public_id"`); returns `None` otherwise. The exhaustive
-    /// match forces every new variant to opt in or out explicitly, and the
-    /// returned string drives `validate`'s error message so the field name
-    /// stays in sync with the data.
-    pub fn auth_required_field(&self) -> Option<&'static str> {
+    pub fn refill_rate(&self) -> u64 {
         match self {
-            RateLimitingScope::ApiKey { .. } => Some("api_key_public_id"),
-            RateLimitingScope::Tag { .. }
-            | RateLimitingScope::Workspace { .. }
-            | RateLimitingScope::Provider { .. }
-            | RateLimitingScope::SpecialRoute { .. }
-            | RateLimitingScope::CustomRoute { .. } => None,
+            BucketSpec::Shorthand(n) => *n,
+            BucketSpec::Expanded(e) => e.refill_rate,
         }
     }
 }
 
-const SENTINEL_EACH: &str = "tensorzero::each";
-const SENTINEL_TOTAL: &str = "tensorzero::total";
+// --- WorkspaceDefaults custom deserialization ------------------------------
 
-/// Value selector for `tag_value`. Tags are the only scope that admits the
-/// `::total` sentinel (per spec).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TagValue {
-    /// Match any value; each distinct value gets its own bucket.
-    Each,
-    /// Match any value; all values share one bucket.
-    Total,
-    /// Match this exact value.
-    Concrete(String),
-}
-
-/// Value selector for `workspace`. Supports `::each` but not `::total`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WorkspaceValue {
-    Each,
-    Concrete(String),
-}
-
-/// Value selector for `api_key_public_id`. Supports `::each` but not `::total`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ApiKeyValue {
-    Each,
-    Concrete(String),
-}
-
-impl<'de> Deserialize<'de> for TagValue {
+/// Reads [`WorkspaceDefaults`] from a TOML table that mixes `inference` /
+/// `providers` (bucket-set fields) with arbitrary workspace names
+/// (per-workspace sub-tables).
+impl<'de> Deserialize<'de> for WorkspaceDefaults {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        let s = String::deserialize(deserializer)?;
-        Ok(match s.as_str() {
-            SENTINEL_EACH => TagValue::Each,
-            SENTINEL_TOTAL => TagValue::Total,
-            _ => TagValue::Concrete(s),
+        // Parse the whole node as a TOML value, then split it into the
+        // bucket-set fields (`inference`, `providers`) and the per-workspace
+        // entries (everything else). Two deserialization passes keeps the
+        // serde-derive on `BucketSet` and `PerWorkspaceDefaults` usable
+        // verbatim.
+        let raw = toml::value::Table::deserialize(deserializer)?;
+
+        let mut bucket_table = toml::value::Table::new();
+        let mut per_workspace_entries: HashMap<String, toml::Value> = HashMap::new();
+
+        for (key, val) in raw {
+            match key.as_str() {
+                "inference" | "providers" => {
+                    bucket_table.insert(key, val);
+                }
+                _ => {
+                    if RESERVED_SUB_KEYS.contains(&key.as_str()) {
+                        return Err(D::Error::custom(format!(
+                            "workspace name `{key}` collides with reserved sub-key; \
+                             rename the workspace",
+                        )));
+                    }
+                    per_workspace_entries.insert(key, val);
+                }
+            }
+        }
+
+        let bucket_set: BucketSet = toml::Value::Table(bucket_table)
+            .try_into()
+            .map_err(D::Error::custom)?;
+
+        let per_workspace = per_workspace_entries
+            .into_iter()
+            .map(|(name, value)| {
+                let entry: PerWorkspaceDefaults = value.try_into().map_err(D::Error::custom)?;
+                Ok((name, entry))
+            })
+            .collect::<Result<HashMap<_, _>, D::Error>>()?;
+
+        Ok(WorkspaceDefaults {
+            bucket_set,
+            per_workspace,
         })
     }
 }
 
-impl Serialize for TagValue {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(match self {
-            TagValue::Each => SENTINEL_EACH,
-            TagValue::Total => SENTINEL_TOTAL,
-            TagValue::Concrete(s) => s.as_str(),
-        })
+// --- Validation ------------------------------------------------------------
+
+impl RateLimitingConfig {
+    /// Cross-field validation. Called from `Config::from_file` after parsing.
+    ///
+    /// Hard errors (returned as `Err`):
+    /// - A bucket with `refill_rate > capacity`.
+    /// - A workspace / api-key / provider / model name collides with a
+    ///   reserved sub-key.
+    ///
+    /// Soft warnings (emitted via `tracing::warn!` at the point of detection):
+    /// - `auth.required = false` but workspace / api-key rules are configured.
+    /// - Per-workspace api-key default whose workspace has neither an
+    ///   explicit `rules.workspaces.<ws>` entry nor a `defaults.workspaces`
+    ///   fallback bucket set (orphaned structure).
+    /// - Buckets dominated by an ancestor (the ancestor will always trip
+    ///   first; the narrower bucket is dead config).
+    pub fn validate(&self, auth: &AuthConfig) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+
+        // Hard-error walks: refill_rate <= capacity, reserved names. Walk
+        // every bucket set in the tree and check leaves.
+        for (label, bucket_set) in self.iter_bucket_sets() {
+            check_bucket_set(&label, bucket_set)?;
+        }
+        check_reserved_names(self)?;
+
+        if !auth.required {
+            warn_auth_disabled(self);
+        }
+        warn_orphaned_workspaces(self);
+        warn_dominated_buckets(self);
+
+        Ok(())
+    }
+
+    /// Iterate over `(label, &BucketSet)` for every bucket set in the tree.
+    /// The label is a stable human-readable path used in error / warning
+    /// messages, e.g. `"rules.global"`,
+    /// `"defaults.workspaces.acme.api_keys"`.
+    fn iter_bucket_sets(&self) -> Vec<(String, &BucketSet)> {
+        let mut out = Vec::new();
+        out.push(("rules.global".to_owned(), &self.rules.global));
+        for (ws, b) in &self.rules.workspaces {
+            out.push((format!("rules.workspaces.{ws}"), b));
+        }
+        for (key, b) in &self.rules.api_keys {
+            out.push((format!("rules.api_keys.{key}"), b));
+        }
+        out.push((
+            "defaults.workspaces".to_owned(),
+            &self.defaults.workspaces.bucket_set,
+        ));
+        for (ws, pwd) in &self.defaults.workspaces.per_workspace {
+            out.push((format!("defaults.workspaces.{ws}.api_keys"), &pwd.api_keys));
+        }
+        out.push(("defaults.api_keys".to_owned(), &self.defaults.api_keys));
+        out
     }
 }
 
-impl<'de> Deserialize<'de> for WorkspaceValue {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.as_str() {
-            SENTINEL_EACH => Ok(WorkspaceValue::Each),
-            SENTINEL_TOTAL => Err(serde::de::Error::custom(
-                "`workspace` does not support `tensorzero::total` — omit the scope to apply across all workspaces",
-            )),
-            "" => Err(serde::de::Error::custom(
-                "`workspace` must be a non-empty string",
-            )),
-            _ => Ok(WorkspaceValue::Concrete(s)),
-        }
-    }
-}
-
-impl Serialize for WorkspaceValue {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(match self {
-            WorkspaceValue::Each => SENTINEL_EACH,
-            WorkspaceValue::Concrete(s) => s.as_str(),
-        })
-    }
-}
-
-impl<'de> Deserialize<'de> for ApiKeyValue {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        match s.as_str() {
-            SENTINEL_EACH => Ok(ApiKeyValue::Each),
-            SENTINEL_TOTAL => Err(serde::de::Error::custom(
-                "`api_key_public_id` does not support `tensorzero::total` — omit the scope to apply across all api keys",
-            )),
-            "" => Err(serde::de::Error::custom(
-                "`api_key_public_id` must be a non-empty string",
-            )),
-            _ => Ok(ApiKeyValue::Concrete(s)),
-        }
-    }
-}
-
-impl Serialize for ApiKeyValue {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(match self {
-            ApiKeyValue::Each => SENTINEL_EACH,
-            ApiKeyValue::Concrete(s) => s.as_str(),
-        })
-    }
-}
-
-// --- Deserialization: RateLimitingRule via Raw* + TryFrom ---
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawRateLimitingRule {
-    #[serde(default)]
-    requests_per_second: Option<BucketSpec>,
-    #[serde(default)]
-    requests_per_minute: Option<BucketSpec>,
-    #[serde(default)]
-    requests_per_hour: Option<BucketSpec>,
-    #[serde(default)]
-    requests_per_day: Option<BucketSpec>,
-    #[serde(default)]
-    requests_per_week: Option<BucketSpec>,
-    #[serde(default)]
-    requests_per_month: Option<BucketSpec>,
-    #[serde(default)]
-    tokens_per_second: Option<BucketSpec>,
-    #[serde(default)]
-    tokens_per_minute: Option<BucketSpec>,
-    #[serde(default)]
-    tokens_per_hour: Option<BucketSpec>,
-    #[serde(default)]
-    tokens_per_day: Option<BucketSpec>,
-    #[serde(default)]
-    tokens_per_week: Option<BucketSpec>,
-    #[serde(default)]
-    tokens_per_month: Option<BucketSpec>,
-    #[serde(default)]
-    scope: Vec<RawRateLimitingScope>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawRateLimitingScope {
-    #[serde(default)]
-    tag_key: Option<String>,
-    #[serde(default)]
-    tag_value: Option<TagValue>,
-    #[serde(default)]
-    workspace: Option<WorkspaceValue>,
-    #[serde(default)]
-    api_key_public_id: Option<ApiKeyValue>,
-    #[serde(default)]
-    provider: Option<String>,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    special_route: Option<SpecialRouteKind>,
-    #[serde(default)]
-    custom_route: Option<LiteralOrRegex>,
-}
-
-impl<'de> Deserialize<'de> for RateLimitingRule {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = RawRateLimitingRule::deserialize(deserializer)?;
-        raw.try_into().map_err(serde::de::Error::custom)
-    }
-}
-
-impl TryFrom<RawRateLimitingScope> for RateLimitingScope {
-    type Error = String;
-
-    fn try_from(raw: RawRateLimitingScope) -> Result<Self, Self::Error> {
-        // Destructure so adding a new field to `RawRateLimitingScope` forces an
-        // update here (and to the `kinds` list below).
-        let RawRateLimitingScope {
-            tag_key,
-            tag_value,
-            workspace,
-            api_key_public_id,
-            provider,
-            model,
-            special_route,
-            custom_route,
-        } = raw;
-
-        // `model` only makes sense alongside `provider`.
-        if model.is_some() && provider.is_none() {
-            return Err("`model` requires `provider` in the same scope entry".into());
-        }
-
-        // The non-tag scope kinds are mutually exclusive within a single entry;
-        // `model` is allowed alongside `provider`.
-        let mut kinds: Vec<&'static str> = Vec::new();
-        let has_tag = tag_key.is_some() || tag_value.is_some();
-        if has_tag {
-            kinds.push("tag_key/tag_value");
-        }
-        if workspace.is_some() {
-            kinds.push("workspace");
-        }
-        if api_key_public_id.is_some() {
-            kinds.push("api_key_public_id");
-        }
-        if provider.is_some() {
-            kinds.push("provider");
-        }
-        if special_route.is_some() {
-            kinds.push("special_route");
-        }
-        if custom_route.is_some() {
-            kinds.push("custom_route");
-        }
-        if kinds.is_empty() {
-            return Err("scope entry has no fields".into());
-        }
-        if kinds.len() > 1 {
+/// Hard-error walk over one bucket set. Rejects `refill_rate > capacity`
+/// and reserved provider/model names.
+fn check_bucket_set(label: &str, set: &BucketSet) -> Result<(), String> {
+    check_inference_buckets(label, &set.inference)?;
+    for (provider, p) in &set.providers {
+        if RESERVED_SUB_KEYS.contains(&provider.as_str()) {
             return Err(format!(
-                "scope entry mixes incompatible fields: {}",
-                kinds.join(", ")
+                "at `{label}`: provider name `{provider}` collides with reserved sub-key; \
+                 rename the provider",
             ));
         }
-
-        if has_tag {
-            let tag_key =
-                tag_key.ok_or("`tag_value` requires `tag_key` in the same scope entry")?;
-            let tag_value =
-                tag_value.ok_or("`tag_key` requires `tag_value` in the same scope entry")?;
-            if tag_key.is_empty() {
-                return Err("`tag_key` must be a non-empty string".into());
+        let p_label = format!("{label}.providers.{provider}");
+        check_inference_buckets(&p_label, &p.inference)?;
+        for (model, m) in &p.models {
+            if RESERVED_SUB_KEYS.contains(&model.as_str()) {
+                return Err(format!(
+                    "at `{p_label}`: model name `{model}` collides with reserved sub-key; \
+                     rename the model",
+                ));
             }
-            return Ok(RateLimitingScope::Tag { tag_key, tag_value });
+            let m_label = format!("{p_label}.models.{model}");
+            check_inference_buckets(&m_label, &m.inference)?;
         }
-        if let Some(workspace) = workspace {
-            return Ok(RateLimitingScope::Workspace { workspace });
-        }
-        if let Some(api_key_public_id) = api_key_public_id {
-            return Ok(RateLimitingScope::ApiKey { api_key_public_id });
-        }
-        if let Some(provider) = provider {
-            if provider.is_empty() {
-                return Err("`provider` must be a non-empty string".into());
-            }
-            if let Some(ref m) = model
-                && m.is_empty()
-            {
-                return Err("`model` must be a non-empty string".into());
-            }
-            return Ok(RateLimitingScope::Provider { provider, model });
-        }
-        if let Some(special_route) = special_route {
-            return Ok(RateLimitingScope::SpecialRoute { special_route });
-        }
-        if let Some(custom_route) = custom_route {
-            return Ok(RateLimitingScope::CustomRoute { custom_route });
-        }
-        // Unreachable: kinds was non-empty and we matched all six branches.
-        Err("internal error: scope had a recognized field but matched no branch".into())
     }
+    Ok(())
 }
 
-impl<'de> Deserialize<'de> for RateLimitingScope {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
+fn check_inference_buckets(label: &str, inf: &InferenceBuckets) -> Result<(), String> {
+    for (name, spec, _, _) in iter_resource_intervals(inf) {
+        if let BucketSpec::Expanded(e) = spec
+            && e.refill_rate > e.capacity
+        {
+            return Err(format!(
+                "at `{label}.inference.{name}`: refill_rate ({}) must not exceed capacity ({})",
+                e.refill_rate, e.capacity,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_reserved_names(cfg: &RateLimitingConfig) -> Result<(), String> {
+    for ws in cfg.rules.workspaces.keys() {
+        if RESERVED_SUB_KEYS.contains(&ws.as_str()) {
+            return Err(format!(
+                "workspace name `{ws}` in `rules.workspaces` collides with reserved sub-key",
+            ));
+        }
+    }
+    for key in cfg.rules.api_keys.keys() {
+        if RESERVED_SUB_KEYS.contains(&key.as_str()) {
+            return Err(format!(
+                "api-key name `{key}` in `rules.api_keys` collides with reserved sub-key",
+            ));
+        }
+    }
+    // `defaults.workspaces` reserved-name check happens during deserialization
+    // (see the custom `Deserialize` for `WorkspaceDefaults`).
+    Ok(())
+}
+
+fn warn_auth_disabled(cfg: &RateLimitingConfig) {
+    if !cfg.rules.workspaces.is_empty() {
+        tracing::warn!(
+            "rate-limiting config: `auth.required = false` but `rules.workspaces` is configured; \
+             those rules will be ignored at runtime"
+        );
+    }
+    if !cfg.rules.api_keys.is_empty() {
+        tracing::warn!(
+            "rate-limiting config: `auth.required = false` but `rules.api_keys` is configured; \
+             those rules will be ignored at runtime"
+        );
+    }
+    if !cfg.defaults.workspaces.bucket_set.is_empty()
+        || !cfg.defaults.workspaces.per_workspace.is_empty()
     {
-        let raw = RawRateLimitingScope::deserialize(deserializer)?;
-        raw.try_into().map_err(serde::de::Error::custom)
+        tracing::warn!(
+            "rate-limiting config: `auth.required = false` but `defaults.workspaces` is configured; \
+             those defaults will be ignored at runtime"
+        );
+    }
+    if !cfg.defaults.api_keys.is_empty() {
+        tracing::warn!(
+            "rate-limiting config: `auth.required = false` but `defaults.api_keys` is configured; \
+             this default will be ignored at runtime"
+        );
     }
 }
 
-impl TryFrom<RawRateLimitingRule> for RateLimitingRule {
-    type Error = String;
-
-    fn try_from(raw: RawRateLimitingRule) -> Result<Self, Self::Error> {
-        let buckets = collect_buckets(&raw);
-
-        // Convert scopes and validate uniqueness of non-tag scope kinds and
-        // uniqueness of tag_keys across tag scopes.
-        let scope = raw
-            .scope
-            .into_iter()
-            .map(RateLimitingScope::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut seen_non_tag: HashSet<ScopeKind> = HashSet::new();
-        let mut seen_tag_keys: HashSet<&str> = HashSet::new();
-        for s in &scope {
-            match s {
-                RateLimitingScope::Tag { tag_key, .. } => {
-                    if !seen_tag_keys.insert(tag_key.as_str()) {
-                        return Err(format!(
-                            "duplicate tag_key `{tag_key}` in rule scope; each tag_key may appear at most once per rule",
-                        ));
-                    }
-                }
-                other => {
-                    let k = other.kind();
-                    if !seen_non_tag.insert(k) {
-                        return Err(format!(
-                            "duplicate scope kind `{k:?}` in rule; each non-tag scope may appear at most once per rule",
-                        ));
-                    }
-                }
-            }
+fn warn_orphaned_workspaces(cfg: &RateLimitingConfig) {
+    // Per-workspace api-key defaults whose workspace has no `rules.workspaces.<ws>`
+    // AND no `defaults.workspaces` bucket set look orphaned. They still fire at
+    // runtime (the api-key tier resolves independently of the workspace tier),
+    // but the shape often signals a typo in the workspace name.
+    if !cfg.defaults.workspaces.bucket_set.is_empty() {
+        return;
+    }
+    for ws in cfg.defaults.workspaces.per_workspace.keys() {
+        if !cfg.rules.workspaces.contains_key(ws) {
+            tracing::warn!(
+                "rate-limiting config: `defaults.workspaces.{ws}.api_keys` is set but workspace `{ws}` has no \
+                 `rules.workspaces.{ws}` entry and no `defaults.workspaces` fallback exists; \
+                 the api-key default still fires for keys in `{ws}` — confirm the workspace name is correct",
+            );
         }
-
-        Ok(RateLimitingRule { buckets, scope })
     }
 }
 
-/// Flatten the per-`Resource × Interval` `requests_per_*` / `tokens_per_*`
-/// fields on a raw rule into a single `Vec<RuleBucket>`, skipping fields the
-/// user left unset.
-fn collect_buckets(raw: &RawRateLimitingRule) -> Vec<RuleBucket> {
-    // Destructure so adding a new `<resource>_per_<interval>` field to
-    // `RawRateLimitingRule` forces an update here.
-    let RawRateLimitingRule {
-        requests_per_second,
-        requests_per_minute,
-        requests_per_hour,
-        requests_per_day,
-        requests_per_week,
-        requests_per_month,
-        tokens_per_second,
-        tokens_per_minute,
-        tokens_per_hour,
-        tokens_per_day,
-        tokens_per_week,
-        tokens_per_month,
-        scope: _,
-    } = raw;
+// --- Dominated-bucket check ------------------------------------------------
 
-    let mut out = Vec::with_capacity(2);
-    let push = |out: &mut Vec<RuleBucket>,
-                spec: &Option<BucketSpec>,
-                resource: Resource,
-                interval: Interval| {
-        if let Some(spec) = spec {
-            out.push(RuleBucket {
-                resource,
-                interval,
-                spec: spec.clone(),
-            });
-        }
-    };
-    push(
+/// Tier identifier used by the dominance check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tier {
+    Global,
+    Workspace(String),
+    WorkspaceDefault,
+    ApiKey(String),
+    ApiKeyDefaultForWorkspace(String),
+    ApiKeyDefault,
+}
+
+/// Scope path inside a bucket set: top-level, provider, or provider/model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScopePath {
+    None,
+    Provider(String),
+    ProviderModel(String, String),
+}
+
+/// One bucket flattened out of the tree with everything needed for dominance
+/// comparison.
+#[derive(Debug, Clone)]
+struct FlatBucket {
+    tier: Tier,
+    scope: ScopePath,
+    resource: Resource,
+    interval: Interval,
+    capacity: u64,
+    refill_rate: u64,
+    /// Human-readable path used in warning messages.
+    label: String,
+}
+
+fn flatten_buckets(cfg: &RateLimitingConfig) -> Vec<FlatBucket> {
+    let mut out = Vec::new();
+    flatten_bucket_set(Tier::Global, "rules.global", &cfg.rules.global, &mut out);
+    for (ws, b) in &cfg.rules.workspaces {
+        flatten_bucket_set(
+            Tier::Workspace(ws.clone()),
+            &format!("rules.workspaces.{ws}"),
+            b,
+            &mut out,
+        );
+    }
+    for (key, b) in &cfg.rules.api_keys {
+        flatten_bucket_set(
+            Tier::ApiKey(key.clone()),
+            &format!("rules.api_keys.{key}"),
+            b,
+            &mut out,
+        );
+    }
+    flatten_bucket_set(
+        Tier::WorkspaceDefault,
+        "defaults.workspaces",
+        &cfg.defaults.workspaces.bucket_set,
         &mut out,
-        requests_per_second,
-        Resource::Requests,
-        Interval::Second,
     );
-    push(
+    for (ws, pwd) in &cfg.defaults.workspaces.per_workspace {
+        flatten_bucket_set(
+            Tier::ApiKeyDefaultForWorkspace(ws.clone()),
+            &format!("defaults.workspaces.{ws}.api_keys"),
+            &pwd.api_keys,
+            &mut out,
+        );
+    }
+    flatten_bucket_set(
+        Tier::ApiKeyDefault,
+        "defaults.api_keys",
+        &cfg.defaults.api_keys,
         &mut out,
-        requests_per_minute,
-        Resource::Requests,
-        Interval::Minute,
-    );
-    push(
-        &mut out,
-        requests_per_hour,
-        Resource::Requests,
-        Interval::Hour,
-    );
-    push(
-        &mut out,
-        requests_per_day,
-        Resource::Requests,
-        Interval::Day,
-    );
-    push(
-        &mut out,
-        requests_per_week,
-        Resource::Requests,
-        Interval::Week,
-    );
-    push(
-        &mut out,
-        requests_per_month,
-        Resource::Requests,
-        Interval::Month,
-    );
-    push(
-        &mut out,
-        tokens_per_second,
-        Resource::Tokens,
-        Interval::Second,
-    );
-    push(
-        &mut out,
-        tokens_per_minute,
-        Resource::Tokens,
-        Interval::Minute,
-    );
-    push(&mut out, tokens_per_hour, Resource::Tokens, Interval::Hour);
-    push(&mut out, tokens_per_day, Resource::Tokens, Interval::Day);
-    push(&mut out, tokens_per_week, Resource::Tokens, Interval::Week);
-    push(
-        &mut out,
-        tokens_per_month,
-        Resource::Tokens,
-        Interval::Month,
     );
     out
 }
 
-impl RateLimitingConfig {
-    /// Cross-field validation. Called from `Config::from_file` after parsing.
-    /// Backend reachability (i.e. that `NANOGATEWAY_VALKEY_URL` is set and
-    /// the gateway can connect) is checked separately during startup, in
-    /// `nanogateway::main`, so this stays a pure-config validation here.
-    ///
-    /// Cross-section invariants checked here:
-    /// - Any rule whose scope can only be evaluated for authenticated
-    ///   requests (see [`RateLimitingScope::auth_required_field`]) requires
-    ///   `auth.required = true`. The matching runtime guard in
-    ///   `nanogateway-rate-limiting::scope` fails closed if this invariant
-    ///   is ever violated.
-    pub fn validate(&self, auth: &AuthConfig) -> Result<(), String> {
-        if !self.enabled {
-            // Rules can be present but inert; skip strict validation.
-            return Ok(());
+fn flatten_bucket_set(tier: Tier, label_prefix: &str, set: &BucketSet, out: &mut Vec<FlatBucket>) {
+    push_inference(&tier, ScopePath::None, label_prefix, &set.inference, out);
+    for (provider, p) in &set.providers {
+        let p_label = format!("{label_prefix}.providers.{provider}");
+        push_inference(
+            &tier,
+            ScopePath::Provider(provider.clone()),
+            &p_label,
+            &p.inference,
+            out,
+        );
+        for (model, m) in &p.models {
+            let m_label = format!("{p_label}.models.{model}");
+            push_inference(
+                &tier,
+                ScopePath::ProviderModel(provider.clone(), model.clone()),
+                &m_label,
+                &m.inference,
+                out,
+            );
         }
-        for (name, rule) in &self.rules {
-            if rule.buckets.is_empty() {
-                return Err(format!(
-                    "rate-limiting rule `{name}` has no resource limits (set at least one `requests_per_X` or `tokens_per_X`)",
-                ));
+    }
+}
+
+fn push_inference(
+    tier: &Tier,
+    scope: ScopePath,
+    label_prefix: &str,
+    inf: &InferenceBuckets,
+    out: &mut Vec<FlatBucket>,
+) {
+    for (name, spec, resource, interval) in iter_resource_intervals(inf) {
+        let bucket = spec.resolve(interval);
+        out.push(FlatBucket {
+            tier: tier.clone(),
+            scope: scope.clone(),
+            resource,
+            interval,
+            capacity: bucket.capacity,
+            refill_rate: bucket.refill_rate,
+            label: format!("{label_prefix}.inference.{name}"),
+        });
+    }
+}
+
+impl InferenceBuckets {
+    /// Iterate over every configured bucket as
+    /// `(field_name, spec, resource, interval)`.
+    pub fn iter_configured(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, &BucketSpec, Resource, Interval)> {
+        iter_resource_intervals(self).into_iter()
+    }
+}
+
+fn iter_resource_intervals(
+    inf: &InferenceBuckets,
+) -> Vec<(&'static str, &BucketSpec, Resource, Interval)> {
+    let entries: [(&'static str, &Option<BucketSpec>, Resource, Interval); 12] = [
+        (
+            "requests_per_second",
+            &inf.requests_per_second,
+            Resource::Requests,
+            Interval::Second,
+        ),
+        (
+            "requests_per_minute",
+            &inf.requests_per_minute,
+            Resource::Requests,
+            Interval::Minute,
+        ),
+        (
+            "requests_per_hour",
+            &inf.requests_per_hour,
+            Resource::Requests,
+            Interval::Hour,
+        ),
+        (
+            "requests_per_day",
+            &inf.requests_per_day,
+            Resource::Requests,
+            Interval::Day,
+        ),
+        (
+            "requests_per_week",
+            &inf.requests_per_week,
+            Resource::Requests,
+            Interval::Week,
+        ),
+        (
+            "requests_per_month",
+            &inf.requests_per_month,
+            Resource::Requests,
+            Interval::Month,
+        ),
+        (
+            "tokens_per_second",
+            &inf.tokens_per_second,
+            Resource::Tokens,
+            Interval::Second,
+        ),
+        (
+            "tokens_per_minute",
+            &inf.tokens_per_minute,
+            Resource::Tokens,
+            Interval::Minute,
+        ),
+        (
+            "tokens_per_hour",
+            &inf.tokens_per_hour,
+            Resource::Tokens,
+            Interval::Hour,
+        ),
+        (
+            "tokens_per_day",
+            &inf.tokens_per_day,
+            Resource::Tokens,
+            Interval::Day,
+        ),
+        (
+            "tokens_per_week",
+            &inf.tokens_per_week,
+            Resource::Tokens,
+            Interval::Week,
+        ),
+        (
+            "tokens_per_month",
+            &inf.tokens_per_month,
+            Resource::Tokens,
+            Interval::Month,
+        ),
+    ];
+    entries
+        .into_iter()
+        .filter_map(|(name, opt, r, i)| opt.as_ref().map(|spec| (name, spec, r, i)))
+        .collect()
+}
+
+/// `true` when `a`'s matching set is a superset of `b`'s: a request that
+/// fires `b` also fires `a`. Restricted to relationships we can prove at
+/// startup (no workspace↔api-key mapping is known here, so cross-tier checks
+/// between explicit workspace and api-key rules are skipped).
+fn tier_dominates(a: &Tier, b: &Tier, rules: &RateLimitingRules) -> bool {
+    match (a, b) {
+        (Tier::Global, _) => true,
+        (a, b) if a == b => true,
+        (Tier::Workspace(a_ws), Tier::ApiKeyDefaultForWorkspace(b_ws)) => a_ws == b_ws,
+        (Tier::WorkspaceDefault, Tier::ApiKeyDefaultForWorkspace(ws)) => {
+            !rules.workspaces.contains_key(ws)
+        }
+        _ => false,
+    }
+}
+
+/// `true` when `a`'s scope path covers `b`'s. `None` (top-level) covers
+/// everything; `Provider(P)` covers `Provider(P)` and `ProviderModel(P, _)`;
+/// `ProviderModel(P, M)` covers only itself.
+fn scope_dominates(a: &ScopePath, b: &ScopePath) -> bool {
+    match (a, b) {
+        (ScopePath::None, _) => true,
+        (ScopePath::Provider(a_p), ScopePath::Provider(b_p)) => a_p == b_p,
+        (ScopePath::Provider(a_p), ScopePath::ProviderModel(b_p, _)) => a_p == b_p,
+        (ScopePath::ProviderModel(a_p, a_m), ScopePath::ProviderModel(b_p, b_m)) => {
+            a_p == b_p && a_m == b_m
+        }
+        _ => false,
+    }
+}
+
+fn warn_dominated_buckets(cfg: &RateLimitingConfig) {
+    let flat = flatten_buckets(cfg);
+    for (i, b) in flat.iter().enumerate() {
+        for (j, a) in flat.iter().enumerate() {
+            if i == j {
+                continue;
             }
-            if !auth.required {
-                let mut fields: Vec<&'static str> = rule
-                    .scope
-                    .iter()
-                    .filter_map(RateLimitingScope::auth_required_field)
-                    .collect();
-                fields.sort_unstable();
-                fields.dedup();
-                if !fields.is_empty() {
-                    let list = fields
-                        .iter()
-                        .map(|f| format!("`{f}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    return Err(format!(
-                        "rate-limiting rule `{name}` has scope entries that require an authenticated request ({list}), but `auth.required` is false; set `auth.required = true` or remove those scope entries",
-                    ));
-                }
+            if a.resource != b.resource || a.interval != b.interval {
+                continue;
+            }
+            if !tier_dominates(&a.tier, &b.tier, &cfg.rules) {
+                continue;
+            }
+            if !scope_dominates(&a.scope, &b.scope) {
+                continue;
+            }
+            // Same path is its own ancestor by definition (a==b), but we
+            // already skipped i==j; only flag distinct paths.
+            if a.label == b.label {
+                continue;
+            }
+            if a.capacity <= b.capacity && a.refill_rate <= b.refill_rate {
+                tracing::warn!(
+                    "rate-limiting config: `{}` (capacity {}, refill {}) is dominated by `{}` (capacity {}, refill {}); \
+                     the wider rule will trip first and the narrower one is dead config",
+                    b.label,
+                    b.capacity,
+                    b.refill_rate,
+                    a.label,
+                    a.capacity,
+                    a.refill_rate,
+                );
             }
         }
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tracing_test::traced_test;
+
+    fn auth_required() -> AuthConfig {
+        AuthConfig {
+            required: true,
+            ..Default::default()
+        }
+    }
+
+    fn auth_off() -> AuthConfig {
+        AuthConfig {
+            required: false,
+            ..Default::default()
+        }
+    }
 
     fn parse(toml_str: &str) -> RateLimitingConfig {
         toml::from_str(toml_str).expect("parse")
     }
 
-    fn auth_required() -> AuthConfig {
-        AuthConfig {
-            required: true,
-            ..AuthConfig::default()
-        }
-    }
-
-    fn auth_unrequired() -> AuthConfig {
-        AuthConfig::default()
+    fn parse_err(toml_str: &str) -> toml::de::Error {
+        toml::from_str::<RateLimitingConfig>(toml_str).expect_err("parse should fail")
     }
 
     #[test]
-    fn defaults() {
-        let cfg: RateLimitingConfig = toml::from_str("").expect("empty parses");
-        assert!(!cfg.enabled);
-        assert!(cfg.rules.is_empty());
-        cfg.validate(&auth_unrequired())
-            .expect("disabled config is always valid");
-    }
-
-    #[test]
-    fn enabled_alone_is_valid_at_config_layer() {
-        // Backend reachability is enforced at startup (env var present +
-        // initial connect succeeds), not here at config-parse time.
+    fn parse_minimum() {
         let cfg = parse("enabled = true");
-        cfg.validate(&auth_unrequired())
-            .expect("enabled with no rules is parse-valid");
+        assert!(cfg.enabled);
+        assert!(cfg.rules.global.is_empty());
+        assert!(cfg.rules.workspaces.is_empty());
+        assert!(cfg.rules.api_keys.is_empty());
+        assert!(cfg.defaults.workspaces.bucket_set.is_empty());
+        assert!(cfg.defaults.workspaces.per_workspace.is_empty());
+        assert!(cfg.defaults.api_keys.is_empty());
     }
 
     #[test]
-    fn redis_block_rejected_as_unknown_field() {
-        // Backend config moved to env vars (NANOGATEWAY_VALKEY_*). The TOML
-        // section is no longer accepted — `deny_unknown_fields` catches it
-        // as a typo or stale config.
-        let err = toml::from_str::<RateLimitingConfig>(
-            r#"
-            enabled = true
-            [redis]
-            url = "redis://localhost:6379"
-            "#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("redis"));
-    }
-
-    #[test]
-    fn shorthand_bucket() {
-        let cfg = parse(
-            r#"
-            [rules.my_rule]
-            requests_per_minute = 100
-            "#,
-        );
-        let rule = &cfg.rules["my_rule"];
-        assert_eq!(rule.buckets.len(), 1);
-        let b = &rule.buckets[0];
-        assert_eq!(b.resource, Resource::Requests);
-        assert_eq!(b.interval, Interval::Minute);
-        assert_eq!(b.bucket().capacity, 100);
-        assert_eq!(b.bucket().refill_rate, 100);
-    }
-
-    #[test]
-    fn expanded_bucket() {
-        let cfg = parse(
-            r#"
-            [rules.my_rule]
-            tokens_per_hour = { capacity = 1_000_000, refill_rate = 100_000 }
-            "#,
-        );
-        let b = &cfg.rules["my_rule"].buckets[0];
-        assert_eq!(b.resource, Resource::Tokens);
-        assert_eq!(b.interval, Interval::Hour);
-        assert_eq!(b.bucket().capacity, 1_000_000);
-        assert_eq!(b.bucket().refill_rate, 100_000);
-    }
-
-    #[test]
-    fn multiple_buckets_per_rule() {
-        let cfg = parse(
-            r#"
-            [rules.my_rule]
-            requests_per_minute = 10
-            tokens_per_hour = 5000
-            "#,
-        );
-        let rule = &cfg.rules["my_rule"];
-        assert_eq!(rule.buckets.len(), 2);
-        let resources: HashSet<_> = rule
-            .buckets
-            .iter()
-            .map(|b| (b.resource, b.interval))
-            .collect();
-        assert!(resources.contains(&(Resource::Requests, Interval::Minute)));
-        assert!(resources.contains(&(Resource::Tokens, Interval::Hour)));
-    }
-
-    #[test]
-    fn empty_rule_rejected_when_enabled() {
+    fn parse_full_tree() {
         let cfg = parse(
             r#"
             enabled = true
-            [rules.empty]
+
+            [rules.global]
+            inference.requests_per_minute = 100
+            providers."openai".inference.requests_per_minute = 50
+            providers."openai".models."gpt-5-mini".inference.requests_per_minute = 10
+
+            [rules.workspaces."acme"]
+            inference.tokens_per_hour = 10_000
+
+            [rules.api_keys."pk_live_abc"]
+            inference.requests_per_minute = 60
+
+            [defaults.workspaces]
+            inference.requests_per_minute = 50
+
+            [defaults.api_keys]
+            inference.requests_per_minute = 10
+
+            [defaults.workspaces."acme".api_keys]
+            inference.requests_per_minute = 25
+            "#,
+        );
+        assert!(cfg.enabled);
+
+        let global = &cfg.rules.global;
+        assert_eq!(
+            global.inference.requests_per_minute,
+            Some(BucketSpec::Shorthand(100)),
+        );
+        let openai = &global.providers["openai"];
+        assert_eq!(
+            openai.inference.requests_per_minute,
+            Some(BucketSpec::Shorthand(50)),
+        );
+        assert_eq!(
+            openai.models["gpt-5-mini"].inference.requests_per_minute,
+            Some(BucketSpec::Shorthand(10)),
+        );
+
+        let acme = &cfg.rules.workspaces["acme"];
+        assert_eq!(
+            acme.inference.tokens_per_hour,
+            Some(BucketSpec::Shorthand(10_000)),
+        );
+
+        let pk = &cfg.rules.api_keys["pk_live_abc"];
+        assert_eq!(
+            pk.inference.requests_per_minute,
+            Some(BucketSpec::Shorthand(60)),
+        );
+
+        let ws_default = &cfg.defaults.workspaces.bucket_set;
+        assert_eq!(
+            ws_default.inference.requests_per_minute,
+            Some(BucketSpec::Shorthand(50)),
+        );
+
+        let acme_ak_default = &cfg.defaults.workspaces.per_workspace["acme"].api_keys;
+        assert_eq!(
+            acme_ak_default.inference.requests_per_minute,
+            Some(BucketSpec::Shorthand(25)),
+        );
+
+        let ak_default = &cfg.defaults.api_keys;
+        assert_eq!(
+            ak_default.inference.requests_per_minute,
+            Some(BucketSpec::Shorthand(10)),
+        );
+    }
+
+    #[test]
+    fn shorthand_and_expanded_equivalent() {
+        let cfg = parse(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.requests_per_minute = 100
+            inference.tokens_per_hour = { capacity = 1_000_000, refill_rate = 100_000 }
+            "#,
+        );
+        let inf = cfg.rules.global.inference;
+        assert_eq!(inf.requests_per_minute, Some(BucketSpec::Shorthand(100)));
+        assert_eq!(
+            inf.tokens_per_hour,
+            Some(BucketSpec::Expanded(ExpandedBucket {
+                capacity: 1_000_000,
+                refill_rate: 100_000,
+            })),
+        );
+        let resolved = BucketSpec::Shorthand(100).resolve(Interval::Minute);
+        assert_eq!(resolved.capacity, 100);
+        assert_eq!(resolved.refill_rate, 100);
+    }
+
+    #[test]
+    fn workspace_named_inference_in_defaults_is_structurally_impossible() {
+        // Under `[defaults.workspaces]`, a key of `inference` is unambiguously
+        // the bucket-set's inference field, not a workspace named "inference".
+        // Trying to put `api_keys` underneath surfaces as a serde "unknown
+        // field" error against `InferenceBuckets`.
+        let err = parse_err(
+            r#"
+            enabled = true
+            [defaults.workspaces."inference"]
+            api_keys.inference.requests_per_minute = 1
+            "#,
+        );
+        assert!(err.to_string().contains("unknown field"), "got: {err}",);
+    }
+
+    #[test]
+    fn reserved_workspace_name_in_rules_is_rejected_at_validate() {
+        let cfg = parse(
+            r#"
+            enabled = true
+            [rules.workspaces."inference"]
+            inference.requests_per_minute = 1
             "#,
         );
         let err = cfg.validate(&auth_required()).unwrap_err();
-        assert!(err.contains("empty"), "got: {err}");
+        assert!(err.contains("reserved sub-key"), "got: {err}");
     }
 
     #[test]
-    fn empty_rule_ok_when_disabled() {
-        let cfg = parse(
-            r#"
-            [rules.empty]
-            "#,
-        );
-        cfg.validate(&auth_unrequired())
-            .expect("disabled validates");
-    }
-
-    #[test]
-    fn api_key_scope_requires_auth_required() {
-        // A rule scoped by api_key cannot work for unauthenticated requests
-        // — there is no key to bucket against. Reject this combination at
-        // startup rather than silently letting the rule never fire (or, post
-        // runtime-guard, rather than failing every anonymous request 503).
+    fn reserved_provider_name_is_rejected() {
         let cfg = parse(
             r#"
             enabled = true
-            [rules.per_key]
-            requests_per_minute = 100
-            scope = [{ api_key_public_id = "tensorzero::each" }]
+            [rules.global]
+            providers."inference".inference.requests_per_minute = 1
             "#,
         );
-        let err = cfg.validate(&auth_unrequired()).unwrap_err();
-        assert!(err.contains("per_key"), "rule name in message: {err}");
-        assert!(err.contains("api_key"), "scope kind in message: {err}");
+        let err = cfg.validate(&auth_required()).unwrap_err();
+        assert!(err.contains("reserved sub-key"), "got: {err}");
+    }
+
+    #[test]
+    fn reserved_api_key_name_in_rules_is_rejected_at_validate() {
+        // Mirrors `reserved_workspace_name_in_rules_is_rejected_at_validate`
+        // for the api-key tier — same collision risk, different sub-tree.
+        for reserved in RESERVED_SUB_KEYS {
+            let toml_str = format!(
+                r#"
+                enabled = true
+                [rules.api_keys."{reserved}"]
+                inference.requests_per_minute = 1
+                "#,
+            );
+            let cfg = parse(&toml_str);
+            let err = cfg.validate(&auth_required()).unwrap_err();
+            assert!(
+                err.contains("reserved sub-key") && err.contains(*reserved),
+                "expected `{reserved}` to be rejected; got: {err}",
+            );
+        }
+    }
+
+    #[test]
+    fn reserved_model_name_is_rejected() {
+        // Model names live one level deeper than provider names; their
+        // collision check is on a separate code path in `check_bucket_set`.
+        let cfg = parse(
+            r#"
+            enabled = true
+            [rules.global]
+            providers."openai".models."inference".inference.requests_per_minute = 1
+            "#,
+        );
+        let err = cfg.validate(&auth_required()).unwrap_err();
         assert!(
-            err.contains("auth.required"),
-            "remediation in message: {err}"
+            err.contains("model name `inference`") && err.contains("reserved sub-key"),
+            "got: {err}",
         );
     }
 
     #[test]
-    fn api_key_scope_ok_when_auth_required() {
+    fn refill_rate_exceeding_capacity_is_rejected() {
         let cfg = parse(
             r#"
             enabled = true
-            [rules.per_key]
-            requests_per_minute = 100
-            scope = [{ api_key_public_id = "tensorzero::each" }]
+            [rules.global]
+            inference.requests_per_minute = { capacity = 10, refill_rate = 50 }
             "#,
         );
-        cfg.validate(&auth_required())
-            .expect("api_key scope is fine when auth is required");
+        let err = cfg.validate(&auth_required()).unwrap_err();
+        assert!(err.contains("refill_rate"), "got: {err}");
     }
 
+    #[traced_test]
     #[test]
-    fn api_key_scope_ignored_when_rate_limiting_disabled() {
-        // Rules are inert when `enabled = false`; cross-validation is
-        // suppressed to match the existing skip-on-disabled behavior for the
-        // empty-bucket check.
+    fn disabled_config_skips_all_checks() {
+        // An otherwise-rejectable config (refill > capacity) is allowed because
+        // `enabled = false` short-circuits validation.
         let cfg = parse(
             r#"
-            [rules.per_key]
-            requests_per_minute = 100
-            scope = [{ api_key_public_id = "tensorzero::each" }]
+            enabled = false
+            [rules.global]
+            inference.requests_per_minute = { capacity = 10, refill_rate = 50 }
             "#,
         );
-        cfg.validate(&auth_unrequired())
-            .expect("disabled config skips cross-validation");
+        cfg.validate(&auth_off()).expect("ok when disabled");
+        assert!(!logs_contain("rate-limiting config:"));
     }
 
+    #[traced_test]
     #[test]
-    fn rejects_unknown_resource_field() {
-        // `requests_per_year` is not a valid interval.
-        let err = toml::from_str::<RateLimitingConfig>(
-            r#"
-            [rules.bad]
-            requests_per_year = 10
-            "#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("requests_per_year"));
-    }
-
-    #[test]
-    fn rejects_unknown_top_level_field() {
-        let err = toml::from_str::<RateLimitingConfig>(
+    fn auth_disabled_with_workspace_rules_warns() {
+        let cfg = parse(
             r#"
             enabled = true
-            mystery = 1
-            "#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("mystery"));
-    }
-
-    #[test]
-    fn scope_workspace_each() {
-        let cfg = parse(
-            r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [{ workspace = "tensorzero::each" }]
+            [rules.workspaces."acme"]
+            inference.requests_per_minute = 100
+            [defaults.api_keys]
+            inference.requests_per_minute = 10
             "#,
         );
-        let scope = &cfg.rules["r"].scope;
-        assert_eq!(scope.len(), 1);
-        assert!(matches!(
-            scope[0],
-            RateLimitingScope::Workspace {
-                workspace: WorkspaceValue::Each
-            }
-        ));
+        cfg.validate(&auth_off()).expect("ok");
+        assert!(logs_contain("rules.workspaces"));
+        assert!(logs_contain("defaults.api_keys"));
     }
 
+    #[traced_test]
     #[test]
-    fn scope_workspace_concrete() {
+    fn auth_required_with_workspace_rules_does_not_warn() {
         let cfg = parse(
             r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [{ workspace = "prod" }]
+            enabled = true
+            [rules.workspaces."acme"]
+            inference.requests_per_minute = 100
             "#,
         );
-        let scope = &cfg.rules["r"].scope;
-        assert!(matches!(
-            scope[0],
-            RateLimitingScope::Workspace {
-                workspace: WorkspaceValue::Concrete(ref s)
-            } if s == "prod"
-        ));
+        cfg.validate(&auth_required()).expect("ok");
+        assert!(!logs_contain("rate-limiting config:"));
     }
 
+    #[traced_test]
     #[test]
-    fn scope_workspace_rejects_total() {
-        let err = toml::from_str::<RateLimitingConfig>(
-            r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [{ workspace = "tensorzero::total" }]
-            "#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("tensorzero::total"));
-    }
-
-    #[test]
-    fn scope_workspace_rejects_empty() {
-        let err = toml::from_str::<RateLimitingConfig>(
-            r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [{ workspace = "" }]
-            "#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("non-empty"), "got: {err}");
-    }
-
-    #[test]
-    fn scope_api_key_rejects_empty() {
-        let err = toml::from_str::<RateLimitingConfig>(
-            r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [{ api_key_public_id = "" }]
-            "#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("non-empty"), "got: {err}");
-    }
-
-    #[test]
-    fn scope_api_key_each() {
+    fn orphaned_per_workspace_api_key_default_warns() {
         let cfg = parse(
             r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [{ api_key_public_id = "tensorzero::each" }]
+            enabled = true
+            [defaults.workspaces."acme".api_keys]
+            inference.requests_per_minute = 25
             "#,
         );
-        assert!(matches!(
-            cfg.rules["r"].scope[0],
-            RateLimitingScope::ApiKey {
-                api_key_public_id: ApiKeyValue::Each
-            }
-        ));
+        cfg.validate(&auth_required()).expect("ok");
+        assert!(logs_contain("acme"));
     }
 
+    #[traced_test]
     #[test]
-    fn scope_tag_each_total_concrete() {
+    fn dominated_bucket_global_tighter_than_workspace_warns() {
+        // Global = 100/min ≤ workspace = 200/min → workspace bucket is dead.
         let cfg = parse(
             r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [
-              { tag_key = "user_id", tag_value = "tensorzero::each" },
-              { tag_key = "feature", tag_value = "tensorzero::total" },
-              { tag_key = "env", tag_value = "prod" },
-            ]
+            enabled = true
+            [rules.global]
+            inference.requests_per_minute = 100
+            [rules.workspaces."acme"]
+            inference.requests_per_minute = 200
             "#,
         );
-        let scope = &cfg.rules["r"].scope;
-        assert_eq!(scope.len(), 3);
-        assert!(matches!(
-            scope[0],
-            RateLimitingScope::Tag {
-                ref tag_key,
-                tag_value: TagValue::Each,
-            } if tag_key == "user_id"
-        ));
-        assert!(matches!(
-            scope[1],
-            RateLimitingScope::Tag {
-                ref tag_key,
-                tag_value: TagValue::Total,
-            } if tag_key == "feature"
-        ));
-        assert!(matches!(
-            scope[2],
-            RateLimitingScope::Tag {
-                ref tag_key,
-                tag_value: TagValue::Concrete(ref v),
-            } if tag_key == "env" && v == "prod"
-        ));
+        cfg.validate(&auth_required()).expect("ok");
+        assert!(logs_contain("dominated"));
+        assert!(logs_contain("acme"));
     }
 
+    #[traced_test]
     #[test]
-    fn scope_provider_only() {
+    fn dominated_bucket_provider_looser_than_global_inference_warns() {
+        // Global no-scope = 100/min ≤ global provider-scope = 200/min → provider bucket is dead.
         let cfg = parse(
             r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [{ provider = "openai" }]
+            enabled = true
+            [rules.global]
+            inference.requests_per_minute = 100
+            providers."openai".inference.requests_per_minute = 200
             "#,
         );
-        assert!(matches!(
-            cfg.rules["r"].scope[0],
-            RateLimitingScope::Provider {
-                ref provider,
-                model: None,
-            } if provider == "openai"
-        ));
+        cfg.validate(&auth_required()).expect("ok");
+        assert!(logs_contain("dominated"));
+        assert!(logs_contain("openai"));
     }
 
+    #[traced_test]
     #[test]
-    fn scope_provider_with_model() {
+    fn non_dominated_buckets_do_not_warn() {
+        // Tighter narrower limit, looser broader limit — the narrow rule still bites.
         let cfg = parse(
             r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [{ provider = "openai", model = "gpt-5" }]
+            enabled = true
+            [rules.global]
+            inference.requests_per_minute = 1000
+            providers."openai".inference.requests_per_minute = 100
             "#,
         );
-        assert!(matches!(
-            cfg.rules["r"].scope[0],
-            RateLimitingScope::Provider {
-                ref provider,
-                model: Some(ref m),
-            } if provider == "openai" && m == "gpt-5"
-        ));
+        cfg.validate(&auth_required()).expect("ok");
+        assert!(!logs_contain("dominated"));
     }
 
+    #[traced_test]
     #[test]
-    fn scope_model_without_provider_rejected() {
-        let err = toml::from_str::<RateLimitingConfig>(
-            r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [{ model = "gpt-5" }]
-            "#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("provider"));
-    }
-
-    #[test]
-    fn scope_special_route() {
+    fn dominated_default_workspace_to_per_workspace_api_keys_warns() {
+        // defaults.workspaces (workspace tier) is ancestor of
+        // defaults.workspaces.acme.api_keys when rules.workspaces.acme is absent.
         let cfg = parse(
             r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [{ special_route = "openai_v1_chat_completions" }]
+            enabled = true
+            [defaults.workspaces]
+            inference.requests_per_minute = 50
+            [defaults.workspaces."acme".api_keys]
+            inference.requests_per_minute = 75
             "#,
         );
-        assert!(matches!(
-            cfg.rules["r"].scope[0],
-            RateLimitingScope::SpecialRoute {
-                special_route: SpecialRouteKind::OpenaiV1ChatCompletions,
-            }
-        ));
-    }
-
-    #[test]
-    fn scope_custom_route_literal() {
-        let cfg = parse(
-            r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [{ custom_route = "/v1/embeddings" }]
-            "#,
-        );
-        let scope = &cfg.rules["r"].scope;
-        assert!(matches!(
-            scope[0],
-            RateLimitingScope::CustomRoute { ref custom_route }
-                if matches!(custom_route, LiteralOrRegex::Literal(s) if s == "/v1/embeddings")
-        ));
-    }
-
-    #[test]
-    fn scope_custom_route_regex() {
-        let cfg = parse(
-            r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [{ custom_route = "regex::^/v1/admin/.*" }]
-            "#,
-        );
-        let scope = &cfg.rules["r"].scope;
-        assert!(matches!(
-            scope[0],
-            RateLimitingScope::CustomRoute {
-                custom_route: LiteralOrRegex::Regex(_),
-            }
-        ));
-    }
-
-    #[test]
-    fn rule_duplicate_custom_route_rejected() {
-        let err = toml::from_str::<RateLimitingConfig>(
-            r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [
-              { custom_route = "/v1/embeddings" },
-              { custom_route = "regex::^/v1/admin/.*" },
-            ]
-            "#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("duplicate"));
-    }
-
-    #[test]
-    fn scope_mixed_kinds_in_one_entry_rejected() {
-        let err = toml::from_str::<RateLimitingConfig>(
-            r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [{ workspace = "prod", api_key_public_id = "abc" }]
-            "#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("incompatible"));
-    }
-
-    #[test]
-    fn scope_empty_entry_rejected() {
-        let err = toml::from_str::<RateLimitingConfig>(
-            r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [{}]
-            "#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("no fields"));
-    }
-
-    #[test]
-    fn rule_duplicate_workspace_rejected() {
-        let err = toml::from_str::<RateLimitingConfig>(
-            r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [
-              { workspace = "prod" },
-              { workspace = "tensorzero::each" },
-            ]
-            "#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("duplicate"));
-    }
-
-    #[test]
-    fn rule_multiple_tag_keys_ok() {
-        let cfg = parse(
-            r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [
-              { tag_key = "user_id", tag_value = "tensorzero::each" },
-              { tag_key = "project_id", tag_value = "alpha" },
-            ]
-            "#,
-        );
-        assert_eq!(cfg.rules["r"].scope.len(), 2);
-    }
-
-    #[test]
-    fn rule_name_rejects_reserved_prefix() {
-        // Rule names live in a user-owned namespace; banning `tensorzero::`
-        // keeps the prefix free for built-in rules.
-        let err = toml::from_str::<RateLimitingConfig>(
-            r#"
-            [rules."tensorzero::reserved"]
-            requests_per_minute = 1
-            "#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("tensorzero::"));
-    }
-
-    #[test]
-    fn rule_duplicate_tag_key_rejected() {
-        let err = toml::from_str::<RateLimitingConfig>(
-            r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [
-              { tag_key = "user_id", tag_value = "alice" },
-              { tag_key = "user_id", tag_value = "bob" },
-            ]
-            "#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("duplicate tag_key"));
-    }
-
-    #[test]
-    fn scope_rejects_unknown_field() {
-        let err = toml::from_str::<RateLimitingConfig>(
-            r#"
-            [rules.r]
-            requests_per_minute = 1
-            scope = [{ mystery = "x" }]
-            "#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("mystery"));
-    }
-
-    #[test]
-    fn expanded_bucket_rejects_extra_field() {
-        let err = toml::from_str::<RateLimitingConfig>(
-            r#"
-            [rules.r]
-            requests_per_minute = { capacity = 100, refill_rate = 50, extra = 1 }
-            "#,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("extra") || err.to_string().contains("invalid"));
+        cfg.validate(&auth_required()).expect("ok");
+        assert!(logs_contain("dominated"));
+        assert!(logs_contain("acme.api_keys"));
+        assert!(logs_contain("defaults.workspaces.inference"));
     }
 }

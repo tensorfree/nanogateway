@@ -14,7 +14,7 @@
 //! regardless of `auth.required`. The admin listener always binds and
 //! always serves `/metrics` unauthenticated.
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 const DEFAULT_CACHE_ENABLED: bool = true;
 const DEFAULT_CACHE_TTL_MS: u64 = 1000;
@@ -22,7 +22,7 @@ const DEFAULT_CACHE_MAX_ENTRIES: u64 = 10_000;
 
 /// TOML shape for the `[auth]` section. All fields are optional; absence of the
 /// section is equivalent to `required = false`.
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     /// When `true`, the proxy listener enforces a valid API key on every
@@ -40,7 +40,7 @@ pub struct AuthConfig {
 }
 
 /// TOML shape for the `[auth.cache]` section.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthCacheConfig {
     /// Whether to cache successful and unsuccessful key lookups in process.

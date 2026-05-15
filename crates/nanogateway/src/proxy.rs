@@ -8,7 +8,7 @@ use metrics::counter;
 use nanogateway_aws::{ResolvedAwsCredential, region_from_sigv4_auth_header, sign_request};
 use nanogateway_config::{
     Config, Credential, CredentialError, CredentialKind, GatewayConfig, ProviderConfig,
-    ResolvedCredentialKind, UserIdentifier, is_allowed,
+    ResolvedCredentialKind, SpecialRoute, UserIdentifier, is_allowed,
 };
 use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_otel::{
@@ -779,28 +779,27 @@ pub async fn proxy_handler(
     }
 
     // ---- Rate limiting (pre-check) ----------------------------------------
-    // Match all configured rules against the request and run an atomic
-    // consume across every `requests_per_X` bucket / balance check against
-    // every `tokens_per_X` bucket. On failure we short-circuit with 429 /
-    // 503; on success we keep the ticket so the response-parse task can
-    // debit actual token usage post-flight.
-    let workspace = request_api_key
+    // Walk the configured tree for this (workspace, api_key, provider, model)
+    // and run an atomic consume across every `requests_per_X` bucket /
+    // balance check against every `tokens_per_X` bucket. On failure we
+    // short-circuit with 429 / 503; on success we keep the ticket so the
+    // response-parse task can debit actual token usage post-flight.
+    //
+    // `auth` is `None` for unauthenticated requests (only legal when
+    // `auth.required = false`); the rate-limit tree walker silently skips
+    // the workspace and api-key tiers in that case, so only
+    // `rate_limiting.rules.global` (and its provider/model children) applies.
+    let rl_auth = request_api_key
         .as_ref()
-        .map(|ext| ext.key_info.workspace.as_str())
-        .unwrap_or(UNAUTHENTICATED_WORKSPACE);
-    let api_key_public_id = request_api_key
-        .as_ref()
-        .map(|ext| ext.key_info.public_id.as_str());
-    let special_route_kind =
-        matched_special_route_index.map(|idx| provider.special_routes[idx].kind());
+        .map(|ext| nanogateway_rate_limiting::Authenticated {
+            workspace: ext.key_info.workspace.as_str(),
+            api_key_public_id: ext.key_info.public_id.as_str(),
+        });
     let rate_limit_ticket = match rate_limiting::pre_check(
         state.rate_limit.clone(),
-        workspace,
-        api_key_public_id,
+        rl_auth,
         provider_name,
         extracted_model,
-        special_route_kind,
-        path_without_provider,
     )
     .await
     {
@@ -1081,15 +1080,26 @@ pub async fn proxy_handler(
             let media_type = s.split(';').next().unwrap_or("").trim();
             media_type.eq_ignore_ascii_case("text/event-stream")
         });
-    let response_parser = matched_special_route_index
-        .map(|idx| &provider.special_routes[idx])
-        .and_then(|route| {
-            if is_event_stream {
-                streaming_response_parser_for(route)
-            } else {
-                response_parser_for(route)
-            }
-        });
+    let matched_route = matched_special_route_index.map(|idx| &provider.special_routes[idx]);
+    // Vertex/AI Studio `:streamGenerateContent` ships its body as either
+    // SSE (`text/event-stream`, with `?alt=sse`) or a JSON array
+    // (`application/json`, the default). The route variant is the
+    // authoritative streaming signal for these — Content-Type alone
+    // misclassifies the JSON-array variant as non-streaming.
+    let is_explicit_streaming_route = matches!(
+        matched_route,
+        Some(
+            SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. }
+                | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. }
+        )
+    );
+    let response_parser = matched_route.and_then(|route| {
+        if is_event_stream || is_explicit_streaming_route {
+            streaming_response_parser_for(route)
+        } else {
+            response_parser_for(route)
+        }
+    });
 
     let response_body = match response_parser {
         Some(parser) => {

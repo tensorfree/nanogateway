@@ -2,19 +2,16 @@
 //! collide with the reserved `tensorzero::` namespace.
 //!
 //! Use [`UserIdentifier`] for fields where the user *creates* a named thing —
-//! a provider key in `[providers.<name>]`, a rate-limit rule name in
-//! `[rate_limiting.rules.<name>]`, a `tag_key` declared by a rule, the
-//! `workspace` field on a freshly-minted API key. These are namespaces the
-//! user owns, so values starting with `tensorzero::` are rejected at
-//! deserialization to keep that prefix reserved for built-in resources and
-//! sentinels (e.g. `tensorzero::each`, `tensorzero::total`).
+//! e.g. a provider key in `[providers.<name>]` or the `workspace` field on
+//! a freshly-minted API key. These are namespaces the user owns, so values
+//! starting with `tensorzero::` are rejected at deserialization to keep
+//! that prefix reserved for built-in resources.
 //!
-//! Do not use this type where the user *refers* to an existing resource (e.g.
-//! a provider's `workspace_allowlist`, or a `workspace` selector inside a
-//! rate-limit scope) — those need to be able to point at `tensorzero::`
-//! built-ins.
+//! Do not use this type where the user *refers* to an existing resource
+//! (e.g. a provider's `workspace_allowlist`) — those need to be able to
+//! point at `tensorzero::` built-ins.
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::borrow::Borrow;
 use std::fmt;
 use std::ops::Deref;
@@ -25,7 +22,7 @@ pub const RESERVED_PREFIX: &str = "tensorzero::";
 
 /// A user-supplied identifier (provider key, rule name, tag key, workspace
 /// name, …). See the module-level docs for when to use it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
 #[serde(try_from = "String")]
 pub struct UserIdentifier(String);
 
@@ -144,13 +141,6 @@ mod tests {
             err.to_string().contains("tensorzero::"),
             "expected reserved-prefix error, got: {err}"
         );
-    }
-
-    #[test]
-    fn serialize_round_trips() {
-        let id: UserIdentifier = "rule1".try_into().expect("valid");
-        let s = toml::Value::try_from(&id).expect("serialize");
-        assert_eq!(s.as_str(), Some("rule1"));
     }
 
     #[test]

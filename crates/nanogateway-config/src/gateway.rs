@@ -1,11 +1,11 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 // The default timeout is 30 minutes
 pub const DEFAULT_GLOBAL_OUTBOUND_HTTP_TIMEOUT_MS: u64 = 30 * 60 * 1000;
 
 /// TOML shape for the `[gateway]` section. All fields are optional; absence
 /// of the section keeps the built-in defaults.
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayConfig {
     /// Total deadline for an outbound HTTP request to a provider.
