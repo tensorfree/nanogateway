@@ -969,3 +969,136 @@ async fn test_otel_request_image_content_is_redacted_in_span_attributes() {
         "text part lost during redaction: {input_messages}",
     );
 }
+
+// Vertex shares the Gemini wire format. These tests pin that the gateway
+// dispatches Vertex-shaped requests through the same parser pipeline as
+// Google AI Studio, and the resulting span carries `gen_ai.operation.name
+// = "generate_content"` (per the OTel GenAI spec, same as AI Studio).
+
+#[tokio::test]
+async fn test_otel_gcp_vertex_inference_emits_gen_ai_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "gcp_vertex"
+        special_routes = [{{ type = "gcp_vertex_v1_models_generate_content", route = "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock:generateContent" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url(
+            "/mock/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock:generateContent",
+        ))
+        .json(&serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+            "generationConfig": {"temperature": 0.5, "maxOutputTokens": 64},
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.provider.name"),
+        Some("gcp_vertex"),
+    );
+    // Same operation name as AI Studio — both endpoints map to the OTel
+    // GenAI spec's `generate_content` operation.
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.operation.name"),
+        Some("generate_content"),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.request.max_tokens"),
+        Some(64),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.response.id"),
+        Some("resp_mock-001"),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.input_tokens"),
+        Some(9),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.output_tokens"),
+        Some(6),
+    );
+}
+
+#[tokio::test]
+async fn test_otel_gcp_vertex_streaming_aggregates_into_gen_ai_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "gcp_vertex"
+        special_routes = [{{ type = "gcp_vertex_v1_models_stream_generate_content", route = "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock:streamGenerateContent" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url(
+            "/mock/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock:streamGenerateContent",
+        ))
+        .json(&serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "stream please"}]}],
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    let _body = resp.bytes().await.expect("read stream");
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    let output_msgs = string_attr(&client.attributes, "gen_ai.output.messages")
+        .unwrap_or_else(|| panic!("no gen_ai.output.messages: {client:#?}"));
+    assert!(
+        output_msgs.contains("Hi streaming."),
+        "Vertex streaming aggregation lost text deltas: {output_msgs}",
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.input_tokens"),
+        Some(9),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.output_tokens"),
+        Some(4),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.provider.name"),
+        Some("gcp_vertex"),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.operation.name"),
+        Some("generate_content"),
+    );
+}

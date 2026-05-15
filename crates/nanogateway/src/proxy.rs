@@ -7,8 +7,8 @@ use http::request::Parts;
 use metrics::counter;
 use nanogateway_aws::{ResolvedAwsCredential, region_from_sigv4_auth_header, sign_request};
 use nanogateway_config::{
-    Config, Credential, CredentialError, CredentialKind, ProviderConfig, ResolvedCredentialKind,
-    UserIdentifier, is_allowed,
+    Config, Credential, CredentialError, CredentialKind, GatewayConfig, ProviderConfig,
+    ResolvedCredentialKind, UserIdentifier, is_allowed,
 };
 use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_otel::{
@@ -24,7 +24,7 @@ use nanogateway_rate_limiting::{
 
 use crate::rate_limiting;
 use tensorzero_auth::middleware::RequestApiKeyExtension;
-use tensorzero_http::{DEFAULT_HTTP_CLIENT_TIMEOUT, HttpClientError, TensorzeroHttpClient};
+use tensorzero_http::{HttpClientError, TensorzeroHttpClient};
 
 use secrecy::ExposeSecret;
 use std::collections::HashMap;
@@ -242,8 +242,8 @@ impl AppState {
             config.providers.remove(name);
         }
 
-        let http_client =
-            build_http_client().map_err(|e| vec![CredentialError::Other(e.to_string())])?;
+        let http_client = build_http_client(&config.gateway)
+            .map_err(|e| vec![CredentialError::Other(e.to_string())])?;
 
         Ok(Self {
             config,
@@ -259,10 +259,21 @@ impl AppState {
 /// propagation and HTTP/2 connection pooling. Under the `e2e_tests`
 /// feature, `tensorzero-http` will read `NANOGATEWAY_E2E_PROXY` to route
 /// outbound traffic through the caching MITM proxy used in CI.
-fn build_http_client() -> Result<TensorzeroHttpClient, HttpClientError> {
+///
+/// Timeouts come from `[gateway]`: `global_outbound_http_timeout_ms` bounds
+/// the total request lifetime (30 min default), and the optional
+/// `global_outbound_http_read_timeout_ms` bounds the time between successful
+/// reads of the response body — useful for catching mid-stream SSE stalls
+/// that wouldn't trip the total deadline.
+pub fn build_http_client(gateway: &GatewayConfig) -> Result<TensorzeroHttpClient, HttpClientError> {
+    let total_timeout =
+        chrono::Duration::milliseconds(gateway.resolved_global_outbound_http_timeout_ms() as i64);
+    let read_timeout = gateway
+        .global_outbound_http_read_timeout_ms
+        .map(|ms| chrono::Duration::milliseconds(ms as i64));
     TensorzeroHttpClient::new_with_proxy_env_var(
-        DEFAULT_HTTP_CLIENT_TIMEOUT,
-        None,
+        total_timeout,
+        read_timeout,
         "NANOGATEWAY_E2E_PROXY",
     )
 }

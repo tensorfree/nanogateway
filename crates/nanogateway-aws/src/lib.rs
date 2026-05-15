@@ -85,12 +85,10 @@ pub async fn resolve(aws: &AwsCred) -> Result<ResolvedAwsCredential, Vec<Credent
         }
         (None, None) => {
             // Build SDK config using the default credential chain.
-            // The region is explicitly set to `None` here - it will be set
-            // explicitly at request time, based on the incoming SigV4 `Authorization` header.
-            // Overriding to to `None` when the constructing the config prevents the SDK from
-            // trying to look it up from things like IMDS, which would pointlessly slow down the gateway startup.
+            // The region is set to 'us-east-1' - this is just to avoid a slow IMDS lookup.
+            // The actual region is always overridden at request time,
             let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-                .region(None)
+                .region("us-east-1")
                 .load()
                 .await;
             Ok(ResolvedAwsCredential::Sdk {

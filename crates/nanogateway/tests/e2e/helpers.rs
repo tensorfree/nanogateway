@@ -1,3 +1,5 @@
+#![expect(clippy::unwrap_used)]
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -11,7 +13,7 @@ use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use futures_util::stream;
-use tensorzero_http::{DEFAULT_HTTP_CLIENT_TIMEOUT, TensorzeroHttpClient};
+use tensorzero_http::TensorzeroHttpClient;
 use tokio_stream::StreamExt;
 
 /// Returns a `TensorzeroHttpClient` configured for tests. Each test call
@@ -20,12 +22,7 @@ use tokio_stream::StreamExt;
 /// (sub-clients are lazily initialized on first use). Honors
 /// `NANOGATEWAY_E2E_PROXY` to match the gateway binary under test.
 pub fn http_client() -> TensorzeroHttpClient {
-    TensorzeroHttpClient::new_with_proxy_env_var(
-        DEFAULT_HTTP_CLIENT_TIMEOUT,
-        None,
-        "NANOGATEWAY_E2E_PROXY",
-    )
-    .expect("build test HTTP client")
+    nanogateway::proxy::build_http_client(&nanogateway_config::GatewayConfig::default()).unwrap()
 }
 
 /// Returns all request headers as a JSON object.
@@ -486,10 +483,20 @@ pub fn start_canned_genai_upstream() -> u16 {
         .route("/v1/responses", responses_handler)
         .route(
             "/v1beta/models/gemini-mock:generateContent",
-            generate_handler,
+            generate_handler.clone(),
         )
         .route(
             "/v1beta/models/gemini-mock:streamGenerateContent",
+            stream_generate_handler.clone(),
+        )
+        // Vertex shares the Gemini wire format, served at the canonical
+        // Vertex URL shape: `/v1/projects/.../locations/.../publishers/google/models/{model}:{generate,streamGenerate}Content`.
+        .route(
+            "/v1/projects/{project}/locations/{location}/publishers/google/models/gemini-mock:generateContent",
+            generate_handler,
+        )
+        .route(
+            "/v1/projects/{project}/locations/{location}/publishers/google/models/gemini-mock:streamGenerateContent",
             stream_generate_handler,
         );
 
