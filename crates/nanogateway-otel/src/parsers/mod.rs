@@ -57,10 +57,12 @@ pub fn request_parser_for(route: &SpecialRoute) -> Option<RequestParser> {
         // surfaced as a portable model identifier.
         SpecialRoute::OpenaiV1ChatCompletions { .. }
         | SpecialRoute::AzureOpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_request),
-        SpecialRoute::OpenaiV1Embeddings { .. }
-        | SpecialRoute::AzureOpenaiV1Embeddings { .. } => Some(openai_embeddings::parse_request),
-        SpecialRoute::OpenaiV1Responses { .. }
-        | SpecialRoute::AzureOpenaiV1Responses { .. } => Some(openai_responses::parse_request),
+        SpecialRoute::OpenaiV1Embeddings { .. } | SpecialRoute::AzureOpenaiV1Embeddings { .. } => {
+            Some(openai_embeddings::parse_request)
+        }
+        SpecialRoute::OpenaiV1Responses { .. } | SpecialRoute::AzureOpenaiV1Responses { .. } => {
+            Some(openai_responses::parse_request)
+        }
         SpecialRoute::AnthropicV1Messages { .. } => Some(anthropic_messages::parse_request),
         SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
         | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => {
@@ -99,10 +101,12 @@ pub fn response_parser_for(route: &SpecialRoute) -> Option<ResponseParser> {
     match route {
         SpecialRoute::OpenaiV1ChatCompletions { .. }
         | SpecialRoute::AzureOpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_response),
-        SpecialRoute::OpenaiV1Embeddings { .. }
-        | SpecialRoute::AzureOpenaiV1Embeddings { .. } => Some(openai_embeddings::parse_response),
-        SpecialRoute::OpenaiV1Responses { .. }
-        | SpecialRoute::AzureOpenaiV1Responses { .. } => Some(openai_responses::parse_response),
+        SpecialRoute::OpenaiV1Embeddings { .. } | SpecialRoute::AzureOpenaiV1Embeddings { .. } => {
+            Some(openai_embeddings::parse_response)
+        }
+        SpecialRoute::OpenaiV1Responses { .. } | SpecialRoute::AzureOpenaiV1Responses { .. } => {
+            Some(openai_responses::parse_response)
+        }
         SpecialRoute::AnthropicV1Messages { .. } => Some(anthropic_messages::parse_response),
         SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
         | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => {
@@ -130,8 +134,7 @@ pub fn streaming_response_parser_for(route: &SpecialRoute) -> Option<ResponsePar
         | SpecialRoute::AzureOpenaiV1ChatCompletions { .. } => {
             Some(openai_chat::parse_streaming_response)
         }
-        SpecialRoute::OpenaiV1Responses { .. }
-        | SpecialRoute::AzureOpenaiV1Responses { .. } => {
+        SpecialRoute::OpenaiV1Responses { .. } | SpecialRoute::AzureOpenaiV1Responses { .. } => {
             Some(openai_responses::parse_streaming_response)
         }
         SpecialRoute::AnthropicV1Messages { .. } => {
@@ -636,10 +639,9 @@ mod tests {
             region_capture_group: None,
         };
         assert!(has_request_parser(&route));
-        let value: serde_json::Value = serde_json::from_slice(
-            br#"{"model":"text-embedding-3-small","input":"hello"}"#,
-        )
-        .expect("valid json");
+        let value: serde_json::Value =
+            serde_json::from_slice(br#"{"model":"text-embedding-3-small","input":"hello"}"#)
+                .expect("valid json");
         let parts = empty_parts();
         let loose = loose_embeddings(parse_request_for(&route, &parts, &value));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
@@ -661,7 +663,10 @@ mod tests {
         }"#;
         let loose = loose_embeddings_response(parse_response_for(&route, bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
-        assert_eq!(opt_ok(&loose.value.response_model), "text-embedding-3-small");
+        assert_eq!(
+            opt_ok(&loose.value.response_model),
+            "text-embedding-3-small"
+        );
         assert_eq!(*opt_ok(&loose.value.usage.input), 2);
     }
 

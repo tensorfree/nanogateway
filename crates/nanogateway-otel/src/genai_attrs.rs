@@ -268,9 +268,7 @@ mod tests {
                 region_capture_group: None,
             },
             SpecialRoute::AzureOpenaiV1ChatCompletions {
-                route: route(
-                    "/openai/deployments/my-deployment/chat/completions",
-                ),
+                route: route("/openai/deployments/my-deployment/chat/completions"),
                 credential: None,
                 region_capture_group: None,
             },
