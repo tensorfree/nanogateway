@@ -2,16 +2,32 @@ FROM rust:1.93.0-slim AS base
 
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
 
-# `python3` + the `openai` package are required by the otel-exact-match
-# e2e test, which drives a real OpenAI request through the gateway using
-# the SDK as a subprocess. `--break-system-packages` is the documented
-# way to install pip packages in the Debian-derived rust:slim base —
-# venvs aren't worth the complexity for a one-package test dependency.
-RUN apt-get update && apt-get install -y curl ca-certificates git python3 python3-pip \
-    && rm -rf /var/lib/apt/lists/* \
-    && pip3 install --no-cache-dir --break-system-packages 'openai>=1.66,<2'
+# `python3` + the provider SDKs (`openai`, `anthropic`) are required by the
+# otel-exact-match e2e tests, which drive real provider requests through the
+# gateway using the SDK as a subprocess. The SDKs are pinned in the e2e
+# Python project's `pyproject.toml` and installed into a dedicated venv via
+# `uv`; putting that venv first on PATH means `python3 <script>` (as the
+# harness invokes it) resolves to an interpreter with both SDKs available.
+RUN apt-get update && apt-get install -y curl ca-certificates git python3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Pull the `uv` binary out of Astral's official image instead of running the
+# install script — fixes the version against a tag and avoids piping curl
+# into sh on every build.
+COPY --from=ghcr.io/astral-sh/uv:0.11.14 /uv /uvx /usr/local/bin/
 
 RUN curl -LsSf https://get.nexte.st/latest/linux-musl | tar zxf - -C /usr/local/cargo/bin
+
+# Build the e2e Python venv from the project manifest only, before pulling
+# in the rest of the source. That keeps this (fast, but still measurable)
+# install cached against changes in `pyproject.toml` alone — touching a Rust
+# file or a Python script does not bust it. `VIRTUAL_ENV` tells `uv pip` to
+# target the venv created on the previous line without any extra flags.
+COPY nanogateway/tests/e2e/python/pyproject.toml /opt/e2e-python/pyproject.toml
+ENV VIRTUAL_ENV=/opt/e2e-venv
+RUN uv venv "$VIRTUAL_ENV" \
+    && uv pip install --no-cache /opt/e2e-python
+ENV PATH=$VIRTUAL_ENV/bin:$PATH
 
 FROM base AS builder
 

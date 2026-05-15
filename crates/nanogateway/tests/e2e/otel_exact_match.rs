@@ -18,19 +18,21 @@
 //! Each test:
 //!
 //! 1. Brings up the in-process `OtlpTestCollector` and the gateway
-//!    binary pointed at the real OpenAI provider (builtin defaults).
+//!    binary pointed at the real provider (builtin defaults).
 //! 2. Invokes a Python script (path supplied by the caller) which drives
-//!    a real SDK call against the gateway. `OPENAI_BASE_URL` is set on
-//!    the child so the script doesn't need to know the gateway port.
+//!    a real SDK call against the gateway. The SDK's `*_BASE_URL` env
+//!    var is set on the child so the script doesn't need to know the
+//!    gateway port.
 //! 3. SIGTERMs the gateway so the OTLP exporter flushes its batch, then
 //!    canonicalizes the captured spans and compares to the expected tree.
 //!
-//! Requires `OPENAI_API_KEY` in the env (forwarded to the gateway so it
-//! can authenticate against the real OpenAI API) and Python 3 with the
-//! `openai` package on `PATH`. In CI the gateway routes outbound
-//! provider calls through the caching MITM proxy via
-//! `NANOGATEWAY_E2E_PROXY`, which is already plumbed by
-//! `helpers::nanogateway_bin`.
+//! Requires the relevant provider API key in the env (`OPENAI_API_KEY`
+//! for the OpenAI test, `ANTHROPIC_API_KEY` for the Anthropic test;
+//! forwarded to the gateway so it can authenticate against the real
+//! provider) and Python 3 with the corresponding SDK package (`openai`
+//! / `anthropic`) on `PATH`. In CI the gateway routes outbound provider
+//! calls through the caching MITM proxy via `NANOGATEWAY_E2E_PROXY`,
+//! which is already plumbed by `helpers::nanogateway_bin`.
 
 use super::helpers::start_gateway;
 use nanogateway_otel::test_collector::OtlpTestCollector;
@@ -229,18 +231,46 @@ fn python_dir() -> PathBuf {
         .join("python")
 }
 
+/// Inputs to [`run_otel_python_exact_match`]. Bundles the provider-
+/// specific pieces — which API key to forward, which subpath of the
+/// gateway to hand to the SDK, and which env var the SDK reads for its
+/// base URL — so the shared harness stays generic across providers.
+struct ExactMatchCase<'a> {
+    /// Python script to run against the gateway.
+    python_path: &'a Path,
+    /// Env var holding the provider API key (e.g. `OPENAI_API_KEY`,
+    /// `ANTHROPIC_API_KEY`). Forwarded from the test process into the
+    /// gateway subprocess so the resolved credential authenticates the
+    /// real upstream call.
+    api_key_env: &'a str,
+    /// Path appended to the gateway's base URL to form the SDK base URL
+    /// (e.g. `/openai/v1` for OpenAI, `/anthropic` for Anthropic — the
+    /// Anthropic SDK adds the `/v1/messages` suffix itself).
+    gateway_subpath: &'a str,
+    /// Env var the Python SDK reads for its base URL (e.g.
+    /// `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`).
+    sdk_base_url_env: &'a str,
+    /// Canonicalized span tree to assert against.
+    expected: &'a str,
+}
+
 /// End-to-end harness: bring up the collector + the gateway (pointed at
-/// the real OpenAI API via the builtin provider defaults), run the
+/// the real upstream API via the builtin provider defaults), run the
 /// supplied Python script against the gateway, send SIGTERM so the OTLP
 /// exporter flushes, then assert the canonicalized span tree equals
 /// `expected`.
-async fn run_otel_python_exact_match(python_path: &Path, expected: &str) {
-    // The gateway forwards to OpenAI using the credential resolved from
-    // `env::OPENAI_API_KEY` (see `nanogateway-config/builtin/defaults.toml`).
-    // We forward whatever the test process inherits so CI's secret
-    // injection flows through unchanged.
-    let openai_api_key = std::env::var("OPENAI_API_KEY")
-        .expect("OPENAI_API_KEY must be set for the otel exact-match test");
+async fn run_otel_python_exact_match(case: ExactMatchCase<'_>) {
+    // The gateway forwards to the upstream using the credential resolved
+    // from the provider's API-key env var (see
+    // `nanogateway-config/builtin/defaults.toml`). We forward whatever
+    // the test process inherits so CI's secret injection flows through
+    // unchanged.
+    let api_key = std::env::var(case.api_key_env).unwrap_or_else(|_| {
+        panic!(
+            "{} must be set for the otel exact-match test",
+            case.api_key_env
+        )
+    });
 
     let collector = OtlpTestCollector::start().await;
     let traces_url = collector.traces_url();
@@ -250,20 +280,17 @@ async fn run_otel_python_exact_match(python_path: &Path, expected: &str) {
             ("OTEL_EXPORTER_OTLP_ENDPOINT", &traces_url),
             ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
             ("OTEL_SERVICE_NAME", "nanogateway-otel-e2e"),
-            ("OPENAI_API_KEY", openai_api_key.as_str()),
+            (case.api_key_env, api_key.as_str()),
         ],
     );
 
-    // The OpenAI SDK appends `/chat/completions` to whatever `base_url`
-    // we hand it, so we point it at `<gateway>/openai/v1` — the builtin
-    // `openai` provider routes `/openai/v1/chat/completions` to
-    // `api.openai.com/v1/chat/completions` with the resolved bearer token.
-    let base_url = gw.url("/openai/v1");
-    let python_path = python_path.to_owned();
+    let base_url = gw.url(case.gateway_subpath);
+    let python_path = case.python_path.to_owned();
+    let sdk_base_url_env = case.sdk_base_url_env.to_owned();
     let py_output = tokio::task::spawn_blocking(move || {
         Command::new("python3")
             .arg(&python_path)
-            .env("OPENAI_BASE_URL", &base_url)
+            .env(&sdk_base_url_env, &base_url)
             .output()
             .expect("spawn python3")
     })
@@ -294,13 +321,18 @@ async fn run_otel_python_exact_match(python_path: &Path, expected: &str) {
 
     assert_eq!(
         actual.trim(),
-        expected.trim(),
+        case.expected.trim(),
         "span tree did not match expected.\n--- actual ---\n{actual}\n--- expected ---\n{expected}",
+        expected = case.expected,
     );
 }
 
 #[tokio::test]
 async fn test_otel_exact_match_openai_chat() {
+    // The OpenAI SDK appends `/chat/completions` to whatever `base_url`
+    // we hand it, so we point it at `<gateway>/openai/v1` — the builtin
+    // `openai` provider routes `/openai/v1/chat/completions` to
+    // `api.openai.com/v1/chat/completions` with the resolved bearer token.
     let python_path = python_dir().join("openai_chat_simple.py");
     let expected = r#"{
   "resource_spans": [
@@ -386,5 +418,112 @@ async fn test_otel_exact_match_openai_chat() {
     }
   ]
 }"#;
-    run_otel_python_exact_match(&python_path, expected).await;
+    run_otel_python_exact_match(ExactMatchCase {
+        python_path: &python_path,
+        api_key_env: "OPENAI_API_KEY",
+        gateway_subpath: "/openai/v1",
+        sdk_base_url_env: "OPENAI_BASE_URL",
+        expected,
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_otel_exact_match_anthropic_messages() {
+    // The Anthropic SDK appends `/v1/messages` to its `base_url`, so we
+    // point it at `<gateway>/anthropic` — the builtin `anthropic`
+    // provider routes `/anthropic/v1/messages` to
+    // `api.anthropic.com/v1/messages` with the resolved `X-API-Key` header.
+    let python_path = python_dir().join("anthropic_messages_simple.py");
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.instance.id": "<REDACTED>",
+          "service.name": "nanogateway-otel-e2e",
+          "service.version": "0.0.0",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.31.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway-otel",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /anthropic",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "nanogateway_otel::middleware",
+                "http.request.method": "POST",
+                "http.response.status_code": "200",
+                "http.route": "/anthropic",
+                "idle_ns": "<REDACTED>",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1",
+                "target": "nanogateway",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/anthropic/v1/messages",
+                "url.query": "",
+                "url.scheme": "http",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "nanogateway/src/proxy.rs",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::proxy",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "anthropic",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "claude-haiku-4-5",
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "claude-haiku-4-5-20251001",
+                    "gen_ai.usage.cache_creation.input_tokens": 0,
+                    "gen_ai.usage.cache_read.input_tokens": 0,
+                    "gen_ai.usage.input_tokens": 17,
+                    "gen_ai.usage.output_tokens": 4,
+                    "http.request.method": "POST",
+                    "http.response.status_code": "200",
+                    "idle_ns": "<REDACTED>",
+                    "server.address": "api.anthropic.com",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    run_otel_python_exact_match(ExactMatchCase {
+        python_path: &python_path,
+        api_key_env: "ANTHROPIC_API_KEY",
+        gateway_subpath: "/anthropic",
+        sdk_base_url_env: "ANTHROPIC_BASE_URL",
+        expected,
+    })
+    .await;
 }
