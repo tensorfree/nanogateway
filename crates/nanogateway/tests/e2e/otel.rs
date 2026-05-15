@@ -986,7 +986,7 @@ async fn test_otel_gcp_vertex_inference_emits_gen_ai_attributes() {
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
         otel_provider_name = "gcp_vertex"
-        special_routes = [{{ type = "gcp_vertex_v1_models_generate_content", route = "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock:generateContent" }}]
+        special_routes = [{{ type = "gcp_vertex_v1_models_generate_content", route = "regex::/v1/projects/my-proj/locations/us-central1/publishers/google/models/(?<model>[^/:]+):generateContent", capture_model = true }}]
         "#,
     ));
     let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
@@ -1052,7 +1052,7 @@ async fn test_otel_gcp_vertex_streaming_aggregates_into_gen_ai_attributes() {
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
         otel_provider_name = "gcp_vertex"
-        special_routes = [{{ type = "gcp_vertex_v1_models_stream_generate_content", route = "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock:streamGenerateContent" }}]
+        special_routes = [{{ type = "gcp_vertex_v1_models_stream_generate_content", route = "regex::/v1/projects/my-proj/locations/us-central1/publishers/google/models/(?<model>[^/:]+):streamGenerateContent", capture_model = true }}]
         "#,
     ));
     let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
