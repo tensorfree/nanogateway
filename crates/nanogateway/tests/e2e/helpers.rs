@@ -490,6 +490,28 @@ pub fn start_canned_genai_upstream() -> u16 {
         Json(body)
     });
 
+    // AWS Bedrock Converse handler — non-streaming. Returns a canned
+    // ConverseOutput envelope shaped per the API reference. The
+    // hardcoded `bedrock-mock` model name lines up with the
+    // `/model/bedrock-mock/converse` literal route used by the e2e test.
+    let bedrock_converse_handler = post(|_body: Json<serde_json::Value>| async move {
+        Json(serde_json::json!({
+            "output": {
+                "message": {
+                    "role": "assistant",
+                    "content": [{"text": "Hi from the canned bedrock mock."}],
+                },
+            },
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 11,
+                "outputTokens": 7,
+                "totalTokens": 18,
+            },
+            "metrics": {"latencyMs": 42},
+        }))
+    });
+
     let app = axum::Router::new()
         .route("/v1/chat/completions", chat_handler)
         .route("/v1/chat/completions/stream", chat_stream_handler)
@@ -522,7 +544,8 @@ pub fn start_canned_genai_upstream() -> u16 {
         .route(
             "/v1/projects/{project}/locations/{location}/publishers/google/models/gemini-mock-jsonarray:streamGenerateContent",
             stream_generate_jsonarray_handler,
-        );
+        )
+        .route("/model/bedrock-mock/converse", bedrock_converse_handler);
 
     listener
         .set_nonblocking(true)

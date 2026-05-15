@@ -13,6 +13,7 @@
 //! §12's best-effort path.
 
 pub mod anthropic_messages;
+pub mod aws_bedrock_converse;
 pub mod google_ai_studio;
 pub mod openai_chat;
 pub mod openai_embeddings;
@@ -63,6 +64,14 @@ pub fn request_parser_for(route: &SpecialRoute) -> Option<RequestParser> {
         | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. } => {
             Some(google_ai_studio::parse_request)
         }
+        // Converse and ConverseStream share an identical request body
+        // schema (per the AWS reference); both dispatch through the
+        // same parser. InvokeModel / InvokeModelWithResponseStream
+        // forward arbitrary model-specific payloads (Claude / Llama /
+        // Titan / Cohere, ...) and remain unparsed for now.
+        SpecialRoute::AwsBedrockConverse { .. } | SpecialRoute::AwsBedrockConverseStream { .. } => {
+            Some(aws_bedrock_converse::parse_request)
+        }
         _ => None,
     }
 }
@@ -104,6 +113,10 @@ pub fn response_parser_for(route: &SpecialRoute) -> Option<ResponseParser> {
         | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. } => {
             Some(google_ai_studio::parse_response)
         }
+        // ConverseStream's response is `application/vnd.amazon.eventstream`
+        // (binary frames, not SSE) — no parser today. Routes through
+        // the non-streaming path only for the JSON Converse response.
+        SpecialRoute::AwsBedrockConverse { .. } => Some(aws_bedrock_converse::parse_response),
         _ => None,
     }
 }
@@ -196,9 +209,23 @@ mod tests {
                 region_capture_group: None,
             }
         ));
-        // Bedrock has SpecialRoute variants but no parser yet (#72).
-        assert!(!has_request_parser(&SpecialRoute::AwsBedrockConverse {
-            route: lit("/converse"),
+        // Converse + ConverseStream share the same request body parser
+        // (#72). InvokeModel still has no parser — those routes forward
+        // arbitrary model-specific payloads.
+        assert!(has_request_parser(&SpecialRoute::AwsBedrockConverse {
+            route: lit("/model/m/converse"),
+            credential: None,
+            region_capture_group: None,
+        }));
+        assert!(has_request_parser(
+            &SpecialRoute::AwsBedrockConverseStream {
+                route: lit("/model/m/converse-stream"),
+                credential: None,
+                region_capture_group: None,
+            }
+        ));
+        assert!(!has_request_parser(&SpecialRoute::AwsBedrockInvokeModel {
+            route: lit("/model/m/invoke"),
             credential: None,
             region_capture_group: None,
         }));
@@ -264,9 +291,10 @@ mod tests {
 
     #[test]
     fn parse_request_for_unmapped_route_returns_empty() {
-        // Bedrock has no parser yet (#72) — use it as the "no parser" case.
-        let route = SpecialRoute::AwsBedrockConverse {
-            route: lit("/converse"),
+        // InvokeModel has no parser (forwards arbitrary model-specific
+        // payloads) — use it as the "no parser" case.
+        let route = SpecialRoute::AwsBedrockInvokeModel {
+            route: lit("/invoke"),
             credential: None,
             region_capture_group: None,
         };
@@ -682,5 +710,105 @@ mod tests {
         let loose = loose_chat_response(parse_streaming_response_for(&route, bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         assert_eq!(opt_ok(&loose.value.response_id), "msg_1");
+    }
+
+    // ----- AWS Bedrock Converse -----
+
+    #[test]
+    fn parse_request_for_aws_bedrock_converse_routes_through() {
+        let route = SpecialRoute::AwsBedrockConverse {
+            route: lit("/model/anthropic.claude-3-sonnet-20240229-v1:0/converse"),
+            credential: None,
+            region_capture_group: None,
+        };
+        let value: serde_json::Value = serde_json::from_slice(
+            br#"{
+                "messages":[{"role":"user","content":[{"text":"hi"}]}],
+                "inferenceConfig":{"maxTokens":64,"temperature":0.3}
+            }"#,
+        )
+        .expect("valid json");
+        let parts = empty_parts();
+        let loose = loose_chat(parse_request_for(&route, &parts, &value));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        let msgs = opt_ok(&loose.value.messages);
+        assert_eq!(msgs.len(), 1);
+        // Bedrock puts the model in the URL, so the body parser leaves
+        // it unset — the dispatch layer fills the URL-extracted model.
+        assert!(loose.value.model.is_none());
+        assert_eq!(*opt_ok(&loose.value.sampling.max_tokens), 64);
+    }
+
+    #[test]
+    fn parse_request_for_aws_bedrock_converse_stream_uses_same_parser() {
+        // ConverseStream's request body is byte-identical to Converse's
+        // — the dispatch table routes both through the same parser.
+        let route = SpecialRoute::AwsBedrockConverseStream {
+            route: lit("/model/anthropic.claude-3-sonnet-20240229-v1:0/converse-stream"),
+            credential: None,
+            region_capture_group: None,
+        };
+        let value: serde_json::Value = serde_json::from_slice(
+            br#"{"messages":[{"role":"user","content":[{"text":"stream please"}]}]}"#,
+        )
+        .expect("valid json");
+        let parts = empty_parts();
+        let loose = loose_chat(parse_request_for(&route, &parts, &value));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        let msgs = opt_ok(&loose.value.messages);
+        assert_eq!(msgs.len(), 1);
+    }
+
+    #[test]
+    fn parse_response_for_aws_bedrock_converse_routes_through() {
+        let route = SpecialRoute::AwsBedrockConverse {
+            route: lit("/model/anthropic.claude-3-sonnet-20240229-v1:0/converse"),
+            credential: None,
+            region_capture_group: None,
+        };
+        let bytes = br#"{
+            "output":{"message":{"role":"assistant","content":[{"text":"Tokyo"}]}},
+            "stopReason":"end_turn",
+            "usage":{"inputTokens":10,"outputTokens":1,"totalTokens":11}
+        }"#;
+        let loose = loose_chat_response(parse_response_for(&route, bytes));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        assert_eq!(*opt_ok(&loose.value.usage.input), 10);
+        assert_eq!(*opt_ok(&loose.value.usage.output), 1);
+    }
+
+    #[test]
+    fn aws_bedrock_converse_stream_has_no_response_or_streaming_parser() {
+        // The streaming wire format is application/vnd.amazon.eventstream
+        // (binary frames, not SSE), so no streaming parser is wired up.
+        // The non-streaming response_parser is also unwired for the
+        // -stream variant — it would never receive a JSON body.
+        let route = SpecialRoute::AwsBedrockConverseStream {
+            route: lit("/model/m/converse-stream"),
+            credential: None,
+            region_capture_group: None,
+        };
+        assert!(streaming_response_parser_for(&route).is_none());
+        assert!(response_parser_for(&route).is_none());
+    }
+
+    #[test]
+    fn aws_bedrock_invoke_model_routes_remain_unparsed() {
+        // InvokeModel{,WithResponseStream} forward arbitrary
+        // model-specific payloads — left for a follow-up.
+        let route = SpecialRoute::AwsBedrockInvokeModel {
+            route: lit("/model/m/invoke"),
+            credential: None,
+            region_capture_group: None,
+        };
+        assert!(request_parser_for(&route).is_none());
+        assert!(response_parser_for(&route).is_none());
+        let stream_route = SpecialRoute::AwsBedrockInvokeModelWithResponseStream {
+            route: lit("/model/m/invoke-with-response-stream"),
+            credential: None,
+            region_capture_group: None,
+        };
+        assert!(request_parser_for(&stream_route).is_none());
+        assert!(response_parser_for(&stream_route).is_none());
     }
 }
