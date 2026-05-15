@@ -566,6 +566,27 @@ fn parse_provider_from_path(path: &str) -> Option<(&str, &str)> {
 /// treated as belonging to [`UNAUTHENTICATED_WORKSPACE`] for the workspace
 /// allowlist/denylist check.
 pub async fn proxy_handler(
+    state: State<Arc<AppState>>,
+    request_api_key: Option<Extension<RequestApiKeyExtension>>,
+    parts: Parts,
+    body: Bytes,
+) -> Result<axum::response::Response, StatusCode> {
+    // Spawn a background task to handle the request,
+    // so that we finish processing it even if the client drops the connection.
+    // This ensures that our rate-limiting logic still runs,
+    // as the remote model provider will always bill us once a request has been started
+    tokio::spawn(
+        async move { proxy_handler_inner(state, request_api_key, parts, body).await }
+            .instrument(tracing::Span::current()),
+    )
+    .await
+    .map_err(|e| {
+        tracing::error!("Failed to join proxy_handler_inner task: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?
+}
+
+pub async fn proxy_handler_inner(
     State(state): State<Arc<AppState>>,
     request_api_key: Option<Extension<RequestApiKeyExtension>>,
     parts: Parts,
