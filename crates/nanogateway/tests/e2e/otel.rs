@@ -729,7 +729,7 @@ async fn test_otel_google_ai_studio_inference_emits_gen_ai_attributes() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        otel_provider_name = "google_ai_studio"
+        otel_provider_name = "gcp.gemini"
         special_routes = [{{ type = "google_v1beta_models_generate_content", route = "/v1beta/models/gemini-mock:generateContent" }}]
         "#,
     ));
@@ -759,7 +759,7 @@ async fn test_otel_google_ai_studio_inference_emits_gen_ai_attributes() {
     // Provider + operation tagging.
     assert_eq!(
         string_attr(&client.attributes, "gen_ai.provider.name"),
-        Some("google_ai_studio"),
+        Some("gcp.gemini"),
     );
     // Gemini's `:generateContent` endpoint maps to the OTel GenAI
     // `operation.name = "generate_content"` (per the spec; distinct
@@ -819,7 +819,7 @@ async fn test_otel_google_ai_studio_streaming_aggregates_into_gen_ai_attributes(
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        otel_provider_name = "google_ai_studio"
+        otel_provider_name = "gcp.gemini"
         special_routes = [{{ type = "google_v1beta_models_stream_generate_content", route = "/v1beta/models/gemini-mock:streamGenerateContent" }}]
         "#,
     ));
@@ -985,7 +985,7 @@ async fn test_otel_gcp_vertex_inference_emits_gen_ai_attributes() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        otel_provider_name = "gcp_vertex"
+        otel_provider_name = "gcp.vertex_ai"
         special_routes = [{{ type = "gcp_vertex_v1_models_generate_content", route = "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock:generateContent" }}]
         "#,
     ));
@@ -1015,7 +1015,7 @@ async fn test_otel_gcp_vertex_inference_emits_gen_ai_attributes() {
 
     assert_eq!(
         string_attr(&client.attributes, "gen_ai.provider.name"),
-        Some("gcp_vertex"),
+        Some("gcp.vertex_ai"),
     );
     // Same operation name as AI Studio — both endpoints map to the OTel
     // GenAI spec's `generate_content` operation.
@@ -1051,7 +1051,7 @@ async fn test_otel_gcp_vertex_streaming_aggregates_into_gen_ai_attributes() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        otel_provider_name = "gcp_vertex"
+        otel_provider_name = "gcp.vertex_ai"
         special_routes = [{{ type = "gcp_vertex_v1_models_stream_generate_content", route = "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock:streamGenerateContent" }}]
         "#,
     ));
@@ -1095,7 +1095,7 @@ async fn test_otel_gcp_vertex_streaming_aggregates_into_gen_ai_attributes() {
     );
     assert_eq!(
         string_attr(&client.attributes, "gen_ai.provider.name"),
-        Some("gcp_vertex"),
+        Some("gcp.vertex_ai"),
     );
     assert_eq!(
         string_attr(&client.attributes, "gen_ai.operation.name"),
@@ -1117,7 +1117,7 @@ async fn test_otel_gcp_vertex_streaming_json_array_aggregates_into_gen_ai_attrib
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        otel_provider_name = "gcp_vertex"
+        otel_provider_name = "gcp.vertex_ai"
         special_routes = [{{ type = "gcp_vertex_v1_models_stream_generate_content", route = "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock-jsonarray:streamGenerateContent" }}]
         "#,
     ));
@@ -1161,7 +1161,7 @@ async fn test_otel_gcp_vertex_streaming_json_array_aggregates_into_gen_ai_attrib
     );
     assert_eq!(
         string_attr(&client.attributes, "gen_ai.provider.name"),
-        Some("gcp_vertex"),
+        Some("gcp.vertex_ai"),
     );
     assert_eq!(
         string_attr(&client.attributes, "gen_ai.operation.name"),
