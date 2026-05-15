@@ -34,10 +34,14 @@ def main() -> int:
             "contents": [
                 {
                     "role": "user",
-                    "parts": [{"text": "Hello from the exact-match test."}],
+                    "parts": [{"text": "Output 'Hello'"}],
                 }
             ],
-            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 64},
+            "generationConfig": {
+                "temperature": 0.0,
+                "maxOutputTokens": 64,
+                "thinkingConfig": {"thinkingBudget": 0},
+            },
         }
     ).encode("utf-8")
     req = urllib.request.Request(

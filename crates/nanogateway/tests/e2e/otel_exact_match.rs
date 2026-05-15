@@ -327,6 +327,37 @@ async fn run_otel_python_exact_match(case: ExactMatchCase<'_>) {
     );
 }
 
+/// Resolve the GCP project the way the Google SDKs do: shell out to the
+/// standard `google.auth.default()` ADC entrypoint, which walks the
+/// `GOOGLE_CLOUD_PROJECT` env, ADC JSON (`project_id` / `quota_project_id`),
+/// and metadata-server fallback chain. We use the Python library — already
+/// required for the e2e harness — rather than reimplementing the chain or
+/// reading the credential file directly so the inferred project stays in
+/// lockstep with whatever the colocated Vertex SDK call resolves.
+fn infer_gcp_project_from_adc() -> String {
+    let output = Command::new("python3")
+        .arg("-c")
+        .arg("import google.auth, sys; _, p = google.auth.default(); sys.stdout.write(p or '')")
+        .output()
+        .expect("spawn python3 for ADC project lookup");
+    assert!(
+        output.status.success(),
+        "python google.auth.default() failed (status {:?})\nstdout: {}\nstderr: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let project = String::from_utf8(output.stdout)
+        .expect("ADC project lookup returned non-UTF8")
+        .trim()
+        .to_owned();
+    assert!(
+        !project.is_empty(),
+        "google.auth.default() returned no project; set GOOGLE_CLOUD_PROJECT or `gcloud auth application-default login` with a project-bound credential",
+    );
+    project
+}
+
 /// GCP Vertex variant of [`run_otel_python_exact_match`]. Forwards the
 /// caller's GCP env (ADC / project) to the gateway so it can resolve a
 /// real Vertex credential, drives a `:generateContent` call against the
@@ -334,10 +365,12 @@ async fn run_otel_python_exact_match(case: ExactMatchCase<'_>) {
 /// tree against `expected_template`.
 ///
 /// `expected_template` is a literal `&str` with the project ID stamped
-/// out as `<PROJECT>` — the actual project is read from
-/// `GOOGLE_CLOUD_PROJECT` per-process and substituted into the *actual*
-/// rendered tree before comparison, so the asserted expectation stays
-/// stable across developer machines and CI.
+/// out as `<PROJECT>` — the actual project is inferred from ADC via
+/// `google.auth.default()` (same fallback chain the Google SDKs use:
+/// `GOOGLE_CLOUD_PROJECT` env, then the ADC JSON's `project_id` /
+/// `quota_project_id`, then the metadata server) and substituted into
+/// the *actual* rendered tree before comparison, so the asserted
+/// expectation stays stable across developer machines and CI.
 async fn run_otel_vertex_exact_match(region: &str, model: &str, expected_template: &str) {
     // Same env-forwarding set as `providers/gcp_vertex.rs`: ADC file
     // location, project, quota project, and HOME (for the well-known ADC
@@ -348,8 +381,7 @@ async fn run_otel_vertex_exact_match(region: &str, model: &str, expected_templat
         "GOOGLE_CLOUD_QUOTA_PROJECT",
         "HOME",
     ];
-    let project = std::env::var("GOOGLE_CLOUD_PROJECT")
-        .expect("GOOGLE_CLOUD_PROJECT must be set for the otel exact-match Vertex test");
+    let project = infer_gcp_project_from_adc();
     let gcp_env: Vec<(String, String)> = GCP_ENV_VARS
         .iter()
         .filter_map(|k| std::env::var(k).ok().map(|v| ((*k).to_owned(), v)))
@@ -632,16 +664,12 @@ async fn test_otel_exact_match_anthropic_messages() {
 //   - `locations/us-central1` → `us-central1-aiplatform.googleapis.com`
 //     (region-prefixed).
 //
-// `server.address` on the inner CLIENT span is the single attribute that
-// differs in shape between the two; everything else is identical because
-// the request body and response shape are otherwise the same.
-//
-// The Vertex routes do not (yet) have OTel request/response parsers
-// wired up in `nanogateway-otel::parsers::mod`, so the inner span carries
-// only the request-time attributes the proxy records unconditionally
-// (operation, provider, URL-extracted model) plus the framework HTTP /
-// thread / code attributes — no `gen_ai.input.messages`,
-// `gen_ai.output.messages`, `gen_ai.usage.*`, or `gen_ai.response.*`.
+// `server.address` on the inner CLIENT span differs in shape between
+// the two; the rest of the inner-span shape (gen_ai.* attributes from
+// the Vertex parser in `nanogateway-otel::parsers::mod`) matches except
+// where the chosen model itself causes drift — different model
+// snapshots respond with different output text / token counts under
+// the same `temperature=0.0` + `max_tokens=64` request.
 
 // `locations/global` accepts the preview model the `providers/gcp_vertex.rs`
 // tests use; the regional endpoints don't always carry preview SKUs, so the
@@ -702,9 +730,18 @@ async fn test_otel_exact_match_gcp_vertex_generate_content_global() {
                     "code.file.path": "nanogateway/src/proxy.rs",
                     "code.line.number": "<REDACTED>",
                     "code.module.name": "nanogateway::proxy",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Output 'Hello'\"}]}]",
                     "gen_ai.operation.name": "generate_content",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello\"}],\"finish_reason\":\"stop\"}]",
                     "gen_ai.provider.name": "gcp.vertex_ai",
+                    "gen_ai.request.max_tokens": 64,
                     "gen_ai.request.model": "gemini-3-flash-preview",
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "gemini-3-flash-preview",
+                    "gen_ai.usage.input_tokens": 4,
+                    "gen_ai.usage.output_tokens": 1,
                     "http.request.method": "POST",
                     "http.response.status_code": "200",
                     "idle_ns": "<REDACTED>",
@@ -780,9 +817,18 @@ async fn test_otel_exact_match_gcp_vertex_generate_content_us_central1() {
                     "code.file.path": "nanogateway/src/proxy.rs",
                     "code.line.number": "<REDACTED>",
                     "code.module.name": "nanogateway::proxy",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Output 'Hello'\"}]}]",
                     "gen_ai.operation.name": "generate_content",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello\"}],\"finish_reason\":\"stop\"}]",
                     "gen_ai.provider.name": "gcp.vertex_ai",
+                    "gen_ai.request.max_tokens": 64,
                     "gen_ai.request.model": "gemini-2.5-flash",
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "gemini-2.5-flash",
+                    "gen_ai.usage.input_tokens": 4,
+                    "gen_ai.usage.output_tokens": 1,
                     "http.request.method": "POST",
                     "http.response.status_code": "200",
                     "idle_ns": "<REDACTED>",
