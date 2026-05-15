@@ -165,12 +165,12 @@ pub enum SpecialRoute {
         /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
-        /// Name of a regex capture group in `route` whose value is the model
-        /// for the request. Required on routes whose variant returns `true`
-        /// from `must_check_model_in_url()`; rejected on body-based variants.
-        /// Validated at startup.
+        /// When `true`, the model is extracted from the `route` regex's named
+        /// capture group `model`. Required (and must be `true`) on routes whose
+        /// variant returns `true` from `must_check_model_in_url()`; must be
+        /// `false` on body-based variants. Validated at startup.
         #[serde(default)]
-        model_capture_group: Option<String>,
+        capture_model: bool,
     },
     AwsBedrockInvokeModel {
         route: LiteralOrRegex,
@@ -182,12 +182,12 @@ pub enum SpecialRoute {
         /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
-        /// Name of a regex capture group in `route` whose value is the model
-        /// for the request. Required on routes whose variant returns `true`
-        /// from `must_check_model_in_url()`; rejected on body-based variants.
-        /// Validated at startup.
+        /// When `true`, the model is extracted from the `route` regex's named
+        /// capture group `model`. Required (and must be `true`) on routes whose
+        /// variant returns `true` from `must_check_model_in_url()`; must be
+        /// `false` on body-based variants. Validated at startup.
         #[serde(default)]
-        model_capture_group: Option<String>,
+        capture_model: bool,
     },
     AwsBedrockConverse {
         route: LiteralOrRegex,
@@ -199,12 +199,12 @@ pub enum SpecialRoute {
         /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
-        /// Name of a regex capture group in `route` whose value is the model
-        /// for the request. Required on routes whose variant returns `true`
-        /// from `must_check_model_in_url()`; rejected on body-based variants.
-        /// Validated at startup.
+        /// When `true`, the model is extracted from the `route` regex's named
+        /// capture group `model`. Required (and must be `true`) on routes whose
+        /// variant returns `true` from `must_check_model_in_url()`; must be
+        /// `false` on body-based variants. Validated at startup.
         #[serde(default)]
-        model_capture_group: Option<String>,
+        capture_model: bool,
     },
     AwsBedrockConverseStream {
         route: LiteralOrRegex,
@@ -216,12 +216,12 @@ pub enum SpecialRoute {
         /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
-        /// Name of a regex capture group in `route` whose value is the model
-        /// for the request. Required on routes whose variant returns `true`
-        /// from `must_check_model_in_url()`; rejected on body-based variants.
-        /// Validated at startup.
+        /// When `true`, the model is extracted from the `route` regex's named
+        /// capture group `model`. Required (and must be `true`) on routes whose
+        /// variant returns `true` from `must_check_model_in_url()`; must be
+        /// `false` on body-based variants. Validated at startup.
         #[serde(default)]
-        model_capture_group: Option<String>,
+        capture_model: bool,
     },
     AwsBedrockInvokeModelWithResponseStream {
         route: LiteralOrRegex,
@@ -233,12 +233,12 @@ pub enum SpecialRoute {
         /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
-        /// Name of a regex capture group in `route` whose value is the model
-        /// for the request. Required on routes whose variant returns `true`
-        /// from `must_check_model_in_url()`; rejected on body-based variants.
-        /// Validated at startup.
+        /// When `true`, the model is extracted from the `route` regex's named
+        /// capture group `model`. Required (and must be `true`) on routes whose
+        /// variant returns `true` from `must_check_model_in_url()`; must be
+        /// `false` on body-based variants. Validated at startup.
         #[serde(default)]
-        model_capture_group: Option<String>,
+        capture_model: bool,
     },
     GcpVertexV1ModelsGenerateContent {
         route: LiteralOrRegex,
@@ -250,12 +250,12 @@ pub enum SpecialRoute {
         /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
-        /// Name of a regex capture group in `route` whose value is the model
-        /// for the request. Required on routes whose variant returns `true`
-        /// from `must_check_model_in_url()`; rejected on body-based variants.
-        /// Validated at startup.
+        /// When `true`, the model is extracted from the `route` regex's named
+        /// capture group `model`. Required (and must be `true`) on routes whose
+        /// variant returns `true` from `must_check_model_in_url()`; must be
+        /// `false` on body-based variants. Validated at startup.
         #[serde(default)]
-        model_capture_group: Option<String>,
+        capture_model: bool,
     },
     GcpVertexV1ModelsStreamGenerateContent {
         route: LiteralOrRegex,
@@ -267,12 +267,12 @@ pub enum SpecialRoute {
         /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
-        /// Name of a regex capture group in `route` whose value is the model
-        /// for the request. Required on routes whose variant returns `true`
-        /// from `must_check_model_in_url()`; rejected on body-based variants.
-        /// Validated at startup.
+        /// When `true`, the model is extracted from the `route` regex's named
+        /// capture group `model`. Required (and must be `true`) on routes whose
+        /// variant returns `true` from `must_check_model_in_url()`; must be
+        /// `false` on body-based variants. Validated at startup.
         #[serde(default)]
-        model_capture_group: Option<String>,
+        capture_model: bool,
     },
     GoogleV1betaModelsGenerateContent {
         route: LiteralOrRegex,
@@ -284,12 +284,12 @@ pub enum SpecialRoute {
         /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
-        /// Name of a regex capture group in `route` whose value is the model
-        /// for the request. Required on routes whose variant returns `true`
-        /// from `must_check_model_in_url()`; rejected on body-based variants.
-        /// Validated at startup.
+        /// When `true`, the model is extracted from the `route` regex's named
+        /// capture group `model`. Required (and must be `true`) on routes whose
+        /// variant returns `true` from `must_check_model_in_url()`; must be
+        /// `false` on body-based variants. Validated at startup.
         #[serde(default)]
-        model_capture_group: Option<String>,
+        capture_model: bool,
     },
     GoogleV1betaModelsStreamGenerateContent {
         route: LiteralOrRegex,
@@ -301,12 +301,12 @@ pub enum SpecialRoute {
         /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
-        /// Name of a regex capture group in `route` whose value is the model
-        /// for the request. Required on routes whose variant returns `true`
-        /// from `must_check_model_in_url()`; rejected on body-based variants.
-        /// Validated at startup.
+        /// When `true`, the model is extracted from the `route` regex's named
+        /// capture group `model`. Required (and must be `true`) on routes whose
+        /// variant returns `true` from `must_check_model_in_url()`; must be
+        /// `false` on body-based variants. Validated at startup.
         #[serde(default)]
-        model_capture_group: Option<String>,
+        capture_model: bool,
     },
     OpenaiV1ChatCompletions {
         route: LiteralOrRegex,
@@ -318,12 +318,12 @@ pub enum SpecialRoute {
         /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
-        /// Name of a regex capture group in `route` whose value is the model
-        /// for the request. Required on routes whose variant returns `true`
-        /// from `must_check_model_in_url()`; rejected on body-based variants.
-        /// Validated at startup.
+        /// When `true`, the model is extracted from the `route` regex's named
+        /// capture group `model`. Required (and must be `true`) on routes whose
+        /// variant returns `true` from `must_check_model_in_url()`; must be
+        /// `false` on body-based variants. Validated at startup.
         #[serde(default)]
-        model_capture_group: Option<String>,
+        capture_model: bool,
     },
     OpenaiV1Embeddings {
         route: LiteralOrRegex,
@@ -335,12 +335,12 @@ pub enum SpecialRoute {
         /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
-        /// Name of a regex capture group in `route` whose value is the model
-        /// for the request. Required on routes whose variant returns `true`
-        /// from `must_check_model_in_url()`; rejected on body-based variants.
-        /// Validated at startup.
+        /// When `true`, the model is extracted from the `route` regex's named
+        /// capture group `model`. Required (and must be `true`) on routes whose
+        /// variant returns `true` from `must_check_model_in_url()`; must be
+        /// `false` on body-based variants. Validated at startup.
         #[serde(default)]
-        model_capture_group: Option<String>,
+        capture_model: bool,
     },
     OpenaiV1Responses {
         route: LiteralOrRegex,
@@ -352,12 +352,12 @@ pub enum SpecialRoute {
         /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
-        /// Name of a regex capture group in `route` whose value is the model
-        /// for the request. Required on routes whose variant returns `true`
-        /// from `must_check_model_in_url()`; rejected on body-based variants.
-        /// Validated at startup.
+        /// When `true`, the model is extracted from the `route` regex's named
+        /// capture group `model`. Required (and must be `true`) on routes whose
+        /// variant returns `true` from `must_check_model_in_url()`; must be
+        /// `false` on body-based variants. Validated at startup.
         #[serde(default)]
-        model_capture_group: Option<String>,
+        capture_model: bool,
     },
 }
 
@@ -489,76 +489,39 @@ impl SpecialRoute {
         }
     }
 
-    /// Returns the name of the regex capture group used to extract the model
-    /// from the request path, if configured. Required (and thus always `Some`
-    /// after config validation) on routes where [`Self::must_check_model_in_url`]
-    /// is `true`.
-    pub fn model_capture_group(&self) -> Option<&str> {
+    /// Whether the model should be extracted from the `route` regex's named
+    /// capture group `model`. Required (and thus always `true` after config
+    /// validation) on routes where [`Self::must_check_model_in_url`] is `true`.
+    pub fn capture_model(&self) -> bool {
         match self {
-            SpecialRoute::AnthropicV1Messages {
-                model_capture_group,
-                ..
-            }
-            | SpecialRoute::AwsBedrockConverse {
-                model_capture_group,
-                ..
-            }
-            | SpecialRoute::AwsBedrockConverseStream {
-                model_capture_group,
-                ..
-            }
-            | SpecialRoute::AwsBedrockInvokeModel {
-                model_capture_group,
-                ..
-            }
-            | SpecialRoute::AwsBedrockInvokeModelWithResponseStream {
-                model_capture_group,
-                ..
-            }
-            | SpecialRoute::GcpVertexV1ModelsGenerateContent {
-                model_capture_group,
-                ..
-            }
-            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent {
-                model_capture_group,
-                ..
-            }
-            | SpecialRoute::GoogleV1betaModelsGenerateContent {
-                model_capture_group,
-                ..
-            }
-            | SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
-                model_capture_group,
-                ..
-            }
-            | SpecialRoute::OpenaiV1ChatCompletions {
-                model_capture_group,
-                ..
-            }
-            | SpecialRoute::OpenaiV1Embeddings {
-                model_capture_group,
-                ..
-            }
-            | SpecialRoute::OpenaiV1Responses {
-                model_capture_group,
-                ..
-            } => model_capture_group.as_deref(),
+            SpecialRoute::AnthropicV1Messages { capture_model, .. }
+            | SpecialRoute::AwsBedrockConverse { capture_model, .. }
+            | SpecialRoute::AwsBedrockConverseStream { capture_model, .. }
+            | SpecialRoute::AwsBedrockInvokeModel { capture_model, .. }
+            | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { capture_model, .. }
+            | SpecialRoute::GcpVertexV1ModelsGenerateContent { capture_model, .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { capture_model, .. }
+            | SpecialRoute::GoogleV1betaModelsGenerateContent { capture_model, .. }
+            | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { capture_model, .. }
+            | SpecialRoute::OpenaiV1ChatCompletions { capture_model, .. }
+            | SpecialRoute::OpenaiV1Embeddings { capture_model, .. }
+            | SpecialRoute::OpenaiV1Responses { capture_model, .. } => *capture_model,
         }
     }
 
     /// Tries to extract the model from the URL path using the route's named
-    /// capture group (`model_capture_group`). Returns `Some(model)` if
-    /// extracted, `None` if this route type doesn't use URL extraction or the
-    /// capture failed.
+    /// capture group `model`. Returns `Some(model)` if extracted, `None` if
+    /// this route type doesn't use URL extraction or the capture failed.
     pub fn check_model_in_url<'a>(&self, path: &'a str) -> Option<&'a str> {
         if !self.must_check_model_in_url() {
             return None;
         }
-        // Config validation guarantees `model_capture_group` is `Some` on
-        // URL-based variants; fall through to `None` only if a caller bypasses
-        // validation.
-        let name = self.model_capture_group()?;
-        self.route().capture_named(path, name)
+        // Config validation guarantees `capture_model` is `true` on URL-based
+        // variants; fall through to `None` only if a caller bypasses validation.
+        if !self.capture_model() {
+            return None;
+        }
+        self.route().capture_named(path, "model")
     }
 
     /// Returns `true` if this route type extracts the model from the URL path.
@@ -716,10 +679,10 @@ impl Config {
 ///   region selection).
 /// - The named capture group must exist in the route's regex.
 ///
-/// Checks `model_capture_group`:
-/// - Required on every route variant where `must_check_model_in_url()` is true.
-/// - Rejected on body-based variants where it would be meaningless.
-/// - When present, the named capture group must exist in the route's regex.
+/// Checks `capture_model`:
+/// - Must be `true` on every route variant where `must_check_model_in_url()` is true.
+/// - Must be `false` on body-based variants where it would be meaningless.
+/// - When `true`, the route's regex must define a named capture group `model`.
 fn validate_special_routes(config: &Config) -> Result<(), String> {
     for (provider_name, provider) in &config.providers {
         for special_route in &provider.special_routes {
@@ -743,35 +706,35 @@ fn validate_special_routes(config: &Config) -> Result<(), String> {
 
             match (
                 special_route.must_check_model_in_url(),
-                special_route.model_capture_group(),
+                special_route.capture_model(),
             ) {
-                (true, None) => {
+                (true, false) => {
                     return Err(format!(
                         "special_route of type `{kind:?}` in provider '{provider_name}' \
-                         extracts the model from the URL and must declare a \
-                         `model_capture_group` naming a capture group in its `route` regex",
+                         extracts the model from the URL and must set `capture_model = true`; \
+                         its `route` regex must define a named capture group `model`",
                         kind = special_route.kind(),
                     ));
                 }
-                (true, Some(name)) => {
-                    if !special_route.route().has_capture_name(name) {
+                (true, true) => {
+                    if !special_route.route().has_capture_name("model") {
                         return Err(format!(
-                            "special_route in provider '{provider_name}' declares \
-                             `model_capture_group = \"{name}\"` but the route regex `{route}` \
-                             does not define a capture group with that name",
+                            "special_route in provider '{provider_name}' sets \
+                             `capture_model = true` but the route regex `{route}` \
+                             does not define a named capture group `model`",
                             route = special_route.route(),
                         ));
                     }
                 }
-                (false, Some(name)) => {
+                (false, true) => {
                     return Err(format!(
                         "special_route of type `{kind:?}` in provider '{provider_name}' \
-                         extracts the model from the request body, so `model_capture_group = \
-                         \"{name}\"` is not valid here",
+                         extracts the model from the request body, so `capture_model = true` \
+                         is not valid here",
                         kind = special_route.kind(),
                     ));
                 }
-                (false, None) => {}
+                (false, false) => {}
             }
         }
     }
@@ -1136,7 +1099,7 @@ mod tests {
             region_allowlist = ["us-east-1"]
             credential = { type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime" }
             special_routes = [
-              { type = "aws_bedrock_converse", route = "regex::/model/(?<model>[^/]+)/converse$", model_capture_group = "model" },
+              { type = "aws_bedrock_converse", route = "regex::/model/(?<model>[^/]+)/converse$", capture_model = true },
               { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
             ]
             "#,
@@ -1312,25 +1275,25 @@ mod tests {
             route: route.clone(),
             credential: None,
             region_capture_group: None,
-            model_capture_group: None,
+            capture_model: false,
         };
         let google_stream = SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
             route,
             credential: None,
             region_capture_group: None,
-            model_capture_group: None,
+            capture_model: false,
         };
         let openai = SpecialRoute::OpenaiV1ChatCompletions {
             route: LiteralOrRegex::Literal("/v1/chat/completions".into()),
             credential: None,
             region_capture_group: None,
-            model_capture_group: None,
+            capture_model: false,
         };
         let anthropic = SpecialRoute::AnthropicV1Messages {
             route: LiteralOrRegex::Literal("/v1/messages".into()),
             credential: None,
             region_capture_group: None,
-            model_capture_group: None,
+            capture_model: false,
         };
 
         assert!(google.must_check_model_in_url());
@@ -1340,20 +1303,21 @@ mod tests {
     }
 
     #[test]
-    fn test_check_model_in_url_no_capture_group() {
-        // Regex without a capture group — matches but cannot extract the model.
-        let route = LiteralOrRegex::parse("regex::/v1beta/models/[^/]+:generateContent").unwrap();
+    fn test_check_model_in_url_capture_disabled() {
+        // `capture_model = false` short-circuits — even on a route whose regex
+        // *would* match, no model is extracted from the URL.
+        let route = LiteralOrRegex::parse("regex::/v1beta/models/(?<model>[^/:]+):generateContent")
+            .unwrap();
         let special = SpecialRoute::GoogleV1betaModelsGenerateContent {
             route,
             credential: None,
             region_capture_group: None,
-            model_capture_group: None,
+            capture_model: false,
         };
 
         let path = "/v1beta/models/gemini-2.0-flash:generateContent";
         assert!(special.must_check_model_in_url());
         assert!(special.route().matches(path));
-        // capture returns None because there is no capture group
         assert!(special.check_model_in_url(path).is_none());
     }
 
@@ -1365,7 +1329,7 @@ mod tests {
             route,
             credential: None,
             region_capture_group: None,
-            model_capture_group: Some("model".into()),
+            capture_model: true,
         };
 
         let path = "/v1beta/models/gemini-2.0-flash:generateContent";
@@ -1383,7 +1347,7 @@ mod tests {
             route,
             credential: None,
             region_capture_group: None,
-            model_capture_group: Some("model".into()),
+            capture_model: true,
         };
 
         // Google publisher (Gemini)
@@ -1413,7 +1377,7 @@ mod tests {
             route,
             credential: None,
             region_capture_group: None,
-            model_capture_group: None,
+            capture_model: false,
         };
         let non_stream = "/v1/projects/p/locations/global/publishers/google/models/gemini-3-flash-preview:generateContent";
         assert!(
@@ -1453,7 +1417,7 @@ mod tests {
                 { type = "aws_bedrock_converse",
                   route = "regex::/regions/(?<region>[^/]+)/model/(?<model>[^/]+)/converse$",
                   region_capture_group = "region",
-                  model_capture_group = "model" },
+                  capture_model = true },
             ]
             "#,
         );
@@ -1465,7 +1429,7 @@ mod tests {
             .find(|sr| matches!(sr, SpecialRoute::AwsBedrockConverse { .. }))
             .expect("aws_bedrock_converse route present");
         assert_eq!(sr.region_capture_group(), Some("region"));
-        assert_eq!(sr.model_capture_group(), Some("model"));
+        assert!(sr.capture_model());
     }
 
     #[test]
@@ -1502,19 +1466,22 @@ mod tests {
             ]
             "#,
         );
-        let err = Config::from_file(tmp.path()).unwrap_err();
-        assert!(matches!(err, ConfigError::SpecialRoutes(..)));
-        let msg = err.to_string();
-        assert!(
-            msg.contains("does not define a capture group") && msg.contains("region"),
-            "unexpected error: {msg}"
+        let ConfigError::SpecialRoutes(_, msg) = Config::from_file(tmp.path()).unwrap_err() else {
+            panic!("expected ConfigError::SpecialRoutes");
+        };
+        assert_eq!(
+            msg,
+            "special_route in provider 'aws_bedrock' declares \
+             `region_capture_group = \"region\"` but the route regex \
+             `regex::/(?<service>[^/]+)/model/([^/]+)/converse$` \
+             does not define a capture group with that name",
         );
     }
 
     #[test]
-    fn test_model_capture_group_required_on_url_based_route() {
-        // URL-based variants (must_check_model_in_url) must declare a
-        // model_capture_group. Omitting it is a config error.
+    fn test_capture_model_required_on_url_based_route() {
+        // URL-based variants (must_check_model_in_url) must set
+        // `capture_model = true`. Omitting it (default `false`) is a config error.
         let tmp = write_temp_config(
             r#"
             [providers.aws_bedrock]
@@ -1527,22 +1494,22 @@ mod tests {
         assert!(matches!(err, ConfigError::SpecialRoutes(..)));
         let msg = err.to_string();
         assert!(
-            msg.contains("model_capture_group") && msg.contains("AwsBedrockConverse"),
+            msg.contains("capture_model") && msg.contains("AwsBedrockConverse"),
             "unexpected error: {msg}"
         );
     }
 
     #[test]
-    fn test_model_capture_group_rejected_on_body_based_route() {
-        // Body-based variants extract the model from the JSON body, so a
-        // model_capture_group makes no sense and is rejected.
+    fn test_capture_model_rejected_on_body_based_route() {
+        // Body-based variants extract the model from the JSON body, so
+        // `capture_model = true` makes no sense and is rejected.
         let tmp = write_temp_config(
             r#"
             [providers.openai]
             special_routes = [
                 { type = "openai_v1_chat_completions",
                   route = "regex::/v1/(?<model>chat)/completions",
-                  model_capture_group = "model" },
+                  capture_model = true },
             ]
             "#,
         );
@@ -1550,30 +1517,33 @@ mod tests {
         assert!(matches!(err, ConfigError::SpecialRoutes(..)));
         let msg = err.to_string();
         assert!(
-            msg.contains("model_capture_group") && msg.contains("OpenaiV1ChatCompletions"),
+            msg.contains("capture_model") && msg.contains("OpenaiV1ChatCompletions"),
             "unexpected error: {msg}"
         );
     }
 
     #[test]
-    fn test_model_capture_group_validates_named_group_exists() {
-        // Regex has a named group called `not_model` but the config references `model`.
+    fn test_capture_model_validates_named_group_exists() {
+        // Regex has a named group called `not_model` but `capture_model = true`
+        // requires a capture group literally named `model`.
         let tmp = write_temp_config(
             r#"
             [providers.aws_bedrock]
             special_routes = [
                 { type = "aws_bedrock_converse",
                   route = "regex::/model/(?<not_model>[^/]+)/converse$",
-                  model_capture_group = "model" },
+                  capture_model = true },
             ]
             "#,
         );
-        let err = Config::from_file(tmp.path()).unwrap_err();
-        assert!(matches!(err, ConfigError::SpecialRoutes(..)));
-        let msg = err.to_string();
-        assert!(
-            msg.contains("does not define a capture group") && msg.contains("model"),
-            "unexpected error: {msg}"
+        let ConfigError::SpecialRoutes(_, msg) = Config::from_file(tmp.path()).unwrap_err() else {
+            panic!("expected ConfigError::SpecialRoutes");
+        };
+        assert_eq!(
+            msg,
+            "special_route in provider 'aws_bedrock' sets `capture_model = true` \
+             but the route regex `regex::/model/(?<not_model>[^/]+)/converse$` \
+             does not define a named capture group `model`",
         );
     }
 

@@ -10,26 +10,26 @@ special_routes = [
 hostname = "amazonaws.com"
 credential = { type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime" }
 special_routes = [
-    { type = "aws_bedrock_converse", route = "regex::/model/(?<model>[^/]+)/converse$", model_capture_group = "model" },
-    { type = "aws_bedrock_converse_stream", route = "regex::/model/(?<model>[^/]+)/converse-stream$", model_capture_group = "model" },
-    { type = "aws_bedrock_invoke_model", route = "regex::/model/(?<model>[^/]+)/invoke$", model_capture_group = "model" },
-    { type = "aws_bedrock_invoke_model_with_response_stream", route = "regex::/model/(?<model>[^/]+)/invoke-with-response-stream$", model_capture_group = "model" },
+    { type = "aws_bedrock_converse", route = "regex::/model/(?<model>[^/]+)/converse$", capture_model = true },
+    { type = "aws_bedrock_converse_stream", route = "regex::/model/(?<model>[^/]+)/converse-stream$", capture_model = true },
+    { type = "aws_bedrock_invoke_model", route = "regex::/model/(?<model>[^/]+)/invoke$", capture_model = true },
+    { type = "aws_bedrock_invoke_model_with_response_stream", route = "regex::/model/(?<model>[^/]+)/invoke-with-response-stream$", capture_model = true },
 ]
 
 [providers.gcp_vertex]
 hostname = "aiplatform.googleapis.com"
 credential = { type = "gcp" }
 special_routes = [
-    { type = "gcp_vertex_v1_models_generate_content", route = "regex::/publishers/[^/]+/models/(?<model>[^/:]+):generateContent", model_capture_group = "model" },
-    { type = "gcp_vertex_v1_models_stream_generate_content", route = "regex::/publishers/[^/]+/models/(?<model>[^/:]+):streamGenerateContent", model_capture_group = "model" },
+    { type = "gcp_vertex_v1_models_generate_content", route = "regex::/publishers/[^/]+/models/(?<model>[^/:]+):generateContent", capture_model = true },
+    { type = "gcp_vertex_v1_models_stream_generate_content", route = "regex::/publishers/[^/]+/models/(?<model>[^/:]+):streamGenerateContent", capture_model = true },
 ]
 
 [providers.google_ai_studio]
 hostname = "generativelanguage.googleapis.com"
 credential = { type = "header", source = "env::GEMINI_API_KEY", header = "x-goog-api-key" }
 special_routes = [
-    { type = "google_v1beta_models_generate_content", route = "regex::/v1beta/models/(?<model>[^/:]+):generateContent", model_capture_group = "model" },
-    { type = "google_v1beta_models_stream_generate_content", route = "regex::/v1beta/models/(?<model>[^/:]+):streamGenerateContent", model_capture_group = "model" },
+    { type = "google_v1beta_models_generate_content", route = "regex::/v1beta/models/(?<model>[^/:]+):generateContent", capture_model = true },
+    { type = "google_v1beta_models_stream_generate_content", route = "regex::/v1beta/models/(?<model>[^/:]+):streamGenerateContent", capture_model = true },
     { type = "openai_v1_chat_completions", route = "/v1beta/openai/chat/completions", credential = { type = "bearer", source = "env::GEMINI_API_KEY" } },
 ]
 
