@@ -1,6 +1,7 @@
 mod auth;
 mod credential;
 mod deep_merge;
+mod gateway;
 mod literal_or_regex;
 mod observability;
 mod rate_limiting;
@@ -11,6 +12,7 @@ pub use credential::{
     AwsCred, BearerCred, Credential, CredentialError, CredentialKind, CredentialSource,
     GcpCredential, HeaderCred, LiteralOrCredentialSource, NoneCred, ResolvedCredentialKind,
 };
+pub use gateway::{DEFAULT_GLOBAL_OUTBOUND_HTTP_TIMEOUT_MS, GatewayConfig};
 pub use literal_or_regex::{LiteralOrRegex, is_allowed};
 pub use observability::{
     EnvSource, ObservabilityConfig, ObservabilityError, OtlpConfig, OtlpProtocol, OtlpTracesConfig,
@@ -51,6 +53,11 @@ pub struct Config {
     /// at startup.
     #[serde(default)]
     pub rate_limiting: RateLimitingConfig,
+
+    /// `[gateway]` section — gateway-wide knobs, currently the two timeouts
+    /// applied to outbound provider HTTP requests.
+    #[serde(default)]
+    pub gateway: GatewayConfig,
 }
 
 #[expect(
