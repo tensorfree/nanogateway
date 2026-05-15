@@ -442,6 +442,7 @@ mod tests {
             ),
             credential: None,
             region_capture_group: None,
+            capture_model: false,
         };
         let value: serde_json::Value = serde_json::from_slice(
             br#"{
@@ -467,6 +468,7 @@ mod tests {
             ),
             credential: None,
             region_capture_group: None,
+            capture_model: false,
         };
         let bytes = br#"{
             "candidates":[{
@@ -492,6 +494,7 @@ mod tests {
             ),
             credential: None,
             region_capture_group: None,
+            capture_model: false,
         };
         let bytes = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Tok\"}]},\"index\":0}]}\n\ndata: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"yo\"}]},\"index\":0}]}\n\ndata: {\"candidates\":[{\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":1,\"totalTokenCount\":6}}\n\n";
         let loose = loose_chat_response(parse_streaming_response_for(&route, bytes));
@@ -505,6 +508,7 @@ mod tests {
                 route: lit("/x"),
                 credential: None,
                 region_capture_group: None,
+                capture_model: false,
             }
         ));
         assert!(has_request_parser(
@@ -512,6 +516,7 @@ mod tests {
                 route: lit("/x"),
                 credential: None,
                 region_capture_group: None,
+                capture_model: false,
             }
         ));
     }
