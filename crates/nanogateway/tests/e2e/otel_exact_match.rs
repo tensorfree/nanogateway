@@ -26,13 +26,16 @@
 //! 3. SIGTERMs the gateway so the OTLP exporter flushes its batch, then
 //!    canonicalizes the captured spans and compares to the expected tree.
 //!
-//! Requires the relevant provider API key in the env (`OPENAI_API_KEY`
-//! for the OpenAI test, `ANTHROPIC_API_KEY` for the Anthropic test;
-//! forwarded to the gateway so it can authenticate against the real
-//! provider) and Python 3 with the corresponding SDK package (`openai`
-//! / `anthropic`) on `PATH`. In CI the gateway routes outbound provider
-//! calls through the caching MITM proxy via `NANOGATEWAY_E2E_PROXY`,
-//! which is already plumbed by `helpers::nanogateway_bin`.
+//! Requires the relevant provider credentials in the env (`OPENAI_API_KEY`
+//! for the OpenAI test, `ANTHROPIC_API_KEY` for the Anthropic test, an
+//! AWS credential triple — `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`
+//! (+ optionally `AWS_SESSION_TOKEN` / `AWS_PROFILE`) — for the AWS
+//! Bedrock test; forwarded to the gateway so it can authenticate against
+//! the real provider) and Python 3 with the corresponding SDK package
+//! (`openai` / `anthropic` / `boto3`) on `PATH`. In CI the gateway routes
+//! outbound provider calls through the caching MITM proxy via
+//! `NANOGATEWAY_E2E_PROXY`, which is already plumbed by
+//! `helpers::nanogateway_bin`.
 
 use super::helpers::start_gateway;
 use nanogateway_otel::test_collector::OtlpTestCollector;
@@ -232,23 +235,30 @@ fn python_dir() -> PathBuf {
 }
 
 /// Inputs to [`run_otel_python_exact_match`]. Bundles the provider-
-/// specific pieces — which API key to forward, which subpath of the
+/// specific pieces — which env vars to forward, which subpath of the
 /// gateway to hand to the SDK, and which env var the SDK reads for its
 /// base URL — so the shared harness stays generic across providers.
 struct ExactMatchCase<'a> {
     /// Python script to run against the gateway.
     python_path: &'a Path,
-    /// Env var holding the provider API key (e.g. `OPENAI_API_KEY`,
-    /// `ANTHROPIC_API_KEY`). Forwarded from the test process into the
-    /// gateway subprocess so the resolved credential authenticates the
-    /// real upstream call.
-    api_key_env: &'a str,
+    /// Env vars whose values are forwarded into the gateway subprocess
+    /// and whose absence panics the test up front. Use for per-provider
+    /// API keys (e.g. `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) — failing
+    /// fast gives a clearer error than the SDK's downstream auth failure.
+    required_env_vars: &'a [&'a str],
+    /// Env vars whose values are forwarded if set, silently skipped
+    /// otherwise. Use for credential schemes that fall through to
+    /// alternative sources — e.g. AWS, where the gateway resolves
+    /// `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` (+ optional
+    /// `AWS_SESSION_TOKEN`) but can also pull from `AWS_PROFILE` /
+    /// `~/.aws/credentials` / IMDS.
+    optional_env_vars: &'a [&'a str],
     /// Path appended to the gateway's base URL to form the SDK base URL
     /// (e.g. `/openai/v1` for OpenAI, `/anthropic` for Anthropic — the
     /// Anthropic SDK adds the `/v1/messages` suffix itself).
     gateway_subpath: &'a str,
     /// Env var the Python SDK reads for its base URL (e.g.
-    /// `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`).
+    /// `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `BEDROCK_ENDPOINT_URL`).
     sdk_base_url_env: &'a str,
     /// Canonicalized span tree to assert against.
     expected: &'a str,
@@ -261,28 +271,33 @@ struct ExactMatchCase<'a> {
 /// `expected`.
 async fn run_otel_python_exact_match(case: ExactMatchCase<'_>) {
     // The gateway forwards to the upstream using the credential resolved
-    // from the provider's API-key env var (see
+    // from the provider's env vars (see
     // `nanogateway-config/builtin/defaults.toml`). We forward whatever
     // the test process inherits so CI's secret injection flows through
-    // unchanged.
-    let api_key = std::env::var(case.api_key_env).unwrap_or_else(|_| {
-        panic!(
-            "{} must be set for the otel exact-match test",
-            case.api_key_env
-        )
-    });
+    // unchanged. Required vars panic up front (clearer error than the
+    // SDK's downstream auth failure); optional vars are skipped if unset
+    // so AWS credential resolution can fall through to profile/IMDS.
+    let mut forwarded: Vec<(String, String)> = Vec::new();
+    for &name in case.required_env_vars {
+        let val = std::env::var(name)
+            .unwrap_or_else(|_| panic!("{name} must be set for the otel exact-match test"));
+        forwarded.push((name.to_owned(), val));
+    }
+    for &name in case.optional_env_vars {
+        if let Ok(val) = std::env::var(name) {
+            forwarded.push((name.to_owned(), val));
+        }
+    }
 
     let collector = OtlpTestCollector::start().await;
     let traces_url = collector.traces_url();
-    let gw = start_gateway(
-        None,
-        vec![
-            ("OTEL_EXPORTER_OTLP_ENDPOINT", &traces_url),
-            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
-            ("OTEL_SERVICE_NAME", "nanogateway-otel-e2e"),
-            (case.api_key_env, api_key.as_str()),
-        ],
-    );
+    let mut env_pairs: Vec<(&str, &str)> = vec![
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", &traces_url),
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+        ("OTEL_SERVICE_NAME", "nanogateway-otel-e2e"),
+    ];
+    env_pairs.extend(forwarded.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    let gw = start_gateway(None, env_pairs);
 
     let base_url = gw.url(case.gateway_subpath);
     let python_path = case.python_path.to_owned();
@@ -420,7 +435,8 @@ async fn test_otel_exact_match_openai_chat() {
 }"#;
     run_otel_python_exact_match(ExactMatchCase {
         python_path: &python_path,
-        api_key_env: "OPENAI_API_KEY",
+        required_env_vars: &["OPENAI_API_KEY"],
+        optional_env_vars: &[],
         gateway_subpath: "/openai/v1",
         sdk_base_url_env: "OPENAI_BASE_URL",
         expected,
@@ -520,9 +536,139 @@ async fn test_otel_exact_match_anthropic_messages() {
 }"#;
     run_otel_python_exact_match(ExactMatchCase {
         python_path: &python_path,
-        api_key_env: "ANTHROPIC_API_KEY",
+        required_env_vars: &["ANTHROPIC_API_KEY"],
+        optional_env_vars: &[],
         gateway_subpath: "/anthropic",
         sdk_base_url_env: "ANTHROPIC_BASE_URL",
+        expected,
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_otel_exact_match_aws_bedrock_converse() {
+    // boto3's `bedrock-runtime` client appends `/model/<modelId>/converse`
+    // to its `endpoint_url`, so we point it at `<gateway>/aws_bedrock` —
+    // the builtin `aws_bedrock` provider routes
+    // `/aws_bedrock/model/<modelId>/converse` to
+    // `bedrock-runtime.<region>.amazonaws.com/model/<modelId>/converse`,
+    // re-signing with the gateway's resolved AWS credentials.
+    //
+    // boto3 SigV4-signs the request with the inline fake creds + the
+    // inline `us-east-1` region; the gateway parses the region out of
+    // the `Authorization` header (the signature is discarded, since the
+    // gateway re-signs with its own creds), so this script needs no real
+    // AWS creds — the gateway subprocess does.
+    //
+    // The modelId is the same Claude Haiku snapshot used by the
+    // Anthropic test (`claude-haiku-4-5-20251001`), routed through
+    // Bedrock's `global.anthropic.*-v1:0` alias. boto3 URL-encodes `:`
+    // as `%3A` in the path component, so `url.path` and
+    // `gen_ai.request.model` carry the encoded form.
+    let python_path = python_dir().join("aws_bedrock_converse_simple.py");
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.instance.id": "<REDACTED>",
+          "service.name": "nanogateway-otel-e2e",
+          "service.version": "0.0.0",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.31.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway-otel",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /aws_bedrock",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "nanogateway_otel::middleware",
+                "http.request.method": "POST",
+                "http.response.status_code": "200",
+                "http.route": "/aws_bedrock",
+                "idle_ns": "<REDACTED>",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1",
+                "target": "nanogateway",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/aws_bedrock/model/global.anthropic.claude-haiku-4-5-20251001-v1%3A0/converse",
+                "url.query": "",
+                "url.scheme": "http",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat global.anthropic.claude-haiku-4-5-20251001-v1%3A0",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "nanogateway/src/proxy.rs",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::proxy",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "aws.bedrock",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "global.anthropic.claude-haiku-4-5-20251001-v1%3A0",
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.usage.cache_creation.input_tokens": 0,
+                    "gen_ai.usage.cache_read.input_tokens": 0,
+                    "gen_ai.usage.input_tokens": 17,
+                    "gen_ai.usage.output_tokens": 4,
+                    "http.request.method": "POST",
+                    "http.response.status_code": "200",
+                    "idle_ns": "<REDACTED>",
+                    "server.address": "bedrock-runtime.us-east-1.amazonaws.com",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    run_otel_python_exact_match(ExactMatchCase {
+        python_path: &python_path,
+        // AWS creds resolve through several sources (env vars, profile,
+        // IMDS) — `required_env_vars` would panic if the caller is using
+        // a profile or instance role instead of static keys. The Rust
+        // `aws_bedrock` e2e tests use the same forward-if-present
+        // pattern (`AWS_ENV_VARS`).
+        required_env_vars: &[],
+        optional_env_vars: &[
+            "AWS_ACCESS_KEY_ID",
+            "AWS_CREDENTIAL_EXPIRATION",
+            "AWS_PROFILE",
+            "AWS_REGION",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            // HOME is needed so the AWS SDK in the gateway can find
+            // `~/.aws/credentials`.
+            "HOME",
+        ],
+        gateway_subpath: "/aws_bedrock",
+        sdk_base_url_env: "BEDROCK_ENDPOINT_URL",
         expected,
     })
     .await;
