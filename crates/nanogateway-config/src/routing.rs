@@ -19,7 +19,7 @@ pub struct RoutingEntry {
     /// `special_routes` are eligible for `request` leaves below.
     pub special_route: SpecialRouteKind,
     /// Optional ceiling on the total time spent executing the strategy tree.
-    /// Bounded above by `[gateway].global_outbound_http_timeout_ms`.
+    /// Bounded above by `gateway.global_outbound_http_timeout_ms`.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     pub strategy: Strategy,
@@ -89,7 +89,7 @@ fn default_max_delay_s() -> f32 {
 
 /// Cross-field validation for the `[routing]` section. Catches:
 /// - routing entry names that collide with provider names (shared namespace),
-/// - `timeout_ms` exceeding `[gateway].global_outbound_http_timeout_ms`
+/// - `timeout_ms` exceeding `gateway.global_outbound_http_timeout_ms`
 ///   (which would silently truncate the routing budget at request time),
 /// - `fallback` strategies with no targets,
 /// - strategy trees deeper than `MAX_STRATEGY_DEPTH`,
@@ -113,7 +113,7 @@ pub fn validate_routing(
         {
             return Err(format!(
                 "routing entry `{entry_name}`: `timeout_ms = {entry_timeout_ms}` exceeds \
-                 `[gateway].global_outbound_http_timeout_ms = {global_timeout_ms}`; the \
+                 `gateway.global_outbound_http_timeout_ms = {global_timeout_ms}`; the \
                  gateway-wide timeout bounds the per-route budget, so the higher value \
                  would never take effect"
             ));

@@ -1911,7 +1911,7 @@ mod tests {
 
     #[test]
     fn test_routing_timeout_exceeds_global_outbound_rejected() {
-        // Per-route `timeout_ms` larger than `[gateway].global_outbound_http_timeout_ms`
+        // Per-route `timeout_ms` larger than `gateway.global_outbound_http_timeout_ms`
         // would silently be truncated by the gateway-wide cap; reject at load time.
         let tmp = write_temp_config(
             r#"
