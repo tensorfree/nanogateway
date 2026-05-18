@@ -53,7 +53,15 @@ pub fn request_parser_for(route: &SpecialRoute) -> Option<RequestParser> {
         SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_request),
         SpecialRoute::OpenaiV1Embeddings { .. } => Some(openai_embeddings::parse_request),
         SpecialRoute::OpenaiV1Responses { .. } => Some(openai_responses::parse_request),
-        SpecialRoute::AnthropicV1Messages { .. } => Some(anthropic_messages::parse_request),
+        // Vanilla Anthropic plus the two AWS-hosted Anthropic products
+        // (Claude Platform on AWS, Claude on Bedrock-Mantle) share an
+        // identical Messages JSON wire format. Distinct routes for
+        // distinct products / billing / auth surfaces; same parser.
+        SpecialRoute::AnthropicV1Messages { .. }
+        | SpecialRoute::AnthropicAwsV1Messages { .. }
+        | SpecialRoute::AwsBedrockAnthropicV1Messages { .. } => {
+            Some(anthropic_messages::parse_request)
+        }
         // Both Google AI Studio and Vertex use the same Gemini wire format
         // for {stream,}generateContent — request bodies are byte-identical
         // (system_instruction, contents, tools, generation_config, ...).
@@ -106,7 +114,11 @@ pub fn response_parser_for(route: &SpecialRoute) -> Option<ResponseParser> {
         SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_response),
         SpecialRoute::OpenaiV1Embeddings { .. } => Some(openai_embeddings::parse_response),
         SpecialRoute::OpenaiV1Responses { .. } => Some(openai_responses::parse_response),
-        SpecialRoute::AnthropicV1Messages { .. } => Some(anthropic_messages::parse_response),
+        SpecialRoute::AnthropicV1Messages { .. }
+        | SpecialRoute::AnthropicAwsV1Messages { .. }
+        | SpecialRoute::AwsBedrockAnthropicV1Messages { .. } => {
+            Some(anthropic_messages::parse_response)
+        }
         SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
         | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. }
         | SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
@@ -137,7 +149,9 @@ pub fn streaming_response_parser_for(route: &SpecialRoute) -> Option<ResponsePar
     match route {
         SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_streaming_response),
         SpecialRoute::OpenaiV1Responses { .. } => Some(openai_responses::parse_streaming_response),
-        SpecialRoute::AnthropicV1Messages { .. } => {
+        SpecialRoute::AnthropicV1Messages { .. }
+        | SpecialRoute::AnthropicAwsV1Messages { .. }
+        | SpecialRoute::AwsBedrockAnthropicV1Messages { .. } => {
             Some(anthropic_messages::parse_streaming_response)
         }
         SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
@@ -710,6 +724,126 @@ mod tests {
         let loose = loose_chat_response(parse_streaming_response_for(&route, bytes));
         assert!(loose.is_ok(), "errors: {:?}", loose.errors);
         assert_eq!(opt_ok(&loose.value.response_id), "msg_1");
+    }
+
+    // ----- Anthropic Messages on AWS -----
+    //
+    // Both variants share the parser with vanilla `AnthropicV1Messages`
+    // — the products differ (Claude Platform on AWS vs Bedrock-Mantle)
+    // but the wire format does not. These tests pin that the dispatch
+    // table actually routes both variants through the Anthropic parser
+    // for request, response, and streaming.
+
+    #[test]
+    fn parse_request_for_anthropic_aws_routes_through() {
+        // Claude Platform on AWS (`aws-external-anthropic.{region}.api.aws`)
+        // — operator-side TOML key example, model in body, no Bedrock prefix.
+        let route = SpecialRoute::AnthropicAwsV1Messages {
+            route: lit("/v1/messages"),
+            credential: None,
+            region_capture_group: None,
+        };
+        let value: serde_json::Value = serde_json::from_slice(
+            br#"{"model":"claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .expect("valid json");
+        let parts = empty_parts();
+        let loose = loose_chat(parse_request_for(&route, &parts, &value));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        assert_eq!(opt_ok(&loose.value.model), "claude-sonnet-4-5");
+        assert_eq!(*opt_ok(&loose.value.sampling.max_tokens), 64);
+    }
+
+    #[test]
+    fn parse_response_for_anthropic_aws_routes_through() {
+        let route = SpecialRoute::AnthropicAwsV1Messages {
+            route: lit("/v1/messages"),
+            credential: None,
+            region_capture_group: None,
+        };
+        let bytes = br#"{
+            "id":"msg_aws_1",
+            "type":"message",
+            "role":"assistant",
+            "model":"claude-sonnet-4-5",
+            "content":[{"type":"text","text":"Tokyo"}],
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":7,"output_tokens":1}
+        }"#;
+        let loose = loose_chat_response(parse_response_for(&route, bytes));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        assert_eq!(opt_ok(&loose.value.response_id), "msg_aws_1");
+        assert_eq!(*opt_ok(&loose.value.usage.input), 7);
+    }
+
+    #[test]
+    fn parse_streaming_response_for_anthropic_aws_routes_through() {
+        let route = SpecialRoute::AnthropicAwsV1Messages {
+            route: lit("/v1/messages"),
+            credential: None,
+            region_capture_group: None,
+        };
+        let bytes = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_aws_stream\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-5\"}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let loose = loose_chat_response(parse_streaming_response_for(&route, bytes));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        assert_eq!(opt_ok(&loose.value.response_id), "msg_aws_stream");
+    }
+
+    #[test]
+    fn parse_request_for_aws_bedrock_anthropic_routes_through() {
+        // Bedrock-Mantle (`bedrock-mantle.{region}.api.aws/anthropic/v1/messages`)
+        // — same Anthropic wire format, but model IDs use the Bedrock
+        // `anthropic.` prefix. The parser still reads `body.model` as-is.
+        let route = SpecialRoute::AwsBedrockAnthropicV1Messages {
+            route: lit("/anthropic/v1/messages"),
+            credential: None,
+            region_capture_group: None,
+        };
+        let value: serde_json::Value = serde_json::from_slice(
+            br#"{"model":"anthropic.claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .expect("valid json");
+        let parts = empty_parts();
+        let loose = loose_chat(parse_request_for(&route, &parts, &value));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        // Model is preserved verbatim from the body — the Bedrock-style
+        // `anthropic.` prefix is what operators send and what observability
+        // tooling should see, not a normalized form.
+        assert_eq!(opt_ok(&loose.value.model), "anthropic.claude-sonnet-4-5");
+    }
+
+    #[test]
+    fn parse_response_for_aws_bedrock_anthropic_routes_through() {
+        let route = SpecialRoute::AwsBedrockAnthropicV1Messages {
+            route: lit("/anthropic/v1/messages"),
+            credential: None,
+            region_capture_group: None,
+        };
+        let bytes = br#"{
+            "id":"msg_bedrock_1",
+            "type":"message",
+            "role":"assistant",
+            "model":"anthropic.claude-sonnet-4-5",
+            "content":[{"type":"text","text":"Tokyo"}],
+            "stop_reason":"end_turn",
+            "usage":{"input_tokens":7,"output_tokens":1}
+        }"#;
+        let loose = loose_chat_response(parse_response_for(&route, bytes));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        assert_eq!(opt_ok(&loose.value.response_id), "msg_bedrock_1");
+    }
+
+    #[test]
+    fn parse_streaming_response_for_aws_bedrock_anthropic_routes_through() {
+        let route = SpecialRoute::AwsBedrockAnthropicV1Messages {
+            route: lit("/anthropic/v1/messages"),
+            credential: None,
+            region_capture_group: None,
+        };
+        let bytes = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_bedrock_stream\",\"role\":\"assistant\",\"model\":\"anthropic.claude-sonnet-4-5\"}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let loose = loose_chat_response(parse_streaming_response_for(&route, bytes));
+        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
+        assert_eq!(opt_ok(&loose.value.response_id), "msg_bedrock_stream");
     }
 
     // ----- AWS Bedrock Converse -----

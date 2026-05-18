@@ -137,7 +137,9 @@ pub struct ProviderConfig {
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum SpecialRouteKind {
+    AnthropicAwsV1Messages,
     AnthropicV1Messages,
+    AwsBedrockAnthropicV1Messages,
     AwsBedrockConverse,
     AwsBedrockConverseStream,
     AwsBedrockInvokeModel,
@@ -154,16 +156,58 @@ pub enum SpecialRouteKind {
 /// A special route that triggers model extraction and allowlist/denylist checking.
 ///
 /// The `type` determines how the model is extracted:
-/// - Body-based types (`anthropic_v1_messages`, `openai_v1_chat_completions`,
+/// - Body-based types (`anthropic_v1_messages`, `anthropic_aws_v1_messages`,
+///   `aws_bedrock_anthropic_v1_messages`, `openai_v1_chat_completions`,
 ///   `openai_v1_embeddings`, `openai_v1_responses`):
 ///   model is extracted from the `"model"` field in the JSON request body.
 /// - URL-based types (`google_v1beta_models_generate_content`, `google_v1beta_models_stream_generate_content`,
 ///   `gcp_vertex_v1_models_generate_content`, `gcp_vertex_v1_models_stream_generate_content`):
 ///   model is extracted from the URL path between `/models/` and `:`.
+///
+/// Anthropic Messages wire format is served on three distinct products:
+/// vanilla `api.anthropic.com` (`anthropic_v1_messages`), Anthropic's
+/// Claude Platform on AWS at `aws-external-anthropic.{region}.api.aws`
+/// (`anthropic_aws_v1_messages`), and AWS-operated Bedrock-Mantle at
+/// `bedrock-mantle.{region}.api.aws` (`aws_bedrock_anthropic_v1_messages`).
+/// They share a parser but are separate `SpecialRoute` variants because
+/// they're separate products with separate billing, auth, and operator
+/// surface — the parser reuse is an implementation detail.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SpecialRoute {
+    /// Anthropic Messages API hosted by Anthropic on AWS — "Claude Platform
+    /// on AWS". Host `aws-external-anthropic.{region}.api.aws`, path
+    /// `/v1/messages`, SigV4 service `aws-external-anthropic`. Wire format
+    /// is byte-identical to vanilla `anthropic_v1_messages`.
+    AnthropicAwsV1Messages {
+        route: LiteralOrRegex,
+        #[serde(default)]
+        credential: Option<Credential>,
+        /// Optional name of a regex capture group in `route` whose value is the
+        /// AWS region for the request. Reconciled with the inbound SigV4
+        /// `Authorization` header region at request time. Only valid on routes
+        /// whose parent provider uses an AWS credential — validated at startup.
+        #[serde(default)]
+        region_capture_group: Option<String>,
+    },
     AnthropicV1Messages {
+        route: LiteralOrRegex,
+        #[serde(default)]
+        credential: Option<Credential>,
+        /// Optional name of a regex capture group in `route` whose value is the
+        /// AWS region for the request. Reconciled with the inbound SigV4
+        /// `Authorization` header region at request time. Only valid on routes
+        /// whose parent provider uses an AWS credential — validated at startup.
+        #[serde(default)]
+        region_capture_group: Option<String>,
+    },
+    /// Anthropic Messages API hosted by AWS Bedrock — "Claude on Amazon
+    /// Bedrock" via the Bedrock-Mantle stack. Host
+    /// `bedrock-mantle.{region}.api.aws`, path `/anthropic/v1/messages`,
+    /// SigV4 service `bedrock-mantle`. Wire format is byte-identical to
+    /// vanilla `anthropic_v1_messages`; model IDs use the `anthropic.`
+    /// prefix Bedrock convention.
+    AwsBedrockAnthropicV1Messages {
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
@@ -304,7 +348,11 @@ impl SpecialRoute {
     /// with, so it stays in lockstep with [`SpecialRouteKind`].
     pub fn kind(&self) -> SpecialRouteKind {
         match self {
+            SpecialRoute::AnthropicAwsV1Messages { .. } => SpecialRouteKind::AnthropicAwsV1Messages,
             SpecialRoute::AnthropicV1Messages { .. } => SpecialRouteKind::AnthropicV1Messages,
+            SpecialRoute::AwsBedrockAnthropicV1Messages { .. } => {
+                SpecialRouteKind::AwsBedrockAnthropicV1Messages
+            }
             SpecialRoute::AwsBedrockConverse { .. } => SpecialRouteKind::AwsBedrockConverse,
             SpecialRoute::AwsBedrockConverseStream { .. } => {
                 SpecialRouteKind::AwsBedrockConverseStream
@@ -336,7 +384,9 @@ impl SpecialRoute {
     /// Returns the route pattern for this special route.
     pub fn route(&self) -> &LiteralOrRegex {
         match self {
-            SpecialRoute::AnthropicV1Messages { route, .. }
+            SpecialRoute::AnthropicAwsV1Messages { route, .. }
+            | SpecialRoute::AnthropicV1Messages { route, .. }
+            | SpecialRoute::AwsBedrockAnthropicV1Messages { route, .. }
             | SpecialRoute::AwsBedrockConverse { route, .. }
             | SpecialRoute::AwsBedrockConverseStream { route, .. }
             | SpecialRoute::AwsBedrockInvokeModel { route, .. }
@@ -354,7 +404,9 @@ impl SpecialRoute {
     /// Returns the credential override for this special route, if configured.
     pub fn credential(&self) -> Option<&Credential> {
         match self {
-            SpecialRoute::AnthropicV1Messages { credential, .. }
+            SpecialRoute::AnthropicAwsV1Messages { credential, .. }
+            | SpecialRoute::AnthropicV1Messages { credential, .. }
+            | SpecialRoute::AwsBedrockAnthropicV1Messages { credential, .. }
             | SpecialRoute::AwsBedrockConverse { credential, .. }
             | SpecialRoute::AwsBedrockConverseStream { credential, .. }
             | SpecialRoute::AwsBedrockInvokeModel { credential, .. }
@@ -374,7 +426,15 @@ impl SpecialRoute {
     /// parent provider uses an AWS credential.
     pub fn region_capture_group(&self) -> Option<&str> {
         match self {
-            SpecialRoute::AnthropicV1Messages {
+            SpecialRoute::AnthropicAwsV1Messages {
+                region_capture_group,
+                ..
+            }
+            | SpecialRoute::AnthropicV1Messages {
+                region_capture_group,
+                ..
+            }
+            | SpecialRoute::AwsBedrockAnthropicV1Messages {
                 region_capture_group,
                 ..
             }
@@ -442,7 +502,9 @@ impl SpecialRoute {
                 route.capture(path)
             }
             // Body-based model extraction — no URL extraction.
-            SpecialRoute::AnthropicV1Messages { .. }
+            SpecialRoute::AnthropicAwsV1Messages { .. }
+            | SpecialRoute::AnthropicV1Messages { .. }
+            | SpecialRoute::AwsBedrockAnthropicV1Messages { .. }
             | SpecialRoute::OpenaiV1ChatCompletions { .. }
             | SpecialRoute::OpenaiV1Embeddings { .. }
             | SpecialRoute::OpenaiV1Responses { .. } => None,
@@ -461,7 +523,9 @@ impl SpecialRoute {
             | SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => true,
 
-            SpecialRoute::AnthropicV1Messages { .. }
+            SpecialRoute::AnthropicAwsV1Messages { .. }
+            | SpecialRoute::AnthropicV1Messages { .. }
+            | SpecialRoute::AwsBedrockAnthropicV1Messages { .. }
             | SpecialRoute::OpenaiV1ChatCompletions { .. }
             | SpecialRoute::OpenaiV1Embeddings { .. }
             | SpecialRoute::OpenaiV1Responses { .. } => false,
@@ -470,10 +534,12 @@ impl SpecialRoute {
 
     /// Returns `true` if this route type has the concept of a region(and is thus
     /// compatible with a provider-level `region_allowlist` / `region_denylist`).
-    /// Currently only the AWS Bedrock route types qualify.
+    /// Currently the AWS Bedrock and Anthropic-on-AWS route types qualify.
     pub fn is_region_compatible(&self) -> bool {
         match self {
-            SpecialRoute::AwsBedrockConverse { .. }
+            SpecialRoute::AnthropicAwsV1Messages { .. }
+            | SpecialRoute::AwsBedrockAnthropicV1Messages { .. }
+            | SpecialRoute::AwsBedrockConverse { .. }
             | SpecialRoute::AwsBedrockConverseStream { .. }
             | SpecialRoute::AwsBedrockInvokeModel { .. }
             | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. } => true,
@@ -492,7 +558,9 @@ impl SpecialRoute {
     /// Returns `true` if this route type extracts the model from the JSON request body.
     pub fn must_check_model_in_body(&self) -> bool {
         match self {
-            SpecialRoute::AnthropicV1Messages { .. }
+            SpecialRoute::AnthropicAwsV1Messages { .. }
+            | SpecialRoute::AnthropicV1Messages { .. }
+            | SpecialRoute::AwsBedrockAnthropicV1Messages { .. }
             | SpecialRoute::OpenaiV1ChatCompletions { .. }
             | SpecialRoute::OpenaiV1Embeddings { .. }
             | SpecialRoute::OpenaiV1Responses { .. } => true,
@@ -1375,8 +1443,16 @@ mod tests {
     fn special_route_kind_strings() {
         let kinds = [
             (
+                "anthropic_aws_v1_messages",
+                SpecialRouteKind::AnthropicAwsV1Messages,
+            ),
+            (
                 "anthropic_v1_messages",
                 SpecialRouteKind::AnthropicV1Messages,
+            ),
+            (
+                "aws_bedrock_anthropic_v1_messages",
+                SpecialRouteKind::AwsBedrockAnthropicV1Messages,
             ),
             ("aws_bedrock_converse", SpecialRouteKind::AwsBedrockConverse),
             (

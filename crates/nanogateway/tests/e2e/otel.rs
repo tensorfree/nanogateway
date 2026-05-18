@@ -719,6 +719,251 @@ async fn test_otel_anthropic_messages_streaming_aggregates_into_gen_ai_attribute
     );
 }
 
+// Anthropic Messages on AWS — Claude Platform on AWS (`aws-external-anthropic`).
+// Anthropic operates the inference; AWS handles auth + ingress. Wire
+// format is byte-identical to vanilla `/v1/messages`, so the parser is
+// reused — these tests pin that the new SpecialRoute variant actually
+// routes through the dispatch table end-to-end. Provider name is
+// configured to `anthropic` since Anthropic operates the service.
+
+#[tokio::test]
+async fn test_otel_anthropic_aws_inference_emits_gen_ai_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "anthropic"
+        special_routes = [{{ type = "anthropic_aws_v1_messages", route = "/v1/messages" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/mock/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "ping"}],
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.provider.name"),
+        Some("anthropic"),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.operation.name"),
+        Some("chat"),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.request.model"),
+        Some("claude-sonnet-4-5"),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.request.max_tokens"),
+        Some(128),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.input_tokens"),
+        Some(12),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.output_tokens"),
+        Some(6),
+    );
+}
+
+#[tokio::test]
+async fn test_otel_anthropic_aws_streaming_aggregates_into_gen_ai_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "anthropic"
+        special_routes = [{{ type = "anthropic_aws_v1_messages", route = "/v1/messages" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/mock/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "max_tokens": 64,
+            "stream": true,
+            "messages": [{"role": "user", "content": "stream please"}],
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    let _body = resp.bytes().await.expect("read stream");
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    let output_msgs = string_attr(&client.attributes, "gen_ai.output.messages")
+        .unwrap_or_else(|| panic!("no gen_ai.output.messages: {client:#?}"));
+    assert!(
+        output_msgs.contains("Hi streaming."),
+        "Anthropic-on-AWS streaming aggregation lost text deltas: {output_msgs}",
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.response.id"),
+        Some("msg_mock-stream"),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.provider.name"),
+        Some("anthropic"),
+    );
+}
+
+// Anthropic Messages on AWS Bedrock — Claude on Bedrock-Mantle. AWS
+// operates the inference under Bedrock; the path is `/anthropic/v1/messages`
+// and model IDs use the `anthropic.` Bedrock prefix. Wire format is
+// otherwise identical to vanilla Anthropic, so the parser is reused —
+// distinct variant, distinct billing surface, distinct provider name
+// (`aws.bedrock`).
+
+#[tokio::test]
+async fn test_otel_aws_bedrock_anthropic_inference_emits_gen_ai_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "aws.bedrock"
+        special_routes = [{{ type = "aws_bedrock_anthropic_v1_messages", route = "/anthropic/v1/messages" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/mock/anthropic/v1/messages"))
+        .json(&serde_json::json!({
+            // Bedrock-Mantle uses the `anthropic.` model-id prefix. The
+            // parser preserves it verbatim — it's what observability
+            // tooling will see (and what AWS bills against).
+            "model": "anthropic.claude-sonnet-4-5",
+            "max_tokens": 128,
+            "messages": [{"role": "user", "content": "ping"}],
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.provider.name"),
+        Some("aws.bedrock"),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.operation.name"),
+        Some("chat"),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.request.model"),
+        Some("anthropic.claude-sonnet-4-5"),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.input_tokens"),
+        Some(12),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.output_tokens"),
+        Some(6),
+    );
+}
+
+#[tokio::test]
+async fn test_otel_aws_bedrock_anthropic_streaming_aggregates_into_gen_ai_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "aws.bedrock"
+        special_routes = [{{ type = "aws_bedrock_anthropic_v1_messages", route = "/anthropic/v1/messages" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/mock/anthropic/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "anthropic.claude-sonnet-4-5",
+            "max_tokens": 64,
+            "stream": true,
+            "messages": [{"role": "user", "content": "stream please"}],
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    let _body = resp.bytes().await.expect("read stream");
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    let output_msgs = string_attr(&client.attributes, "gen_ai.output.messages")
+        .unwrap_or_else(|| panic!("no gen_ai.output.messages: {client:#?}"));
+    assert!(
+        output_msgs.contains("Hi streaming."),
+        "Bedrock-Mantle Anthropic streaming aggregation lost text deltas: {output_msgs}",
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.provider.name"),
+        Some("aws.bedrock"),
+    );
+}
+
 #[tokio::test]
 async fn test_otel_google_ai_studio_inference_emits_gen_ai_attributes() {
     let collector = OtlpTestCollector::start().await;

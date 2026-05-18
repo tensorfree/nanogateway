@@ -288,7 +288,9 @@ pub fn start_mock_upstream() -> u16 {
 ///   `usage.output_tokens_details.reasoning_tokens` breakdown so the
 ///   `gen_ai.usage.reasoning.output_tokens` span attribute lands.
 /// - `POST /v1/messages` — Anthropic Messages (non-streaming). Switches to
-///   SSE when the request body sets `"stream": true`.
+///   SSE when the request body sets `"stream": true`. Also mounted at
+///   `POST /anthropic/v1/messages` so Bedrock-Mantle's `aws_bedrock_anthropic_v1_messages`
+///   path resolves on the same upstream.
 /// - `POST /v1beta/models/gemini-mock:generateContent` — Gemini (Google
 ///   AI Studio), non-streaming.
 /// - `POST /v1beta/models/gemini-mock:streamGenerateContent` — Gemini
@@ -515,7 +517,13 @@ pub fn start_canned_genai_upstream() -> u16 {
     let app = axum::Router::new()
         .route("/v1/chat/completions", chat_handler)
         .route("/v1/chat/completions/stream", chat_stream_handler)
-        .route("/v1/messages", messages_handler)
+        .route("/v1/messages", messages_handler.clone())
+        // Bedrock-Mantle hosts the same Anthropic Messages API under
+        // `/anthropic/v1/messages` (instead of `/v1/messages`). Mirror
+        // the same canned handler so the `aws_bedrock_anthropic_v1_messages`
+        // e2e test can drive a request through the gateway against this
+        // path without needing a separate mock upstream.
+        .route("/anthropic/v1/messages", messages_handler)
         .route("/v1/responses", responses_handler)
         .route(
             "/v1beta/models/gemini-mock:generateContent",

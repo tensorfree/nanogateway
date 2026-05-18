@@ -80,6 +80,8 @@ pub const UNKNOWN_OPERATION: &str = "unknown";
 /// | `OpenaiV1Responses` | `chat` (closest predefined value) |
 /// | `OpenaiV1Embeddings` | `embeddings` |
 /// | `AnthropicV1Messages` | `chat` |
+/// | `AnthropicAwsV1Messages` | `chat` |
+/// | `AwsBedrockAnthropicV1Messages` | `chat` |
 /// | `AwsBedrockConverse{,Stream}` | `chat` |
 /// | `AwsBedrockInvokeModel{,WithResponseStream}` | `chat` |
 /// | `GoogleV1betaModels{,Stream}GenerateContent` | `generate_content` |
@@ -90,6 +92,8 @@ pub fn operation_name_for(route: &SpecialRoute) -> &'static str {
         SpecialRoute::OpenaiV1ChatCompletions { .. }
         | SpecialRoute::OpenaiV1Responses { .. }
         | SpecialRoute::AnthropicV1Messages { .. }
+        | SpecialRoute::AnthropicAwsV1Messages { .. }
+        | SpecialRoute::AwsBedrockAnthropicV1Messages { .. }
         | SpecialRoute::AwsBedrockConverse { .. }
         | SpecialRoute::AwsBedrockConverseStream { .. }
         | SpecialRoute::AwsBedrockInvokeModel { .. }
