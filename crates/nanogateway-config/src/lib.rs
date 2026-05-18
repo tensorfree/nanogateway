@@ -151,6 +151,39 @@ pub enum SpecialRouteKind {
     OpenaiV1Responses,
 }
 
+impl SpecialRouteKind {
+    /// Snake_case spelling of this variant — matches the `type` field on
+    /// `SpecialRoute` and the [`SpecialRoute`] tag string. Used as the default
+    /// effective name for an unnamed route. Pinned by
+    /// [`tests::special_route_kind_strings`].
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpecialRouteKind::AnthropicV1Messages => "anthropic_v1_messages",
+            SpecialRouteKind::AwsBedrockConverse => "aws_bedrock_converse",
+            SpecialRouteKind::AwsBedrockConverseStream => "aws_bedrock_converse_stream",
+            SpecialRouteKind::AwsBedrockInvokeModel => "aws_bedrock_invoke_model",
+            SpecialRouteKind::AwsBedrockInvokeModelWithResponseStream => {
+                "aws_bedrock_invoke_model_with_response_stream"
+            }
+            SpecialRouteKind::GcpVertexV1ModelsGenerateContent => {
+                "gcp_vertex_v1_models_generate_content"
+            }
+            SpecialRouteKind::GcpVertexV1ModelsStreamGenerateContent => {
+                "gcp_vertex_v1_models_stream_generate_content"
+            }
+            SpecialRouteKind::GoogleV1betaModelsGenerateContent => {
+                "google_v1beta_models_generate_content"
+            }
+            SpecialRouteKind::GoogleV1betaModelsStreamGenerateContent => {
+                "google_v1beta_models_stream_generate_content"
+            }
+            SpecialRouteKind::OpenaiV1ChatCompletions => "openai_v1_chat_completions",
+            SpecialRouteKind::OpenaiV1Embeddings => "openai_v1_embeddings",
+            SpecialRouteKind::OpenaiV1Responses => "openai_v1_responses",
+        }
+    }
+}
+
 /// A special route that triggers model extraction and allowlist/denylist checking.
 ///
 /// The `type` determines how the model is extracted:
@@ -164,6 +197,12 @@ pub enum SpecialRouteKind {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SpecialRoute {
     AnthropicV1Messages {
+        /// Optional disambiguating name within the parent provider's
+        /// `special_routes`. Defaults to the `type` string when unset.
+        /// Required when the provider has multiple `special_routes` of the
+        /// same `type`: at most one such sibling may be unnamed.
+        #[serde(default)]
+        name: Option<String>,
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
@@ -175,123 +214,101 @@ pub enum SpecialRoute {
         region_capture_group: Option<String>,
     },
     AwsBedrockInvokeModel {
+        #[serde(default)]
+        name: Option<String>,
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
     },
     AwsBedrockConverse {
+        #[serde(default)]
+        name: Option<String>,
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
     },
     AwsBedrockConverseStream {
+        #[serde(default)]
+        name: Option<String>,
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
     },
     AwsBedrockInvokeModelWithResponseStream {
+        #[serde(default)]
+        name: Option<String>,
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
     },
     GcpVertexV1ModelsGenerateContent {
+        #[serde(default)]
+        name: Option<String>,
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
     },
     GcpVertexV1ModelsStreamGenerateContent {
+        #[serde(default)]
+        name: Option<String>,
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
     },
     GoogleV1betaModelsGenerateContent {
+        #[serde(default)]
+        name: Option<String>,
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
     },
     GoogleV1betaModelsStreamGenerateContent {
+        #[serde(default)]
+        name: Option<String>,
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
     },
     OpenaiV1ChatCompletions {
+        #[serde(default)]
+        name: Option<String>,
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
     },
     OpenaiV1Embeddings {
+        #[serde(default)]
+        name: Option<String>,
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
     },
     OpenaiV1Responses {
+        #[serde(default)]
+        name: Option<String>,
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
         #[serde(default)]
         region_capture_group: Option<String>,
     },
@@ -489,6 +506,32 @@ impl SpecialRoute {
         }
     }
 
+    /// Explicit `name` configured on this special route, if any.
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            SpecialRoute::AnthropicV1Messages { name, .. }
+            | SpecialRoute::AwsBedrockConverse { name, .. }
+            | SpecialRoute::AwsBedrockConverseStream { name, .. }
+            | SpecialRoute::AwsBedrockInvokeModel { name, .. }
+            | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { name, .. }
+            | SpecialRoute::GcpVertexV1ModelsGenerateContent { name, .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { name, .. }
+            | SpecialRoute::GoogleV1betaModelsGenerateContent { name, .. }
+            | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { name, .. }
+            | SpecialRoute::OpenaiV1ChatCompletions { name, .. }
+            | SpecialRoute::OpenaiV1Embeddings { name, .. }
+            | SpecialRoute::OpenaiV1Responses { name, .. } => name.as_deref(),
+        }
+    }
+
+    /// Effective name used to identify this route within its provider's
+    /// `special_routes`: the explicit `name` if set, otherwise the snake_case
+    /// `type` string. Uniqueness of this value across a provider's routes is
+    /// enforced at config load.
+    pub fn effective_name(&self) -> &str {
+        self.name().unwrap_or_else(|| self.kind().as_str())
+    }
+
     /// Returns `true` if this route type extracts the model from the JSON request body.
     pub fn must_check_model_in_body(&self) -> bool {
         match self {
@@ -599,30 +642,66 @@ impl Config {
 
 /// Cross-field validation between providers and their `special_routes`.
 ///
-/// Currently checks `region_capture_group`:
-/// - The parent provider must use an AWS credential (only AWS supports per-request
-///   region selection).
-/// - The named capture group must exist in the route's regex.
+/// Checks:
+/// - Explicit `name`s must be non-empty.
+/// - Effective names (`name` if set, else the `type` string) must be unique
+///   within a provider. Equivalently, at most one unnamed route per
+///   `(provider, type)`; any siblings of the same `type` must carry explicit
+///   names that don't collide.
+/// - `region_capture_group`:
+///   - The parent provider must use an AWS credential (only AWS supports
+///     per-request region selection).
+///   - The named capture group must exist in the route's regex.
 fn validate_special_routes(config: &Config) -> Result<(), String> {
     for (provider_name, provider) in &config.providers {
+        let mut seen_names: HashMap<&str, SpecialRouteKind> = HashMap::new();
         for special_route in &provider.special_routes {
-            let Some(name) = special_route.region_capture_group() else {
-                continue;
-            };
-            if !matches!(provider.credential.kind, CredentialKind::Aws(_)) {
+            if let Some(name) = special_route.name()
+                && name.is_empty()
+            {
                 return Err(format!(
-                    "provider '{provider_name}' is not region-capable (only AWS providers \
-                     support `region_capture_group`), but a special_route declares \
-                     `region_capture_group = \"{name}\"`"
+                    "special_route in provider '{provider_name}' has an empty `name`; \
+                     omit the field to leave it unset"
                 ));
             }
-            if !special_route.route().has_capture_name(name) {
+            let effective = special_route.effective_name();
+            if let Some(prev_kind) = seen_names.insert(effective, special_route.kind()) {
+                let this_kind = special_route.kind().as_str();
+                let prev_kind_str = prev_kind.as_str();
+                let detail = if prev_kind == special_route.kind() {
+                    format!(
+                        "two `special_routes` of type `{this_kind}` resolve to the same name \
+                         `{effective}` — at most one route of a given `type` may be unnamed, \
+                         and named siblings must use distinct `name`s"
+                    )
+                } else {
+                    format!(
+                        "two `special_routes` of types `{prev_kind_str}` and `{this_kind}` \
+                         resolve to the same name `{effective}` — pick a distinct `name` to \
+                         disambiguate"
+                    )
+                };
                 return Err(format!(
-                    "special_route in provider '{provider_name}' declares \
-                     `region_capture_group = \"{name}\"` but the route regex `{route}` \
-                     does not define a capture group with that name",
-                    route = special_route.route(),
+                    "provider '{provider_name}' has duplicate special_route name: {detail}"
                 ));
+            }
+
+            if let Some(name) = special_route.region_capture_group() {
+                if !matches!(provider.credential.kind, CredentialKind::Aws(_)) {
+                    return Err(format!(
+                        "provider '{provider_name}' is not region-capable (only AWS providers \
+                         support `region_capture_group`), but a special_route declares \
+                         `region_capture_group = \"{name}\"`"
+                    ));
+                }
+                if !special_route.route().has_capture_name(name) {
+                    return Err(format!(
+                        "special_route in provider '{provider_name}' declares \
+                         `region_capture_group = \"{name}\"` but the route regex `{route}` \
+                         does not define a capture group with that name",
+                        route = special_route.route(),
+                    ));
+                }
             }
         }
     }
@@ -1160,21 +1239,25 @@ mod tests {
         let route =
             LiteralOrRegex::Literal("/v1beta/models/gemini-2.0-flash:generateContent".into());
         let google = SpecialRoute::GoogleV1betaModelsGenerateContent {
+            name: None,
             route: route.clone(),
             credential: None,
             region_capture_group: None,
         };
         let google_stream = SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
+            name: None,
             route,
             credential: None,
             region_capture_group: None,
         };
         let openai = SpecialRoute::OpenaiV1ChatCompletions {
+            name: None,
             route: LiteralOrRegex::Literal("/v1/chat/completions".into()),
             credential: None,
             region_capture_group: None,
         };
         let anthropic = SpecialRoute::AnthropicV1Messages {
+            name: None,
             route: LiteralOrRegex::Literal("/v1/messages".into()),
             credential: None,
             region_capture_group: None,
@@ -1191,6 +1274,7 @@ mod tests {
         // Regex without a capture group — matches but cannot extract the model.
         let route = LiteralOrRegex::parse("regex::/v1beta/models/[^/]+:generateContent").unwrap();
         let special = SpecialRoute::GoogleV1betaModelsGenerateContent {
+            name: None,
             route,
             credential: None,
             region_capture_group: None,
@@ -1208,6 +1292,7 @@ mod tests {
         let route =
             LiteralOrRegex::parse("regex::/v1beta/models/([^/:]+):generateContent").unwrap();
         let special = SpecialRoute::GoogleV1betaModelsGenerateContent {
+            name: None,
             route,
             credential: None,
             region_capture_group: None,
@@ -1224,6 +1309,7 @@ mod tests {
             LiteralOrRegex::parse("regex::/publishers/[^/]+/models/([^/:]+):generateContent")
                 .unwrap();
         let special = SpecialRoute::GcpVertexV1ModelsGenerateContent {
+            name: None,
             route,
             credential: None,
             region_capture_group: None,
@@ -1253,6 +1339,7 @@ mod tests {
             LiteralOrRegex::parse("regex::/publishers/[^/]+/models/([^/:]+):streamGenerateContent")
                 .unwrap();
         let special = SpecialRoute::GcpVertexV1ModelsStreamGenerateContent {
+            name: None,
             route,
             credential: None,
             region_capture_group: None,
@@ -1423,6 +1510,140 @@ mod tests {
                 .map(|w: KindWrapper| w.k)
                 .expect("parse");
             assert_eq!(parsed, expected, "string {s}");
+            assert_eq!(expected.as_str(), s, "as_str() for {s}");
         }
+    }
+
+    #[test]
+    fn test_special_route_name_defaults_to_kind_string() {
+        let tmp = write_temp_config(
+            r#"
+            [providers.custom]
+            hostname = "api.example.com"
+            special_routes = [
+              { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
+            ]
+            "#,
+        );
+        let cfg = Config::from_file(tmp.path()).expect("parse config").config;
+        let sr = &cfg.providers["custom"].special_routes[0];
+        assert!(sr.name().is_none());
+        assert_eq!(sr.effective_name(), "openai_v1_chat_completions");
+    }
+
+    #[test]
+    fn test_special_route_explicit_name_round_trips() {
+        let tmp = write_temp_config(
+            r#"
+            [providers.custom]
+            hostname = "api.example.com"
+            special_routes = [
+              { name = "v2",
+                type = "google_v1beta_models_generate_content",
+                route = "regex::/v2beta/models/([^/:]+):generateContent" },
+              { type = "google_v1beta_models_generate_content",
+                route = "regex::/v1beta/models/([^/:]+):generateContent" },
+            ]
+            "#,
+        );
+        let cfg = Config::from_file(tmp.path()).expect("parse config").config;
+        let routes = &cfg.providers["custom"].special_routes;
+        assert_eq!(routes[0].name(), Some("v2"));
+        assert_eq!(routes[0].effective_name(), "v2");
+        assert!(routes[1].name().is_none());
+        assert_eq!(
+            routes[1].effective_name(),
+            "google_v1beta_models_generate_content",
+        );
+    }
+
+    #[test]
+    fn test_special_route_duplicate_unnamed_same_type_rejected() {
+        // Two unnamed routes of the same type collide on their default effective name.
+        let tmp = write_temp_config(
+            r#"
+            [providers.custom]
+            hostname = "api.example.com"
+            special_routes = [
+              { type = "google_v1beta_models_generate_content",
+                route = "regex::/v1beta/models/([^/:]+):generateContent" },
+              { type = "google_v1beta_models_generate_content",
+                route = "regex::/v2beta/models/([^/:]+):generateContent" },
+            ]
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::SpecialRoutes(..)));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("duplicate special_route name")
+                && msg.contains("google_v1beta_models_generate_content"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_special_route_distinct_names_same_type_accepted() {
+        // Multiple routes of the same type are fine if at most one is unnamed
+        // and the others have distinct explicit names.
+        let tmp = write_temp_config(
+            r#"
+            [providers.custom]
+            hostname = "api.example.com"
+            special_routes = [
+              { name = "v2",
+                type = "google_v1beta_models_generate_content",
+                route = "regex::/v2beta/models/([^/:]+):generateContent" },
+              { type = "google_v1beta_models_generate_content",
+                route = "regex::/v1beta/models/([^/:]+):generateContent" },
+            ]
+            "#,
+        );
+        let _ = Config::from_file(tmp.path()).expect("parse config");
+    }
+
+    #[test]
+    fn test_special_route_explicit_name_collides_with_default_rejected() {
+        // Explicit `name` on one route equals the default (type string) of an
+        // unnamed sibling — uniqueness check catches it.
+        let tmp = write_temp_config(
+            r#"
+            [providers.custom]
+            hostname = "api.example.com"
+            special_routes = [
+              { name = "openai_v1_chat_completions",
+                type = "openai_v1_responses",
+                route = "/v1/responses" },
+              { type = "openai_v1_chat_completions",
+                route = "/v1/chat/completions" },
+            ]
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::SpecialRoutes(..)));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("duplicate special_route name")
+                && msg.contains("openai_v1_chat_completions"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_special_route_empty_name_rejected() {
+        let tmp = write_temp_config(
+            r#"
+            [providers.custom]
+            hostname = "api.example.com"
+            special_routes = [
+              { name = "", type = "openai_v1_chat_completions",
+                route = "/v1/chat/completions" },
+            ]
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::SpecialRoutes(..)));
+        let msg = err.to_string();
+        assert!(msg.contains("empty `name`"), "unexpected error: {msg}");
     }
 }

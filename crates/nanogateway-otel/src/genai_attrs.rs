@@ -223,36 +223,43 @@ mod tests {
     fn operation_name_for_chat_routes() {
         for sr in [
             SpecialRoute::OpenaiV1ChatCompletions {
+                name: None,
                 route: route("/v1/chat/completions"),
                 credential: None,
                 region_capture_group: None,
             },
             SpecialRoute::OpenaiV1Responses {
+                name: None,
                 route: route("/v1/responses"),
                 credential: None,
                 region_capture_group: None,
             },
             SpecialRoute::AnthropicV1Messages {
+                name: None,
                 route: route("/v1/messages"),
                 credential: None,
                 region_capture_group: None,
             },
             SpecialRoute::AwsBedrockConverse {
+                name: None,
                 route: route("/converse"),
                 credential: None,
                 region_capture_group: None,
             },
             SpecialRoute::AwsBedrockConverseStream {
+                name: None,
                 route: route("/converse-stream"),
                 credential: None,
                 region_capture_group: None,
             },
             SpecialRoute::AwsBedrockInvokeModel {
+                name: None,
                 route: route("/invoke"),
                 credential: None,
                 region_capture_group: None,
             },
             SpecialRoute::AwsBedrockInvokeModelWithResponseStream {
+                name: None,
                 route: route("/invoke-with-response-stream"),
                 credential: None,
                 region_capture_group: None,
@@ -266,21 +273,25 @@ mod tests {
     fn operation_name_for_generate_content_routes() {
         for sr in [
             SpecialRoute::GoogleV1betaModelsGenerateContent {
+                name: None,
                 route: route("/x"),
                 credential: None,
                 region_capture_group: None,
             },
             SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
+                name: None,
                 route: route("/x"),
                 credential: None,
                 region_capture_group: None,
             },
             SpecialRoute::GcpVertexV1ModelsGenerateContent {
+                name: None,
                 route: route("/x"),
                 credential: None,
                 region_capture_group: None,
             },
             SpecialRoute::GcpVertexV1ModelsStreamGenerateContent {
+                name: None,
                 route: route("/x"),
                 credential: None,
                 region_capture_group: None,
@@ -297,6 +308,7 @@ mod tests {
     #[test]
     fn operation_name_for_embeddings_route() {
         let sr = SpecialRoute::OpenaiV1Embeddings {
+            name: None,
             route: route("/v1/embeddings"),
             credential: None,
             region_capture_group: None,

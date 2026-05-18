@@ -186,17 +186,20 @@ mod tests {
     #[test]
     fn has_request_parser_for_supported_routes() {
         assert!(has_request_parser(&SpecialRoute::OpenaiV1ChatCompletions {
+            name: None,
             route: lit("/v1/chat/completions"),
             credential: None,
             region_capture_group: None,
         }));
         assert!(has_request_parser(&SpecialRoute::AnthropicV1Messages {
+            name: None,
             route: lit("/v1/messages"),
             credential: None,
             region_capture_group: None,
         }));
         assert!(has_request_parser(
             &SpecialRoute::GoogleV1betaModelsGenerateContent {
+                name: None,
                 route: lit("/v1beta/models/gemini-2.5-flash:generateContent"),
                 credential: None,
                 region_capture_group: None,
@@ -204,6 +207,7 @@ mod tests {
         ));
         assert!(has_request_parser(
             &SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
+                name: None,
                 route: lit("/v1beta/models/gemini-2.5-flash:streamGenerateContent"),
                 credential: None,
                 region_capture_group: None,
@@ -213,18 +217,21 @@ mod tests {
         // (#72). InvokeModel still has no parser — those routes forward
         // arbitrary model-specific payloads.
         assert!(has_request_parser(&SpecialRoute::AwsBedrockConverse {
+            name: None,
             route: lit("/model/m/converse"),
             credential: None,
             region_capture_group: None,
         }));
         assert!(has_request_parser(
             &SpecialRoute::AwsBedrockConverseStream {
+                name: None,
                 route: lit("/model/m/converse-stream"),
                 credential: None,
                 region_capture_group: None,
             }
         ));
         assert!(!has_request_parser(&SpecialRoute::AwsBedrockInvokeModel {
+            name: None,
             route: lit("/model/m/invoke"),
             credential: None,
             region_capture_group: None,
@@ -234,6 +241,7 @@ mod tests {
     #[test]
     fn parse_request_for_openai_chat_routes_through() {
         let route = SpecialRoute::OpenaiV1ChatCompletions {
+            name: None,
             route: lit("/v1/chat/completions"),
             credential: None,
             region_capture_group: None,
@@ -251,6 +259,7 @@ mod tests {
     #[test]
     fn parse_request_for_anthropic_messages_routes_through() {
         let route = SpecialRoute::AnthropicV1Messages {
+            name: None,
             route: lit("/v1/messages"),
             credential: None,
             region_capture_group: None,
@@ -267,6 +276,7 @@ mod tests {
     #[test]
     fn has_request_parser_for_openai_embeddings() {
         assert!(has_request_parser(&SpecialRoute::OpenaiV1Embeddings {
+            name: None,
             route: lit("/v1/embeddings"),
             credential: None,
             region_capture_group: None,
@@ -276,6 +286,7 @@ mod tests {
     #[test]
     fn parse_request_for_openai_embeddings_routes_through() {
         let route = SpecialRoute::OpenaiV1Embeddings {
+            name: None,
             route: lit("/v1/embeddings"),
             credential: None,
             region_capture_group: None,
@@ -294,6 +305,7 @@ mod tests {
         // InvokeModel has no parser (forwards arbitrary model-specific
         // payloads) — use it as the "no parser" case.
         let route = SpecialRoute::AwsBedrockInvokeModel {
+            name: None,
             route: lit("/invoke"),
             credential: None,
             region_capture_group: None,
@@ -312,6 +324,7 @@ mod tests {
     #[test]
     fn parse_request_for_anthropic_lifts_claude_code_session_header() {
         let route = SpecialRoute::AnthropicV1Messages {
+            name: None,
             route: lit("/v1/messages"),
             credential: None,
             region_capture_group: None,
@@ -330,6 +343,7 @@ mod tests {
         use crate::loose::{Fallible, ParseErrorKind};
 
         let route = SpecialRoute::AnthropicV1Messages {
+            name: None,
             route: lit("/v1/messages"),
             credential: None,
             region_capture_group: None,
@@ -373,6 +387,7 @@ mod tests {
         // requests must leave `conversation_id` untouched even when the
         // header happens to be present.
         let route = SpecialRoute::OpenaiV1ChatCompletions {
+            name: None,
             route: lit("/v1/chat/completions"),
             credential: None,
             region_capture_group: None,
@@ -387,6 +402,7 @@ mod tests {
     #[test]
     fn parse_request_for_google_ai_studio_routes_through() {
         let route = SpecialRoute::GoogleV1betaModelsGenerateContent {
+            name: None,
             route: lit("/v1beta/models/gemini-2.5-flash:generateContent"),
             credential: None,
             region_capture_group: None,
@@ -412,6 +428,7 @@ mod tests {
     #[test]
     fn parse_response_for_google_ai_studio_routes_through() {
         let route = SpecialRoute::GoogleV1betaModelsGenerateContent {
+            name: None,
             route: lit("/v1beta/models/gemini-2.5-flash:generateContent"),
             credential: None,
             region_capture_group: None,
@@ -435,6 +452,7 @@ mod tests {
     #[test]
     fn parse_streaming_response_for_google_ai_studio_routes_through() {
         let route = SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
+            name: None,
             route: lit("/v1beta/models/gemini-2.5-flash:streamGenerateContent"),
             credential: None,
             region_capture_group: None,
@@ -449,6 +467,7 @@ mod tests {
     #[test]
     fn parse_request_for_vertex_routes_through() {
         let route = SpecialRoute::GcpVertexV1ModelsGenerateContent {
+            name: None,
             route: lit(
                 "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent",
             ),
@@ -474,6 +493,7 @@ mod tests {
     #[test]
     fn parse_response_for_vertex_routes_through() {
         let route = SpecialRoute::GcpVertexV1ModelsGenerateContent {
+            name: None,
             route: lit(
                 "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent",
             ),
@@ -499,6 +519,7 @@ mod tests {
     #[test]
     fn parse_streaming_response_for_vertex_routes_through() {
         let route = SpecialRoute::GcpVertexV1ModelsStreamGenerateContent {
+            name: None,
             route: lit(
                 "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:streamGenerateContent",
             ),
@@ -516,6 +537,7 @@ mod tests {
         // JSON array of partial responses. Dispatch must route through
         // the same parser and produce the same aggregated result.
         let route = SpecialRoute::GcpVertexV1ModelsStreamGenerateContent {
+            name: None,
             route: lit(
                 "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:streamGenerateContent",
             ),
@@ -539,6 +561,7 @@ mod tests {
         // AI Studio also returns JSON array without `?alt=sse`; same
         // parser, same expectation.
         let route = SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
+            name: None,
             route: lit("/v1beta/models/gemini-2.5-flash:streamGenerateContent"),
             credential: None,
             region_capture_group: None,
@@ -556,6 +579,7 @@ mod tests {
     fn has_request_parser_for_vertex_routes() {
         assert!(has_request_parser(
             &SpecialRoute::GcpVertexV1ModelsGenerateContent {
+                name: None,
                 route: lit("/x"),
                 credential: None,
                 region_capture_group: None,
@@ -563,6 +587,7 @@ mod tests {
         ));
         assert!(has_request_parser(
             &SpecialRoute::GcpVertexV1ModelsStreamGenerateContent {
+                name: None,
                 route: lit("/x"),
                 credential: None,
                 region_capture_group: None,
@@ -574,12 +599,14 @@ mod tests {
     fn has_response_parser_for_supported_routes() {
         assert!(has_response_parser(
             &SpecialRoute::OpenaiV1ChatCompletions {
+                name: None,
                 route: lit("/v1/chat/completions"),
                 credential: None,
                 region_capture_group: None,
             }
         ));
         assert!(has_response_parser(&SpecialRoute::AnthropicV1Messages {
+            name: None,
             route: lit("/v1/messages"),
             credential: None,
             region_capture_group: None,
@@ -589,6 +616,7 @@ mod tests {
     #[test]
     fn parse_response_for_openai_chat_routes_through() {
         let route = SpecialRoute::OpenaiV1ChatCompletions {
+            name: None,
             route: lit("/v1/chat/completions"),
             credential: None,
             region_capture_group: None,
@@ -606,6 +634,7 @@ mod tests {
     #[test]
     fn parse_response_for_anthropic_messages_routes_through() {
         let route = SpecialRoute::AnthropicV1Messages {
+            name: None,
             route: lit("/v1/messages"),
             credential: None,
             region_capture_group: None,
@@ -626,6 +655,7 @@ mod tests {
     #[test]
     fn has_response_parser_for_openai_embeddings() {
         assert!(has_response_parser(&SpecialRoute::OpenaiV1Embeddings {
+            name: None,
             route: lit("/v1/embeddings"),
             credential: None,
             region_capture_group: None,
@@ -635,6 +665,7 @@ mod tests {
     #[test]
     fn parse_response_for_openai_embeddings_routes_through() {
         let route = SpecialRoute::OpenaiV1Embeddings {
+            name: None,
             route: lit("/v1/embeddings"),
             credential: None,
             region_capture_group: None,
@@ -657,6 +688,7 @@ mod tests {
     fn streaming_response_parser_for_openai_embeddings_is_none() {
         assert!(
             streaming_response_parser_for(&SpecialRoute::OpenaiV1Embeddings {
+                name: None,
                 route: lit("/v1/embeddings"),
                 credential: None,
                 region_capture_group: None,
@@ -669,6 +701,7 @@ mod tests {
     fn has_streaming_response_parser_for_supported_routes() {
         assert!(
             streaming_response_parser_for(&SpecialRoute::OpenaiV1ChatCompletions {
+                name: None,
                 route: lit("/v1/chat/completions"),
                 credential: None,
                 region_capture_group: None,
@@ -677,6 +710,7 @@ mod tests {
         );
         assert!(
             streaming_response_parser_for(&SpecialRoute::AnthropicV1Messages {
+                name: None,
                 route: lit("/v1/messages"),
                 credential: None,
                 region_capture_group: None,
@@ -688,6 +722,7 @@ mod tests {
     #[test]
     fn streaming_response_parser_for_openai_chat_routes_through() {
         let route = SpecialRoute::OpenaiV1ChatCompletions {
+            name: None,
             route: lit("/v1/chat/completions"),
             credential: None,
             region_capture_group: None,
@@ -702,6 +737,7 @@ mod tests {
     #[test]
     fn parse_streaming_response_for_anthropic_messages_routes_through() {
         let route = SpecialRoute::AnthropicV1Messages {
+            name: None,
             route: lit("/v1/messages"),
             credential: None,
             region_capture_group: None,
@@ -717,6 +753,7 @@ mod tests {
     #[test]
     fn parse_request_for_aws_bedrock_converse_routes_through() {
         let route = SpecialRoute::AwsBedrockConverse {
+            name: None,
             route: lit("/model/anthropic.claude-3-sonnet-20240229-v1:0/converse"),
             credential: None,
             region_capture_group: None,
@@ -744,6 +781,7 @@ mod tests {
         // ConverseStream's request body is byte-identical to Converse's
         // — the dispatch table routes both through the same parser.
         let route = SpecialRoute::AwsBedrockConverseStream {
+            name: None,
             route: lit("/model/anthropic.claude-3-sonnet-20240229-v1:0/converse-stream"),
             credential: None,
             region_capture_group: None,
@@ -762,6 +800,7 @@ mod tests {
     #[test]
     fn parse_response_for_aws_bedrock_converse_routes_through() {
         let route = SpecialRoute::AwsBedrockConverse {
+            name: None,
             route: lit("/model/anthropic.claude-3-sonnet-20240229-v1:0/converse"),
             credential: None,
             region_capture_group: None,
@@ -784,6 +823,7 @@ mod tests {
         // The non-streaming response_parser is also unwired for the
         // -stream variant — it would never receive a JSON body.
         let route = SpecialRoute::AwsBedrockConverseStream {
+            name: None,
             route: lit("/model/m/converse-stream"),
             credential: None,
             region_capture_group: None,
@@ -797,6 +837,7 @@ mod tests {
         // InvokeModel{,WithResponseStream} forward arbitrary
         // model-specific payloads — left for a follow-up.
         let route = SpecialRoute::AwsBedrockInvokeModel {
+            name: None,
             route: lit("/model/m/invoke"),
             credential: None,
             region_capture_group: None,
@@ -804,6 +845,7 @@ mod tests {
         assert!(request_parser_for(&route).is_none());
         assert!(response_parser_for(&route).is_none());
         let stream_route = SpecialRoute::AwsBedrockInvokeModelWithResponseStream {
+            name: None,
             route: lit("/model/m/invoke-with-response-stream"),
             credential: None,
             region_capture_group: None,

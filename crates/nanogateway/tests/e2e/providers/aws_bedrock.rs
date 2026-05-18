@@ -260,7 +260,7 @@ async fn test_aws_bedrock_region_capture_group_mismatch_returns_400() {
     let config_toml = r#"
         [providers.aws_bedrock]
         special_routes = [
-            { type = "aws_bedrock_converse",
+            { type = "aws_bedrock_converse", name = "in_region_converse",
               route = "regex::/in-region/(?<region>[^/]+)/model/([^/]+)/converse$",
               region_capture_group = "region" },
             { type = "aws_bedrock_converse", route = "regex::/model/([^/]+)/converse$" },
