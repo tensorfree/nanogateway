@@ -77,6 +77,45 @@ services:
       timeout: 1s
       retries: 30
 
+  # Arize Phoenix — local OTel viewer for the `gen_ai.*` semantic conventions
+  # the gateway emits. Profile-gated so `docker compose up` keeps a minimal
+  # surface; `docker compose --profile dev up -d` brings up Phoenix on
+  # http://localhost:6006 (UI + OTLP/HTTP at `/v1/traces`).
+  #
+  # Phoenix is purpose-built for LLM tracing — messages render as chat
+  # threads, tool calls are structured, prompts/completions/streaming are
+  # first-class. See `dev/README.md` for the one-command flow.
+  #
+  # No volume by design: this is a dev viewer, not a long-lived store.
+  # `docker compose --profile dev down` wipes the traces with the container.
+  phoenix:
+    profiles: ["dev"]
+    # Pin to a major to avoid surprise UI/wire breakage on `docker compose
+    # pull`; the `15` tag tracks 15.x patches.
+    image: arizephoenix/phoenix:15
+    ports:
+      # UI + OTLP/HTTP. Gateway env:
+      #   OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:6006/v1/traces
+      #   OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+      - "6006:6006"
+      # OTLP/gRPC. Unused by the gateway (we ship http/protobuf), exposed
+      # for parity if someone wires another producer.
+      - "4317:4317"
+    healthcheck:
+      # Phoenix's base image is Python; using `python -c` avoids depending
+      # on curl/wget being present, which varies across the image variants.
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:6006/healthz', timeout=1).status==200 else 1)",
+        ]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 5s
+
   # Caching MITM proxy that records (and replays) provider HTTPS calls made by
   # the gateway during e2e tests. Profile-gated so `docker compose --profile
   # tests run --rm test` still works locally without it. Pinned to a tensorzero/tensorzero
