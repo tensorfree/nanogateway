@@ -4,8 +4,9 @@
 Invoked as a subprocess by the otel-exact-match e2e harness in
 `tests/e2e/otel_exact_match.rs`. Reads:
 
-  - BEDROCK_ENDPOINT_URL: the gateway base URL with the `/aws_bedrock`
-    suffix (boto3 appends `/model/<modelId>/converse` itself).
+  - BEDROCK_ENDPOINT_URL: the gateway base URL with the
+    `/v1/proxy/aws_bedrock` suffix (boto3 appends
+    `/model/<modelId>/converse` itself).
 
 Uses **fake** static credentials on the client side. boto3 signs the
 request to the gateway with SigV4 using those fake creds + the inline

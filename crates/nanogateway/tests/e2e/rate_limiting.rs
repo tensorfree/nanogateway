@@ -96,7 +96,7 @@ async fn requests_per_minute_caps_burst_and_429s() {
     // First two requests succeed (capacity = 2).
     for _ in 0..2 {
         let resp = http_client()
-            .post(format!("{base}/mock/v1/chat/completions"))
+            .post(format!("{base}/v1/proxy/mock/v1/chat/completions"))
             .json(&chat_completion_body())
             .send()
             .await
@@ -106,7 +106,7 @@ async fn requests_per_minute_caps_burst_and_429s() {
 
     // Third request: bucket is empty → 429 + body + Retry-After.
     let resp = http_client()
-        .post(format!("{base}/mock/v1/chat/completions"))
+        .post(format!("{base}/v1/proxy/mock/v1/chat/completions"))
         .json(&chat_completion_body())
         .send()
         .await
@@ -156,7 +156,7 @@ async fn tokens_overdraw_then_next_request_429s() {
 
     // First request passes (balance = capacity = 1, post-check overdraws).
     let resp = http_client()
-        .post(format!("{base}/mock/v1/chat/completions"))
+        .post(format!("{base}/v1/proxy/mock/v1/chat/completions"))
         .json(&chat_completion_body())
         .send()
         .await
@@ -170,7 +170,7 @@ async fn tokens_overdraw_then_next_request_429s() {
 
     // Second request: pre-check sees balance ≤ 0 → 429.
     let resp = http_client()
-        .post(format!("{base}/mock/v1/chat/completions"))
+        .post(format!("{base}/v1/proxy/mock/v1/chat/completions"))
         .json(&chat_completion_body())
         .send()
         .await
@@ -213,7 +213,7 @@ async fn multi_rule_atomicity_no_partial_consume_on_exhaustion() {
 
     // First request: both buckets at full, both succeed → tight = 0, generous = 99.
     let resp = http_client()
-        .post(format!("{base}/mock/v1/chat/completions"))
+        .post(format!("{base}/v1/proxy/mock/v1/chat/completions"))
         .json(&chat_completion_body())
         .send()
         .await
@@ -223,7 +223,7 @@ async fn multi_rule_atomicity_no_partial_consume_on_exhaustion() {
     // Second request: tight bucket is empty → 429 from the tight rule.
     // Atomic consume means the generous bucket is *not* debited.
     let resp = http_client()
-        .post(format!("{base}/mock/v1/chat/completions"))
+        .post(format!("{base}/v1/proxy/mock/v1/chat/completions"))
         .json(&chat_completion_body())
         .send()
         .await
@@ -328,7 +328,7 @@ async fn refill_brings_depleted_bucket_back_when_windows_have_elapsed() {
     // Request must succeed — without refill the bucket would still be at 0
     // and we'd see a 429.
     let resp = http_client()
-        .post(format!("{base}/mock/v1/chat/completions"))
+        .post(format!("{base}/v1/proxy/mock/v1/chat/completions"))
         .json(&chat_completion_body())
         .send()
         .await
@@ -395,7 +395,7 @@ async fn refill_clamps_at_capacity_after_many_idle_intervals() {
     seed_bucket(&mut conn, key, 0, current_minute_window_index() - 50).await;
 
     let resp = http_client()
-        .post(format!("{base}/mock/v1/chat/completions"))
+        .post(format!("{base}/v1/proxy/mock/v1/chat/completions"))
         .json(&chat_completion_body())
         .send()
         .await
@@ -457,7 +457,7 @@ async fn rejected_atomic_batch_still_persists_refill_on_other_buckets() {
     seed_bucket(&mut conn, relaxed_key, 0, now_idx - 3).await;
 
     let resp = http_client()
-        .post(format!("{base}/mock/v1/chat/completions"))
+        .post(format!("{base}/v1/proxy/mock/v1/chat/completions"))
         .json(&chat_completion_body())
         .send()
         .await
@@ -545,7 +545,7 @@ async fn stale_clock_preserves_last_window_index() {
     seed_bucket(&mut conn, key, 3, stored_idx).await;
 
     let resp = http_client()
-        .post(format!("{base}/mock/v1/chat/completions"))
+        .post(format!("{base}/v1/proxy/mock/v1/chat/completions"))
         .json(&chat_completion_body())
         .send()
         .await
@@ -643,7 +643,7 @@ async fn no_parser_route_with_token_rule_emits_skipped_no_usage_metric() {
     // other path forces `response_parser = None`. The mock's catch-all POST
     // handler returns {"ok": true} with 200.
     let resp = http_client()
-        .post(format!("{base}/mock/v1/embeddings"))
+        .post(format!("{base}/v1/proxy/mock/v1/embeddings"))
         .json(&serde_json::json!({"model": "anything", "input": "hi"}))
         .send()
         .await
@@ -702,7 +702,7 @@ async fn no_parser_route_with_requests_rule_does_not_emit_skipped_metric() {
     let base = gw.url("");
 
     let resp = http_client()
-        .post(format!("{base}/mock/v1/embeddings"))
+        .post(format!("{base}/v1/proxy/mock/v1/embeddings"))
         .json(&serde_json::json!({"model": "anything"}))
         .send()
         .await

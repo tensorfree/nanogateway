@@ -59,9 +59,9 @@ const SPAN_KIND_CLIENT: i32 = 3;
 /// One request to drive through the in-process gateway, plus the
 /// expectations the resulting CLIENT span must satisfy.
 struct Case {
-    /// Path on the proxy (e.g. `/mock/v1/chat/completions`). The `/mock/`
-    /// prefix selects the provider; the remainder routes to the matching
-    /// special route.
+    /// Path on the proxy (e.g. `/v1/proxy/mock/v1/chat/completions`). The
+    /// `/v1/proxy/{provider}/` prefix selects the provider; the remainder
+    /// routes to the matching special route.
     path: &'static str,
     body: serde_json::Value,
     /// Value of `gen_ai.request.model` that uniquely identifies this case's
@@ -92,8 +92,8 @@ fn build_app(state: Arc<proxy::AppState>, trace_state: HttpTraceState) -> axum::
     use axum::middleware::from_fn_with_state;
     use axum::routing::any;
     Router::new()
-        .route("/", any(proxy::proxy_handler))
-        .route("/{*path}", any(proxy::proxy_handler))
+        .route("/v1/proxy/", any(proxy::proxy_handler))
+        .route("/v1/proxy/{*path}", any(proxy::proxy_handler))
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
         .layer(RequestDecompressionLayer::new())
         .layer(from_fn_with_state(trace_state, http_trace_middleware))
@@ -241,7 +241,7 @@ async fn test_in_process_no_span_leak_after_clean_shutdown() {
     // module-level doc comment.
     let cases = [
         Case {
-            path: "/mock/v1/chat/completions",
+            path: "/v1/proxy/mock/v1/chat/completions",
             body: serde_json::json!({
                 "model": "gpt-4o-mini",
                 "messages": [{"role": "user", "content": "Hello there."}],
@@ -268,7 +268,7 @@ async fn test_in_process_no_span_leak_after_clean_shutdown() {
             ],
         },
         Case {
-            path: "/mock/v1/responses",
+            path: "/v1/proxy/mock/v1/responses",
             body: serde_json::json!({
                 "model": "gpt-5",
                 "input": "Hello there.",

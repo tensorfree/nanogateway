@@ -32,7 +32,7 @@ async fn test_gcp_vertex_generate_content_returns_tokyo() {
         std::env::var("GOOGLE_CLOUD_PROJECT").expect("GOOGLE_CLOUD_PROJECT must be set for e2e");
 
     let path = format!(
-        "/gcp_vertex/v1/projects/{project}/locations/global/publishers/google/models/{VERTEX_MODEL}:generateContent"
+        "/v1/proxy/gcp_vertex/v1/projects/{project}/locations/global/publishers/google/models/{VERTEX_MODEL}:generateContent"
     );
     let resp = crate::helpers::http_client()
         .post(gw.url(&path))
@@ -65,7 +65,7 @@ async fn test_gcp_vertex_stream_generate_content_returns_tokyo() {
         std::env::var("GOOGLE_CLOUD_PROJECT").expect("GOOGLE_CLOUD_PROJECT must be set for e2e");
 
     let path = format!(
-        "/gcp_vertex/v1/projects/{project}/locations/global/publishers/google/models/{VERTEX_MODEL}:streamGenerateContent"
+        "/v1/proxy/gcp_vertex/v1/projects/{project}/locations/global/publishers/google/models/{VERTEX_MODEL}:streamGenerateContent"
     );
     let resp = crate::helpers::http_client()
         .post(gw.url(&path))

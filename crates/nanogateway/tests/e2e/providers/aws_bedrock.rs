@@ -1,7 +1,7 @@
 //! AWS Bedrock e2e tests.
 //!
 //! These tests drive the gateway with the real `aws-sdk-bedrockruntime` Rust
-//! SDK, configured against the gateway's `/aws_bedrock` prefix with **fake**
+//! SDK, configured against the gateway's `/v1/proxy/aws_bedrock` prefix with **fake**
 //! static credentials on the client side. The SDK signs the request with
 //! SigV4 (using the fake credentials + a real region); the gateway extracts
 //! the region from the inbound `Authorization` header and re-signs the
@@ -59,7 +59,7 @@ fn fake_creds_client(gw: &GatewayProcess) -> Client {
     let creds = Credentials::new("FakeKey", "FakeSecret", None, None, "test-fake");
     let config = aws_sdk_bedrockruntime::Config::builder()
         .behavior_version(BehaviorVersion::latest())
-        .endpoint_url(gw.url("/aws_bedrock"))
+        .endpoint_url(gw.url("/v1/proxy/aws_bedrock"))
         .region(Region::new("us-east-1"))
         .credentials_provider(creds)
         .build();
@@ -230,7 +230,9 @@ async fn test_aws_bedrock_rejects_non_sigv4_authorization() {
     let gw = start_bedrock_gateway();
 
     let resp = http_client()
-        .post(gw.url(&format!("/aws_bedrock/model/{BEDROCK_MODEL}/converse")))
+        .post(gw.url(&format!(
+            "/v1/proxy/aws_bedrock/model/{BEDROCK_MODEL}/converse"
+        )))
         .header("Content-Type", "application/json")
         .header("Authorization", "Bearer not-a-sigv4-header")
         .body(r#"{"messages":[]}"#)
@@ -280,7 +282,7 @@ async fn test_aws_bedrock_region_capture_group_mismatch_returns_400() {
     // captures `us-west-2`; header advertises `us-east-1` → 400 mismatch.
     let resp = http_client()
         .post(gw.url(&format!(
-            "/aws_bedrock/in-region/us-west-2/model/{BEDROCK_MODEL}/converse"
+            "/v1/proxy/aws_bedrock/in-region/us-west-2/model/{BEDROCK_MODEL}/converse"
         )))
         .header("Content-Type", "application/json")
         .header(
@@ -308,7 +310,9 @@ async fn test_aws_bedrock_rejects_missing_authorization() {
     let gw = start_bedrock_gateway();
 
     let resp = http_client()
-        .post(gw.url(&format!("/aws_bedrock/model/{BEDROCK_MODEL}/converse")))
+        .post(gw.url(&format!(
+            "/v1/proxy/aws_bedrock/model/{BEDROCK_MODEL}/converse"
+        )))
         .header("Content-Type", "application/json")
         .body(r#"{"messages":[]}"#)
         .send()

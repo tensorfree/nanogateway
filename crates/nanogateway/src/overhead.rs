@@ -48,11 +48,12 @@ use tracing::{Instrument, Level, Span};
 pub async fn overhead_tracking_middleware(request: Request, next: Next) -> Response {
     let start = Instant::now();
 
-    // First path segment maps to the upstream provider — `synthesize_route`
-    // in `nanogateway-otel/src/middleware.rs` uses the same convention. The
-    // value is captured before the handler runs so it stays available even
-    // if the handler short-circuits (e.g. unmapped provider returns 404).
-    let provider = first_path_segment(request.uri().path()).map(str::to_owned);
+    // The provider sits after the `/v1/proxy/` namespace prefix —
+    // `provider_route_segment` in `nanogateway-otel/src/middleware.rs`
+    // uses the same convention. The value is captured before the handler
+    // runs so it stays available even if the handler short-circuits (e.g.
+    // unmapped provider returns 404).
+    let provider = provider_from_proxy_path(request.uri().path()).map(str::to_owned);
 
     let tracking_span = tracing::span!(
         target: "tensorzero.overhead",
@@ -144,10 +145,12 @@ impl HttpBody for OverheadBody {
     }
 }
 
-/// First non-empty path segment, or `None` for `/` and empty paths. Mirrors
-/// `provider_route_segment` in `nanogateway-otel/src/middleware.rs`.
-fn first_path_segment(path: &str) -> Option<&str> {
-    let trimmed = path.strip_prefix('/')?;
+/// Provider segment from a proxy path of the form
+/// `/v1/proxy/{provider}/...`, or `None` when the prefix is absent or the
+/// provider slot is empty. Mirrors `provider_route_segment` in
+/// `nanogateway-otel/src/middleware.rs`.
+fn provider_from_proxy_path(path: &str) -> Option<&str> {
+    let trimmed = path.strip_prefix("/v1/proxy/")?;
     let seg = match trimmed.find('/') {
         Some(idx) => &trimmed[..idx],
         None => trimmed,
@@ -160,19 +163,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_path_segment_extracts_provider() {
-        assert_eq!(first_path_segment("/openai/v1/chat"), Some("openai"));
-        assert_eq!(first_path_segment("/anthropic"), Some("anthropic"));
+    fn provider_from_proxy_path_extracts_provider() {
         assert_eq!(
-            first_path_segment("/aws_bedrock/model/foo"),
+            provider_from_proxy_path("/v1/proxy/openai/v1/chat"),
+            Some("openai")
+        );
+        assert_eq!(
+            provider_from_proxy_path("/v1/proxy/anthropic"),
+            Some("anthropic")
+        );
+        assert_eq!(
+            provider_from_proxy_path("/v1/proxy/aws_bedrock/model/foo"),
             Some("aws_bedrock")
         );
     }
 
     #[test]
-    fn first_path_segment_none_for_root() {
-        assert_eq!(first_path_segment("/"), None);
-        assert_eq!(first_path_segment(""), None);
-        assert_eq!(first_path_segment("///"), None);
+    fn provider_from_proxy_path_none_for_root() {
+        assert_eq!(provider_from_proxy_path("/v1/proxy/"), None);
+        assert_eq!(provider_from_proxy_path("/"), None);
+        assert_eq!(provider_from_proxy_path(""), None);
+        assert_eq!(provider_from_proxy_path("/v1/proxy///"), None);
+    }
+
+    #[test]
+    fn provider_from_proxy_path_none_without_prefix() {
+        // Legacy unprefixed paths no longer map to a provider label.
+        assert_eq!(provider_from_proxy_path("/openai/v1/chat"), None);
+        assert_eq!(provider_from_proxy_path("/anthropic"), None);
     }
 }

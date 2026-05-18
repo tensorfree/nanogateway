@@ -4,8 +4,9 @@
 Invoked as a subprocess by the otel-exact-match e2e harness in
 `tests/e2e/otel_exact_match.rs`. Reads:
 
-  - ANTHROPIC_BASE_URL: the gateway base URL with the `/<provider>` suffix
-    (the Anthropic SDK appends `/v1/messages` itself).
+  - ANTHROPIC_BASE_URL: the gateway base URL with the
+    `/v1/proxy/<provider>` suffix (the Anthropic SDK appends `/v1/messages`
+    itself).
 
 Exits non-zero on any SDK / response error so the harness fails loudly.
 """

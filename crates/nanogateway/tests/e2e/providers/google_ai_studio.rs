@@ -13,7 +13,7 @@ async fn test_google_ai_studio_generate_content_returns_tokyo() {
 
     let resp = crate::helpers::http_client()
         .post(gw.url(&format!(
-            "/google_ai_studio/v1beta/models/{GOOGLE_AI_STUDIO_MODEL}:generateContent"
+            "/v1/proxy/google_ai_studio/v1beta/models/{GOOGLE_AI_STUDIO_MODEL}:generateContent"
         )))
         .json(&serde_json::json!({
             "contents": [
@@ -45,7 +45,7 @@ async fn test_google_ai_studio_stream_generate_content_returns_tokyo() {
 
     let resp = crate::helpers::http_client()
         .post(gw.url(&format!(
-            "/google_ai_studio/v1beta/models/{GOOGLE_AI_STUDIO_MODEL}:streamGenerateContent?alt=sse"
+            "/v1/proxy/google_ai_studio/v1beta/models/{GOOGLE_AI_STUDIO_MODEL}:streamGenerateContent?alt=sse"
         )))
         .header("Accept", "text/event-stream")
         .json(&serde_json::json!({
@@ -77,7 +77,7 @@ async fn test_google_ai_studio_openai_chat_completions_returns_tokyo() {
     let gw = start_google_ai_studio_gateway();
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/google_ai_studio/v1beta/openai/chat/completions"))
+        .post(gw.url("/v1/proxy/google_ai_studio/v1beta/openai/chat/completions"))
         .json(&serde_json::json!({
             "model": GOOGLE_AI_STUDIO_MODEL,
             "messages": [

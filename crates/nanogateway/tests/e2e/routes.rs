@@ -23,7 +23,7 @@ async fn test_route_allowlist_permits_matching_route() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/health"))
+        .get(gw.url("/v1/proxy/mock/health"))
         .send()
         .await
         .expect("request failed");
@@ -51,7 +51,7 @@ async fn test_route_allowlist_blocks_non_matching_route() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/echo"))
+        .get(gw.url("/v1/proxy/mock/echo"))
         .send()
         .await
         .expect("request failed");
@@ -80,7 +80,7 @@ async fn test_route_denylist_blocks_matching_route() {
 
     // Denied route
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/echo"))
+        .get(gw.url("/v1/proxy/mock/echo"))
         .send()
         .await
         .expect("request failed");
@@ -88,7 +88,7 @@ async fn test_route_denylist_blocks_matching_route() {
 
     // Not denied — allowed
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/health"))
+        .get(gw.url("/v1/proxy/mock/health"))
         .send()
         .await
         .expect("request failed");
@@ -117,7 +117,7 @@ async fn test_route_regex_allowlist() {
 
     // Doesn't match `/v1/.*`
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/health"))
+        .get(gw.url("/v1/proxy/mock/health"))
         .send()
         .await
         .expect("request failed");
@@ -125,7 +125,7 @@ async fn test_route_regex_allowlist() {
 
     // Matches `/v1/.*`
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/v1/anything"))
+        .get(gw.url("/v1/proxy/mock/v1/anything"))
         .send()
         .await
         .expect("request failed");
@@ -154,7 +154,7 @@ async fn test_route_allowlist_ignores_query_string() {
 
     // `/echo` is allowed — query string should not affect the route check.
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/echo?foo=bar"))
+        .get(gw.url("/v1/proxy/mock/echo?foo=bar"))
         .send()
         .await
         .expect("request failed");
@@ -164,7 +164,7 @@ async fn test_route_allowlist_ignores_query_string() {
 
     // `/health` is not in the allowlist — blocked even without query string.
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/health?foo=bar"))
+        .get(gw.url("/v1/proxy/mock/health?foo=bar"))
         .send()
         .await
         .expect("request failed");
@@ -194,7 +194,7 @@ async fn test_route_denylist_overrides_allowlist() {
 
     // `/echo` is in both allowlist and denylist — denylist wins.
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/echo"))
+        .get(gw.url("/v1/proxy/mock/echo"))
         .send()
         .await
         .expect("request failed");
@@ -202,7 +202,7 @@ async fn test_route_denylist_overrides_allowlist() {
 
     // `/health` is only in allowlist — allowed.
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/health"))
+        .get(gw.url("/v1/proxy/mock/health"))
         .send()
         .await
         .expect("request failed");
@@ -231,7 +231,7 @@ async fn test_route_regex_denylist() {
 
     // Matches denylist regex
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/v1/admin/users"))
+        .get(gw.url("/v1/proxy/mock/v1/admin/users"))
         .send()
         .await
         .expect("request failed");
@@ -239,7 +239,7 @@ async fn test_route_regex_denylist() {
 
     // Doesn't match
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/health"))
+        .get(gw.url("/v1/proxy/mock/health"))
         .send()
         .await
         .expect("request failed");
@@ -269,7 +269,7 @@ async fn test_workspace_denylist_blocks_unauthenticated_when_auth_off() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/health"))
+        .get(gw.url("/v1/proxy/mock/health"))
         .send()
         .await
         .expect("request failed");
@@ -298,7 +298,7 @@ async fn test_workspace_denylist_allows_unauthenticated_when_auth_off() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/health"))
+        .get(gw.url("/v1/proxy/mock/health"))
         .send()
         .await
         .expect("request failed");
@@ -327,7 +327,7 @@ async fn test_workspace_allowlist_rejects_unauthenticated_when_auth_off() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/health"))
+        .get(gw.url("/v1/proxy/mock/health"))
         .send()
         .await
         .expect("request failed");
@@ -356,7 +356,7 @@ async fn test_workspace_allowlist_permits_unauthenticated_when_auth_off() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/health"))
+        .get(gw.url("/v1/proxy/mock/health"))
         .send()
         .await
         .expect("request failed");

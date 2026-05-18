@@ -41,7 +41,7 @@ async fn test_region_denylist_blocks_aws_request() {
     let gw = start_gateway(Some(tmp.path()), FAKE_AWS_ENV.to_vec());
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/aws_bedrock/model/foo/converse"))
+        .post(gw.url("/v1/proxy/aws_bedrock/model/foo/converse"))
         .header("Content-Type", "application/json")
         .header("Authorization", sigv4_header("us-west-1"))
         .body("{}")
@@ -69,7 +69,7 @@ async fn test_region_allowlist_blocks_unlisted_aws_region() {
     let gw = start_gateway(Some(tmp.path()), FAKE_AWS_ENV.to_vec());
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/aws_bedrock/model/foo/converse"))
+        .post(gw.url("/v1/proxy/aws_bedrock/model/foo/converse"))
         .header("Content-Type", "application/json")
         .header("Authorization", sigv4_header("us-west-1"))
         .body("{}")
@@ -97,7 +97,7 @@ async fn test_region_regex_denylist_matches() {
     let gw = start_gateway(Some(tmp.path()), FAKE_AWS_ENV.to_vec());
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/aws_bedrock/model/foo/converse"))
+        .post(gw.url("/v1/proxy/aws_bedrock/model/foo/converse"))
         .header("Content-Type", "application/json")
         .header("Authorization", sigv4_header("us-west-2"))
         .body("{}")
@@ -121,7 +121,7 @@ async fn test_region_denylist_overrides_allowlist() {
     let gw = start_gateway(Some(tmp.path()), FAKE_AWS_ENV.to_vec());
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/aws_bedrock/model/foo/converse"))
+        .post(gw.url("/v1/proxy/aws_bedrock/model/foo/converse"))
         .header("Content-Type", "application/json")
         .header("Authorization", sigv4_header("us-west-1"))
         .body("{}")

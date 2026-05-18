@@ -545,8 +545,12 @@ fn record_request_parts(
     finish_parse_errors(span, &loose.errors, ParseSide::Request);
 }
 
+/// Split a proxy path of the form `/v1/proxy/{provider}/{...}` into
+/// `(provider, "/{...}")`. The `/v1/proxy/` prefix is the public namespace
+/// for the gateway's proxying surface; everything outside it is either
+/// the admin listener's territory or a 404.
 fn parse_provider_from_path(path: &str) -> Option<(&str, &str)> {
-    let trimmed = path.strip_prefix('/')?;
+    let trimmed = path.strip_prefix("/v1/proxy/")?;
     let (provider, rest) = match trimmed.find('/') {
         Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
         None => (trimmed, "/"),
@@ -1247,21 +1251,31 @@ mod tests {
 
     #[test]
     fn test_parse_provider_from_path() {
-        let (name, rest) = parse_provider_from_path("/openai/v1/chat/completions").expect("valid");
+        let (name, rest) =
+            parse_provider_from_path("/v1/proxy/openai/v1/chat/completions").expect("valid");
         assert_eq!(name, "openai");
         assert_eq!(rest, "/v1/chat/completions");
     }
 
     #[test]
     fn test_parse_provider_from_path_no_trailing() {
-        let (name, rest) = parse_provider_from_path("/openai").expect("valid");
+        let (name, rest) = parse_provider_from_path("/v1/proxy/openai").expect("valid");
         assert_eq!(name, "openai");
         assert_eq!(rest, "/");
     }
 
     #[test]
     fn test_parse_provider_from_path_empty() {
+        assert!(parse_provider_from_path("/v1/proxy/").is_none());
+    }
+
+    #[test]
+    fn test_parse_provider_from_path_missing_prefix() {
+        // Paths outside `/v1/proxy/...` are not routed to this handler by
+        // the router, but the parser still rejects them defensively.
+        assert!(parse_provider_from_path("/openai/v1/chat/completions").is_none());
         assert!(parse_provider_from_path("/").is_none());
+        assert!(parse_provider_from_path("").is_none());
     }
 
     fn header_map(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -1446,6 +1460,6 @@ mod tests {
 
     #[test]
     fn test_parse_provider_from_path_no_slash() {
-        assert!(parse_provider_from_path("").is_none());
+        assert!(parse_provider_from_path("v1/proxy/openai").is_none());
     }
 }

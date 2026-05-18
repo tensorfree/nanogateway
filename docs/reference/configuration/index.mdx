@@ -263,7 +263,7 @@ TODO: `--config` and so on.
 
 <ResponseField name="providers" type="object">
 
-    Configures the upstream providers the gateway can proxy requests to. The first path segment of an incoming request selects the provider. For example, `POST /openai/v1/chat/completions` proxies to the `openai` provider.
+    Configures the upstream providers the gateway can proxy requests to. Proxy routes are served under the `/v1/proxy/` namespace, and the first path segment after that selects the provider. For example, `POST /v1/proxy/openai/v1/chat/completions` proxies to the `openai` provider.
 
     The gateway ships with built-in defaults for `anthropic`, `aws_bedrock`, `gcp_vertex`, `google_ai_studio`, and `openai`. User-supplied values are deep-merged into these defaults, so only the fields you set are overridden. To register a new provider, define a section with at least a `hostname`.
 
@@ -602,7 +602,7 @@ TODO: `--config` and so on.
 
           <ResponseField name="route_allowlist" type="string[]">
 
-            Specifies the URL paths permitted on this provider. The path checked is the segment after the provider name (e.g. for `POST /openai/v1/chat/completions`, the path checked is `/v1/chat/completions`). Each entry is either a literal string or a regex prefixed with `regex::` (e.g. `"regex::^/v1/.*"`).
+            Specifies the URL paths permitted on this provider. The path checked is the segment after the provider name (e.g. for `POST /v1/proxy/openai/v1/chat/completions`, the path checked is `/v1/chat/completions`). Each entry is either a literal string or a regex prefixed with `regex::` (e.g. `"regex::^/v1/.*"`).
 
             If not set, all routes are allowed.
 

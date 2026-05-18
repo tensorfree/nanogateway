@@ -254,8 +254,8 @@ struct ExactMatchCase<'a> {
     /// `~/.aws/credentials` / IMDS.
     optional_env_vars: &'a [&'a str],
     /// Path appended to the gateway's base URL to form the SDK base URL
-    /// (e.g. `/openai/v1` for OpenAI, `/anthropic` for Anthropic — the
-    /// Anthropic SDK adds the `/v1/messages` suffix itself).
+    /// (e.g. `/v1/proxy/openai/v1` for OpenAI, `/v1/proxy/anthropic` for
+    /// Anthropic — the Anthropic SDK adds the `/v1/messages` suffix itself).
     gateway_subpath: &'a str,
     /// Env var the Python SDK reads for its base URL (e.g.
     /// `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `BEDROCK_ENDPOINT_URL`).
@@ -345,9 +345,9 @@ async fn run_otel_python_exact_match(case: ExactMatchCase<'_>) {
 #[tokio::test]
 async fn test_otel_exact_match_openai_chat() {
     // The OpenAI SDK appends `/chat/completions` to whatever `base_url`
-    // we hand it, so we point it at `<gateway>/openai/v1` — the builtin
-    // `openai` provider routes `/openai/v1/chat/completions` to
-    // `api.openai.com/v1/chat/completions` with the resolved bearer token.
+    // we hand it, so we point it at `<gateway>/v1/proxy/openai/v1` — the
+    // builtin `openai` provider routes `/v1/proxy/openai/v1/chat/completions`
+    // to `api.openai.com/v1/chat/completions` with the resolved bearer token.
     let python_path = python_dir().join("openai_chat_simple.py");
     let expected = r#"{
   "resource_spans": [
@@ -368,7 +368,7 @@ async fn test_otel_exact_match_openai_chat() {
           "scope_version": "",
           "spans": [
             {
-              "name": "POST /openai",
+              "name": "POST /v1/proxy/openai",
               "kind": "SPAN_KIND_SERVER",
               "status_code": "STATUS_CODE_OK",
               "attributes": {
@@ -378,14 +378,14 @@ async fn test_otel_exact_match_openai_chat() {
                 "code.module.name": "nanogateway_otel::middleware",
                 "http.request.method": "POST",
                 "http.response.status_code": "200",
-                "http.route": "/openai",
+                "http.route": "/v1/proxy/openai",
                 "idle_ns": "<REDACTED>",
                 "network.protocol.version": "1.1",
                 "server.address": "127.0.0.1",
                 "target": "nanogateway",
                 "thread.id": "<REDACTED>",
                 "thread.name": "tokio-rt-worker",
-                "url.path": "/openai/v1/chat/completions",
+                "url.path": "/v1/proxy/openai/v1/chat/completions",
                 "url.query": "",
                 "url.scheme": "http",
                 "user_agent.original": "<REDACTED>"
@@ -437,7 +437,7 @@ async fn test_otel_exact_match_openai_chat() {
         python_path: &python_path,
         required_env_vars: &["OPENAI_API_KEY"],
         optional_env_vars: &[],
-        gateway_subpath: "/openai/v1",
+        gateway_subpath: "/v1/proxy/openai/v1",
         sdk_base_url_env: "OPENAI_BASE_URL",
         expected,
     })
@@ -447,8 +447,8 @@ async fn test_otel_exact_match_openai_chat() {
 #[tokio::test]
 async fn test_otel_exact_match_anthropic_messages() {
     // The Anthropic SDK appends `/v1/messages` to its `base_url`, so we
-    // point it at `<gateway>/anthropic` — the builtin `anthropic`
-    // provider routes `/anthropic/v1/messages` to
+    // point it at `<gateway>/v1/proxy/anthropic` — the builtin `anthropic`
+    // provider routes `/v1/proxy/anthropic/v1/messages` to
     // `api.anthropic.com/v1/messages` with the resolved `X-API-Key` header.
     let python_path = python_dir().join("anthropic_messages_simple.py");
     let expected = r#"{
@@ -470,7 +470,7 @@ async fn test_otel_exact_match_anthropic_messages() {
           "scope_version": "",
           "spans": [
             {
-              "name": "POST /anthropic",
+              "name": "POST /v1/proxy/anthropic",
               "kind": "SPAN_KIND_SERVER",
               "status_code": "STATUS_CODE_OK",
               "attributes": {
@@ -480,14 +480,14 @@ async fn test_otel_exact_match_anthropic_messages() {
                 "code.module.name": "nanogateway_otel::middleware",
                 "http.request.method": "POST",
                 "http.response.status_code": "200",
-                "http.route": "/anthropic",
+                "http.route": "/v1/proxy/anthropic",
                 "idle_ns": "<REDACTED>",
                 "network.protocol.version": "1.1",
                 "server.address": "127.0.0.1",
                 "target": "nanogateway",
                 "thread.id": "<REDACTED>",
                 "thread.name": "tokio-rt-worker",
-                "url.path": "/anthropic/v1/messages",
+                "url.path": "/v1/proxy/anthropic/v1/messages",
                 "url.query": "",
                 "url.scheme": "http",
                 "user_agent.original": "<REDACTED>"
@@ -538,7 +538,7 @@ async fn test_otel_exact_match_anthropic_messages() {
         python_path: &python_path,
         required_env_vars: &["ANTHROPIC_API_KEY"],
         optional_env_vars: &[],
-        gateway_subpath: "/anthropic",
+        gateway_subpath: "/v1/proxy/anthropic",
         sdk_base_url_env: "ANTHROPIC_BASE_URL",
         expected,
     })
@@ -548,9 +548,9 @@ async fn test_otel_exact_match_anthropic_messages() {
 #[tokio::test]
 async fn test_otel_exact_match_aws_bedrock_converse() {
     // boto3's `bedrock-runtime` client appends `/model/<modelId>/converse`
-    // to its `endpoint_url`, so we point it at `<gateway>/aws_bedrock` —
-    // the builtin `aws_bedrock` provider routes
-    // `/aws_bedrock/model/<modelId>/converse` to
+    // to its `endpoint_url`, so we point it at `<gateway>/v1/proxy/aws_bedrock`
+    // — the builtin `aws_bedrock` provider routes
+    // `/v1/proxy/aws_bedrock/model/<modelId>/converse` to
     // `bedrock-runtime.<region>.amazonaws.com/model/<modelId>/converse`,
     // re-signing with the gateway's resolved AWS credentials.
     //
@@ -585,7 +585,7 @@ async fn test_otel_exact_match_aws_bedrock_converse() {
           "scope_version": "",
           "spans": [
             {
-              "name": "POST /aws_bedrock",
+              "name": "POST /v1/proxy/aws_bedrock",
               "kind": "SPAN_KIND_SERVER",
               "status_code": "STATUS_CODE_OK",
               "attributes": {
@@ -595,14 +595,14 @@ async fn test_otel_exact_match_aws_bedrock_converse() {
                 "code.module.name": "nanogateway_otel::middleware",
                 "http.request.method": "POST",
                 "http.response.status_code": "200",
-                "http.route": "/aws_bedrock",
+                "http.route": "/v1/proxy/aws_bedrock",
                 "idle_ns": "<REDACTED>",
                 "network.protocol.version": "1.1",
                 "server.address": "127.0.0.1",
                 "target": "nanogateway",
                 "thread.id": "<REDACTED>",
                 "thread.name": "tokio-rt-worker",
-                "url.path": "/aws_bedrock/model/global.anthropic.claude-haiku-4-5-20251001-v1%3A0/converse",
+                "url.path": "/v1/proxy/aws_bedrock/model/global.anthropic.claude-haiku-4-5-20251001-v1%3A0/converse",
                 "url.query": "",
                 "url.scheme": "http",
                 "user_agent.original": "<REDACTED>"
@@ -667,7 +667,7 @@ async fn test_otel_exact_match_aws_bedrock_converse() {
             // `~/.aws/credentials`.
             "HOME",
         ],
-        gateway_subpath: "/aws_bedrock",
+        gateway_subpath: "/v1/proxy/aws_bedrock",
         sdk_base_url_env: "BEDROCK_ENDPOINT_URL",
         expected,
     })

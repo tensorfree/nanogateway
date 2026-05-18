@@ -23,8 +23,8 @@ use crate::overhead::overhead_tracking_middleware;
 
 pub fn router() -> Router<Arc<proxy::AppState>> {
     Router::new()
-        .route("/", any(proxy::proxy_handler))
-        .route("/{*path}", any(proxy::proxy_handler))
+        .route("/v1/proxy/", any(proxy::proxy_handler))
+        .route("/v1/proxy/{*path}", any(proxy::proxy_handler))
         .layer(axum::middleware::from_fn(overhead_tracking_middleware))
 }
 

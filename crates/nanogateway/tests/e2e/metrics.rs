@@ -64,14 +64,14 @@ async fn test_metrics_endpoint_exposes_request_counter() {
     let n_proxied: u64 = 3;
     for _ in 0..n_proxied {
         let resp = client
-            .get(gw.url("/mock/health"))
+            .get(gw.url("/v1/proxy/mock/health"))
             .send()
             .await
             .expect("mock request failed");
         assert_eq!(resp.status(), 200);
     }
     let resp = client
-        .get(gw.url("/unknown_provider/foo"))
+        .get(gw.url("/v1/proxy/unknown_provider/foo"))
         .send()
         .await
         .expect("unknown-provider request failed");
@@ -132,7 +132,7 @@ async fn test_metrics_endpoint_exposes_overhead_histogram() {
 
     let drive_start = std::time::Instant::now();
     let resp = client
-        .get(gw.url("/mock/slow"))
+        .get(gw.url("/v1/proxy/mock/slow"))
         .send()
         .await
         .expect("mock request failed");

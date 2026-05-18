@@ -28,7 +28,7 @@ async fn test_credential_bearer_injected() {
     );
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/headers"))
+        .get(gw.url("/v1/proxy/mock/headers"))
         .send()
         .await
         .expect("request failed");
@@ -62,7 +62,7 @@ async fn test_credential_header_injected() {
     );
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/headers"))
+        .get(gw.url("/v1/proxy/mock/headers"))
         .send()
         .await
         .expect("request failed");
@@ -80,7 +80,7 @@ async fn test_credential_none_no_auth_header() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/headers"))
+        .get(gw.url("/v1/proxy/mock/headers"))
         .send()
         .await
         .expect("request failed");
@@ -104,7 +104,7 @@ async fn test_client_authorization_passes_through_when_auth_disabled() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/headers"))
+        .get(gw.url("/v1/proxy/mock/headers"))
         .header("Authorization", "Bearer client-supplied-token")
         .header("X-API-Key", "client-anthropic-key")
         .send()
@@ -152,7 +152,7 @@ async fn test_credential_header_overrides_client_supplied_same_header() {
     );
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/headers"))
+        .get(gw.url("/v1/proxy/mock/headers"))
         .header("X-API-Key", "client-supplied-key")
         .send()
         .await
@@ -196,7 +196,7 @@ async fn test_special_route_credential_overrides_top_level() {
     );
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/headers"))
+        .post(gw.url("/v1/proxy/mock/headers"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
         .send()
@@ -239,7 +239,7 @@ async fn test_special_route_without_credential_uses_top_level() {
     );
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/headers"))
+        .post(gw.url("/v1/proxy/mock/headers"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
         .send()
@@ -276,7 +276,7 @@ async fn test_builtin_provider_skipped_when_credential_missing() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/health"))
+        .get(gw.url("/v1/proxy/mock/health"))
         .send()
         .await
         .expect("request failed");
@@ -284,7 +284,7 @@ async fn test_builtin_provider_skipped_when_credential_missing() {
 
     // `openai` should be gone — returns 404
     let resp = crate::helpers::http_client()
-        .get(gw.url("/openai/v1/models"))
+        .get(gw.url("/v1/proxy/openai/v1/models"))
         .send()
         .await
         .expect("request failed");
@@ -380,7 +380,7 @@ async fn test_credential_overrides_client_header() {
 
     // Client sends its own Authorization header — gateway should override it.
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/headers"))
+        .get(gw.url("/v1/proxy/mock/headers"))
         .header("Authorization", "Bearer client-token")
         .send()
         .await
@@ -429,7 +429,7 @@ async fn test_sensitive_auth_headers_are_stripped() {
     );
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/headers"))
+        .get(gw.url("/v1/proxy/mock/headers"))
         .header("X-API-Key", "client-anthropic-secret")
         .header("x-goog-api-key", "client-google-secret")
         .header("api-key", "client-azure-secret")
@@ -483,7 +483,7 @@ async fn test_authorization_stripped_when_credential_is_header() {
     );
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/headers"))
+        .get(gw.url("/v1/proxy/mock/headers"))
         .header("Authorization", "Bearer client-token")
         .header("x-goog-api-key", "client-google-secret")
         .send()
@@ -529,7 +529,7 @@ async fn test_credential_fallback_used_when_primary_unset() {
     );
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/headers"))
+        .get(gw.url("/v1/proxy/mock/headers"))
         .send()
         .await
         .expect("request failed");
@@ -570,7 +570,7 @@ async fn test_credential_primary_wins_when_both_resolvable() {
     );
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/headers"))
+        .get(gw.url("/v1/proxy/mock/headers"))
         .send()
         .await
         .expect("request failed");

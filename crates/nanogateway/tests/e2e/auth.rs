@@ -88,7 +88,7 @@ async fn list_keys_in_workspace(gw: &AuthGateway, workspace: &str) -> serde_json
 
 async fn proxy_get_health(gw: &AuthGateway, bearer: Option<&str>) -> StatusCode {
     let client = http_client();
-    let mut req = client.get(gw.proxy_url("/mock/health"));
+    let mut req = client.get(gw.proxy_url("/v1/proxy/mock/health"));
     if let Some(b) = bearer {
         req = req.bearer_auth(b);
     }
@@ -138,7 +138,7 @@ async fn test_admin_listener_serves_metrics_only_without_admin_api_key() {
 
     // Proxy still enforces auth — an unauthenticated request → 401.
     let resp = http_client()
-        .get(gw.proxy_url("/mock/health"))
+        .get(gw.proxy_url("/v1/proxy/mock/health"))
         .send()
         .await
         .expect("proxy GET");
@@ -734,7 +734,7 @@ async fn test_proxy_does_not_forward_client_authorization() {
         .to_owned();
 
     let resp = http_client()
-        .get(gw.proxy_url("/mock/headers"))
+        .get(gw.proxy_url("/v1/proxy/mock/headers"))
         .bearer_auth(&api_key)
         .send()
         .await

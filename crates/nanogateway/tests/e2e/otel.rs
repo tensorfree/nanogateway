@@ -124,7 +124,7 @@ async fn test_otel_server_span_exported_with_http_attributes() {
     //    mock upstream, returning 200. The gateway opens a SERVER span,
     //    proxies, closes it.
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/health"))
+        .get(gw.url("/v1/proxy/mock/health"))
         .send()
         .await
         .expect("request failed");
@@ -164,19 +164,19 @@ async fn test_otel_server_span_exported_with_http_attributes() {
 
     // 8. Assert at least one SERVER span carries the HTTP semconv tuple
     //    PR 4 emits. We look for the `http.route` synthesized as
-    //    `/{provider}` (so `/mock` here) plus a `GET` method.
+    //    `/v1/proxy/{provider}` (so `/v1/proxy/mock` here) plus a `GET` method.
     let mut found_http_span = false;
     for (_rs, span) in all_spans(&captured) {
         let route = string_attr(&span.attributes, "http.route");
         let method = string_attr(&span.attributes, "http.request.method");
-        if route == Some("/mock") && method == Some("GET") {
+        if route == Some("/v1/proxy/mock") && method == Some("GET") {
             found_http_span = true;
             break;
         }
     }
     assert!(
         found_http_span,
-        "no SERVER span with http.route=/mock and http.request.method=GET: {captured:#?}",
+        "no SERVER span with http.route=/v1/proxy/mock and http.request.method=GET: {captured:#?}",
     );
 }
 
@@ -202,7 +202,7 @@ async fn test_otel_traceparent_propagated_to_upstream() {
     // W3C traceparent format: `00-<32 hex trace>-<16 hex span>-01`.
     let inbound_traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/headers"))
+        .get(gw.url("/v1/proxy/mock/headers"))
         .header("traceparent", inbound_traceparent)
         .send()
         .await
@@ -300,7 +300,7 @@ async fn test_otel_openai_chat_inference_emits_gen_ai_attributes() {
         "max_tokens": 64,
     });
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
         .json(&req_body)
         .send()
         .await
@@ -395,7 +395,7 @@ async fn test_otel_openai_chat_streaming_aggregates_into_gen_ai_attributes() {
     let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions/stream"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions/stream"))
         .json(&serde_json::json!({
             "model": "gpt-4o-mini",
             "messages": [{"role": "user", "content": "stream please"}],
@@ -462,7 +462,7 @@ async fn test_otel_anthropic_messages_inference_emits_gen_ai_attributes() {
     let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/messages"))
+        .post(gw.url("/v1/proxy/mock/v1/messages"))
         .json(&serde_json::json!({
             "model": "claude-3-5-sonnet",
             "max_tokens": 128,
@@ -553,7 +553,7 @@ async fn test_otel_anthropic_messages_lifts_claude_code_session_header() {
 
     let session_id = "session-e2e-abc-123";
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/messages"))
+        .post(gw.url("/v1/proxy/mock/v1/messages"))
         .header("x-claude-code-session-id", session_id)
         .json(&serde_json::json!({
             "model": "claude-3-5-sonnet",
@@ -604,7 +604,7 @@ async fn test_otel_upstream_response_stream_error_records_on_span() {
     let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
         .json(&serde_json::json!({
             "model": "gpt-4o-mini",
             "messages": [{"role": "user", "content": "ping"}],
@@ -672,7 +672,7 @@ async fn test_otel_anthropic_messages_streaming_aggregates_into_gen_ai_attribute
     let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/messages"))
+        .post(gw.url("/v1/proxy/mock/v1/messages"))
         .json(&serde_json::json!({
             "model": "claude-3-5-sonnet",
             "max_tokens": 64,
@@ -736,7 +736,7 @@ async fn test_otel_google_ai_studio_inference_emits_gen_ai_attributes() {
     let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1beta/models/gemini-mock:generateContent"))
+        .post(gw.url("/v1/proxy/mock/v1beta/models/gemini-mock:generateContent"))
         .json(&serde_json::json!({
             "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
             "systemInstruction": {"parts": [{"text": "Be concise."}]},
@@ -826,7 +826,7 @@ async fn test_otel_google_ai_studio_streaming_aggregates_into_gen_ai_attributes(
     let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1beta/models/gemini-mock:streamGenerateContent"))
+        .post(gw.url("/v1/proxy/mock/v1beta/models/gemini-mock:streamGenerateContent"))
         .json(&serde_json::json!({
             "contents": [{"role": "user", "parts": [{"text": "stream please"}]}],
         }))
@@ -914,7 +914,7 @@ async fn test_otel_request_image_content_is_redacted_in_span_attributes() {
     let expected_marker = format!("<redacted: {} bytes>", raw_image_b64.len());
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/messages"))
+        .post(gw.url("/v1/proxy/mock/v1/messages"))
         .json(&serde_json::json!({
             "model": "claude-3-5-sonnet",
             "max_tokens": 64,
@@ -993,7 +993,7 @@ async fn test_otel_gcp_vertex_inference_emits_gen_ai_attributes() {
 
     let resp = crate::helpers::http_client()
         .post(gw.url(
-            "/mock/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock:generateContent",
+            "/v1/proxy/mock/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock:generateContent",
         ))
         .json(&serde_json::json!({
             "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
@@ -1059,7 +1059,7 @@ async fn test_otel_gcp_vertex_streaming_aggregates_into_gen_ai_attributes() {
 
     let resp = crate::helpers::http_client()
         .post(gw.url(
-            "/mock/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock:streamGenerateContent",
+            "/v1/proxy/mock/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock:streamGenerateContent",
         ))
         .json(&serde_json::json!({
             "contents": [{"role": "user", "parts": [{"text": "stream please"}]}],
@@ -1125,7 +1125,7 @@ async fn test_otel_gcp_vertex_streaming_json_array_aggregates_into_gen_ai_attrib
 
     let resp = crate::helpers::http_client()
         .post(gw.url(
-            "/mock/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock-jsonarray:streamGenerateContent",
+            "/v1/proxy/mock/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock-jsonarray:streamGenerateContent",
         ))
         .json(&serde_json::json!({
             "contents": [{"role": "user", "parts": [{"text": "stream please"}]}],
@@ -1194,7 +1194,7 @@ async fn test_otel_aws_bedrock_converse_inference_emits_gen_ai_attributes() {
     let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/model/bedrock-mock/converse"))
+        .post(gw.url("/v1/proxy/mock/model/bedrock-mock/converse"))
         .json(&serde_json::json!({
             "messages": [{"role": "user", "content": [{"text": "ping"}]}],
             "system": [{"text": "You are concise."}],

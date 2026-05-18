@@ -151,23 +151,33 @@ pub async fn http_trace_middleware(
     response
 }
 
-/// Synthesize `http.route` from a request path. nanogateway's axum router
-/// uses a catch-all so `MatchedPath` is empty; we use the same provider
-/// extraction the proxy handler uses (logic mirrored, not shared, to avoid a
-/// nanogateway → nanogateway-otel circular dep).
+/// Synthesize `http.route` from a request path. nanogateway's proxy router
+/// uses a catch-all under `/v1/proxy/{*path}` so `MatchedPath` is empty;
+/// extract the provider segment after the `/v1/proxy/` namespace prefix
+/// (logic mirrored from `nanogateway::proxy::parse_provider_from_path`, not
+/// shared, to avoid a nanogateway → nanogateway-otel circular dep).
 ///
-/// Returns `/{provider}` for paths with a non-empty first segment, else `/`.
+/// Returns `/v1/proxy/{provider}` for proxy requests. For non-proxy paths
+/// — the admin listener shares this middleware, so `/metrics` and the
+/// `/v1/api_keys/*` family also flow through here — falls back to the
+/// first path segment (`/metrics` → `/metrics`, `/v1/api_keys/...` → `/v1`)
+/// so admin spans retain the same low-cardinality label they had before
+/// the proxy was namespaced.
 fn synthesize_route(path: &str) -> String {
-    match provider_route_segment(path) {
-        Some(provider) => format!("/{provider}"),
+    if let Some(provider) = provider_route_segment(path) {
+        return format!("/v1/proxy/{provider}");
+    }
+    match first_path_segment(path) {
+        Some(seg) => format!("/{seg}"),
         None => "/".to_owned(),
     }
 }
 
-/// Mirror of `nanogateway::proxy::parse_provider_from_path`'s first-segment
-/// extraction. Returns `None` for empty / root-only paths.
+/// Extract the provider segment from a proxy path of the form
+/// `/v1/proxy/{provider}/...`. Returns `None` when the prefix is absent
+/// or the provider slot is empty.
 fn provider_route_segment(path: &str) -> Option<&str> {
-    let trimmed = path.strip_prefix('/')?;
+    let trimmed = path.strip_prefix("/v1/proxy/")?;
     let provider = match trimmed.find('/') {
         Some(idx) => &trimmed[..idx],
         None => trimmed,
@@ -177,6 +187,18 @@ fn provider_route_segment(path: &str) -> Option<&str> {
     } else {
         Some(provider)
     }
+}
+
+/// First non-empty path segment after the leading `/`. Used as the
+/// non-proxy fallback for `synthesize_route` so the admin listener's
+/// `/metrics` route keeps its label.
+fn first_path_segment(path: &str) -> Option<&str> {
+    let trimmed = path.strip_prefix('/')?;
+    let seg = match trimmed.find('/') {
+        Some(idx) => &trimmed[..idx],
+        None => trimmed,
+    };
+    (!seg.is_empty()).then_some(seg)
 }
 
 /// Strip the optional port from a `Host` header value for `server.address`,
@@ -289,25 +311,53 @@ mod tests {
 
     #[test]
     fn provider_segment_extracted() {
-        assert_eq!(provider_route_segment("/openai/v1/chat"), Some("openai"));
-        assert_eq!(provider_route_segment("/anthropic"), Some("anthropic"));
         assert_eq!(
-            provider_route_segment("/aws_bedrock/model/foo/converse"),
+            provider_route_segment("/v1/proxy/openai/v1/chat"),
+            Some("openai")
+        );
+        assert_eq!(
+            provider_route_segment("/v1/proxy/anthropic"),
+            Some("anthropic")
+        );
+        assert_eq!(
+            provider_route_segment("/v1/proxy/aws_bedrock/model/foo/converse"),
             Some("aws_bedrock")
         );
     }
 
     #[test]
     fn provider_segment_none_for_root() {
+        assert_eq!(provider_route_segment("/v1/proxy/"), None);
         assert_eq!(provider_route_segment("/"), None);
         assert_eq!(provider_route_segment(""), None);
         assert_eq!(provider_route_segment("///"), None);
     }
 
     #[test]
-    fn synthesize_route_examples() {
-        assert_eq!(synthesize_route("/openai/v1/chat/completions"), "/openai");
-        assert_eq!(synthesize_route("/anthropic/v1/messages"), "/anthropic");
+    fn provider_segment_none_without_prefix() {
+        // Legacy unprefixed paths are no longer recognized as proxy routes.
+        assert_eq!(provider_route_segment("/openai/v1/chat"), None);
+        assert_eq!(provider_route_segment("/anthropic"), None);
+    }
+
+    #[test]
+    fn synthesize_route_proxy_examples() {
+        assert_eq!(
+            synthesize_route("/v1/proxy/openai/v1/chat/completions"),
+            "/v1/proxy/openai"
+        );
+        assert_eq!(
+            synthesize_route("/v1/proxy/anthropic/v1/messages"),
+            "/v1/proxy/anthropic"
+        );
+    }
+
+    #[test]
+    fn synthesize_route_admin_fallback() {
+        // Admin listener shares this middleware; non-proxy paths keep their
+        // first-segment label so /metrics renders as /metrics.
+        assert_eq!(synthesize_route("/metrics"), "/metrics");
+        assert_eq!(synthesize_route("/v1/api_keys/list"), "/v1");
         assert_eq!(synthesize_route("/"), "/");
         assert_eq!(synthesize_route(""), "/");
     }
