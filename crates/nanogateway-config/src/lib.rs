@@ -5,6 +5,7 @@ mod gateway;
 mod literal_or_regex;
 mod observability;
 mod rate_limiting;
+mod routing;
 mod user_identifier;
 
 pub use auth::{AuthCacheConfig, AuthConfig};
@@ -22,6 +23,10 @@ pub use rate_limiting::{
     Bucket, BucketSet, BucketSpec, ExpandedBucket, InferenceBuckets, Interval, ModelBucketSet,
     PerWorkspaceDefaults, ProviderBucketSet, RESERVED_SUB_KEYS, RateLimitingConfig,
     RateLimitingDefaults, RateLimitingRules, Resource, WorkspaceDefaults,
+};
+pub use routing::{
+    AttemptTimeouts, FallbackStrategy, NonstreamingTimeouts, RequestStrategy, RoutingEntry,
+    Strategy, StreamingTimeouts,
 };
 pub use user_identifier::{RESERVED_PREFIX, UserIdentifier, UserIdentifierError};
 
@@ -59,6 +64,13 @@ pub struct Config {
     /// applied to outbound provider HTTP requests.
     #[serde(default)]
     pub gateway: GatewayConfig,
+
+    /// `[routing]` section — named entries that resolve a client request to
+    /// one or more upstream attempts via a (recursive) strategy tree. Optional
+    /// and empty by default. See `routing` module for the data model and
+    /// `Config::from_file` for validation.
+    #[serde(default)]
+    pub routing: HashMap<UserIdentifier, RoutingEntry>,
 }
 
 #[expect(
@@ -611,6 +623,8 @@ impl Config {
             .map_err(|e| ConfigError::RateLimiting(path.to_path_buf(), e))?;
         validate_special_routes(&config)
             .map_err(|e| ConfigError::SpecialRoutes(path.to_path_buf(), e))?;
+        routing::validate_routing(&config.gateway, &config.providers, &config.routing)
+            .map_err(|e| ConfigError::Routing(path.to_path_buf(), e))?;
 
         // Providers with region_allowlist/denylist may only configure
         // region-compatible special routes (AWS Bedrock variants). A non-AWS
@@ -718,6 +732,8 @@ pub enum ConfigError {
     RateLimiting(std::path::PathBuf, String),
     #[error("invalid `special_routes` in config file {0}: {1}")]
     SpecialRoutes(std::path::PathBuf, String),
+    #[error("invalid `[routing]` in config file {0}: {1}")]
+    Routing(std::path::PathBuf, String),
     #[error(
         "provider `{provider}` in {path} sets `region_allowlist`/`region_denylist` but has a special route of type `{route_kind:?}` which does not support region checks"
     )]
@@ -1645,5 +1661,336 @@ mod tests {
         assert!(matches!(err, ConfigError::SpecialRoutes(..)));
         let msg = err.to_string();
         assert!(msg.contains("empty `name`"), "unexpected error: {msg}");
+    }
+
+    // ---------- `[routing]` section ----------
+
+    #[test]
+    fn test_routing_simple_request_entry_parses() {
+        let tmp = write_temp_config(
+            r#"
+            [routing.cheap_model]
+            special_route = "openai_v1_chat_completions"
+            strategy = { type = "request", provider = "openai", model = "gpt-5-mini" }
+            "#,
+        );
+        let cfg = Config::from_file(tmp.path()).expect("parse config").config;
+        let entry = cfg
+            .routing
+            .get(&UserIdentifier::try_from("cheap_model").unwrap())
+            .expect("entry present");
+        assert_eq!(
+            entry.special_route,
+            SpecialRouteKind::OpenaiV1ChatCompletions
+        );
+        match &entry.strategy {
+            Strategy::Request(req) => {
+                assert_eq!(req.provider.as_str(), "openai");
+                assert_eq!(req.model, "gpt-5-mini");
+                assert!(req.special_route.is_none());
+                assert_eq!(req.retries, 0);
+                assert!((req.max_delay_s - 10.0).abs() < f32::EPSILON);
+                assert!(req.timeouts.nonstreaming.total_ms.is_none());
+                assert!(req.timeouts.streaming.ttft_ms.is_none());
+                assert!(req.timeouts.streaming.total_ms.is_none());
+            }
+            other => panic!("expected Request strategy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_routing_full_fallback_round_trips() {
+        let tmp = write_temp_config(
+            r#"
+            [routing.openai_with_azure_fallback]
+            special_route = "openai_v1_chat_completions"
+            timeout_ms = 30000
+            strategy = { type = "fallback", targets = [
+              { type = "request", provider = "openai", model = "gpt-5-mini",
+                retries = 2, max_delay_s = 5.0,
+                timeouts = { nonstreaming = { total_ms = 10000 },
+                             streaming = { ttft_ms = 500, total_ms = 60000 } } },
+              { type = "request", provider = "openai", model = "gpt-5-mini" },
+            ] }
+            "#,
+        );
+        let cfg = Config::from_file(tmp.path()).expect("parse config").config;
+        let entry = &cfg.routing[&UserIdentifier::try_from("openai_with_azure_fallback").unwrap()];
+        assert_eq!(entry.timeout_ms, Some(30_000));
+        let Strategy::Fallback(fb) = &entry.strategy else {
+            panic!("expected Fallback");
+        };
+        assert_eq!(fb.targets.len(), 2);
+        let Strategy::Request(first) = &fb.targets[0] else {
+            panic!("expected first target Request");
+        };
+        assert_eq!(first.retries, 2);
+        assert!((first.max_delay_s - 5.0).abs() < f32::EPSILON);
+        assert_eq!(first.timeouts.nonstreaming.total_ms, Some(10_000));
+        assert_eq!(first.timeouts.streaming.ttft_ms, Some(500));
+        assert_eq!(first.timeouts.streaming.total_ms, Some(60_000));
+    }
+
+    #[test]
+    fn test_routing_request_unknown_provider_rejected() {
+        let tmp = write_temp_config(
+            r#"
+            [routing.bad]
+            special_route = "openai_v1_chat_completions"
+            strategy = { type = "request", provider = "no_such_provider", model = "x" }
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::Routing(..)), "got: {err}");
+        assert!(
+            err.to_string().contains("no_such_provider"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_routing_request_provider_missing_kind_rejected() {
+        // `openai` has openai_v1_chat_completions but not anthropic_v1_messages
+        let tmp = write_temp_config(
+            r#"
+            [routing.bad]
+            special_route = "anthropic_v1_messages"
+            strategy = { type = "request", provider = "openai", model = "x" }
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::Routing(..)), "got: {err}");
+        assert!(
+            err.to_string()
+                .contains("has no special_route with that name"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_routing_explicit_special_route_kind_mismatch_rejected() {
+        // Explicit `special_route = "v2"` resolves to a route, but its kind
+        // differs from the entry's `special_route`. The validator must catch
+        // that even though the name lookup succeeded.
+        let tmp = write_temp_config(
+            r#"
+            [providers.custom]
+            hostname = "api.example.com"
+            special_routes = [
+              { name = "v2", type = "google_v1beta_models_generate_content",
+                route = "regex::/v2beta/models/([^/:]+):generateContent" },
+              { type = "openai_v1_chat_completions",
+                route = "/v1/chat/completions" },
+            ]
+
+            [routing.bad]
+            special_route = "openai_v1_chat_completions"
+            strategy = { type = "request", provider = "custom",
+                         model = "gpt-5-mini", special_route = "v2" }
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::Routing(..)), "got: {err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("openai_v1_chat_completions")
+                && msg.contains("google_v1beta_models_generate_content"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_routing_explicit_special_route_picks_named_sibling() {
+        // Two routes of the same type; explicit `special_route = "v2"` on the
+        // request leaf picks the named one. Validation should succeed.
+        let tmp = write_temp_config(
+            r#"
+            [providers.custom]
+            hostname = "api.example.com"
+            special_routes = [
+              { name = "v2", type = "google_v1beta_models_generate_content",
+                route = "regex::/v2beta/models/([^/:]+):generateContent" },
+              { type = "google_v1beta_models_generate_content",
+                route = "regex::/v1beta/models/([^/:]+):generateContent" },
+            ]
+
+            [routing.via_v2]
+            special_route = "google_v1beta_models_generate_content"
+            strategy = { type = "request", provider = "custom",
+                         model = "gemini-2.0-flash", special_route = "v2" }
+            "#,
+        );
+        let _ = Config::from_file(tmp.path()).expect("parse config");
+    }
+
+    #[test]
+    fn test_routing_empty_fallback_rejected() {
+        let tmp = write_temp_config(
+            r#"
+            [routing.empty]
+            special_route = "openai_v1_chat_completions"
+            strategy = { type = "fallback", targets = [] }
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::Routing(..)), "got: {err}");
+        assert!(
+            err.to_string().contains("at least one target"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_routing_depth_overflow_rejected() {
+        // 9 nested fallbacks → depth 9 > 8.
+        let mut strategy =
+            String::from(r#"{ type = "request", provider = "openai", model = "gpt-5-mini" }"#);
+        for _ in 0..9 {
+            strategy = format!("{{ type = \"fallback\", targets = [{strategy}] }}");
+        }
+        let tmp = write_temp_config(&format!(
+            r#"
+            [routing.deep]
+            special_route = "openai_v1_chat_completions"
+            strategy = {strategy}
+            "#,
+        ));
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::Routing(..)), "got: {err}");
+        assert!(
+            err.to_string().contains("max depth"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_routing_name_collides_with_provider_rejected() {
+        let tmp = write_temp_config(
+            r#"
+            [routing.openai]
+            special_route = "openai_v1_chat_completions"
+            strategy = { type = "request", provider = "openai", model = "gpt-5-mini" }
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::Routing(..)), "got: {err}");
+        assert!(
+            err.to_string().contains("collides with a provider"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_routing_reserved_prefix_rejected() {
+        let tmp = write_temp_config(
+            r#"
+            [routing."tensorzero::ghost"]
+            special_route = "openai_v1_chat_completions"
+            strategy = { type = "request", provider = "openai", model = "gpt-5-mini" }
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("tensorzero::"),
+            "expected reserved-prefix error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_routing_unknown_strategy_field_rejected() {
+        let tmp = write_temp_config(
+            r#"
+            [routing.bad]
+            special_route = "openai_v1_chat_completions"
+            strategy = { type = "request", provider = "openai",
+                         model = "gpt-5-mini", surprise = true }
+            "#,
+        );
+        assert!(Config::from_file(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn test_routing_timeout_exceeds_global_outbound_rejected() {
+        // Per-route `timeout_ms` larger than `[gateway].global_outbound_http_timeout_ms`
+        // would silently be truncated by the gateway-wide cap; reject at load time.
+        let tmp = write_temp_config(
+            r#"
+            [gateway]
+            global_outbound_http_timeout_ms = 5000
+
+            [routing.too_long]
+            special_route = "openai_v1_chat_completions"
+            timeout_ms = 10000
+            strategy = { type = "request", provider = "openai", model = "gpt-5-mini" }
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::Routing(..)), "got: {err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("global_outbound_http_timeout_ms") && msg.contains("too_long"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_routing_timeout_exceeds_default_global_outbound_rejected() {
+        // No explicit `[gateway]` section; the per-route timeout must still be
+        // bounded by the default global outbound timeout.
+        let tmp = write_temp_config(&format!(
+            r#"
+            [routing.too_long]
+            special_route = "openai_v1_chat_completions"
+            timeout_ms = {}
+            strategy = {{ type = "request", provider = "openai", model = "gpt-5-mini" }}
+            "#,
+            DEFAULT_GLOBAL_OUTBOUND_HTTP_TIMEOUT_MS + 1,
+        ));
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::Routing(..)), "got: {err}");
+    }
+
+    #[test]
+    fn test_routing_timeout_equal_to_global_outbound_accepted() {
+        let tmp = write_temp_config(
+            r#"
+            [gateway]
+            global_outbound_http_timeout_ms = 5000
+
+            [routing.exactly]
+            special_route = "openai_v1_chat_completions"
+            timeout_ms = 5000
+            strategy = { type = "request", provider = "openai", model = "gpt-5-mini" }
+            "#,
+        );
+        let _ = Config::from_file(tmp.path()).expect("parse config");
+    }
+
+    #[test]
+    fn test_routing_default_special_route_falls_back_to_entry_kind() {
+        // Provider has a single unnamed openai_v1_chat_completions route; entry
+        // does not specify `special_route` on the request leaf. Default
+        // resolution should pick the unnamed route via its effective name.
+        let tmp = write_temp_config(
+            r#"
+            [routing.cheap_model]
+            special_route = "openai_v1_chat_completions"
+            strategy = { type = "request", provider = "openai", model = "gpt-5-mini" }
+            "#,
+        );
+        let cfg = Config::from_file(tmp.path()).expect("parse config").config;
+        let entry = &cfg.routing[&UserIdentifier::try_from("cheap_model").unwrap()];
+        let Strategy::Request(req) = &entry.strategy else {
+            panic!("expected Request");
+        };
+        assert!(req.special_route.is_none());
+        // The matching provider route resolves by default name == kind string.
+        let provider = &cfg.providers[&UserIdentifier::try_from("openai").unwrap()];
+        let resolved = provider
+            .special_routes
+            .iter()
+            .find(|sr| sr.effective_name() == entry.special_route.as_str())
+            .expect("resolves by default");
+        assert_eq!(resolved.kind(), entry.special_route);
     }
 }
