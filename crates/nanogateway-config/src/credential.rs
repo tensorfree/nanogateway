@@ -52,11 +52,11 @@ pub struct NoneCred {}
 /// AWS SigV4 credential configuration.
 ///
 /// The region is **not** configured here. It is sourced per-request from either
-/// the inbound `Authorization` SigV4 header or a `region_capture_group` named
-/// capture in the matching `special_route` regex (if configured) — whichever is
-/// present. When both produce a region they must agree; otherwise the request
-/// is rejected. This keeps the gateway region-agnostic and lets clients target
-/// multiple regions through a single provider.
+/// the inbound `Authorization` SigV4 header or the `region` named capture in
+/// the matching `special_route` regex (when the route sets `capture_region =
+/// true`) — whichever is present. When both produce a region they must agree;
+/// otherwise the request is rejected. This keeps the gateway region-agnostic
+/// and lets clients target multiple regions through a single provider.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AwsCred {

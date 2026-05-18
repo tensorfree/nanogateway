@@ -8,7 +8,7 @@ use metrics::counter;
 use nanogateway_aws::{ResolvedAwsCredential, region_from_sigv4_auth_header, sign_request};
 use nanogateway_config::{
     Config, Credential, CredentialError, CredentialKind, GatewayConfig, ProviderConfig,
-    ResolvedCredentialKind, SpecialRoute, UserIdentifier, is_allowed,
+    REGION_CAPTURE_GROUP, ResolvedCredentialKind, SpecialRoute, UserIdentifier, is_allowed,
 };
 use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_otel::{
@@ -722,16 +722,19 @@ pub async fn proxy_handler(
 
     // For AWS credentials, derive the upstream region from two possible
     // sources and reconcile them:
-    //   1. A named regex capture group in the matched `special_route`'s URL
-    //      pattern (`region_capture_group`).
+    //   1. The hardcoded `region` named capture group in the matched
+    //      `special_route`'s URL pattern (when it sets `capture_region`).
     //   2. The inbound SigV4 `Authorization` header's credential scope.
     //
     // If both produce a region they must match. If only one produces a region
     // we use it. If neither does, AWS providers cannot proceed.
     let route_region: Option<&str> = matched_special_route_index.and_then(|idx| {
         let sr = &provider.special_routes[idx];
-        sr.region_capture_group()
-            .and_then(|name| sr.route().capture_named(path_without_provider, name))
+        if !sr.capture_region() {
+            return None;
+        }
+        sr.route()
+            .capture_named(path_without_provider, REGION_CAPTURE_GROUP)
     });
 
     let aws_region: Option<String> = match credential {
@@ -755,7 +758,7 @@ pub async fn proxy_handler(
                 (None, None) => {
                     return Ok(error_response(
                         StatusCode::BAD_REQUEST,
-                        "AWS providers require either a SigV4 `Authorization: AWS4-HMAC-SHA256 ...` header on the inbound request or a `region_capture_group` URL match\n",
+                        "AWS providers require either a SigV4 `Authorization: AWS4-HMAC-SHA256 ...` header on the inbound request or a `capture_region` URL match\n",
                     ));
                 }
             }

@@ -247,20 +247,20 @@ async fn test_aws_bedrock_rejects_non_sigv4_authorization() {
     );
 }
 
-// --- region_capture_group: URL region reconciled against SigV4 header ---
+// --- capture_region: URL region reconciled against SigV4 header ---
 
 #[tokio::test]
-async fn test_aws_bedrock_region_capture_group_mismatch_returns_400() {
+async fn test_aws_bedrock_capture_region_mismatch_returns_400() {
     // Add an aws_bedrock special route whose regex declares a named
-    // `region` capture group, and mark that group as the region source.
-    // Special_routes arrays replace the defaults wholesale, so we restate
-    // them here alongside the new prefixed-region variant.
+    // `region` capture group, and opt the route into using it via
+    // `capture_region`. Special_routes arrays replace the defaults wholesale,
+    // so we restate them here alongside the new prefixed-region variant.
     let config_toml = r#"
         [providers.aws_bedrock]
         special_routes = [
             { type = "aws_bedrock_converse",
               route = "regex::/in-region/(?<region>[^/]+)/model/([^/]+)/converse$",
-              region_capture_group = "region" },
+              capture_region = true },
             { type = "aws_bedrock_converse", route = "regex::/model/([^/]+)/converse$" },
             { type = "aws_bedrock_converse_stream",
               route = "regex::/model/([^/]+)/converse-stream$" },

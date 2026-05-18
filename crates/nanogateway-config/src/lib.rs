@@ -167,133 +167,145 @@ pub enum SpecialRoute {
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
+        /// If `true`, the route's regex must declare a named capture group
+        /// `region` whose value is the AWS region for the request. Reconciled
+        /// with the inbound SigV4 `Authorization` header region at request
+        /// time. Only valid on routes whose parent provider uses an AWS
+        /// credential — validated at startup.
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     AwsBedrockInvokeModel {
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
+        /// If `true`, the route's regex must declare a named capture group
+        /// `region` whose value is the AWS region for the request. Reconciled
+        /// with the inbound SigV4 `Authorization` header region at request
+        /// time. Only valid on routes whose parent provider uses an AWS
+        /// credential — validated at startup.
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     AwsBedrockConverse {
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
+        /// If `true`, the route's regex must declare a named capture group
+        /// `region` whose value is the AWS region for the request. Reconciled
+        /// with the inbound SigV4 `Authorization` header region at request
+        /// time. Only valid on routes whose parent provider uses an AWS
+        /// credential — validated at startup.
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     AwsBedrockConverseStream {
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
+        /// If `true`, the route's regex must declare a named capture group
+        /// `region` whose value is the AWS region for the request. Reconciled
+        /// with the inbound SigV4 `Authorization` header region at request
+        /// time. Only valid on routes whose parent provider uses an AWS
+        /// credential — validated at startup.
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     AwsBedrockInvokeModelWithResponseStream {
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
+        /// If `true`, the route's regex must declare a named capture group
+        /// `region` whose value is the AWS region for the request. Reconciled
+        /// with the inbound SigV4 `Authorization` header region at request
+        /// time. Only valid on routes whose parent provider uses an AWS
+        /// credential — validated at startup.
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     GcpVertexV1ModelsGenerateContent {
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
+        /// If `true`, the route's regex must declare a named capture group
+        /// `region` whose value is the AWS region for the request. Reconciled
+        /// with the inbound SigV4 `Authorization` header region at request
+        /// time. Only valid on routes whose parent provider uses an AWS
+        /// credential — validated at startup.
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     GcpVertexV1ModelsStreamGenerateContent {
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
+        /// If `true`, the route's regex must declare a named capture group
+        /// `region` whose value is the AWS region for the request. Reconciled
+        /// with the inbound SigV4 `Authorization` header region at request
+        /// time. Only valid on routes whose parent provider uses an AWS
+        /// credential — validated at startup.
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     GoogleV1betaModelsGenerateContent {
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
+        /// If `true`, the route's regex must declare a named capture group
+        /// `region` whose value is the AWS region for the request. Reconciled
+        /// with the inbound SigV4 `Authorization` header region at request
+        /// time. Only valid on routes whose parent provider uses an AWS
+        /// credential — validated at startup.
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     GoogleV1betaModelsStreamGenerateContent {
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
+        /// If `true`, the route's regex must declare a named capture group
+        /// `region` whose value is the AWS region for the request. Reconciled
+        /// with the inbound SigV4 `Authorization` header region at request
+        /// time. Only valid on routes whose parent provider uses an AWS
+        /// credential — validated at startup.
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     OpenaiV1ChatCompletions {
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
+        /// If `true`, the route's regex must declare a named capture group
+        /// `region` whose value is the AWS region for the request. Reconciled
+        /// with the inbound SigV4 `Authorization` header region at request
+        /// time. Only valid on routes whose parent provider uses an AWS
+        /// credential — validated at startup.
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     OpenaiV1Embeddings {
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
+        /// If `true`, the route's regex must declare a named capture group
+        /// `region` whose value is the AWS region for the request. Reconciled
+        /// with the inbound SigV4 `Authorization` header region at request
+        /// time. Only valid on routes whose parent provider uses an AWS
+        /// credential — validated at startup.
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     OpenaiV1Responses {
         route: LiteralOrRegex,
         #[serde(default)]
         credential: Option<Credential>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// AWS region for the request. Reconciled with the inbound SigV4
-        /// `Authorization` header region at request time. Only valid on routes
-        /// whose parent provider uses an AWS credential — validated at startup.
+        /// If `true`, the route's regex must declare a named capture group
+        /// `region` whose value is the AWS region for the request. Reconciled
+        /// with the inbound SigV4 `Authorization` header region at request
+        /// time. Only valid on routes whose parent provider uses an AWS
+        /// credential — validated at startup.
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
 }
 
@@ -369,59 +381,23 @@ impl SpecialRoute {
         }
     }
 
-    /// Returns the name of the regex capture group used to extract the region
-    /// from the request path, if configured. Only meaningful on routes whose
-    /// parent provider uses an AWS credential.
-    pub fn region_capture_group(&self) -> Option<&str> {
+    /// Returns `true` if this route extracts the AWS region from the
+    /// hardcoded `region` named capture group in its regex. Only meaningful
+    /// on routes whose parent provider uses an AWS credential.
+    pub fn capture_region(&self) -> bool {
         match self {
-            SpecialRoute::AnthropicV1Messages {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::AwsBedrockConverse {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::AwsBedrockConverseStream {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::AwsBedrockInvokeModel {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::AwsBedrockInvokeModelWithResponseStream {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::GcpVertexV1ModelsGenerateContent {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::GoogleV1betaModelsGenerateContent {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::OpenaiV1ChatCompletions {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::OpenaiV1Embeddings {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::OpenaiV1Responses {
-                region_capture_group,
-                ..
-            } => region_capture_group.as_deref(),
+            SpecialRoute::AnthropicV1Messages { capture_region, .. }
+            | SpecialRoute::AwsBedrockConverse { capture_region, .. }
+            | SpecialRoute::AwsBedrockConverseStream { capture_region, .. }
+            | SpecialRoute::AwsBedrockInvokeModel { capture_region, .. }
+            | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { capture_region, .. }
+            | SpecialRoute::GcpVertexV1ModelsGenerateContent { capture_region, .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { capture_region, .. }
+            | SpecialRoute::GoogleV1betaModelsGenerateContent { capture_region, .. }
+            | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { capture_region, .. }
+            | SpecialRoute::OpenaiV1ChatCompletions { capture_region, .. }
+            | SpecialRoute::OpenaiV1Embeddings { capture_region, .. }
+            | SpecialRoute::OpenaiV1Responses { capture_region, .. } => *capture_region,
         }
     }
 
@@ -599,28 +575,28 @@ impl Config {
 
 /// Cross-field validation between providers and their `special_routes`.
 ///
-/// Currently checks `region_capture_group`:
+/// Currently checks `capture_region`:
 /// - The parent provider must use an AWS credential (only AWS supports per-request
 ///   region selection).
-/// - The named capture group must exist in the route's regex.
+/// - The route's regex must declare a named capture group called `region`.
 fn validate_special_routes(config: &Config) -> Result<(), String> {
     for (provider_name, provider) in &config.providers {
         for special_route in &provider.special_routes {
-            let Some(name) = special_route.region_capture_group() else {
+            if !special_route.capture_region() {
                 continue;
-            };
+            }
             if !matches!(provider.credential.kind, CredentialKind::Aws(_)) {
                 return Err(format!(
                     "provider '{provider_name}' is not region-capable (only AWS providers \
-                     support `region_capture_group`), but a special_route declares \
-                     `region_capture_group = \"{name}\"`"
+                     support `capture_region`), but a special_route declares \
+                     `capture_region = true`"
                 ));
             }
-            if !special_route.route().has_capture_name(name) {
+            if !special_route.route().has_capture_name(REGION_CAPTURE_GROUP) {
                 return Err(format!(
                     "special_route in provider '{provider_name}' declares \
-                     `region_capture_group = \"{name}\"` but the route regex `{route}` \
-                     does not define a capture group with that name",
+                     `capture_region = true` but the route regex `{route}` \
+                     does not define a named capture group `{REGION_CAPTURE_GROUP}`",
                     route = special_route.route(),
                 ));
             }
@@ -628,6 +604,10 @@ fn validate_special_routes(config: &Config) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Hardcoded name of the regex capture group consulted when a special route
+/// sets `capture_region = true`.
+pub const REGION_CAPTURE_GROUP: &str = "region";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -1162,22 +1142,22 @@ mod tests {
         let google = SpecialRoute::GoogleV1betaModelsGenerateContent {
             route: route.clone(),
             credential: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let google_stream = SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
             route,
             credential: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let openai = SpecialRoute::OpenaiV1ChatCompletions {
             route: LiteralOrRegex::Literal("/v1/chat/completions".into()),
             credential: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let anthropic = SpecialRoute::AnthropicV1Messages {
             route: LiteralOrRegex::Literal("/v1/messages".into()),
             credential: None,
-            region_capture_group: None,
+            capture_region: false,
         };
 
         assert!(google.must_check_model_in_url());
@@ -1193,7 +1173,7 @@ mod tests {
         let special = SpecialRoute::GoogleV1betaModelsGenerateContent {
             route,
             credential: None,
-            region_capture_group: None,
+            capture_region: false,
         };
 
         let path = "/v1beta/models/gemini-2.0-flash:generateContent";
@@ -1210,7 +1190,7 @@ mod tests {
         let special = SpecialRoute::GoogleV1betaModelsGenerateContent {
             route,
             credential: None,
-            region_capture_group: None,
+            capture_region: false,
         };
 
         let path = "/v1beta/models/gemini-2.0-flash:generateContent";
@@ -1226,7 +1206,7 @@ mod tests {
         let special = SpecialRoute::GcpVertexV1ModelsGenerateContent {
             route,
             credential: None,
-            region_capture_group: None,
+            capture_region: false,
         };
 
         // Google publisher (Gemini)
@@ -1255,7 +1235,7 @@ mod tests {
         let special = SpecialRoute::GcpVertexV1ModelsStreamGenerateContent {
             route,
             credential: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let non_stream = "/v1/projects/p/locations/global/publishers/google/models/gemini-3-flash-preview:generateContent";
         assert!(
@@ -1287,14 +1267,14 @@ mod tests {
     }
 
     #[test]
-    fn test_region_capture_group_accepted_on_aws_provider() {
+    fn test_capture_region_accepted_on_aws_provider() {
         let tmp = write_temp_config(
             r#"
             [providers.aws_bedrock]
             special_routes = [
                 { type = "aws_bedrock_converse",
                   route = "regex::/regions/(?<region>[^/]+)/model/([^/]+)/converse$",
-                  region_capture_group = "region" },
+                  capture_region = true },
             ]
             "#,
         );
@@ -1305,18 +1285,18 @@ mod tests {
             .iter()
             .find(|sr| matches!(sr, SpecialRoute::AwsBedrockConverse { .. }))
             .expect("aws_bedrock_converse route present");
-        assert_eq!(sr.region_capture_group(), Some("region"));
+        assert!(sr.capture_region());
     }
 
     #[test]
-    fn test_region_capture_group_rejected_on_non_aws_provider() {
+    fn test_capture_region_rejected_on_non_aws_provider() {
         let tmp = write_temp_config(
             r#"
             [providers.openai]
             special_routes = [
                 { type = "openai_v1_chat_completions",
                   route = "regex::/regions/(?<region>[^/]+)/v1/chat/completions$",
-                  region_capture_group = "region" },
+                  capture_region = true },
             ]
             "#,
         );
@@ -1330,15 +1310,15 @@ mod tests {
     }
 
     #[test]
-    fn test_region_capture_group_validates_named_group_exists() {
-        // Regex has a named group called `service` but the config references `region`.
+    fn test_capture_region_validates_named_group_exists() {
+        // Regex declares a `service` named group but no `region` group.
         let tmp = write_temp_config(
             r#"
             [providers.aws_bedrock]
             special_routes = [
                 { type = "aws_bedrock_converse",
                   route = "regex::/(?<service>[^/]+)/model/([^/]+)/converse$",
-                  region_capture_group = "region" },
+                  capture_region = true },
             ]
             "#,
         );
@@ -1346,13 +1326,13 @@ mod tests {
         assert!(matches!(err, ConfigError::SpecialRoutes(..)));
         let msg = err.to_string();
         assert!(
-            msg.contains("does not define a capture group") && msg.contains("region"),
+            msg.contains("does not define a named capture group") && msg.contains("region"),
             "unexpected error: {msg}"
         );
     }
 
     #[test]
-    fn test_region_capture_group_rejected_on_literal_route() {
+    fn test_capture_region_rejected_on_literal_route() {
         // A literal route cannot contain a named capture group.
         let tmp = write_temp_config(
             r#"
@@ -1360,7 +1340,7 @@ mod tests {
             special_routes = [
                 { type = "aws_bedrock_converse",
                   route = "/model/foo/converse",
-                  region_capture_group = "region" },
+                  capture_region = true },
             ]
             "#,
         );
