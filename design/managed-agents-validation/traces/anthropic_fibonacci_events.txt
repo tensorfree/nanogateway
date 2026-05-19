@@ -1,0 +1,271 @@
+# session.id = sesn_01U4YLVVLzfiNqNrWJ3aV92H
+# agent.id   = agent_01JvgRRKGPuqMoEZ5U99b8uz
+# environment.id = env_012nWFrzATdRRfGzmTcTTDwX
+
+### event 01: session.status_running
+{
+  "id": "sevt_01CpXWPxGjvpzTXuAUASRh5j",
+  "processed_at": "2026-05-19 19:13:02.542432+00:00",
+  "type": "session.status_running"
+}
+
+### event 02: session.thread_status_running
+{
+  "id": "sevt_01YGQkwNSnZT3Nn4rKdGKsrw",
+  "agent_name": "fib-dump",
+  "processed_at": "2026-05-19 19:13:02.542433+00:00",
+  "session_thread_id": "sthr_01CHCBrs7rV9ii8eJnr6vCyM",
+  "type": "session.thread_status_running"
+}
+
+### event 03: user.message
+{
+  "id": "sevt_01A4omgnr7JcmK89XDmKSyif",
+  "content": [
+    {
+      "text": "Write a Python script that prints the first 5 Fibonacci numbers, run it, and tell me the output.",
+      "type": "text"
+    }
+  ],
+  "type": "user.message",
+  "processed_at": "2026-05-19 19:13:08.591214+00:00"
+}
+
+### event 04: span.model_request_start
+{
+  "id": "sevt_013ZVtqCFrErTTqtZU911qoL",
+  "processed_at": "2026-05-19 19:13:08.591215+00:00",
+  "type": "span.model_request_start"
+}
+
+### event 05: agent.thinking
+{
+  "id": "sevt_01PCvCBfSKRfkmZpyxJQM1WA",
+  "processed_at": "2026-05-19 19:13:08.591216+00:00",
+  "type": "agent.thinking"
+}
+
+### event 06: agent.tool_use
+{
+  "id": "sevt_01Au2kmNxfGqhLXZViLhTxmM",
+  "input": {
+    "content": "def fibonacci(n):\n    \"\"\"Generate the first n Fibonacci numbers\"\"\"\n    fib_numbers = []\n    a, b = 0, 1\n    for _ in range(n):\n        fib_numbers.append(a)\n        a, b = b, a + b\n    return fib_numbers\n\n# Print the first 5 Fibonacci numbers\nresult = fibonacci(5)\nprint(\"The first 5 Fibonacci numbers are:\")\nprint(result)\n",
+    "file_path": "/tmp/fibonacci.py"
+  },
+  "name": "write",
+  "processed_at": "2026-05-19 19:13:08.591218+00:00",
+  "type": "agent.tool_use",
+  "evaluated_permission": "allow",
+  "session_thread_id": null
+}
+
+### event 07: span.model_request_end
+{
+  "id": "sevt_01RykSQrkPffokuUQQXBGyUD",
+  "is_error": false,
+  "model_request_start_id": "sevt_013ZVtqCFrErTTqtZU911qoL",
+  "model_usage": {
+    "cache_creation_input_tokens": 367,
+    "cache_read_input_tokens": 5023,
+    "input_tokens": 10,
+    "output_tokens": 264,
+    "speed": null
+  },
+  "processed_at": "2026-05-19 19:13:08.591219+00:00",
+  "type": "span.model_request_end"
+}
+
+### event 08: agent.tool_result
+{
+  "id": "sevt_01UBnzs8U5ceq4e8jCYnMrtW",
+  "processed_at": "2026-05-19 19:13:11.253331+00:00",
+  "tool_use_id": "sevt_01Au2kmNxfGqhLXZViLhTxmM",
+  "type": "agent.tool_result",
+  "content": [
+    {
+      "text": "File created: /tmp/fibonacci.py",
+      "type": "text"
+    }
+  ],
+  "is_error": false
+}
+
+### event 09: span.model_request_start
+{
+  "id": "sevt_01BXqtxSYJ8Xt17r5jF2LBs4",
+  "processed_at": "2026-05-19 19:13:12.484826+00:00",
+  "type": "span.model_request_start"
+}
+
+### event 10: agent.message
+{
+  "id": "sevt_01EyQvRFsDPkk9n5HiDKLXHg",
+  "content": [
+    {
+      "text": "Now let me run it:",
+      "type": "text"
+    }
+  ],
+  "processed_at": "2026-05-19 19:13:12.484827+00:00",
+  "type": "agent.message"
+}
+
+### event 11: agent.tool_use
+{
+  "id": "sevt_01N1xtsWz7SyG89dtJEqCZP1",
+  "input": {
+    "command": "python /tmp/fibonacci.py"
+  },
+  "name": "bash",
+  "processed_at": "2026-05-19 19:13:12.484828+00:00",
+  "type": "agent.tool_use",
+  "evaluated_permission": "allow",
+  "session_thread_id": null
+}
+
+### event 12: span.model_request_end
+{
+  "id": "sevt_01W8bX34sHdKBCupN5AE8ZZD",
+  "is_error": false,
+  "model_request_start_id": "sevt_01BXqtxSYJ8Xt17r5jF2LBs4",
+  "model_usage": {
+    "cache_creation_input_tokens": 289,
+    "cache_read_input_tokens": 5390,
+    "input_tokens": 6,
+    "output_tokens": 64,
+    "speed": null
+  },
+  "processed_at": "2026-05-19 19:13:12.484829+00:00",
+  "type": "span.model_request_end"
+}
+
+### event 13: agent.tool_result
+{
+  "id": "sevt_01AhqfbUwmx1ZrFqBgLAFsMe",
+  "processed_at": "2026-05-19 19:13:13.463581+00:00",
+  "tool_use_id": "sevt_01N1xtsWz7SyG89dtJEqCZP1",
+  "type": "agent.tool_result",
+  "content": [
+    {
+      "text": "The first 5 Fibonacci numbers are:\n[0, 1, 1, 2, 3]\n",
+      "type": "text"
+    }
+  ],
+  "is_error": false
+}
+
+### event 14: span.model_request_start
+{
+  "id": "sevt_01XRe934fVmci5uJekDn7LxG",
+  "processed_at": "2026-05-19 19:13:15.088643+00:00",
+  "type": "span.model_request_start"
+}
+
+### event 15: agent.message
+{
+  "id": "sevt_01LaNNBdbWH2HrfXSmdnGnU6",
+  "content": [
+    {
+      "text": "Perfect! The script ran successfully. The output is:\n\n```\nThe first 5 Fibonacci numbers are:\n[0, 1, 1, 2, 3]\n```\n\nThe first 5 Fibonacci numbers are: **0, 1, 1, 2, 3** \u2014 starting with 0 and 1, then each subsequent number is the sum of the two preceding ones.",
+      "type": "text"
+    }
+  ],
+  "processed_at": "2026-05-19 19:13:15.088644+00:00",
+  "type": "agent.message"
+}
+
+### event 16: span.model_request_end
+{
+  "id": "sevt_01FLPt6h3GQYhBCiqh2mNjh3",
+  "is_error": false,
+  "model_request_start_id": "sevt_01XRe934fVmci5uJekDn7LxG",
+  "model_usage": {
+    "cache_creation_input_tokens": 392,
+    "cache_read_input_tokens": 5390,
+    "input_tokens": 6,
+    "output_tokens": 94,
+    "speed": null
+  },
+  "processed_at": "2026-05-19 19:13:15.088645+00:00",
+  "type": "span.model_request_end"
+}
+
+### event 17: session.thread_status_idle
+{
+  "id": "sevt_012NGXCaUHomZxtaEf8Weq3F",
+  "agent_name": "fib-dump",
+  "processed_at": "2026-05-19 19:13:15.327744+00:00",
+  "session_thread_id": "sthr_01CHCBrs7rV9ii8eJnr6vCyM",
+  "stop_reason": {
+    "type": "end_turn"
+  },
+  "type": "session.thread_status_idle"
+}
+
+### event 18: session.status_idle
+{
+  "id": "sevt_01HDVSwh2DG6f2wUdRW1f9cx",
+  "processed_at": "2026-05-19 19:13:15.327745+00:00",
+  "stop_reason": {
+    "type": "end_turn"
+  },
+  "type": "session.status_idle"
+}
+
+# total events: 18
+
+### session resource AFTER run
+{
+  "id": "sesn_01U4YLVVLzfiNqNrWJ3aV92H",
+  "agent": {
+    "id": "agent_01JvgRRKGPuqMoEZ5U99b8uz",
+    "description": null,
+    "mcp_servers": [],
+    "model": {
+      "id": "claude-haiku-4-5",
+      "speed": "standard"
+    },
+    "multiagent": null,
+    "name": "fib-dump",
+    "skills": [],
+    "system": "Reply briefly.",
+    "tools": [
+      {
+        "configs": [],
+        "default_config": {
+          "enabled": true,
+          "permission_policy": {
+            "type": "always_allow"
+          }
+        },
+        "type": "agent_toolset_20260401"
+      }
+    ],
+    "type": "agent",
+    "version": 1
+  },
+  "archived_at": null,
+  "created_at": "2026-05-19 19:13:01.105313+00:00",
+  "environment_id": "env_012nWFrzATdRRfGzmTcTTDwX",
+  "metadata": {},
+  "outcome_evaluations": [],
+  "resources": [],
+  "stats": {
+    "active_seconds": 12.793,
+    "duration_seconds": 14.737397949
+  },
+  "status": "idle",
+  "title": null,
+  "type": "session",
+  "updated_at": "2026-05-19 19:13:15.507757+00:00",
+  "usage": {
+    "cache_creation": {
+      "ephemeral_1h_input_tokens": 0,
+      "ephemeral_5m_input_tokens": 1048
+    },
+    "cache_read_input_tokens": 15803,
+    "input_tokens": 22,
+    "output_tokens": 422
+  },
+  "vault_ids": []
+}

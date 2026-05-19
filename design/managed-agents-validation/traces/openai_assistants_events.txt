@@ -1,0 +1,721 @@
+# assistant.id = asst_7zUkL24Sw5CkObZVYczytCjz
+# thread.id    = thread_WyxMz8l4ZBajcboWtv79zIeg
+# user msg.id  = msg_iPGb9YpZUb5EG8U7eJ5dKNnM
+
+### event 01: thread.run.created
+{
+  "data": {
+    "id": "run_fNzPIGoJLzWXbQckPt83l9rt",
+    "assistant_id": "asst_7zUkL24Sw5CkObZVYczytCjz",
+    "cancelled_at": null,
+    "completed_at": null,
+    "created_at": 1779218529,
+    "expires_at": 1779219129,
+    "failed_at": null,
+    "incomplete_details": null,
+    "instructions": "Reply briefly.",
+    "last_error": null,
+    "max_completion_tokens": null,
+    "max_prompt_tokens": null,
+    "metadata": {},
+    "model": "gpt-4o-mini",
+    "object": "thread.run",
+    "parallel_tool_calls": true,
+    "required_action": null,
+    "response_format": "auto",
+    "started_at": null,
+    "status": "queued",
+    "thread_id": "thread_WyxMz8l4ZBajcboWtv79zIeg",
+    "tool_choice": "auto",
+    "tools": [],
+    "truncation_strategy": {
+      "type": "auto",
+      "last_messages": null
+    },
+    "usage": null,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "tool_resources": {
+      "code_interpreter": {
+        "file_ids": []
+      }
+    },
+    "reasoning_effort": null
+  },
+  "event": "thread.run.created"
+}
+
+### event 02: thread.run.queued
+{
+  "data": {
+    "id": "run_fNzPIGoJLzWXbQckPt83l9rt",
+    "assistant_id": "asst_7zUkL24Sw5CkObZVYczytCjz",
+    "cancelled_at": null,
+    "completed_at": null,
+    "created_at": 1779218529,
+    "expires_at": 1779219129,
+    "failed_at": null,
+    "incomplete_details": null,
+    "instructions": "Reply briefly.",
+    "last_error": null,
+    "max_completion_tokens": null,
+    "max_prompt_tokens": null,
+    "metadata": {},
+    "model": "gpt-4o-mini",
+    "object": "thread.run",
+    "parallel_tool_calls": true,
+    "required_action": null,
+    "response_format": "auto",
+    "started_at": null,
+    "status": "queued",
+    "thread_id": "thread_WyxMz8l4ZBajcboWtv79zIeg",
+    "tool_choice": "auto",
+    "tools": [],
+    "truncation_strategy": {
+      "type": "auto",
+      "last_messages": null
+    },
+    "usage": null,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "tool_resources": {
+      "code_interpreter": {
+        "file_ids": []
+      }
+    },
+    "reasoning_effort": null
+  },
+  "event": "thread.run.queued"
+}
+
+### event 03: thread.run.in_progress
+{
+  "data": {
+    "id": "run_fNzPIGoJLzWXbQckPt83l9rt",
+    "assistant_id": "asst_7zUkL24Sw5CkObZVYczytCjz",
+    "cancelled_at": null,
+    "completed_at": null,
+    "created_at": 1779218529,
+    "expires_at": 1779219129,
+    "failed_at": null,
+    "incomplete_details": null,
+    "instructions": "Reply briefly.",
+    "last_error": null,
+    "max_completion_tokens": null,
+    "max_prompt_tokens": null,
+    "metadata": {},
+    "model": "gpt-4o-mini",
+    "object": "thread.run",
+    "parallel_tool_calls": true,
+    "required_action": null,
+    "response_format": "auto",
+    "started_at": 1779218530,
+    "status": "in_progress",
+    "thread_id": "thread_WyxMz8l4ZBajcboWtv79zIeg",
+    "tool_choice": "auto",
+    "tools": [],
+    "truncation_strategy": {
+      "type": "auto",
+      "last_messages": null
+    },
+    "usage": null,
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "tool_resources": {
+      "code_interpreter": {
+        "file_ids": []
+      }
+    },
+    "reasoning_effort": null
+  },
+  "event": "thread.run.in_progress"
+}
+
+### event 04: thread.run.step.created
+{
+  "data": {
+    "id": "step_Ov4tEKyvKZgXE9Y58cGTtvqA",
+    "assistant_id": "asst_7zUkL24Sw5CkObZVYczytCjz",
+    "cancelled_at": null,
+    "completed_at": null,
+    "created_at": 1779218531,
+    "expired_at": null,
+    "failed_at": null,
+    "last_error": null,
+    "metadata": null,
+    "object": "thread.run.step",
+    "run_id": "run_fNzPIGoJLzWXbQckPt83l9rt",
+    "status": "in_progress",
+    "step_details": {
+      "message_creation": {
+        "message_id": "msg_pOlX7rRXVZKQdokDvjaGlHoB"
+      },
+      "type": "message_creation"
+    },
+    "thread_id": "thread_WyxMz8l4ZBajcboWtv79zIeg",
+    "type": "message_creation",
+    "usage": null,
+    "expires_at": 1779219129
+  },
+  "event": "thread.run.step.created"
+}
+
+### event 05: thread.run.step.in_progress
+{
+  "data": {
+    "id": "step_Ov4tEKyvKZgXE9Y58cGTtvqA",
+    "assistant_id": "asst_7zUkL24Sw5CkObZVYczytCjz",
+    "cancelled_at": null,
+    "completed_at": null,
+    "created_at": 1779218531,
+    "expired_at": null,
+    "failed_at": null,
+    "last_error": null,
+    "metadata": null,
+    "object": "thread.run.step",
+    "run_id": "run_fNzPIGoJLzWXbQckPt83l9rt",
+    "status": "in_progress",
+    "step_details": {
+      "message_creation": {
+        "message_id": "msg_pOlX7rRXVZKQdokDvjaGlHoB"
+      },
+      "type": "message_creation"
+    },
+    "thread_id": "thread_WyxMz8l4ZBajcboWtv79zIeg",
+    "type": "message_creation",
+    "usage": null,
+    "expires_at": 1779219129
+  },
+  "event": "thread.run.step.in_progress"
+}
+
+### event 06: thread.message.created
+{
+  "data": {
+    "id": "msg_pOlX7rRXVZKQdokDvjaGlHoB",
+    "assistant_id": "asst_7zUkL24Sw5CkObZVYczytCjz",
+    "attachments": [],
+    "completed_at": null,
+    "content": [],
+    "created_at": 1779218531,
+    "incomplete_at": null,
+    "incomplete_details": null,
+    "metadata": {},
+    "object": "thread.message",
+    "role": "assistant",
+    "run_id": "run_fNzPIGoJLzWXbQckPt83l9rt",
+    "status": "in_progress",
+    "thread_id": "thread_WyxMz8l4ZBajcboWtv79zIeg"
+  },
+  "event": "thread.message.created"
+}
+
+### event 07: thread.message.in_progress
+{
+  "data": {
+    "id": "msg_pOlX7rRXVZKQdokDvjaGlHoB",
+    "assistant_id": "asst_7zUkL24Sw5CkObZVYczytCjz",
+    "attachments": [],
+    "completed_at": null,
+    "content": [],
+    "created_at": 1779218531,
+    "incomplete_at": null,
+    "incomplete_details": null,
+    "metadata": {},
+    "object": "thread.message",
+    "role": "assistant",
+    "run_id": "run_fNzPIGoJLzWXbQckPt83l9rt",
+    "status": "in_progress",
+    "thread_id": "thread_WyxMz8l4ZBajcboWtv79zIeg"
+  },
+  "event": "thread.message.in_progress"
+}
+
+### event 08: thread.message.delta
+{
+  "data": {
+    "id": "msg_pOlX7rRXVZKQdokDvjaGlHoB",
+    "delta": {
+      "content": [
+        {
+          "index": 0,
+          "type": "text",
+          "text": {
+            "annotations": [],
+            "value": "7"
+          }
+        }
+      ],
+      "role": null
+    },
+    "object": "thread.message.delta"
+  },
+  "event": "thread.message.delta"
+}
+
+### event 09: thread.message.delta
+{
+  "data": {
+    "id": "msg_pOlX7rRXVZKQdokDvjaGlHoB",
+    "delta": {
+      "content": [
+        {
+          "index": 0,
+          "type": "text",
+          "text": {
+            "annotations": null,
+            "value": " *"
+          }
+        }
+      ],
+      "role": null
+    },
+    "object": "thread.message.delta"
+  },
+  "event": "thread.message.delta"
+}
+
+### event 10: thread.message.delta
+{
+  "data": {
+    "id": "msg_pOlX7rRXVZKQdokDvjaGlHoB",
+    "delta": {
+      "content": [
+        {
+          "index": 0,
+          "type": "text",
+          "text": {
+            "annotations": null,
+            "value": " "
+          }
+        }
+      ],
+      "role": null
+    },
+    "object": "thread.message.delta"
+  },
+  "event": "thread.message.delta"
+}
+
+### event 11: thread.message.delta
+{
+  "data": {
+    "id": "msg_pOlX7rRXVZKQdokDvjaGlHoB",
+    "delta": {
+      "content": [
+        {
+          "index": 0,
+          "type": "text",
+          "text": {
+            "annotations": null,
+            "value": "6"
+          }
+        }
+      ],
+      "role": null
+    },
+    "object": "thread.message.delta"
+  },
+  "event": "thread.message.delta"
+}
+
+### event 12: thread.message.delta
+{
+  "data": {
+    "id": "msg_pOlX7rRXVZKQdokDvjaGlHoB",
+    "delta": {
+      "content": [
+        {
+          "index": 0,
+          "type": "text",
+          "text": {
+            "annotations": null,
+            "value": " equals"
+          }
+        }
+      ],
+      "role": null
+    },
+    "object": "thread.message.delta"
+  },
+  "event": "thread.message.delta"
+}
+
+### event 13: thread.message.delta
+{
+  "data": {
+    "id": "msg_pOlX7rRXVZKQdokDvjaGlHoB",
+    "delta": {
+      "content": [
+        {
+          "index": 0,
+          "type": "text",
+          "text": {
+            "annotations": null,
+            "value": " "
+          }
+        }
+      ],
+      "role": null
+    },
+    "object": "thread.message.delta"
+  },
+  "event": "thread.message.delta"
+}
+
+### event 14: thread.message.delta
+{
+  "data": {
+    "id": "msg_pOlX7rRXVZKQdokDvjaGlHoB",
+    "delta": {
+      "content": [
+        {
+          "index": 0,
+          "type": "text",
+          "text": {
+            "annotations": null,
+            "value": "42"
+          }
+        }
+      ],
+      "role": null
+    },
+    "object": "thread.message.delta"
+  },
+  "event": "thread.message.delta"
+}
+
+### event 15: thread.message.delta
+{
+  "data": {
+    "id": "msg_pOlX7rRXVZKQdokDvjaGlHoB",
+    "delta": {
+      "content": [
+        {
+          "index": 0,
+          "type": "text",
+          "text": {
+            "annotations": null,
+            "value": "."
+          }
+        }
+      ],
+      "role": null
+    },
+    "object": "thread.message.delta"
+  },
+  "event": "thread.message.delta"
+}
+
+### event 16: thread.message.completed
+{
+  "data": {
+    "id": "msg_pOlX7rRXVZKQdokDvjaGlHoB",
+    "assistant_id": "asst_7zUkL24Sw5CkObZVYczytCjz",
+    "attachments": [],
+    "completed_at": 1779218531,
+    "content": [
+      {
+        "text": {
+          "annotations": [],
+          "value": "7 * 6 equals 42."
+        },
+        "type": "text"
+      }
+    ],
+    "created_at": 1779218531,
+    "incomplete_at": null,
+    "incomplete_details": null,
+    "metadata": {},
+    "object": "thread.message",
+    "role": "assistant",
+    "run_id": "run_fNzPIGoJLzWXbQckPt83l9rt",
+    "status": "completed",
+    "thread_id": "thread_WyxMz8l4ZBajcboWtv79zIeg"
+  },
+  "event": "thread.message.completed"
+}
+
+### event 17: thread.run.step.completed
+{
+  "data": {
+    "id": "step_Ov4tEKyvKZgXE9Y58cGTtvqA",
+    "assistant_id": "asst_7zUkL24Sw5CkObZVYczytCjz",
+    "cancelled_at": null,
+    "completed_at": 1779218531,
+    "created_at": 1779218531,
+    "expired_at": null,
+    "failed_at": null,
+    "last_error": null,
+    "metadata": null,
+    "object": "thread.run.step",
+    "run_id": "run_fNzPIGoJLzWXbQckPt83l9rt",
+    "status": "completed",
+    "step_details": {
+      "message_creation": {
+        "message_id": "msg_pOlX7rRXVZKQdokDvjaGlHoB"
+      },
+      "type": "message_creation"
+    },
+    "thread_id": "thread_WyxMz8l4ZBajcboWtv79zIeg",
+    "type": "message_creation",
+    "usage": {
+      "completion_tokens": 10,
+      "prompt_tokens": 49,
+      "total_tokens": 59,
+      "prompt_token_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "expires_at": 1779219129
+  },
+  "event": "thread.run.step.completed"
+}
+
+### event 18: thread.run.completed
+{
+  "data": {
+    "id": "run_fNzPIGoJLzWXbQckPt83l9rt",
+    "assistant_id": "asst_7zUkL24Sw5CkObZVYczytCjz",
+    "cancelled_at": null,
+    "completed_at": 1779218531,
+    "created_at": 1779218529,
+    "expires_at": null,
+    "failed_at": null,
+    "incomplete_details": null,
+    "instructions": "Reply briefly.",
+    "last_error": null,
+    "max_completion_tokens": null,
+    "max_prompt_tokens": null,
+    "metadata": {},
+    "model": "gpt-4o-mini",
+    "object": "thread.run",
+    "parallel_tool_calls": true,
+    "required_action": null,
+    "response_format": "auto",
+    "started_at": 1779218530,
+    "status": "completed",
+    "thread_id": "thread_WyxMz8l4ZBajcboWtv79zIeg",
+    "tool_choice": "auto",
+    "tools": [],
+    "truncation_strategy": {
+      "type": "auto",
+      "last_messages": null
+    },
+    "usage": {
+      "completion_tokens": 10,
+      "prompt_tokens": 49,
+      "total_tokens": 59,
+      "prompt_token_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "tool_resources": {
+      "code_interpreter": {
+        "file_ids": []
+      }
+    },
+    "reasoning_effort": null
+  },
+  "event": "thread.run.completed"
+}
+
+# total events: 18
+
+
+===== run object AFTER completion =====
+{
+  "id": "run_fNzPIGoJLzWXbQckPt83l9rt",
+  "assistant_id": "asst_7zUkL24Sw5CkObZVYczytCjz",
+  "cancelled_at": null,
+  "completed_at": 1779218531,
+  "created_at": 1779218529,
+  "expires_at": null,
+  "failed_at": null,
+  "incomplete_details": null,
+  "instructions": "Reply briefly.",
+  "last_error": null,
+  "max_completion_tokens": null,
+  "max_prompt_tokens": null,
+  "metadata": {},
+  "model": "gpt-4o-mini",
+  "object": "thread.run",
+  "parallel_tool_calls": true,
+  "required_action": null,
+  "response_format": "auto",
+  "started_at": 1779218530,
+  "status": "completed",
+  "thread_id": "thread_WyxMz8l4ZBajcboWtv79zIeg",
+  "tool_choice": "auto",
+  "tools": [],
+  "truncation_strategy": {
+    "type": "auto",
+    "last_messages": null
+  },
+  "usage": {
+    "completion_tokens": 10,
+    "prompt_tokens": 49,
+    "total_tokens": 59,
+    "prompt_token_details": {
+      "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 0
+    }
+  },
+  "temperature": 1.0,
+  "top_p": 1.0,
+  "tool_resources": {},
+  "reasoning_effort": null
+}
+
+===== thread.messages[0] after completion =====
+{
+  "id": "msg_pOlX7rRXVZKQdokDvjaGlHoB",
+  "assistant_id": "asst_7zUkL24Sw5CkObZVYczytCjz",
+  "attachments": [],
+  "completed_at": null,
+  "content": [
+    {
+      "text": {
+        "annotations": [],
+        "value": "7 * 6 equals 42."
+      },
+      "type": "text"
+    }
+  ],
+  "created_at": 1779218531,
+  "incomplete_at": null,
+  "incomplete_details": null,
+  "metadata": {},
+  "object": "thread.message",
+  "role": "assistant",
+  "run_id": "run_fNzPIGoJLzWXbQckPt83l9rt",
+  "status": null,
+  "thread_id": "thread_WyxMz8l4ZBajcboWtv79zIeg"
+}
+
+===== thread.messages[1] after completion =====
+{
+  "id": "msg_iPGb9YpZUb5EG8U7eJ5dKNnM",
+  "assistant_id": null,
+  "attachments": [],
+  "completed_at": null,
+  "content": [
+    {
+      "text": {
+        "annotations": [],
+        "value": "Compute 7 * 6 in your head and tell me the answer in one sentence."
+      },
+      "type": "text"
+    }
+  ],
+  "created_at": 1779218528,
+  "incomplete_at": null,
+  "incomplete_details": null,
+  "metadata": {},
+  "object": "thread.message",
+  "role": "user",
+  "run_id": null,
+  "status": null,
+  "thread_id": "thread_WyxMz8l4ZBajcboWtv79zIeg"
+}
+
+===== run.steps[0] =====
+{
+  "id": "step_Ov4tEKyvKZgXE9Y58cGTtvqA",
+  "assistant_id": "asst_7zUkL24Sw5CkObZVYczytCjz",
+  "cancelled_at": null,
+  "completed_at": 1779218531,
+  "created_at": 1779218531,
+  "expired_at": null,
+  "failed_at": null,
+  "last_error": null,
+  "metadata": null,
+  "object": "thread.run.step",
+  "run_id": "run_fNzPIGoJLzWXbQckPt83l9rt",
+  "status": "completed",
+  "step_details": {
+    "message_creation": {
+      "message_id": "msg_pOlX7rRXVZKQdokDvjaGlHoB"
+    },
+    "type": "message_creation"
+  },
+  "thread_id": "thread_WyxMz8l4ZBajcboWtv79zIeg",
+  "type": "message_creation",
+  "usage": {
+    "completion_tokens": 10,
+    "prompt_tokens": 49,
+    "total_tokens": 59,
+    "prompt_token_details": {
+      "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+      "reasoning_tokens": 0
+    }
+  },
+  "expires_at": null
+}
+
+===== usage/token field hits =====
+
+-- in events --
+  match @ event[thread.run.created].data.max_completion_tokens: null
+  match @ event[thread.run.created].data.max_prompt_tokens: null
+  match @ event[thread.run.created].data.usage: null
+  match @ event[thread.run.queued].data.max_completion_tokens: null
+  match @ event[thread.run.queued].data.max_prompt_tokens: null
+  match @ event[thread.run.queued].data.usage: null
+  match @ event[thread.run.in_progress].data.max_completion_tokens: null
+  match @ event[thread.run.in_progress].data.max_prompt_tokens: null
+  match @ event[thread.run.in_progress].data.usage: null
+  match @ event[thread.run.step.created].data.usage: null
+  match @ event[thread.run.step.in_progress].data.usage: null
+  match @ event[thread.run.step.completed].data.usage: {"completion_tokens": 10, "prompt_tokens": 49, "total_tokens": 59, "prompt_token_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}}
+  match @ event[thread.run.step.completed].data.usage.completion_tokens: 10
+  match @ event[thread.run.step.completed].data.usage.prompt_tokens: 49
+  match @ event[thread.run.step.completed].data.usage.total_tokens: 59
+  match @ event[thread.run.step.completed].data.usage.prompt_token_details: {"cached_tokens": 0}
+  match @ event[thread.run.step.completed].data.usage.prompt_token_details.cached_tokens: 0
+  match @ event[thread.run.step.completed].data.usage.completion_tokens_details: {"reasoning_tokens": 0}
+  match @ event[thread.run.step.completed].data.usage.completion_tokens_details.reasoning_tokens: 0
+  match @ event[thread.run.completed].data.max_completion_tokens: null
+  match @ event[thread.run.completed].data.max_prompt_tokens: null
+  match @ event[thread.run.completed].data.usage: {"completion_tokens": 10, "prompt_tokens": 49, "total_tokens": 59, "prompt_token_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}}
+  match @ event[thread.run.completed].data.usage.completion_tokens: 10
+  match @ event[thread.run.completed].data.usage.prompt_tokens: 49
+  match @ event[thread.run.completed].data.usage.total_tokens: 59
+  match @ event[thread.run.completed].data.usage.prompt_token_details: {"cached_tokens": 0}
+  match @ event[thread.run.completed].data.usage.prompt_token_details.cached_tokens: 0
+  match @ event[thread.run.completed].data.usage.completion_tokens_details: {"reasoning_tokens": 0}
+  match @ event[thread.run.completed].data.usage.completion_tokens_details.reasoning_tokens: 0
+
+-- in run-after --
+  match @ $.max_completion_tokens: null
+  match @ $.max_prompt_tokens: null
+  match @ $.usage: {"completion_tokens": 10, "prompt_tokens": 49, "total_tokens": 59, "prompt_token_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}}
+  match @ $.usage.completion_tokens: 10
+  match @ $.usage.prompt_tokens: 49
+  match @ $.usage.total_tokens: 59
+  match @ $.usage.prompt_token_details: {"cached_tokens": 0}
+  match @ $.usage.prompt_token_details.cached_tokens: 0
+  match @ $.usage.completion_tokens_details: {"reasoning_tokens": 0}
+  match @ $.usage.completion_tokens_details.reasoning_tokens: 0
+
+-- in run.steps --
+  match @ step[0].usage: {"completion_tokens": 10, "prompt_tokens": 49, "total_tokens": 59, "prompt_token_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": 0}}
+  match @ step[0].usage.completion_tokens: 10
+  match @ step[0].usage.prompt_tokens: 49
+  match @ step[0].usage.total_tokens: 59
+  match @ step[0].usage.prompt_token_details: {"cached_tokens": 0}
+  match @ step[0].usage.prompt_token_details.cached_tokens: 0
+  match @ step[0].usage.completion_tokens_details: {"reasoning_tokens": 0}
+  match @ step[0].usage.completion_tokens_details.reasoning_tokens: 0
