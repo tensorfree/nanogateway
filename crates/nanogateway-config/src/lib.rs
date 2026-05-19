@@ -139,8 +139,34 @@ pub struct ProviderConfig {
     /// time — omit the field instead.
     #[serde(default, deserialize_with = "deserialize_non_empty_optional_string")]
     pub default_region: Option<String>,
+    /// Allowlist/denylist against the **upstream request path** the gateway
+    /// will forward to this provider, *not* against the path the client
+    /// originally hit. The same rule applies uniformly across dispatch
+    /// surfaces:
+    ///
+    /// - `/v1/proxy/<provider>/...` — checked against the client path with
+    ///   the `/v1/proxy/<provider>` prefix stripped (the proxy surface is
+    ///   passthrough, so client path minus the provider prefix *is* the
+    ///   upstream path).
+    /// - `/v1/gateway/<schema>/...` body-based routes (OpenAI, Anthropic) —
+    ///   checked against the *provider's configured* `special_route.route()`
+    ///   literal. E.g. Google AI Studio's `openai_v1_chat_completions` is
+    ///   configured at `/v1beta/openai/chat/completions`, so a gateway-
+    ///   surface request hitting it must allow that path, *not*
+    ///   `/v1/chat/completions` (which is the gateway URL the client used).
+    /// - `/v1/gateway/<schema>/...` URL-based routes (Google, Vertex,
+    ///   Bedrock) — checked against the gateway-prefix-stripped path with
+    ///   the resolved model token spliced in (e.g.
+    ///   `/v1beta/models/gemini-2.0-flash:generateContent`, not the
+    ///   `provider::model`-form the client sent).
+    ///
+    /// The rule is enforced at the upstream-send choke point so every
+    /// dispatch surface goes through the same check — operators only
+    /// configure it once, and there's no surface that can bypass it.
     #[serde(default)]
     pub route_allowlist: Option<Vec<LiteralOrRegex>>,
+    /// See [`Self::route_allowlist`] for the semantics of the path that's
+    /// checked. Denylist wins over allowlist.
     #[serde(default)]
     pub route_denylist: Option<Vec<LiteralOrRegex>>,
     #[serde(default)]
@@ -742,6 +768,30 @@ fn validate_special_routes(config: &Config) -> Result<(), String> {
                         route = special_route.route(),
                     ));
                 }
+            }
+
+            // Body-based schemas (OpenAI/Anthropic chat completions, embeddings,
+            // responses, messages) carry the model in the JSON body, not the
+            // URL. The dispatched upstream path is the provider's configured
+            // `route` taken verbatim — there's no captured URL slice to splice
+            // a model into, and a regex pattern doesn't yield a concrete path
+            // to send to. Reject regex routes here so the misconfiguration
+            // surfaces at load time rather than silently misrouting (see
+            // `dispatch_direct` in the gateway crate, which would otherwise
+            // fall back to stripping the inbound gateway prefix and forwarding
+            // the canonical path — ignoring the configured regex entirely).
+            if special_route.must_check_model_in_body()
+                && matches!(special_route.route(), LiteralOrRegex::Regex(_))
+            {
+                return Err(format!(
+                    "special_route of type `{kind}` in provider '{provider_name}' uses a \
+                     regex route `{route}`, but body-based routes (model lives in the JSON \
+                     body, not the URL) must use a literal `route` — there is no captured \
+                     URL slice to substitute the model into, and a regex doesn't name a \
+                     concrete upstream path",
+                    kind = special_route.kind().as_str(),
+                    route = special_route.route(),
+                ));
             }
         }
     }
@@ -1503,6 +1553,30 @@ mod tests {
         );
         let err = Config::from_file(tmp.path()).unwrap_err();
         assert!(matches!(err, ConfigError::SpecialRoutes(..)));
+    }
+
+    #[test]
+    fn test_regex_route_rejected_on_body_based_special_route() {
+        // Body-based schemas read the model from the JSON body; the upstream
+        // path is the route taken verbatim. A regex doesn't yield a concrete
+        // path and there's no captured URL slice to substitute into, so the
+        // gateway can't honor it — `validate_special_routes` must reject it.
+        let tmp = write_temp_config(
+            r#"
+            [providers.openai]
+            special_routes = [
+                { type = "openai_v1_chat_completions",
+                  route = "regex::/v1beta/openai/chat/completions" },
+            ]
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::SpecialRoutes(..)));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("body-based") && msg.contains("openai_v1_chat_completions"),
+            "unexpected error: {msg}"
+        );
     }
 
     #[test]

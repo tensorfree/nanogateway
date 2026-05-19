@@ -11,7 +11,6 @@ use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_rate_limiting::{RateLimitManager, backend::valkey::ValkeyBackend};
 
 use crate::error::NanogatewayError;
-use crate::rate_limiting;
 use crate::upstream::{ResolvedAttempt, send_once};
 use tensorzero_auth::middleware::RequestApiKeyExtension;
 use tensorzero_http::{HttpClientError, TensorzeroHttpClient};
@@ -292,17 +291,6 @@ pub async fn proxy_handler(
     };
     let provider_name = provider_name_key.as_str();
 
-    // Check route allowlist/denylist.
-    if !is_allowed(
-        path_without_provider,
-        provider.route_allowlist.as_deref(),
-        provider.route_denylist.as_deref(),
-    ) {
-        return Err(NanogatewayError::RouteNotAllowed {
-            route: path_without_provider.to_owned(),
-        });
-    }
-
     // Workspace allowlist/denylist. When the request carried an authenticated
     // key, check against that key's workspace. When auth is disabled and the
     // extension is absent, attribute the request to UNAUTHENTICATED_WORKSPACE
@@ -464,31 +452,18 @@ pub async fn proxy_handler(
         });
     }
 
-    // ---- Rate limiting (pre-check) ----------------------------------------
-    // Walk the configured tree for this (workspace, api_key, provider, model)
-    // and run an atomic consume across every `requests_per_X` bucket /
-    // balance check against every `tokens_per_X` bucket. On failure we
-    // short-circuit with 429 / 503; on success we keep the ticket so the
-    // response-parse task can debit actual token usage post-flight.
-    //
-    // `auth` is `None` for unauthenticated requests (only legal when
-    // `auth.required = false`); the rate-limit tree walker silently skips
-    // the workspace and api-key tiers in that case, so only
-    // `rate_limiting.rules.global` (and its provider/model children) applies.
+    // Auth identity for the rate-limit key — `None` for unauthenticated
+    // requests (only legal when `auth.required = false`); the rate-limit
+    // tree walker silently skips the workspace and api-key tiers in that
+    // case, so only `rate_limiting.rules.global` (and its provider/model
+    // children) applies. `send_once` runs the actual pre-check after the
+    // route gate so a route-denied request can't debit a bucket.
     let rl_auth = request_api_key
         .as_ref()
         .map(|ext| nanogateway_rate_limiting::Authenticated {
             workspace: ext.key_info.workspace.as_str(),
             api_key_public_id: ext.key_info.public_id.as_str(),
         });
-    let rate_limit_ticket = rate_limiting::pre_check(
-        state.rate_limit.clone(),
-        rl_auth,
-        provider_name,
-        extracted_model,
-    )
-    .await?;
-
     // For AWS credentials, derive the full hostname from the credential's
     // service_subdomain and the per-request region resolved above. This must
     // happen per-request because special routes can override the credential
@@ -509,10 +484,11 @@ pub async fn proxy_handler(
     };
 
     // Hand off to the shared upstream-send core. From here on, all of the
-    // outbound URL/header construction, AWS signing, OTel inner-span work,
-    // upstream `.send()`, response-body tee, and post-flight rate-limit debit
-    // live in `crate::upstream::send_once`. `provider` and `credential` are
-    // passed through so `send_once` doesn't have to re-look them up.
+    // route-policy enforcement, rate-limit pre-check, outbound URL/header
+    // construction, AWS signing, OTel inner-span work, upstream `.send()`,
+    // response-body tee, and post-flight rate-limit debit live in
+    // `crate::upstream::send_once`. `provider` and `credential` are passed
+    // through so `send_once` doesn't have to re-look them up.
     let attempt = ResolvedAttempt {
         provider_name,
         matched_special_route_index,
@@ -520,18 +496,12 @@ pub async fn proxy_handler(
         hostname,
         downstream_path,
         path_for_route_check: path_without_provider.to_owned(),
+        model: extracted_model.map(str::to_owned),
+        auth: rl_auth,
         body,
         parsed_body,
     };
-    send_once(
-        &state,
-        provider,
-        credential,
-        attempt,
-        parts,
-        rate_limit_ticket,
-    )
-    .await
+    send_once(&state, provider, credential, attempt, parts).await
 }
 
 #[cfg(test)]

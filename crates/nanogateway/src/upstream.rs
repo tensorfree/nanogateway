@@ -1,18 +1,24 @@
-//! Single-attempt upstream send: the I/O core shared by `proxy_handler`
-//! (today) and `gateway_handler` (PR2.6+) and the routing strategy executor
-//! (PR3+).
+//! Single-attempt upstream send: the I/O core shared by `proxy_handler`,
+//! `gateway_handler`, and (in PR3+) the routing strategy executor.
 //!
-//! The caller is responsible for all pre-decision work: provider lookup,
-//! special-route matching, allowlist/denylist checks, region resolution,
-//! hostname derivation, body rewriting, and rate-limit pre-check. Once the
-//! caller has *resolved* the attempt — i.e. has a concrete provider, a
-//! matched `special_routes` index, a credential, an (optional) AWS region,
-//! a final hostname, a final path, and the request bytes ready to forward —
-//! it builds a [`ResolvedAttempt`] and calls [`send_once`].
+//! The caller is responsible for all pre-rate-limit pre-decision work:
+//! provider lookup, special-route matching, workspace/model/region
+//! allowlist checks, region resolution, hostname derivation, and body
+//! rewriting. Once the caller has *resolved* the attempt — i.e. has a
+//! concrete provider, a matched `special_routes` index, a credential, an
+//! (optional) AWS region, a final hostname, a final path, the resolved
+//! bare model name and authenticated identity for the rate-limit key, and
+//! the request bytes ready to forward — it builds a [`ResolvedAttempt`]
+//! and calls [`send_once`].
 //!
-//! [`send_once`] owns: outbound URL/header construction, AWS SigV4 signing,
-//! the inner CLIENT span, request-body parsing for OTel, the upstream
-//! `.send()`, the response-body tee, and the post-flight rate-limit debit.
+//! [`send_once`] owns: route-policy enforcement, rate-limit pre-check,
+//! outbound URL/header construction, AWS SigV4 signing, the inner CLIENT
+//! span, request-body parsing for OTel, the upstream `.send()`, the
+//! response-body tee, and the post-flight rate-limit debit. Centralizing
+//! both the route gate *and* the rate-limit pre-check here means every
+//! dispatch surface (and every leg of a future fallback chain) goes through
+//! the same checks in the same order — and a route-denied request can no
+//! longer silently debit a `requests_per_X` bucket.
 
 use axum::body::Body;
 use axum::http::HeaderMap;
@@ -20,7 +26,7 @@ use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HeaderName};
 use http::request::Parts;
 use nanogateway_aws::sign_request;
-use nanogateway_config::{ProviderConfig, ResolvedCredentialKind};
+use nanogateway_config::{ProviderConfig, ResolvedCredentialKind, is_allowed};
 use nanogateway_otel::{
     CapturedBody, Fallible, ParseSide, ResponseParser, UNKNOWN_OPERATION, finish_parse_errors,
     has_request_parser, inject_traceparent, inner_span_name, is_content_suppressed,
@@ -28,7 +34,7 @@ use nanogateway_otel::{
     provider_name_for, report_fallible, report_fallible_redact_blobs, response_parser_for,
     streaming_response_parser_for, tee_stream, unmapped_span_name,
 };
-use nanogateway_rate_limiting::ResponseTokenUsage;
+use nanogateway_rate_limiting::{Authenticated, ResponseTokenUsage};
 use secrecy::ExposeSecret;
 use std::sync::Arc;
 use tracing::{Instrument, field};
@@ -51,7 +57,8 @@ const RESPONSE_BODY_CAP_BYTES: usize = 4 * 1024 * 1024;
 /// `'static`-friendly for callers that build it across `.await` points.
 pub struct ResolvedAttempt<'a> {
     /// Provider key in `state.config.providers`, used for span attributes
-    /// (`gen_ai.provider.name`, unmapped span name).
+    /// (`gen_ai.provider.name`, unmapped span name) and as the `provider`
+    /// dimension of the rate-limit key.
     pub provider_name: &'a str,
     /// Index into `provider.special_routes` for the matched route. `None`
     /// for the legacy `/v1/proxy/<provider>/...` fallback when the inbound
@@ -72,6 +79,23 @@ pub struct ResolvedAttempt<'a> {
     /// `check_model_in_url`. (AWS signing uses `downstream_path` as the
     /// canonical URI, so the query string participates in the signature.)
     pub path_for_route_check: String,
+    /// Bare resolved model name for the rate-limit key. For the gateway
+    /// surface this is the post-`parse_model_token` model (e.g. `gpt-5`,
+    /// not `openai::gpt-5`); for the proxy surface this is the body/URL
+    /// `model` field as the client sent it. `None` when no model is
+    /// available (proxy catch-all routes that didn't match a special route);
+    /// rate-limit rules with a `models.<m>` leaf will simply not fire.
+    ///
+    /// Owned (rather than borrowed) so the caller can extract the model
+    /// from `parsed_body` and then hand `parsed_body` *itself* through to
+    /// `send_once` without a borrow conflict — the body is mid-move when
+    /// the attempt is assembled, so a `&str` here would be invalidated.
+    pub model: Option<String>,
+    /// Authenticated identity for the rate-limit key's workspace + api-key
+    /// tiers. `None` for unauthenticated requests (only legal when
+    /// `auth.required = false`); the rate-limit tree walker silently skips
+    /// those tiers and only the `rules.global` subtree applies.
+    pub auth: Option<Authenticated<'a>>,
     /// Request body bytes — already reflects any body rewriting the caller
     /// performed (e.g. the gateway surface's `model` field rewrite).
     pub body: Bytes,
@@ -92,7 +116,6 @@ pub async fn send_once(
     credential: Option<&ProviderCredential>,
     attempt: ResolvedAttempt<'_>,
     parts: Parts,
-    rate_limit_ticket: Option<rate_limiting::TicketHandle>,
 ) -> Result<axum::response::Response, NanogatewayError> {
     let ResolvedAttempt {
         provider_name,
@@ -101,9 +124,51 @@ pub async fn send_once(
         hostname,
         downstream_path,
         path_for_route_check,
+        model,
+        auth,
         body,
         parsed_body,
     } = attempt;
+
+    // Route policy gate — enforced here at the upstream-send choke point so
+    // every dispatch surface (`/v1/proxy/...`, `/v1/gateway/...`, future
+    // routing-entry dispatch) goes through the same check. Callers that
+    // assemble a `ResolvedAttempt` cannot bypass it; any new dispatch path
+    // inherits this gate for free. Do NOT move this back into the per-surface
+    // handlers — that's how the gateway-surface bypass slipped in.
+    //
+    // The gate runs *before* the rate-limit pre-check below so a request
+    // that's policy-denied doesn't debit any `requests_per_X` bucket — there
+    // is no refund path on the `Ticket` once `pre_check` consumes it, so the
+    // ordering here is load-bearing.
+    if !is_allowed(
+        &path_for_route_check,
+        provider.route_allowlist.as_deref(),
+        provider.route_denylist.as_deref(),
+    ) {
+        return Err(NanogatewayError::RouteNotAllowed {
+            route: path_for_route_check,
+        });
+    }
+
+    // Rate-limit pre-check — atomic consume across every matching
+    // `requests_per_X` bucket plus a balance check on every matching
+    // `tokens_per_X` bucket. On failure the request short-circuits with
+    // 429/503; on success the returned ticket flows through to the
+    // post-flight `post_consume` task below (or, when there's no parser,
+    // to the standalone debit task that fires `post_consume(None)` to
+    // emit the no-usage skip metric).
+    //
+    // Centralizing this here (rather than in each handler) means each leg
+    // of a future fallback/routing chain naturally gets its own pre-check
+    // when the strategy executor calls `send_once` per attempt.
+    let rate_limit_ticket = rate_limiting::pre_check(
+        state.rate_limit.clone(),
+        auth,
+        provider_name,
+        model.as_deref(),
+    )
+    .await?;
 
     let method = &parts.method;
     let headers = &parts.headers;

@@ -29,6 +29,15 @@ pub enum NanogatewayError {
     UnknownProviderInToken(String),
     #[error("provider does not declare a `special_route` of this schema's kind")]
     ProviderSchemaMismatch,
+    #[error(
+        "provider '{provider}' declares multiple `special_routes` of type `{kind}` but none is \
+         the unnamed default; the direct gateway path has no `name` disambiguator, so configure \
+         exactly one unnamed sibling of this type or dispatch via a named `routing` entry"
+    )]
+    AmbiguousDirectDispatch {
+        provider: String,
+        kind: &'static str,
+    },
     #[error("unknown routing entry name: {0}")]
     UnknownRoutingEntry(String),
     #[error("routing entry's `special_route` type does not match the gateway schema")]
@@ -94,6 +103,7 @@ impl NanogatewayError {
             | E::InvalidModelToken(_)
             | E::UnknownProviderInToken(_)
             | E::ProviderSchemaMismatch
+            | E::AmbiguousDirectDispatch { .. }
             | E::UnknownRoutingEntry(_)
             | E::RoutingEntrySchemaMismatch
             | E::AwsRegionMismatch { .. }

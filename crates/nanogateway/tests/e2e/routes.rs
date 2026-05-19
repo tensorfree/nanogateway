@@ -362,3 +362,260 @@ async fn test_workspace_allowlist_permits_unauthenticated_when_auth_off() {
         .expect("request failed");
     assert_eq!(resp.status(), 200);
 }
+
+/// Regression test for the gateway-surface route-policy bypass: a
+/// `route_denylist` entry must apply to the upstream path derived from a
+/// `/v1/gateway/...` request, not just to `/v1/proxy/...`. The gateway
+/// derives `/v1/responses` from `/v1/gateway/openai/v1/responses`, so the
+/// denylist below must block the request with a 403 — same as the proxy
+/// surface would.
+#[tokio::test]
+async fn test_gateway_surface_route_denylist_blocks_derived_path() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            route_denylist = ["/v1/responses"]
+            special_routes = [
+                {{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }},
+                {{ type = "openai_v1_responses", route = "/v1/responses" }},
+            ]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    // Denied — gateway derives `/v1/responses` from the URL prefix and that
+    // path is on the denylist.
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/gateway/openai/v1/responses"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"model": "mock::gpt-5"}"#)
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 403);
+    assert!(
+        resp.text()
+            .await
+            .expect("read body")
+            .contains("route not allowed"),
+        "expected `route not allowed` message in 403 body",
+    );
+
+    // Sibling route on the same provider stays reachable.
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/gateway/openai/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"model": "mock::gpt-4o"}"#)
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+}
+
+/// Regression test for `dispatch_direct` deriving the upstream path by
+/// stripping `/v1/gateway/<schema>/` instead of using the matched provider
+/// `special_route`'s configured `route`. The built-in `google_ai_studio`
+/// OpenAI-compatible chat route lives at `/v1beta/openai/chat/completions`
+/// (not `/v1/chat/completions`), so a `POST /v1/gateway/openai/v1/chat/completions`
+/// with `model = "google_ai_studio::..."` must reach the configured literal
+/// route upstream, not the canonical schema path.
+///
+/// The mock upstream explicitly handles `POST /v1/chat/completions` by echoing
+/// the request body verbatim; any unmapped POST falls through to a fallback
+/// that returns `{"ok": true}`. Picking these two distinct response shapes
+/// lets the test pin down which path the gateway actually dispatched to.
+#[tokio::test]
+async fn test_gateway_direct_dispatch_uses_matched_route_literal_path() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.gemstud]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            special_routes = [
+                {{ type = "openai_v1_chat_completions", route = "/v1beta/openai/chat/completions" }},
+            ]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/gateway/openai/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"model": "gemstud::gemini-2.0-flash"}"#)
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(
+        body,
+        serde_json::json!({"ok": true}),
+        "gateway must dispatch to the matched route's literal `/v1beta/openai/chat/completions`, \
+         not the gateway-prefix-stripped `/v1/chat/completions`; hitting the latter echoes the \
+         rewritten request body instead of the fallback's `{{\"ok\": true}}`",
+    );
+}
+
+/// Regression test for `dispatch_direct` selecting a same-kind
+/// `special_route` by declaration order. Config validation allows a provider
+/// to declare multiple `special_routes` of the same `type` (distinct names,
+/// at most one unnamed), but the direct gateway path `/v1/gateway/...`
+/// carries no `name` disambiguator — so it must select the unnamed default,
+/// not the first sibling by index. Otherwise a named variant placed first
+/// silently captures `/v1/gateway/...` traffic and applies its upstream path
+/// and credential overrides to requests that didn't ask for them.
+///
+/// The named sibling is declared first with an upstream `route` that the
+/// mock doesn't handle (catch-all fallback returns `{"ok": true}`); the
+/// unnamed default points at `/v1/chat/completions`, which the mock echoes
+/// back. The echoed body proves the unnamed sibling was selected.
+#[tokio::test]
+async fn test_gateway_direct_dispatch_prefers_unnamed_default_route() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            special_routes = [
+                {{ type = "openai_v1_chat_completions", name = "alt", route = "/v1/wrong/chat/completions" }},
+                {{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }},
+            ]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/gateway/openai/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"model": "mock::gpt-4o"}"#)
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(
+        body,
+        serde_json::json!({"model": "gpt-4o"}),
+        "direct dispatch must pick the unnamed default `special_route`, not \
+         the first-declared named sibling — the named route would route to \
+         `/v1/wrong/chat/completions` (mock fallback returns `{{\"ok\":true}}`), \
+         while the unnamed default routes to `/v1/chat/completions` (mock \
+         echoes the rewritten body).",
+    );
+}
+
+/// Companion to the previous test: when a provider declares multiple
+/// same-kind `special_routes` but none is the unnamed default, direct
+/// gateway dispatch has no way to pick — the URL has no `name`
+/// disambiguator. Reject with 400 (`AmbiguousDirectDispatch`) instead of
+/// silently picking by index.
+#[tokio::test]
+async fn test_gateway_direct_dispatch_rejects_ambiguous_named_routes() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            special_routes = [
+                {{ type = "openai_v1_chat_completions", name = "a", route = "/v1/chat/completions" }},
+                {{ type = "openai_v1_chat_completions", name = "b", route = "/v1/chat/completions" }},
+            ]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/gateway/openai/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"model": "mock::gpt-4o"}"#)
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 400);
+    let text = resp.text().await.expect("read body");
+    assert!(
+        text.contains("none is the unnamed default"),
+        "expected ambiguity message, got: {text}",
+    );
+}
+
+/// `route_allowlist` must also apply on the gateway surface — confirms the
+/// shared `send_once` gate handles the positive direction, not just denylist.
+#[tokio::test]
+async fn test_gateway_surface_route_allowlist_blocks_non_matching_derived_path() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            route_allowlist = ["/v1/chat/completions"]
+            special_routes = [
+                {{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }},
+                {{ type = "openai_v1_responses", route = "/v1/responses" }},
+            ]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    // Allowed path
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/gateway/openai/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"model": "mock::gpt-4o"}"#)
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    // Not in the allowlist
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/gateway/openai/v1/responses"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"model": "mock::gpt-5"}"#)
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 403);
+}

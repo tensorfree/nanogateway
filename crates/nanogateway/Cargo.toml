@@ -58,6 +58,7 @@ futures-util = { workspace = true }
 # under that feature.
 nanogateway-otel = { path = "../nanogateway-otel", features = ["e2e_tests"] }
 opentelemetry-proto = { workspace = true }
+proptest = { workspace = true }
 # Needed for `prost::Message::encode`/`decode` when the e2e otel tests
 # hand-build / verify protobuf payloads.
 prost = { workspace = true }
