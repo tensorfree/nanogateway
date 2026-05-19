@@ -18,9 +18,7 @@
 
 use std::sync::{Arc, LazyLock};
 
-use axum::body::Body;
 use axum::extract::State;
-use axum::http::StatusCode;
 use http::request::Parts;
 use metrics::counter;
 use nanogateway_config::SpecialRouteKind;
@@ -28,6 +26,7 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::error::NanogatewayError;
 use crate::proxy::AppState;
 
 /// Static route table mapping inbound `/v1/gateway/<schema>/...` paths to a
@@ -212,28 +211,24 @@ struct ModelField {
 
 /// Pull the model token from the inbound request — either the URL capture
 /// (URL-based schemas) or the `model` field of the JSON body (body-based
-/// schemas). Returns the token string on success or an error tuple
-/// `(StatusCode, message)` describing why extraction failed.
+/// schemas). Returns the token string on success or a typed
+/// [`NanogatewayError`] describing why extraction failed.
 fn extract_model_token<'a>(
     gateway_match: &'a GatewayMatch<'_>,
     body: &'a bytes::Bytes,
-) -> Result<String, (StatusCode, String)> {
+) -> Result<String, NanogatewayError> {
     if let Some(url_model) = gateway_match.url_model {
         return Ok(url_model.to_owned());
     }
     if body.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "empty request body".to_string()));
+        return Err(NanogatewayError::EmptyRequestBody);
     }
-    let parsed: ModelField = serde_json::from_slice(body).map_err(|e| {
-        (
-            StatusCode::BAD_REQUEST,
-            format!("invalid request body: {e}"),
-        )
-    })?;
-    let model = parsed.model.as_str().ok_or((
-        StatusCode::BAD_REQUEST,
-        "`model` field in body must be a string".to_string(),
-    ))?;
+    let parsed: ModelField = serde_json::from_slice(body)
+        .map_err(|e| NanogatewayError::InvalidRequestBody(e.to_string()))?;
+    let model = parsed
+        .model
+        .as_str()
+        .ok_or(NanogatewayError::ModelFieldNotString)?;
     Ok(model.to_owned())
 }
 
@@ -247,33 +242,24 @@ pub async fn gateway_handler(
     State(state): State<Arc<AppState>>,
     parts: Parts,
     body: bytes::Bytes,
-) -> axum::response::Response {
+) -> Result<axum::response::Response, NanogatewayError> {
     counter!("nanogateway_request_total").increment(1);
 
     let Some(gateway_match) = match_gateway_path(parts.uri.path()) else {
-        return error_response(
-            StatusCode::NOT_FOUND,
-            "unknown gateway route; expected `/v1/gateway/<schema>/...`",
-        );
+        return Err(NanogatewayError::UnknownGatewayRoute);
     };
 
-    let token = match extract_model_token(&gateway_match, &body) {
-        Ok(t) => t,
-        Err((status, msg)) => return error_response(status, &msg),
-    };
+    let token = extract_model_token(&gateway_match, &body)?;
 
-    let parsed = match parse_model_token(&token) {
-        Ok(p) => p,
-        Err(e) => return error_response(StatusCode::BAD_REQUEST, e.as_str()),
-    };
+    let parsed =
+        parse_model_token(&token).map_err(|e| NanogatewayError::InvalidModelToken(e.as_str()))?;
 
     match parsed {
         ModelRef::Direct { provider, model } => {
             let Some(provider_cfg) = state.config.providers.get(provider) else {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    "unknown provider in `provider::model` token",
-                );
+                return Err(NanogatewayError::UnknownProviderInToken(
+                    provider.to_owned(),
+                ));
             };
             // Schema match: provider must declare a special_route of the
             // matched kind. We don't pick a specific named route here — the
@@ -285,45 +271,25 @@ pub async fn gateway_handler(
                 .iter()
                 .any(|sr| sr.kind() == gateway_match.kind);
             if !has_kind {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    "provider does not declare a `special_route` of this schema's kind",
-                );
+                return Err(NanogatewayError::ProviderSchemaMismatch);
             }
             let _ = model;
-            error_response(
-                StatusCode::NOT_IMPLEMENTED,
+            Err(NanogatewayError::NotImplemented(
                 "direct `provider::model` dispatch via `/v1/gateway/...` is not yet implemented (PR2.5)",
-            )
+            ))
         }
         ModelRef::Routing(name) => {
             let Some(entry) = state.config.routing.get(name) else {
-                return error_response(StatusCode::BAD_REQUEST, "unknown routing entry name");
+                return Err(NanogatewayError::UnknownRoutingEntry(name.to_owned()));
             };
             if entry.special_route != gateway_match.kind {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    "routing entry's `special_route` type does not match the gateway schema",
-                );
+                return Err(NanogatewayError::RoutingEntrySchemaMismatch);
             }
-            error_response(
-                StatusCode::NOT_IMPLEMENTED,
+            Err(NanogatewayError::NotImplemented(
                 "routing-entry dispatch via `/v1/gateway/...` is not yet implemented (PR3)",
-            )
+            ))
         }
     }
-}
-
-fn error_response(status: StatusCode, message: &str) -> axum::response::Response {
-    let body = format!("{message}\n");
-    axum::response::Response::builder()
-        .status(status)
-        .body(Body::from(body))
-        .unwrap_or_else(|_| {
-            let mut resp = axum::response::Response::new(Body::empty());
-            *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-            resp
-        })
 }
 
 #[cfg(test)]

@@ -1,6 +1,4 @@
-use axum::body::Body;
 use axum::extract::{Extension, State};
-use axum::http::StatusCode;
 use bytes::Bytes;
 use http::request::Parts;
 use metrics::counter;
@@ -12,6 +10,7 @@ use nanogateway_config::{
 use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_rate_limiting::{RateLimitManager, backend::valkey::ValkeyBackend};
 
+use crate::error::NanogatewayError;
 use crate::rate_limiting;
 use crate::upstream::{ResolvedAttempt, send_once};
 use tensorzero_auth::middleware::RequestApiKeyExtension;
@@ -272,7 +271,7 @@ pub async fn proxy_handler(
     request_api_key: Option<Extension<RequestApiKeyExtension>>,
     parts: Parts,
     body: Bytes,
-) -> Result<axum::response::Response, StatusCode> {
+) -> Result<axum::response::Response, NanogatewayError> {
     counter!("nanogateway_request_total").increment(1);
 
     let uri = &parts.uri;
@@ -280,10 +279,7 @@ pub async fn proxy_handler(
 
     // Parse provider from path.
     let Some((provider_name, path_without_provider)) = parse_provider_from_path(uri.path()) else {
-        return Ok(error_response(
-            StatusCode::BAD_REQUEST,
-            "missing provider name in path\n",
-        ));
+        return Err(NanogatewayError::MissingProviderName);
     };
 
     // `get_key_value` instead of `get`: the key's `&str` is borrowed from
@@ -292,10 +288,7 @@ pub async fn proxy_handler(
     // thread the name into `ResolvedAttempt` without re-allocating.
     let Some((provider_name_key, provider)) = state.config.providers.get_key_value(provider_name)
     else {
-        return Ok(error_response(
-            StatusCode::NOT_FOUND,
-            &format!("unknown provider: {provider_name}\n"),
-        ));
+        return Err(NanogatewayError::UnknownProvider(provider_name.to_owned()));
     };
     let provider_name = provider_name_key.as_str();
 
@@ -305,10 +298,9 @@ pub async fn proxy_handler(
         provider.route_allowlist.as_deref(),
         provider.route_denylist.as_deref(),
     ) {
-        return Ok(error_response(
-            StatusCode::FORBIDDEN,
-            &format!("route not allowed: {path_without_provider}\n"),
-        ));
+        return Err(NanogatewayError::RouteNotAllowed {
+            route: path_without_provider.to_owned(),
+        });
     }
 
     // Workspace allowlist/denylist. When the request carried an authenticated
@@ -324,10 +316,9 @@ pub async fn proxy_handler(
         provider.workspace_allowlist.as_deref(),
         provider.workspace_denylist.as_deref(),
     ) {
-        return Ok(error_response(
-            StatusCode::FORBIDDEN,
-            &format!("workspace not allowed: {workspace}\n"),
-        ));
+        return Err(NanogatewayError::WorkspaceNotAllowed {
+            workspace: workspace.to_owned(),
+        });
     }
 
     // Match special routes.
@@ -348,10 +339,7 @@ pub async fn proxy_handler(
         match serde_json::from_slice(&body) {
             Ok(v) => Some(v),
             Err(_) => {
-                return Ok(error_response(
-                    StatusCode::BAD_REQUEST,
-                    "invalid JSON body\n",
-                ));
+                return Err(NanogatewayError::InvalidJsonBody);
             }
         }
     };
@@ -385,16 +373,12 @@ pub async fn proxy_handler(
                         provider.model_denylist.as_deref(),
                     ) =>
                 {
-                    return Ok(error_response(
-                        StatusCode::FORBIDDEN,
-                        &format!("model not allowed: {model}\n"),
-                    ));
+                    return Err(NanogatewayError::ModelNotAllowed {
+                        model: model.to_owned(),
+                    });
                 }
                 None => {
-                    return Ok(error_response(
-                        StatusCode::FORBIDDEN,
-                        "model not allowed: unable to extract model from URL\n",
-                    ));
+                    return Err(NanogatewayError::ModelNotExtractableFromUrl);
                 }
                 Some(_) => {}
             }
@@ -402,10 +386,7 @@ pub async fn proxy_handler(
 
         if special_route.must_check_model_in_body() {
             let Some(model) = extracted_model else {
-                return Ok(error_response(
-                    StatusCode::BAD_REQUEST,
-                    "missing `model` field in request body\n",
-                ));
+                return Err(NanogatewayError::MissingModelInBody);
             };
 
             if !is_allowed(
@@ -413,10 +394,9 @@ pub async fn proxy_handler(
                 provider.model_allowlist.as_deref(),
                 provider.model_denylist.as_deref(),
             ) {
-                return Ok(error_response(
-                    StatusCode::FORBIDDEN,
-                    &format!("model not allowed: {model}\n"),
-                ));
+                return Err(NanogatewayError::ModelNotAllowed {
+                    model: model.to_owned(),
+                });
             }
         }
     }
@@ -452,22 +432,17 @@ pub async fn proxy_handler(
 
             match (route_region, header_region) {
                 (Some(r), Some(h)) if r != h => {
-                    return Ok(error_response(
-                        StatusCode::BAD_REQUEST,
-                        &format!(
-                            "AWS region mismatch: URL says '{r}', SigV4 `Authorization` header says '{h}'\n",
-                        ),
-                    ));
+                    return Err(NanogatewayError::AwsRegionMismatch {
+                        url: r.to_owned(),
+                        header: h,
+                    });
                 }
                 (Some(r), _) => Some(r.to_owned()),
                 (None, Some(h)) => Some(h),
                 (None, None) => match provider.default_region.as_deref() {
                     Some(r) => Some(r.to_owned()),
                     None => {
-                        return Ok(error_response(
-                            StatusCode::BAD_REQUEST,
-                            "AWS providers require a SigV4 `Authorization: AWS4-HMAC-SHA256 ...` header on the inbound request, a `region_capture_group` URL match, or a `default_region` on the provider\n",
-                        ));
+                        return Err(NanogatewayError::AwsRegionMissing);
                     }
                 },
             }
@@ -484,10 +459,9 @@ pub async fn proxy_handler(
             provider.region_denylist.as_deref(),
         )
     {
-        return Ok(error_response(
-            StatusCode::FORBIDDEN,
-            &format!("region not allowed: {region}\n"),
-        ));
+        return Err(NanogatewayError::RegionNotAllowed {
+            region: region.to_owned(),
+        });
     }
 
     // ---- Rate limiting (pre-check) ----------------------------------------
@@ -507,17 +481,13 @@ pub async fn proxy_handler(
             workspace: ext.key_info.workspace.as_str(),
             api_key_public_id: ext.key_info.public_id.as_str(),
         });
-    let rate_limit_ticket = match rate_limiting::pre_check(
+    let rate_limit_ticket = rate_limiting::pre_check(
         state.rate_limit.clone(),
         rl_auth,
         provider_name,
         extracted_model,
     )
-    .await
-    {
-        Ok(ticket) => ticket,
-        Err(e) => return Ok(rate_limiting::error_response(&e)),
-    };
+    .await?;
 
     // For AWS credentials, derive the full hostname from the credential's
     // service_subdomain and the per-request region resolved above. This must
@@ -562,19 +532,6 @@ pub async fn proxy_handler(
         rate_limit_ticket,
     )
     .await
-}
-
-fn error_response(status: StatusCode, message: &str) -> axum::response::Response {
-    axum::response::Response::builder()
-        .status(status)
-        .body(Body::from(message.to_owned()))
-        .unwrap_or_else(|_| {
-            // This can only fail if the status code itself is invalid,
-            // which can't happen since we just used it above.
-            let mut resp = axum::response::Response::new(Body::empty());
-            *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-            resp
-        })
 }
 
 #[cfg(test)]

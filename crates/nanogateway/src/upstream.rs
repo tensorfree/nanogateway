@@ -15,7 +15,7 @@
 //! `.send()`, the response-body tee, and the post-flight rate-limit debit.
 
 use axum::body::Body;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::HeaderMap;
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HeaderName};
 use http::request::Parts;
@@ -33,6 +33,7 @@ use secrecy::ExposeSecret;
 use std::sync::Arc;
 use tracing::{Instrument, field};
 
+use crate::error::NanogatewayError;
 use crate::proxy::{AppState, ProviderCredential};
 use crate::rate_limiting;
 
@@ -92,7 +93,7 @@ pub async fn send_once(
     attempt: ResolvedAttempt<'_>,
     parts: Parts,
     rate_limit_ticket: Option<rate_limiting::TicketHandle>,
-) -> Result<axum::response::Response, StatusCode> {
+) -> Result<axum::response::Response, NanogatewayError> {
     let ResolvedAttempt {
         provider_name,
         matched_special_route_index,
@@ -128,10 +129,10 @@ pub async fn send_once(
             if let Some((header_name, header_value)) = credential_header(resolved) {
                 upstream_headers.insert(
                     HeaderName::from_bytes(header_name.as_bytes())
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                        .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
                     header_value
                         .parse()
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                        .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
                 );
             }
         }
@@ -150,7 +151,7 @@ pub async fn send_once(
                     CONTENT_TYPE,
                     content_type
                         .parse()
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                        .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
                 );
             }
 
@@ -163,7 +164,7 @@ pub async fn send_once(
             // getting here.
             let region = aws_region.as_deref().ok_or_else(|| {
                 tracing::error!("aws_region was not set - this should never happen");
-                StatusCode::INTERNAL_SERVER_ERROR
+                NanogatewayError::AwsRegionUnresolved
             })?;
             let signed = sign_request(
                 aws_credential,
@@ -176,16 +177,16 @@ pub async fn send_once(
             .await
             .map_err(|e| {
                 tracing::error!("AWS signing failed: {e}");
-                StatusCode::INTERNAL_SERVER_ERROR
+                NanogatewayError::AwsSigningFailed
             })?;
 
             for (header_name, header_value) in &signed.headers {
                 upstream_headers.insert(
                     HeaderName::from_bytes(header_name.as_bytes())
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                        .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
                     header_value
                         .parse()
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                        .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
                 );
             }
         }
@@ -194,15 +195,15 @@ pub async fn send_once(
                 .await
                 .map_err(|e| {
                     tracing::error!("GCP auth failed: {e}");
-                    StatusCode::INTERNAL_SERVER_ERROR
+                    NanogatewayError::GcpAuthFailed
                 })?;
             for (header_name, header_value) in &headers {
                 upstream_headers.insert(
                     HeaderName::from_bytes(header_name.as_bytes())
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                        .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
                     header_value
                         .parse()
-                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                        .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
                 );
             }
         }
@@ -328,7 +329,7 @@ pub async fn send_once(
             inner_span.record("otel.status_code", "ERROR");
             inner_span.record("error.type", "upstream_request_failed");
             tracing::error!("upstream request failed: {e}");
-            StatusCode::BAD_GATEWAY
+            NanogatewayError::UpstreamRequestFailed
         })?;
 
     let status = upstream_resp.status();
@@ -430,7 +431,7 @@ pub async fn send_once(
     }
     response
         .body(response_body)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+        .map_err(|_| NanogatewayError::ResponseBuildFailed)
 }
 
 /// Derive `server.port` for the inner CLIENT span: the explicit port if the
