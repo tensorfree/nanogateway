@@ -33,6 +33,13 @@ special_routes = [
     { type = "openai_v1_chat_completions", route = "/v1beta/openai/chat/completions", credential = { type = "bearer", source = "env::GEMINI_API_KEY" } },
 ]
 
+[providers.fireworks]
+hostname = "api.fireworks.ai"
+credential = { type = "bearer", source = "env::FIREWORKS_API_KEY" }
+special_routes = [
+    { type = "openai_v1_chat_completions", route = "/inference/v1/chat/completions" },
+]
+
 [providers.openai]
 hostname = "api.openai.com"
 credential = { type = "bearer", source = "env::OPENAI_API_KEY" }

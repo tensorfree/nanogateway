@@ -1,13 +1,17 @@
 # Dependency manifest for the Python scripts driven as subprocesses by the
 # `otel_exact_match` e2e tests in `tests/e2e/otel_exact_match.rs`. The tests
 # spawn `python3 <script>` against the gateway; the SDKs listed here are what
-# those scripts import (`openai`, `anthropic`, `boto3`, `together`). The
+# those scripts import (`openai`, `anthropic`, `boto3`, `fireworks`, `together`). The
 # Dockerfile in `crates/Dockerfile.tests` installs this project into a venv
 # so the test harness's interpreter resolves all SDKs.
 #
 # This isn't a real package — `py-modules = []` tells setuptools there's
 # nothing to build, so `pip install .` only resolves and installs the
 # dependencies below.
+#
+# `fireworks-ai` is alpha and only ships pre-release wheels — the `>=1.2.0a0`
+# floor opts uv into the pre-release matcher so it resolves the alpha line
+# (the stock matcher would skip every available version and fail).
 
 [project]
 name = "nanogateway-e2e-python"
@@ -18,6 +22,7 @@ dependencies = [
     "openai>=1.66,<2",
     "anthropic>=0.40,<1",
     "boto3>=1.35,<2",
+    "fireworks-ai>=1.2.0a0,<2",
     "together>=1.3,<2",
 ]
 

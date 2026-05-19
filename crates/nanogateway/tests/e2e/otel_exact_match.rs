@@ -33,13 +33,15 @@
 //!
 //! Requires the relevant provider credentials in the env (`OPENAI_API_KEY`
 //! for the OpenAI test, `ANTHROPIC_API_KEY` for the Anthropic test,
-//! `TOGETHER_API_KEY` for the Together test, an AWS credential triple —
+//! `FIREWORKS_API_KEY` for the Fireworks test, `TOGETHER_API_KEY` for
+//! the Together test, an AWS credential triple —
 //! `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (+ optionally
 //! `AWS_SESSION_TOKEN` / `AWS_PROFILE`) — for the AWS Bedrock test;
 //! forwarded to the gateway so it can authenticate against the real
 //! provider) and Python 3 with the corresponding SDK package (`openai`,
-//! `anthropic`, `boto3`, `together`) on `PATH`. In CI the gateway routes
-//! outbound provider calls through the caching MITM proxy via
+//! `anthropic`, `boto3`, `fireworks-ai`, `together`) on `PATH`. In CI
+//! the gateway routes outbound provider calls through the caching MITM
+//! proxy via
 //! `NANOGATEWAY_E2E_PROXY`, which is already plumbed by
 //! `helpers::nanogateway_bin`.
 
@@ -96,7 +98,13 @@ fn any_value_to_json(value: &AnyValue) -> Value {
 /// pin — `gen_ai.response.id`, which OpenAI generates fresh per call.
 /// Everything else (model snapshot, finish reason, token counts, output
 /// text) is deterministic at T=0 and asserted exactly.
-fn mask_attribute(key: &str, value: Value) -> Value {
+///
+/// `extra` is a per-test list of additional attribute keys to redact —
+/// used by providers whose live API leaks state that the CI MITM cache
+/// can't pin (e.g. Fireworks' automatic prompt cache, where
+/// `gen_ai.usage.cache_read.input_tokens` swings between 0 and N across
+/// back-to-back live calls).
+fn mask_attribute(key: &str, value: Value, extra: &[&str]) -> Value {
     match key {
         "user_agent.original"
         | "busy_ns"
@@ -107,6 +115,7 @@ fn mask_attribute(key: &str, value: Value) -> Value {
         // Resource-level: the OTel SDK auto-generates a fresh UUIDv7 per
         // gateway process.
         | "service.instance.id" => json!("<REDACTED>"),
+        other if extra.contains(&other) => json!("<REDACTED>"),
         _ => value,
     }
 }
@@ -114,12 +123,12 @@ fn mask_attribute(key: &str, value: Value) -> Value {
 /// Build a sorted-key attribute map. Sorting is essential because the
 /// OTel SDK can emit fields in arbitrary order (and the order is not
 /// guaranteed stable across span-record calls).
-fn attributes_to_json(attrs: &[KeyValue]) -> Map<String, Value> {
+fn attributes_to_json(attrs: &[KeyValue], extra_masks: &[&str]) -> Map<String, Value> {
     let mut pairs: Vec<(String, Value)> = attrs
         .iter()
         .map(|kv| {
             let v = kv.value.as_ref().map_or(Value::Null, any_value_to_json);
-            (kv.key.clone(), mask_attribute(&kv.key, v))
+            (kv.key.clone(), mask_attribute(&kv.key, v, extra_masks))
         })
         .collect();
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -136,12 +145,16 @@ fn child_sort_key(span: &Span) -> (&'static str, String) {
 /// Render one span as a JSON object with a fixed key order: `name`,
 /// `kind`, `status_code`, `attributes`, `children`. `serde_json::Map`
 /// preserves insertion order, so the pretty output mirrors this layout.
-fn render_span(span: &Span, children_of: &HashMap<Vec<u8>, Vec<&Span>>) -> Value {
+fn render_span(
+    span: &Span,
+    children_of: &HashMap<Vec<u8>, Vec<&Span>>,
+    extra_masks: &[&str],
+) -> Value {
     let mut kids: Vec<&Span> = children_of.get(&span.span_id).cloned().unwrap_or_default();
     kids.sort_by_key(|c| child_sort_key(c));
     let rendered_children: Vec<Value> = kids
         .into_iter()
-        .map(|c| render_span(c, children_of))
+        .map(|c| render_span(c, children_of, extra_masks))
         .collect();
 
     let mut obj = Map::new();
@@ -156,7 +169,7 @@ fn render_span(span: &Span, children_of: &HashMap<Vec<u8>, Vec<&Span>>) -> Value
     );
     obj.insert(
         "attributes".to_owned(),
-        Value::Object(attributes_to_json(&span.attributes)),
+        Value::Object(attributes_to_json(&span.attributes, extra_masks)),
     );
     obj.insert("children".to_owned(), Value::Array(rendered_children));
     Value::Object(obj)
@@ -166,7 +179,7 @@ fn render_span(span: &Span, children_of: &HashMap<Vec<u8>, Vec<&Span>>) -> Value
 /// tree *within* the bucket (a span whose parent_span_id points outside
 /// becomes a root) — that keeps the random `span_id` / `parent_span_id`
 /// bytes out of the asserted output while preserving the relationship.
-fn render_scope_spans(ss: &ScopeSpans) -> Value {
+fn render_scope_spans(ss: &ScopeSpans, extra_masks: &[&str]) -> Value {
     let known_ids: std::collections::HashSet<&[u8]> =
         ss.spans.iter().map(|s| s.span_id.as_slice()).collect();
     let mut children_of: HashMap<Vec<u8>, Vec<&Span>> = HashMap::new();
@@ -182,7 +195,10 @@ fn render_scope_spans(ss: &ScopeSpans) -> Value {
         }
     }
     roots.sort_by_key(|s| child_sort_key(s));
-    let spans: Vec<Value> = roots.iter().map(|r| render_span(r, &children_of)).collect();
+    let spans: Vec<Value> = roots
+        .iter()
+        .map(|r| render_span(r, &children_of, extra_masks))
+        .collect();
 
     let scope = ss.scope.as_ref();
     let scope_name = scope.map(|s| s.name.as_str()).unwrap_or("");
@@ -205,13 +221,17 @@ fn render_scope_spans(ss: &ScopeSpans) -> Value {
 /// alongside its scopes. The collector receives one of these per OTLP
 /// export call; for our tiny test that's exactly one, but the
 /// serialization handles N to stay honest with the wire shape.
-fn render_resource_spans(rs: &ResourceSpans) -> Value {
+fn render_resource_spans(rs: &ResourceSpans, extra_masks: &[&str]) -> Value {
     let resource_attrs = rs
         .resource
         .as_ref()
-        .map(|r| attributes_to_json(&r.attributes))
+        .map(|r| attributes_to_json(&r.attributes, extra_masks))
         .unwrap_or_default();
-    let scopes: Vec<Value> = rs.scope_spans.iter().map(render_scope_spans).collect();
+    let scopes: Vec<Value> = rs
+        .scope_spans
+        .iter()
+        .map(|ss| render_scope_spans(ss, extra_masks))
+        .collect();
 
     let mut resource_obj = Map::new();
     resource_obj.insert("attributes".to_owned(), Value::Object(resource_attrs));
@@ -225,8 +245,11 @@ fn render_resource_spans(rs: &ResourceSpans) -> Value {
 /// Top-level serialization: mirror the OTLP `ResourceSpans -> ScopeSpans
 /// -> Span` nesting so the resource attributes (service.name, SDK
 /// telemetry tags, etc.) are part of what we assert on.
-fn build_tree(captured: &[ResourceSpans]) -> Value {
-    let buckets: Vec<Value> = captured.iter().map(render_resource_spans).collect();
+fn build_tree(captured: &[ResourceSpans], extra_masks: &[&str]) -> Value {
+    let buckets: Vec<Value> = captured
+        .iter()
+        .map(|rs| render_resource_spans(rs, extra_masks))
+        .collect();
     json!({ "resource_spans": buckets })
 }
 
@@ -266,6 +289,12 @@ struct ExactMatchCase<'a> {
     /// Env var the Python SDK reads for its base URL (e.g.
     /// `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `BEDROCK_ENDPOINT_URL`).
     sdk_base_url_env: &'a str,
+    /// Additional attribute keys to redact when canonicalizing the
+    /// captured span tree. Use for provider-specific fields whose values
+    /// vary across live calls in a way the CI MITM cache can't pin —
+    /// e.g. Fireworks' `gen_ai.usage.cache_read.input_tokens`, which
+    /// reflects automatic prompt-prefix caching that warms across runs.
+    extra_masked_attributes: &'a [&'a str],
     /// Canonicalized span tree to assert against.
     expected: &'a str,
 }
@@ -337,7 +366,7 @@ async fn run_otel_python_exact_match(case: ExactMatchCase<'_>) {
     );
 
     let captured = collector.captured_spans();
-    let tree = build_tree(&captured);
+    let tree = build_tree(&captured, case.extra_masked_attributes);
     let actual = serde_json::to_string_pretty(&tree).expect("serialize tree");
 
     assert_eq!(
@@ -445,6 +474,7 @@ async fn test_otel_exact_match_openai_chat() {
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/openai/v1",
         sdk_base_url_env: "OPENAI_BASE_URL",
+        extra_masked_attributes: &[],
         expected,
     })
     .await;
@@ -546,6 +576,7 @@ async fn test_otel_exact_match_anthropic_messages() {
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/anthropic",
         sdk_base_url_env: "ANTHROPIC_BASE_URL",
+        extra_masked_attributes: &[],
         expected,
     })
     .await;
@@ -675,6 +706,125 @@ async fn test_otel_exact_match_aws_bedrock_converse() {
         ],
         gateway_subpath: "/v1/proxy/aws_bedrock",
         sdk_base_url_env: "BEDROCK_ENDPOINT_URL",
+        extra_masked_attributes: &[],
+        expected,
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_otel_exact_match_fireworks_chat() {
+    // Fireworks's Chat Completions API is rooted at `/inference/v1` on
+    // `api.fireworks.ai`. The native `fireworks-ai` SDK appends
+    // `/v1/chat/completions` to its `base_url` when the override is set
+    // (vs. defaulting to the full `api.fireworks.ai/inference/v1/chat/completions`
+    // URL), so we point it at `<gateway>/v1/proxy/fireworks/inference` —
+    // the builtin `fireworks` provider routes the resulting
+    // `/v1/proxy/fireworks/inference/v1/chat/completions` to
+    // `api.fireworks.ai/inference/v1/chat/completions` with the resolved
+    // bearer token.
+    //
+    // `gen_ai.provider.name` falls through to the TOML key (`fireworks`)
+    // since Fireworks is not in the built-in mapping in `genai_attrs.rs`.
+    // `gen_ai.usage.cache_read.input_tokens` is redacted via
+    // `extra_masked_attributes` — see the comment on that field below.
+    let python_path = python_dir().join("fireworks_chat_simple.py");
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.instance.id": "<REDACTED>",
+          "service.name": "nanogateway-otel-e2e",
+          "service.version": "0.0.0",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.31.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway-otel",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/fireworks",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "nanogateway_otel::middleware",
+                "http.request.method": "POST",
+                "http.response.status_code": "200",
+                "http.route": "/v1/proxy/fireworks",
+                "idle_ns": "<REDACTED>",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1",
+                "target": "nanogateway",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/fireworks/inference/v1/chat/completions",
+                "url.query": "",
+                "url.scheme": "http",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "nanogateway/src/upstream.rs",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "fireworks",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "accounts/fireworks/models/deepseek-v4-pro",
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "accounts/fireworks/models/deepseek-v4-pro",
+                    "gen_ai.usage.cache_read.input_tokens": "<REDACTED>",
+                    "gen_ai.usage.input_tokens": 13,
+                    "gen_ai.usage.output_tokens": 2,
+                    "http.request.method": "POST",
+                    "http.response.status_code": "200",
+                    "idle_ns": "<REDACTED>",
+                    "server.address": "api.fireworks.ai",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    run_otel_python_exact_match(ExactMatchCase {
+        python_path: &python_path,
+        required_env_vars: &["FIREWORKS_API_KEY"],
+        optional_env_vars: &[],
+        gateway_subpath: "/v1/proxy/fireworks/inference",
+        sdk_base_url_env: "FIREWORKS_BASE_URL",
+        // Fireworks' automatic prompt-prefix cache warms across runs, so
+        // `gen_ai.usage.cache_read.input_tokens` is non-deterministic on
+        // direct live calls (cold-cache reads 0; a follow-up within the
+        // TTL window reads a non-zero value). The CI MITM cache pins the
+        // exact bytes, but for portability across recordings we redact
+        // this single attribute rather than asserting on it.
+        extra_masked_attributes: &["gen_ai.usage.cache_read.input_tokens"],
         expected,
     })
     .await;
@@ -782,6 +932,7 @@ async fn test_otel_exact_match_together_chat() {
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/together/v1",
         sdk_base_url_env: "TOGETHER_BASE_URL",
+        extra_masked_attributes: &[],
         expected,
     })
     .await;
