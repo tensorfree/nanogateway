@@ -847,8 +847,8 @@ mod tests {
             Some(vec![LiteralOrRegex::Literal("my-model-deprecated".into())].as_slice())
         );
 
-        // Total provider count: builtin (openai + openrouter + anthropic + google_ai_studio + aws_bedrock + gcp_vertex + fireworks + together) + custom
-        assert_eq!(config.providers.len(), 9);
+        // Total provider count: builtin (openai + openrouter + anthropic + baseten + google_ai_studio + aws_bedrock + gcp_vertex + fireworks + together) + custom
+        assert_eq!(config.providers.len(), 10);
     }
 
     #[test]

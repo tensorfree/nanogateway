@@ -6,6 +6,13 @@ special_routes = [
     { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
 ]
 
+[providers.baseten]
+hostname = "inference.baseten.co"
+credential = { type = "bearer", source = "env::BASETEN_API_KEY" }
+special_routes = [
+    { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
+]
+
 [providers.aws_bedrock]
 hostname = "amazonaws.com"
 credential = { type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime" }
