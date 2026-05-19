@@ -6,5 +6,7 @@
 //! its own `tracing` layer alongside the production OTel stack — that only
 //! works when the test is in the same process as the request handler.
 
+pub mod gateway;
 pub mod proxy;
 pub mod rate_limiting;
+pub mod upstream;

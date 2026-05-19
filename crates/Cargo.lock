@@ -2577,6 +2577,7 @@ dependencies = [
  "opentelemetry-proto",
  "prost",
  "redis",
+ "regex",
  "reqwest 0.13.3",
  "secrecy",
  "serde",

@@ -12,7 +12,7 @@ use axum::Router;
 use axum::middleware::from_fn_with_state;
 use axum::routing::{any, get, post};
 use metrics_exporter_prometheus::PrometheusHandle;
-use nanogateway::proxy;
+use nanogateway::{gateway, proxy};
 use std::sync::Arc;
 
 use crate::admin::{
@@ -25,6 +25,7 @@ pub fn router() -> Router<Arc<proxy::AppState>> {
     Router::new()
         .route("/v1/proxy/", any(proxy::proxy_handler))
         .route("/v1/proxy/{*path}", any(proxy::proxy_handler))
+        .route("/v1/gateway/{*path}", any(gateway::gateway_handler))
         .layer(axum::middleware::from_fn(overhead_tracking_middleware))
 }
 

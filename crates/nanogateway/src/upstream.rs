@@ -1,0 +1,979 @@
+//! Single-attempt upstream send: the I/O core shared by `proxy_handler`
+//! (today) and `gateway_handler` (PR2.6+) and the routing strategy executor
+//! (PR3+).
+//!
+//! The caller is responsible for all pre-decision work: provider lookup,
+//! special-route matching, allowlist/denylist checks, region resolution,
+//! hostname derivation, body rewriting, and rate-limit pre-check. Once the
+//! caller has *resolved* the attempt — i.e. has a concrete provider, a
+//! matched `special_routes` index, a credential, an (optional) AWS region,
+//! a final hostname, a final path, and the request bytes ready to forward —
+//! it builds a [`ResolvedAttempt`] and calls [`send_once`].
+//!
+//! [`send_once`] owns: outbound URL/header construction, AWS SigV4 signing,
+//! the inner CLIENT span, request-body parsing for OTel, the upstream
+//! `.send()`, the response-body tee, and the post-flight rate-limit debit.
+
+use axum::body::Body;
+use axum::http::{HeaderMap, StatusCode};
+use bytes::Bytes;
+use http::header::{CONTENT_TYPE, HeaderName};
+use http::request::Parts;
+use nanogateway_aws::sign_request;
+use nanogateway_config::{ProviderConfig, ResolvedCredentialKind};
+use nanogateway_otel::{
+    CapturedBody, Fallible, ParseSide, ResponseParser, UNKNOWN_OPERATION, finish_parse_errors,
+    has_request_parser, inject_traceparent, inner_span_name, is_content_suppressed,
+    operation_name_for, parse_request_for, parse_server_address, parse_server_port,
+    provider_name_for, report_fallible, report_fallible_redact_blobs, response_parser_for,
+    streaming_response_parser_for, tee_stream, unmapped_span_name,
+};
+use nanogateway_rate_limiting::ResponseTokenUsage;
+use secrecy::ExposeSecret;
+use std::sync::Arc;
+use tracing::{Instrument, field};
+
+use crate::proxy::{AppState, ProviderCredential};
+use crate::rate_limiting;
+
+/// Hard-coded for v1; the resolved `[telemetry].response_body_cap_bytes`
+/// value will plumb through `AppState` in a follow-up. Matches §10's
+/// default of 4 MiB.
+const RESPONSE_BODY_CAP_BYTES: usize = 4 * 1024 * 1024;
+
+/// One fully-resolved upstream attempt. The caller has already validated
+/// the request, matched a special route, resolved credentials/region, and
+/// computed the upstream hostname + path. [`send_once`] takes it from here.
+///
+/// Borrows from `state` (provider + credential) are passed alongside as
+/// arguments to [`send_once`] rather than stored here, so this struct stays
+/// `'static`-friendly for callers that build it across `.await` points.
+pub struct ResolvedAttempt<'a> {
+    /// Provider key in `state.config.providers`, used for span attributes
+    /// (`gen_ai.provider.name`, unmapped span name).
+    pub provider_name: &'a str,
+    /// Index into `provider.special_routes` for the matched route. `None`
+    /// for the legacy `/v1/proxy/<provider>/...` fallback when the inbound
+    /// path doesn't match any special route — that path still gets
+    /// forwarded with the provider's default credential, but request/
+    /// response parsing and the operation-name span attribute are skipped.
+    pub matched_special_route_index: Option<usize>,
+    /// AWS region resolved by the caller for AWS-credentialed providers.
+    /// `None` for non-AWS credentials.
+    pub aws_region: Option<String>,
+    /// Final upstream hostname — already includes any AWS subdomain
+    /// substitution.
+    pub hostname: String,
+    /// Final path + (optional `?query`) to forward upstream. Already
+    /// reflects any body/URL rewriting the caller performed.
+    pub downstream_path: String,
+    /// Path without query string, used for the matched route's
+    /// `check_model_in_url`. (AWS signing uses `downstream_path` as the
+    /// canonical URI, so the query string participates in the signature.)
+    pub path_for_route_check: String,
+    /// Request body bytes — already reflects any body rewriting the caller
+    /// performed (e.g. the gateway surface's `model` field rewrite).
+    pub body: Bytes,
+    /// Pre-parsed body, when the caller has it. Skipped when the request
+    /// body wasn't JSON.
+    pub parsed_body: Option<serde_json::Value>,
+}
+
+/// Single-attempt upstream send. See module-level docs for the boundary.
+///
+/// `provider` and `credential` are the same references the caller already
+/// resolved (lookups into `state.config.providers` and
+/// `state.resolved_credentials`); passing them through avoids redundant
+/// hashmap hits in the hot path.
+pub async fn send_once(
+    state: &Arc<AppState>,
+    provider: &ProviderConfig,
+    credential: Option<&ProviderCredential>,
+    attempt: ResolvedAttempt<'_>,
+    parts: Parts,
+    rate_limit_ticket: Option<rate_limiting::TicketHandle>,
+) -> Result<axum::response::Response, StatusCode> {
+    let ResolvedAttempt {
+        provider_name,
+        matched_special_route_index,
+        aws_region,
+        hostname,
+        downstream_path,
+        path_for_route_check,
+        body,
+        parsed_body,
+    } = attempt;
+
+    let method = &parts.method;
+    let headers = &parts.headers;
+
+    let scheme = if provider.use_tls { "https" } else { "http" };
+    let upstream_url = format!("{scheme}://{hostname}{downstream_path}");
+
+    // Build upstream headers: start with downstream headers (filtered), then override
+    // with credential headers. Using a HeaderMap ensures insert() replaces, not appends.
+    //
+    // We intentionally do NOT insert a `host` header — `filter_proxy_headers` strips it,
+    // and reqwest derives `Host` (HTTP/1.1) or `:authority` (HTTP/2) from the request URL.
+    // Setting `host` explicitly conflicts with `:authority` over HTTP/2 and some upstreams
+    // (notably Google's) respond with PROTOCOL_ERROR.
+    let mut upstream_headers = filter_proxy_headers(
+        headers,
+        strip_auth_headers_for(state.config.auth.required, credential),
+    );
+
+    // Inject credential (insert overrides any matching downstream header).
+    match credential {
+        Some(ProviderCredential::Simple(resolved)) => {
+            if let Some((header_name, header_value)) = credential_header(resolved) {
+                upstream_headers.insert(
+                    HeaderName::from_bytes(header_name.as_bytes())
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                    header_value
+                        .parse()
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                );
+            }
+        }
+        Some(ProviderCredential::Aws(aws_credential)) => {
+            let content_type = headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_owned();
+
+            // Ensure the content-type used for signing is also on the upstream request.
+            // If the client omitted it, the fallback must be inserted so the
+            // signature and the actual request agree.
+            if !upstream_headers.contains_key("content-type") {
+                upstream_headers.insert(
+                    CONTENT_TYPE,
+                    content_type
+                        .parse()
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                );
+            }
+
+            let signing_headers: Vec<(String, String)> = vec![
+                ("host".to_owned(), hostname.clone()),
+                ("content-type".to_owned(), content_type),
+            ];
+
+            // When we have an AWS credential, we either set `aws_region` or bail out before
+            // getting here.
+            let region = aws_region.as_deref().ok_or_else(|| {
+                tracing::error!("aws_region was not set - this should never happen");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+            let signed = sign_request(
+                aws_credential,
+                region,
+                method.as_str(),
+                &downstream_path,
+                &signing_headers,
+                &body,
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!("AWS signing failed: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+
+            for (header_name, header_value) in &signed.headers {
+                upstream_headers.insert(
+                    HeaderName::from_bytes(header_name.as_bytes())
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                    header_value
+                        .parse()
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                );
+            }
+        }
+        Some(ProviderCredential::Gcp(gcp_credential)) => {
+            let headers = nanogateway_gcp::prepare_headers(gcp_credential)
+                .await
+                .map_err(|e| {
+                    tracing::error!("GCP auth failed: {e}");
+                    StatusCode::INTERNAL_SERVER_ERROR
+                })?;
+            for (header_name, header_value) in &headers {
+                upstream_headers.insert(
+                    HeaderName::from_bytes(header_name.as_bytes())
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                    header_value
+                        .parse()
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                );
+            }
+        }
+        None => {}
+    }
+
+    // ---- Inner CLIENT span (§8.2) -----------------------------------------
+    // Built after credentials are resolved so config errors don't leak into
+    // the inference-span timeline. Wraps the upstream `.send()` future via
+    // `.instrument(...)` so the OTel context the propagator injects is this
+    // span's, completing the inbound→outbound trace chain (§9).
+    let gen_ai_provider_name =
+        provider_name_for(provider_name, provider.otel_provider_name.as_deref());
+    let (operation_name, url_extracted_model) = match matched_special_route_index {
+        Some(idx) => {
+            let route = &provider.special_routes[idx];
+            let model = route.check_model_in_url(&path_for_route_check);
+            (operation_name_for(route), model)
+        }
+        None => (UNKNOWN_OPERATION, None),
+    };
+    let span_name = if matched_special_route_index.is_some() {
+        inner_span_name(operation_name, url_extracted_model)
+    } else {
+        unmapped_span_name(method.as_str(), provider_name)
+    };
+    // `server.address` strips an optional port from the (potentially
+    // AWS-rewritten) hostname; `server.port` derives from the URL or the
+    // scheme default. Both helpers honor bracketed IPv6 literals so a
+    // `[::1]:8080` upstream records `server.address = "::1"` /
+    // `server.port = 8080` rather than corrupted values.
+    let server_address = parse_server_address(&hostname);
+    let server_port = port_for(scheme, &hostname);
+
+    let inner_span = tracing::info_span!(
+        target: "nanogateway",
+        "inference",
+        otel.kind = "client",
+        otel.name = %span_name,
+        otel.status_code = field::Empty,
+        gen_ai.provider.name = %gen_ai_provider_name,
+        gen_ai.operation.name = %operation_name,
+        gen_ai.conversation.id = field::Empty,
+        gen_ai.request.model = field::Empty,
+        gen_ai.request.stream = field::Empty,
+        gen_ai.request.seed = field::Empty,
+        gen_ai.request.temperature = field::Empty,
+        gen_ai.request.top_p = field::Empty,
+        gen_ai.request.top_k = field::Empty,
+        gen_ai.request.max_tokens = field::Empty,
+        gen_ai.request.frequency_penalty = field::Empty,
+        gen_ai.request.presence_penalty = field::Empty,
+        gen_ai.request.stop_sequences = field::Empty,
+        gen_ai.request.encoding_formats = field::Empty,
+        gen_ai.request.choice.count = field::Empty,
+        gen_ai.output.type = field::Empty,
+        gen_ai.input.messages = field::Empty,
+        gen_ai.system_instructions = field::Empty,
+        gen_ai.tool.definitions = field::Empty,
+        gen_ai.output.messages = field::Empty,
+        gen_ai.response.id = field::Empty,
+        gen_ai.response.model = field::Empty,
+        gen_ai.response.finish_reasons = field::Empty,
+        gen_ai.usage.input_tokens = field::Empty,
+        gen_ai.usage.output_tokens = field::Empty,
+        gen_ai.usage.cache_creation.input_tokens = field::Empty,
+        gen_ai.usage.cache_read.input_tokens = field::Empty,
+        gen_ai.usage.reasoning.output_tokens = field::Empty,
+        nanogateway.otel.request_parse_status = field::Empty,
+        nanogateway.otel.request_parse_error_kind = field::Empty,
+        nanogateway.otel.request_parse_errors = field::Empty,
+        nanogateway.otel.response_parse_status = field::Empty,
+        nanogateway.otel.response_parse_error_kind = field::Empty,
+        nanogateway.otel.response_parse_errors = field::Empty,
+        nanogateway.otel.body_dropped = field::Empty,
+        nanogateway.otel.client_disconnected = field::Empty,
+        nanogateway.otel.response_stream_error = field::Empty,
+        server.address = %server_address,
+        server.port = server_port,
+        http.request.method = %method,
+        http.response.status_code = field::Empty,
+        error.type = field::Empty,
+    );
+    if let Some(model) = url_extracted_model {
+        inner_span.record("gen_ai.request.model", model);
+    }
+
+    // ---- Request-body parsing (§6, §13) -----------------------------------
+    // Run when a parser exists for the matched route AND the body parsed
+    // upstream into a `Value`. Sampling parameters and
+    // `gen_ai.request.model` (body-extracted) always land on the span;
+    // content fields (`gen_ai.input.messages`, `gen_ai.system_instructions`,
+    // `gen_ai.tool.definitions`) gate on the §10.1 capture-content opt-out
+    // marker the middleware may have attached.
+    if let Some(idx) = matched_special_route_index
+        && let Some(parsed) = parsed_body.as_ref()
+    {
+        let route = &provider.special_routes[idx];
+        if has_request_parser(route) {
+            let loose = parse_request_for(route, &parts, parsed);
+            record_request_parts(&inner_span, &loose);
+        }
+    }
+
+    // Inject this span's OTel context as the outbound `traceparent`. When
+    // OTel is disabled the propagator is unregistered and this is a no-op
+    // (§9). When enabled, the upstream provider — if also OTel-instrumented —
+    // sees nanogateway as its parent.
+    inject_traceparent(&inner_span, &mut upstream_headers);
+
+    let upstream_req = state
+        .http_client
+        .request(method.clone(), &upstream_url)
+        .headers(upstream_headers);
+
+    let send_span = inner_span.clone();
+    let upstream_resp = upstream_req
+        .body(body)
+        .send()
+        .instrument(send_span)
+        .await
+        .map_err(|e| {
+            inner_span.record("otel.status_code", "ERROR");
+            inner_span.record("error.type", "upstream_request_failed");
+            tracing::error!("upstream request failed: {e}");
+            StatusCode::BAD_GATEWAY
+        })?;
+
+    let status = upstream_resp.status();
+    inner_span.record("http.response.status_code", status.as_u16());
+    if status.is_server_error() {
+        inner_span.record("otel.status_code", "ERROR");
+        inner_span.record("error.type", status.as_str());
+    }
+    let resp_headers = upstream_resp.headers().clone();
+
+    // ---- Response-body tee (§7) -------------------------------------------
+    // Wrap the upstream stream so each chunk forwards to the client AND
+    // accumulates into a buffer (capped per `[telemetry].response_body_cap_bytes`,
+    // default 4 MiB; for v1 we use a hard-coded constant — the resolved
+    // value will plumb through in a follow-up).
+    //
+    // Skip the tee entirely when there is no parser to consume the
+    // captured body — copying every chunk and spawning a task only to
+    // early-return is avoidable overhead on unsupported routes.
+    let resp_body = upstream_resp.bytes_stream();
+    // Pick streaming vs non-streaming parser based on response Content-Type.
+    // OpenAI streams as `text/event-stream`; everything else is JSON. Per
+    // RFC 7231 §3.1.1.1 the type/subtype tokens are case-insensitive, and a
+    // valid value may carry parameters (e.g. `text/event-stream; charset=utf-8`)
+    // — strip those before comparing.
+    let is_event_stream = resp_headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| {
+            let media_type = s.split(';').next().unwrap_or("").trim();
+            media_type.eq_ignore_ascii_case("text/event-stream")
+        });
+    let matched_route = matched_special_route_index.map(|idx| &provider.special_routes[idx]);
+    // Vertex/AI Studio `:streamGenerateContent` ships its body as either
+    // SSE (`text/event-stream`, with `?alt=sse`) or a JSON array
+    // (`application/json`, the default). The route variant is the
+    // authoritative streaming signal for these — Content-Type alone
+    // misclassifies the JSON-array variant as non-streaming.
+    let is_explicit_streaming_route = matches!(
+        matched_route,
+        Some(
+            nanogateway_config::SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. }
+                | nanogateway_config::SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. }
+        )
+    );
+    let response_parser = matched_route.and_then(|route| {
+        if is_event_stream || is_explicit_streaming_route {
+            streaming_response_parser_for(route)
+        } else {
+            response_parser_for(route)
+        }
+    });
+
+    let response_body = match response_parser {
+        Some(parser) => {
+            let (forwarded, captured_rx) = tee_stream(resp_body, RESPONSE_BODY_CAP_BYTES);
+            // Spawn the parse-and-record task. Holds a clone of
+            // `inner_span` so it can record on the span after the request
+            // handler has returned; `Instrument` propagates the OTel
+            // Context (and therefore the `InFlightOtelOnlySpan` token
+            // from §11.3) so graceful shutdown waits for this task to
+            // drain before flushing the exporter.
+            let parse_span = inner_span.clone();
+            tokio::spawn(
+                async move {
+                    if let Ok(captured) = captured_rx.await {
+                        let usage = record_captured_response(&parse_span, captured, Some(parser));
+                        rate_limiting::post_consume(rate_limit_ticket, usage).await;
+                    }
+                    // Sender dropped without firing is unreachable —
+                    // TeeStream::Drop fires unconditionally. If it
+                    // happens, leave the span as-is.
+                }
+                .instrument(inner_span.clone()),
+            );
+            Body::from_stream(forwarded)
+        }
+        None => {
+            // No response parser → we can't extract token usage. Surface
+            // any tokens_per_X reservation via `post_consume`'s skipped-no-
+            // usage metric + warn (a no-op when the ticket has no token
+            // borrows, so requests-only rules stay silent). Without this
+            // the ticket falls out of scope and the bucket is never
+            // debited.
+            tokio::spawn(
+                async move {
+                    rate_limiting::post_consume(rate_limit_ticket, None).await;
+                }
+                .instrument(inner_span.clone()),
+            );
+            Body::from_stream(resp_body)
+        }
+    };
+
+    let filtered_resp_headers = filter_proxy_headers(&resp_headers, &[]);
+    let mut response = axum::response::Response::builder().status(status);
+    for (name, value) in &filtered_resp_headers {
+        response = response.header(name, value);
+    }
+    response
+        .body(response_body)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// Derive `server.port` for the inner CLIENT span: the explicit port if the
+/// hostname carries one (e.g. `localhost:3000`, `[::1]:8080`), else the
+/// scheme default. Bracketed-IPv6 parsing is delegated to
+/// [`parse_server_port`] so that `[::1]:8080` yields `8080` rather than
+/// falling back to the scheme default.
+fn port_for(scheme: &str, hostname: &str) -> u16 {
+    parse_server_port(hostname).unwrap_or(if scheme == "https" { 443 } else { 80 })
+}
+
+/// Drain the tee's captured body onto the inner CLIENT span. Records the
+/// disconnect / over-cap markers regardless of parsing outcome; runs the
+/// supplied parser when present; gates content writes on the §10.1
+/// capture-content opt-out marker.
+fn record_captured_response(
+    span: &tracing::Span,
+    captured: CapturedBody,
+    parser: Option<ResponseParser>,
+) -> Option<ResponseTokenUsage> {
+    // Record both lifecycle markers up front: over-cap and client-
+    // disconnect aren't mutually exclusive (the tee can hit cap *and* be
+    // dropped before end-of-stream), so the disconnect signal must
+    // survive even when we skip the parse path due to body_dropped.
+    if captured.was_dropped() {
+        span.record("nanogateway.otel.body_dropped", true);
+    }
+    if captured.client_disconnected() {
+        span.record("nanogateway.otel.client_disconnected", true);
+    }
+    // Upstream surfaced `Poll::Ready(Some(Err(_)))` mid-stream — the
+    // client saw a truncated response, but the response status had
+    // already been written. Flip the inner CLIENT span to ERROR and
+    // stash the formatted error message for trace consumers. We still
+    // run the parser below: bytes captured before the error may form a
+    // complete provider response (e.g. a full SSE final-chunk arrived
+    // just before the connection died).
+    if let Some(err) = captured.upstream_error() {
+        span.record("otel.status_code", "ERROR");
+        span.record("error.type", "upstream_response_stream_failed");
+        span.record("nanogateway.otel.response_stream_error", err);
+    }
+
+    if captured.was_dropped() {
+        // Don't attempt to parse — buffer is empty by design.
+        return None;
+    }
+
+    let parser = parser?;
+    let bytes = captured.bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let loose = parser(bytes);
+    record_response_parts(span, &loose);
+    let usage = loose.value.usage();
+    let input = token_count(usage.input.as_ref())?;
+    let output = token_count(usage.output.as_ref())?;
+    let total_tokens = match (input, output) {
+        (Some(i), Some(o)) => i.saturating_add(o),
+        (Some(v), None) | (None, Some(v)) => v,
+        (None, None) => return None,
+    };
+    Some(ResponseTokenUsage { total_tokens })
+}
+
+/// Resolve a token-count field to a `u64`. Three outcomes:
+/// - `Some(Some(n))`: present and valid.
+/// - `Some(None)`: absent (field not reported by the provider).
+/// - `None`: Fallible parse error or non-representable value (e.g. negative
+///   count); the caller should abort token-usage reporting entirely rather
+///   than silently undercount.
+fn token_count(field: Option<&Fallible<i64>>) -> Option<Option<u64>> {
+    match field {
+        None => Some(None),
+        Some(f) => Some(Some(u64::try_from(*f.as_ok()?).ok()?)),
+    }
+}
+
+/// Drain a parsed `Loose<ResponseParts>` onto the inner CLIENT span. Non-
+/// content fields land unconditionally; content fields gate on §10.1.
+fn record_response_parts(
+    span: &tracing::Span,
+    loose: &nanogateway_otel::Loose<nanogateway_otel::ResponseParts>,
+) {
+    // `gen_ai.response.model` and `gen_ai.usage.input_tokens` are present on
+    // every variant — pull them through the common accessors so we don't
+    // repeat the calls inside each arm. `output_tokens` and the prompt-cache
+    // fields (`cache_creation.input_tokens`, `cache_read.input_tokens`) are
+    // chat-only (embeddings has no generation phase, no prompt cache) and
+    // emitted in that arm.
+    report_fallible(span, "gen_ai.response.model", loose.value.response_model());
+    let usage = loose.value.usage();
+    report_fallible(span, "gen_ai.usage.input_tokens", &usage.input);
+
+    let any_value_set = match &loose.value {
+        nanogateway_otel::ResponseParts::ChatCompletion(parts) => {
+            report_fallible(span, "gen_ai.response.id", &parts.response_id);
+            report_fallible(
+                span,
+                "gen_ai.response.finish_reasons",
+                &parts.finish_reasons,
+            );
+            report_fallible(span, "gen_ai.usage.output_tokens", &parts.usage.output);
+            report_fallible(
+                span,
+                "gen_ai.usage.cache_read.input_tokens",
+                &parts.usage.cache_read,
+            );
+            report_fallible(
+                span,
+                "gen_ai.usage.cache_creation.input_tokens",
+                &parts.usage.cache_creation,
+            );
+            report_fallible(
+                span,
+                "gen_ai.usage.reasoning.output_tokens",
+                &parts.usage.reasoning,
+            );
+
+            // Content field — gated on the §10.1 opt-out marker. Blob
+            // payloads are redacted (see request-side comment).
+            if !is_content_suppressed() {
+                report_fallible_redact_blobs(span, "gen_ai.output.messages", &parts.messages);
+            }
+
+            parts.response_id.is_some()
+                || parts.response_model.is_some()
+                || parts.messages.is_some()
+                || parts.finish_reasons.is_some()
+                || !parts.usage.is_empty()
+        }
+        nanogateway_otel::ResponseParts::Embeddings(parts) => {
+            parts.response_model.is_some() || !parts.usage.is_empty()
+        }
+    };
+
+    // Parse-error summary (§13). Held in `response_parse_*` fields so the
+    // async response-side write can't overwrite the request-side signal
+    // recorded earlier in the request handler.
+    if !loose.errors.is_empty() {
+        let status = if any_value_set { "partial" } else { "failed" };
+        span.record("nanogateway.otel.response_parse_status", status);
+        let mut kinds: Vec<&'static str> = loose.errors.iter().map(|e| e.kind.as_str()).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        if let Ok(s) = serde_json::to_string(&kinds) {
+            span.record("nanogateway.otel.response_parse_error_kind", s.as_str());
+        }
+    }
+
+    // Structured payload with lazily-attached field names. Emitted last so
+    // any field-name updates from the per-field recorders above land in
+    // each error's `Arc<Mutex<...>>` slot before serialization.
+    finish_parse_errors(span, &loose.errors, ParseSide::Response);
+}
+
+/// Drain a parsed `Loose<RequestParts>` onto the inner CLIENT span:
+/// sampling/model/format fields land unconditionally; content fields
+/// (`gen_ai.input.messages`, `gen_ai.system_instructions`,
+/// `gen_ai.tool.definitions`) are gated on the §10.1 capture-content
+/// opt-out marker. Parse failures get summarized in
+/// `nanogateway.otel.request_parse_status` /
+/// `nanogateway.otel.request_parse_error_kind`, and a structured payload
+/// with lazily-attached field names lands in
+/// `nanogateway.otel.request_parse_errors`.
+fn record_request_parts(
+    span: &tracing::Span,
+    loose: &nanogateway_otel::Loose<nanogateway_otel::RequestParts>,
+) {
+    // `gen_ai.request.model` is present on every variant — record it through
+    // the common accessor so we don't have to repeat the call inside each arm.
+    // Body-extracted model wins over the URL-extracted model recorded earlier:
+    // for OpenAI/Anthropic the model is in the body, never in the URL.
+    report_fallible(span, "gen_ai.request.model", loose.value.model());
+
+    let any_value_set = match &loose.value {
+        nanogateway_otel::RequestParts::ChatCompletion(parts) => {
+            // Header-sourced conversation id (Anthropic's
+            // `X-Claude-Code-Session-Id`). `Fallible` because the header
+            // value can fail UTF-8 conversion.
+            report_fallible(span, "gen_ai.conversation.id", &parts.conversation_id);
+            report_fallible(
+                span,
+                "gen_ai.request.temperature",
+                &parts.sampling.temperature,
+            );
+            report_fallible(span, "gen_ai.request.top_p", &parts.sampling.top_p);
+            report_fallible(span, "gen_ai.request.top_k", &parts.sampling.top_k);
+            report_fallible(
+                span,
+                "gen_ai.request.max_tokens",
+                &parts.sampling.max_tokens,
+            );
+            report_fallible(
+                span,
+                "gen_ai.request.frequency_penalty",
+                &parts.sampling.frequency_penalty,
+            );
+            report_fallible(
+                span,
+                "gen_ai.request.presence_penalty",
+                &parts.sampling.presence_penalty,
+            );
+            report_fallible(span, "gen_ai.request.stream", &parts.stream);
+            report_fallible(span, "gen_ai.request.seed", &parts.seed);
+            // OTel attribute values can be string arrays — JSON-encode for now;
+            // PR 12's e2e harness will assert the shape arrives intact.
+            report_fallible(span, "gen_ai.request.stop_sequences", &parts.stop_sequences);
+            report_fallible(span, "gen_ai.request.choice.count", &parts.choice_count);
+            report_fallible(span, "gen_ai.output.type", &parts.output_type);
+
+            // Content fields — gated on the §10.1 opt-out marker.
+            // Blob payloads (base64 image / audio / video) are stripped
+            // from `gen_ai.input.messages` / `gen_ai.system_instructions`
+            // before recording so multimodal inputs don't bloat (or leak
+            // raw bytes into) the OTel export. See `redact_blob_content`.
+            if !is_content_suppressed() {
+                report_fallible_redact_blobs(span, "gen_ai.input.messages", &parts.messages);
+                report_fallible_redact_blobs(
+                    span,
+                    "gen_ai.system_instructions",
+                    &parts.system_instructions,
+                );
+                report_fallible(span, "gen_ai.tool.definitions", &parts.tool_definitions);
+            }
+
+            parts.model.is_some()
+                || parts.messages.is_some()
+                || parts.system_instructions.is_some()
+                || parts.tool_definitions.is_some()
+                || !parts.sampling.is_empty()
+                || parts.stream.is_some()
+                || parts.seed.is_some()
+                || parts.stop_sequences.is_some()
+                || parts.choice_count.is_some()
+                || parts.output_type.is_some()
+                || parts.conversation_id.is_some()
+        }
+        nanogateway_otel::RequestParts::Embeddings(parts) => {
+            report_fallible(
+                span,
+                "gen_ai.request.encoding_formats",
+                &parts.encoding_formats,
+            );
+            parts.model.is_some() || parts.encoding_formats.is_some()
+        }
+    };
+
+    // Parse-error summary attributes (§13).
+    if !loose.errors.is_empty() {
+        let status = if any_value_set { "partial" } else { "failed" };
+        span.record("nanogateway.otel.request_parse_status", status);
+        // Bounded-cardinality kind set, deduplicated.
+        let mut kinds: Vec<&'static str> = loose.errors.iter().map(|e| e.kind.as_str()).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        if let Ok(s) = serde_json::to_string(&kinds) {
+            span.record("nanogateway.otel.request_parse_error_kind", s.as_str());
+        }
+    }
+
+    // Structured payload with lazily-attached field names. Emitted last so
+    // any field-name updates from the per-field recorders above land in
+    // each error's `Arc<Mutex<...>>` slot before serialization.
+    finish_parse_errors(span, &loose.errors, ParseSide::Request);
+}
+
+fn credential_header(kind: &ResolvedCredentialKind) -> Option<(String, String)> {
+    match kind {
+        ResolvedCredentialKind::Header { value, header } => {
+            Some((header.clone(), value.expose_secret().to_string()))
+        }
+        ResolvedCredentialKind::None => None,
+    }
+}
+
+/// The set of inbound auth headers to strip before forwarding upstream.
+///
+/// Returns the full [`SENSITIVE_AUTH_HEADERS`] set in the default case —
+/// credential injection happens after the strip and uses `insert()`, so any
+/// inbound copy of an injected header would have been overwritten anyway.
+///
+/// BYO-key carve-out: when `auth.required = false` AND the provider has no
+/// credential, returns an empty slice so the client's own auth headers pass
+/// through (local LLMs, OpenRouter-style BYO key, etc.).
+pub(crate) fn strip_auth_headers_for(
+    auth_required: bool,
+    credential: Option<&ProviderCredential>,
+) -> &'static [&'static str] {
+    let no_credential = matches!(
+        credential,
+        None | Some(ProviderCredential::Simple(ResolvedCredentialKind::None))
+    );
+    if !auth_required && no_credential {
+        &[]
+    } else {
+        SENSITIVE_AUTH_HEADERS
+    }
+}
+
+/// Headers that a proxy must not forward (RFC 7230 §6.1 hop-by-hop headers,
+/// plus `host` and `content-length` which the proxy sets itself).
+///
+/// Sensitive auth headers (e.g. `authorization`, `x-api-key`) are handled
+/// separately via `strip_auth_headers` — see [`filter_proxy_headers`] and
+/// [`SENSITIVE_AUTH_HEADERS`].
+const PROXY_SKIP_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    // RFC 7230 §6.1 hop-by-hop headers
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+/// Auth-bearing headers used by mainstream LLM providers. By default these are
+/// stripped from inbound requests before forwarding upstream — operators
+/// configure the upstream credential out-of-band, so any inbound copy is at
+/// best redundant and at worst a leak (the client's nanogateway key, an
+/// unrelated tool's token, or another provider's secret reaching this
+/// provider's logs).
+///
+/// Credential injection runs after the strip and uses `HeaderMap::insert()`,
+/// so any of these the configured credential supplies gets re-inserted with
+/// the gateway's own value. BYO-key mode (`auth.required = false` with a
+/// `none` credential) opts out entirely — see [`strip_auth_headers_for`].
+///
+/// Names are lowercase to match `HeaderName::as_str()`.
+pub(crate) const SENSITIVE_AUTH_HEADERS: &[&str] = &[
+    "authorization",  // OpenAI, OpenRouter, AWS SigV4, GCP
+    "x-api-key",      // Anthropic
+    "x-goog-api-key", // Google AI Studio / Gemini
+    "api-key",        // Azure OpenAI
+];
+
+/// Filters headers for proxying: removes hop-by-hop headers (RFC 7230 §6.1),
+/// `host`, `content-length`, and any headers listed in the `Connection` header.
+///
+/// `strip_auth_headers` lists header names (lowercase) to additionally remove —
+/// typically [`SENSITIVE_AUTH_HEADERS`], or empty in BYO-key mode.
+/// See [`strip_auth_headers_for`].
+pub(crate) fn filter_proxy_headers(headers: &HeaderMap, strip_auth_headers: &[&str]) -> HeaderMap {
+    // The `Connection` header may list additional per-connection headers to strip.
+    let connection_headers: Vec<String> = headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+
+    let mut filtered = HeaderMap::new();
+    for (name, value) in headers {
+        let name_str = name.as_str();
+        let skip = PROXY_SKIP_HEADERS.contains(&name_str)
+            || strip_auth_headers
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(name_str))
+            || connection_headers.iter().any(|h| h == name_str);
+        if !skip && let Ok(n) = HeaderName::from_bytes(name_str.as_bytes()) {
+            filtered.append(n, value.clone());
+        }
+    }
+    filtered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use secrecy::SecretString;
+
+    fn header_map(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (k, v) in pairs {
+            map.append(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).expect("valid header name"),
+                v.parse().expect("valid header value"),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_keeps_normal_headers() {
+        let headers = header_map(&[
+            ("content-type", "application/json"),
+            ("accept", "*/*"),
+            ("x-custom", "value"),
+        ]);
+        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
+        assert_eq!(filtered.get("content-type").unwrap(), "application/json");
+        assert_eq!(filtered.get("accept").unwrap(), "*/*");
+        assert_eq!(filtered.get("x-custom").unwrap(), "value");
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_strips_hop_by_hop() {
+        let headers = header_map(&[
+            ("content-type", "application/json"),
+            ("connection", "keep-alive"),
+            ("keep-alive", "timeout=5"),
+            ("transfer-encoding", "chunked"),
+            ("te", "trailers"),
+            ("trailer", "Expires"),
+            ("upgrade", "websocket"),
+            ("proxy-authenticate", "Basic"),
+            ("proxy-authorization", "Basic abc"),
+        ]);
+        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered.get("content-type").unwrap(), "application/json");
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_strips_all_sensitive_auth_headers() {
+        let headers = header_map(&[
+            ("authorization", "Bearer sk-t0-secret"),
+            ("x-api-key", "sk-anthropic-secret"),
+            ("x-goog-api-key", "AIzaSy-google-secret"),
+            ("api-key", "azure-secret"),
+            ("content-type", "application/json"),
+        ]);
+        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
+        assert!(filtered.get("authorization").is_none());
+        assert!(filtered.get("x-api-key").is_none());
+        assert!(filtered.get("x-goog-api-key").is_none());
+        assert!(filtered.get("api-key").is_none());
+        assert_eq!(filtered.get("content-type").unwrap(), "application/json");
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_strip_set_is_case_insensitive() {
+        let headers = header_map(&[
+            ("X-API-KEY", "leak-me-not"),
+            ("Authorization", "Bearer leak-me-not"),
+        ]);
+        let filtered = filter_proxy_headers(&headers, &["AUTHORIZATION", "x-API-key"]);
+        assert!(filtered.get("authorization").is_none());
+        assert!(filtered.get("x-api-key").is_none());
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_passes_auth_headers_when_strip_set_empty() {
+        let headers = header_map(&[
+            ("authorization", "Bearer client-key"),
+            ("x-api-key", "client-anthropic-key"),
+            ("content-type", "application/json"),
+        ]);
+        let filtered = filter_proxy_headers(&headers, &[]);
+        assert_eq!(filtered.get("authorization").unwrap(), "Bearer client-key");
+        assert_eq!(filtered.get("x-api-key").unwrap(), "client-anthropic-key");
+        assert_eq!(filtered.get("content-type").unwrap(), "application/json");
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_strips_host_and_content_length() {
+        let headers = header_map(&[
+            ("host", "example.com"),
+            ("content-length", "42"),
+            ("accept", "*/*"),
+        ]);
+        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
+        assert!(filtered.get("host").is_none());
+        assert!(filtered.get("content-length").is_none());
+        assert_eq!(filtered.get("accept").unwrap(), "*/*");
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_strips_connection_listed_headers() {
+        let headers = header_map(&[
+            ("connection", "close, x-custom-hop"),
+            ("x-custom-hop", "secret"),
+            ("x-other", "keep"),
+        ]);
+        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
+        assert!(filtered.get("connection").is_none());
+        assert!(filtered.get("x-custom-hop").is_none());
+        assert_eq!(filtered.get("x-other").unwrap(), "keep");
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_preserves_multi_valued_headers() {
+        let headers = header_map(&[
+            ("set-cookie", "a=1"),
+            ("set-cookie", "b=2"),
+            ("set-cookie", "c=3"),
+            ("x-single", "only-one"),
+        ]);
+        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
+        let cookies: Vec<&str> = filtered
+            .get_all("set-cookie")
+            .iter()
+            .map(|v| v.to_str().expect("valid"))
+            .collect();
+        assert_eq!(cookies, vec!["a=1", "b=2", "c=3"]);
+        assert_eq!(filtered.get("x-single").unwrap(), "only-one");
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_strips_multiple_connection_headers() {
+        let headers = header_map(&[
+            ("connection", "close"),
+            ("connection", "x-custom-hop"),
+            ("x-custom-hop", "secret"),
+            ("x-other", "keep"),
+        ]);
+        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
+        assert!(filtered.get("connection").is_none());
+        assert!(filtered.get("x-custom-hop").is_none());
+        assert_eq!(filtered.get("x-other").unwrap(), "keep");
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_empty() {
+        let headers = HeaderMap::new();
+        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
+        assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn test_strip_auth_headers_for_byo_key_mode() {
+        assert!(strip_auth_headers_for(false, None).is_empty());
+        let none_cred = ProviderCredential::Simple(ResolvedCredentialKind::None);
+        assert!(strip_auth_headers_for(false, Some(&none_cred)).is_empty());
+    }
+
+    #[test]
+    fn test_strip_auth_headers_for_strips_all_when_auth_required() {
+        let cred = ProviderCredential::Simple(ResolvedCredentialKind::Header {
+            value: SecretString::from("secret"),
+            header: "X-API-Key".to_owned(),
+        });
+        assert_eq!(strip_auth_headers_for(true, None), SENSITIVE_AUTH_HEADERS);
+        assert_eq!(
+            strip_auth_headers_for(true, Some(&cred)),
+            SENSITIVE_AUTH_HEADERS
+        );
+    }
+}

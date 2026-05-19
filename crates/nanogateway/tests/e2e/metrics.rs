@@ -77,6 +77,19 @@ async fn test_metrics_endpoint_exposes_request_counter() {
         .expect("unknown-provider request failed");
     assert_eq!(resp.status(), 404);
 
+    // `/v1/gateway/...` ingress must also bump the counter — the gateway-wide
+    // total reflects all client-driven traffic, regardless of which URL
+    // surface (`/v1/proxy/` vs `/v1/gateway/`) it lands on. A 404 (unknown
+    // gateway route) still increments, mirroring the proxy-side behavior of
+    // counting before any early-exit branch.
+    let resp = client
+        .get(gw.url("/v1/gateway/openai/v1/chat/completionz"))
+        .send()
+        .await
+        .expect("unknown-gateway-route request failed");
+    assert_eq!(resp.status(), 404);
+    let n_gateway: u64 = 1;
+
     // Final scrape. `/metrics` itself is served by a dedicated route (not
     // `proxy_handler`), so scraping does not count toward the total. The
     // counter is now materialized, so the HELP/TYPE description registered
@@ -96,7 +109,7 @@ async fn test_metrics_endpoint_exposes_request_counter() {
         scrape.contains("# TYPE nanogateway_request_total counter"),
         "missing TYPE line: {scrape}"
     );
-    assert_eq!(parse_request_total(&scrape), n_proxied + 1);
+    assert_eq!(parse_request_total(&scrape), n_proxied + 1 + n_gateway);
 }
 
 /// Drives a single proxy request through a deliberately slow mock upstream
