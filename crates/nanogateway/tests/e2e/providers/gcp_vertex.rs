@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "e2e test reads GCP env (`GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`, etc.) to forward to the gateway subprocess"
+)]
+
 use crate::helpers::{GatewayProcess, start_gateway};
 
 // Global endpoint model that accepts `locations/global` for generateContent.

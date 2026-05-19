@@ -9,6 +9,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::middleware::from_fn_with_state;
 use clap::Parser;
 use nanogateway::{proxy, rate_limiting};
+use nanogateway_config::StdEnvSource;
 use nanogateway_otel::{
     HttpTraceState, Identity, LogFormat, ObservabilityHandle, http_trace_middleware,
     setup_observability,
@@ -54,6 +55,7 @@ async fn main() -> ExitCode {
 
 async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
     let args = cli::Args::parse();
+    let env = StdEnvSource;
 
     let (config, user_specified_providers) = match args.config {
         Some(path) => match nanogateway_config::Config::from_file(&path) {
@@ -95,7 +97,7 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
     // (proxy enforces) or `NANOGATEWAY_ADMIN_API_KEY` is set (admin
     // endpoints mount). When neither holds this is a no-op that returns
     // `None` and only `/metrics` is served on the admin listener.
-    let auth_runtime = match auth::init(&config.auth).await {
+    let auth_runtime = match auth::init(&config.auth, &env).await {
         Ok(rt) => rt,
         Err(e) => {
             tracing::error!("failed to initialize auth: {e}");
@@ -109,7 +111,7 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
     // [`RateLimitManager`] keyed off the configured rules. Disabled by
     // default; if Redis is unreachable at startup we fail fast — same
     // posture as the auth Postgres pool.
-    let rate_limit = match rate_limiting::init(&config.rate_limiting).await {
+    let rate_limit = match rate_limiting::init(&config.rate_limiting, &env).await {
         Ok(rl) => rl,
         Err(e) => {
             tracing::error!("failed to initialize rate limiting: {e}");

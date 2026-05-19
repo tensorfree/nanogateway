@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "e2e test reads `AWS_*` env vars to forward to the gateway subprocess for SigV4 signing"
+)]
+
 //! AWS Bedrock e2e tests.
 //!
 //! These tests drive the gateway with the real `aws-sdk-bedrockruntime` Rust

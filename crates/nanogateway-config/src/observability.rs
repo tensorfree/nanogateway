@@ -45,6 +45,7 @@
 //!   `[observability.prometheus.metrics]`. The path itself encodes the
 //!   exporter choice — no separate `exporter = "..."` selector field needed.
 
+use crate::env::{EnvSource, StdEnvSource, otel};
 use secrecy::SecretString;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -58,12 +59,6 @@ const DEFAULT_PROTOCOL: OtlpProtocol = OtlpProtocol::Grpc;
 const DEFAULT_CAPTURE_CONTENT: bool = true;
 const DEFAULT_REQUEST_BODY_CAP_BYTES: u64 = 1_048_576; // 1 MiB
 const DEFAULT_RESPONSE_BODY_CAP_BYTES: u64 = 4_194_304; // 4 MiB
-
-const ENV_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
-const ENV_PROTOCOL: &str = "OTEL_EXPORTER_OTLP_PROTOCOL";
-const ENV_SERVICE_NAME: &str = "OTEL_SERVICE_NAME";
-const ENV_HEADERS: &str = "OTEL_EXPORTER_OTLP_HEADERS";
-const ENV_CAPTURE_CONTENT: &str = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT";
 
 // =============================================================================
 // Config (TOML shape)
@@ -208,25 +203,6 @@ pub enum ObservabilityError {
 }
 
 // =============================================================================
-// Env source — an injectable abstraction over `std::env::var`
-// =============================================================================
-
-/// Dependency-injection seam over `std::env::var`. Tests pass a deterministic
-/// implementation; production code uses [`StdEnvSource`].
-pub trait EnvSource {
-    fn get(&self, var: &str) -> Option<String>;
-}
-
-/// `EnvSource` backed by the process environment.
-pub struct StdEnvSource;
-
-impl EnvSource for StdEnvSource {
-    fn get(&self, var: &str) -> Option<String> {
-        std::env::var(var).ok()
-    }
-}
-
-// =============================================================================
 // Resolution
 // =============================================================================
 
@@ -245,7 +221,7 @@ impl ObservabilityConfig {
         let traces = &self.otlp.traces;
 
         // endpoint — env only
-        let endpoint = nonempty(env.get(ENV_ENDPOINT));
+        let endpoint = nonempty(env.get(otel::ENDPOINT));
 
         // enabled: explicit > derived-from-endpoint
         let enabled = match traces.enabled {
@@ -265,7 +241,7 @@ impl ObservabilityConfig {
         let protocol = if !enabled {
             DEFAULT_PROTOCOL
         } else {
-            match nonempty(env.get(ENV_PROTOCOL)) {
+            match nonempty(env.get(otel::PROTOCOL)) {
                 Some(s) => OtlpProtocol::parse(&s)
                     .ok_or(ObservabilityError::InvalidProtocol { value: s })?,
                 None => DEFAULT_PROTOCOL,
@@ -273,13 +249,13 @@ impl ObservabilityConfig {
         };
 
         // service name (Resource, exporter-agnostic)
-        let service_name =
-            nonempty(env.get(ENV_SERVICE_NAME)).unwrap_or_else(|| DEFAULT_SERVICE_NAME.to_owned());
+        let service_name = nonempty(env.get(otel::SERVICE_NAME))
+            .unwrap_or_else(|| DEFAULT_SERVICE_NAME.to_owned());
 
         // capture content (trace-specific)
         let capture_content = match traces.capture_content {
             Some(b) => b,
-            None => match nonempty(env.get(ENV_CAPTURE_CONTENT)) {
+            None => match nonempty(env.get(otel::CAPTURE_CONTENT)) {
                 Some(s) => parse_bool(&s).unwrap_or(DEFAULT_CAPTURE_CONTENT),
                 None => DEFAULT_CAPTURE_CONTENT,
             },
@@ -297,7 +273,7 @@ impl ObservabilityConfig {
         // `OTEL_EXPORTER_OTLP_HEADERS` doesn't break startup for a gateway
         // that won't export traces.
         let mut headers: HashMap<String, SecretString> = HashMap::new();
-        if enabled && let Some(env_h) = nonempty(env.get(ENV_HEADERS)) {
+        if enabled && let Some(env_h) = nonempty(env.get(otel::HEADERS)) {
             parse_otlp_headers_env(&env_h, &mut headers)?;
         }
 
@@ -363,6 +339,7 @@ fn parse_otlp_headers_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::env::EnvKey;
     use secrecy::ExposeSecret;
 
     /// Test [`EnvSource`] backed by a `HashMap`. Avoids mutating
@@ -374,14 +351,17 @@ mod tests {
         fn new() -> Self {
             Self::default()
         }
-        fn set(mut self, k: &str, v: &str) -> Self {
-            self.0.insert(k.to_owned(), v.to_owned());
+        fn set(mut self, k: impl AsRef<str>, v: &str) -> Self {
+            self.0.insert(k.as_ref().to_owned(), v.to_owned());
             self
         }
     }
 
     impl EnvSource for FakeEnv {
-        fn get(&self, var: &str) -> Option<String> {
+        fn get(&self, key: EnvKey) -> Option<String> {
+            self.get_dynamic(key.as_str())
+        }
+        fn get_dynamic(&self, var: &str) -> Option<String> {
             self.0.get(var).cloned()
         }
     }
@@ -407,7 +387,7 @@ mod tests {
     #[test]
     fn endpoint_from_env_enables_traces() {
         let cfg = ObservabilityConfig::default();
-        let env = FakeEnv::new().set(ENV_ENDPOINT, "http://collector:4317");
+        let env = FakeEnv::new().set(otel::ENDPOINT, "http://collector:4317");
         let r = cfg.resolve_with_env(&env).expect("resolve");
         assert!(r.enabled);
         assert_eq!(r.endpoint.as_deref(), Some("http://collector:4317"));
@@ -425,7 +405,7 @@ mod tests {
                 },
             },
         };
-        let env = FakeEnv::new().set(ENV_ENDPOINT, "http://collector:4317");
+        let env = FakeEnv::new().set(otel::ENDPOINT, "http://collector:4317");
         let r = cfg.resolve_with_env(&env).expect("resolve");
         assert!(!r.enabled);
         // endpoint is still resolved — it just isn't used
@@ -449,7 +429,7 @@ mod tests {
     #[test]
     fn empty_endpoint_env_does_not_enable() {
         let cfg = ObservabilityConfig::default();
-        let env = FakeEnv::new().set(ENV_ENDPOINT, "");
+        let env = FakeEnv::new().set(otel::ENDPOINT, "");
         let r = cfg.resolve_with_env(&env).expect("resolve");
         assert!(!r.enabled);
     }
@@ -467,7 +447,7 @@ mod tests {
                 },
             },
         };
-        let env = FakeEnv::new().set(ENV_PROTOCOL, "carrier-pigeon");
+        let env = FakeEnv::new().set(otel::PROTOCOL, "carrier-pigeon");
         let r = cfg.resolve_with_env(&env).expect("resolve");
         assert!(!r.enabled);
         assert_eq!(r.protocol, OtlpProtocol::Grpc);
@@ -483,7 +463,7 @@ mod tests {
                 },
             },
         };
-        let env = FakeEnv::new().set(ENV_HEADERS, "this is not a valid header list");
+        let env = FakeEnv::new().set(otel::HEADERS, "this is not a valid header list");
         let r = cfg.resolve_with_env(&env).expect("resolve");
         assert!(!r.enabled);
         assert!(r.headers.is_empty());
@@ -494,7 +474,7 @@ mod tests {
         // No endpoint, no explicit enabled — implicitly disabled. The same
         // skip-validation behavior applies.
         let cfg = ObservabilityConfig::default();
-        let env = FakeEnv::new().set(ENV_PROTOCOL, "carrier-pigeon");
+        let env = FakeEnv::new().set(otel::PROTOCOL, "carrier-pigeon");
         let r = cfg.resolve_with_env(&env).expect("resolve");
         assert!(!r.enabled);
         assert_eq!(r.protocol, OtlpProtocol::Grpc);
@@ -514,8 +494,8 @@ mod tests {
         let cfg = ObservabilityConfig::default();
         // endpoint must be set or env protocol is ignored (traces disabled)
         let env = FakeEnv::new()
-            .set(ENV_ENDPOINT, "http://collector:4317")
-            .set(ENV_PROTOCOL, "http/protobuf");
+            .set(otel::ENDPOINT, "http://collector:4317")
+            .set(otel::PROTOCOL, "http/protobuf");
         let r = cfg.resolve_with_env(&env).expect("resolve");
         assert_eq!(r.protocol, OtlpProtocol::HttpProtobuf);
     }
@@ -524,8 +504,8 @@ mod tests {
     fn invalid_protocol_env_errors() {
         let cfg = ObservabilityConfig::default();
         let env = FakeEnv::new()
-            .set(ENV_ENDPOINT, "http://collector:4317")
-            .set(ENV_PROTOCOL, "carrier-pigeon");
+            .set(otel::ENDPOINT, "http://collector:4317")
+            .set(otel::PROTOCOL, "carrier-pigeon");
         let err = cfg.resolve_with_env(&env).unwrap_err();
         assert!(matches!(err, ObservabilityError::InvalidProtocol { .. }));
     }
@@ -538,7 +518,7 @@ mod tests {
         let r1 = cfg.resolve_with_env(&FakeEnv::new()).expect("resolve");
         assert_eq!(r1.service_name, "nanogateway");
 
-        let env = FakeEnv::new().set(ENV_SERVICE_NAME, "my-svc");
+        let env = FakeEnv::new().set(otel::SERVICE_NAME, "my-svc");
         let r2 = cfg.resolve_with_env(&env).expect("resolve");
         assert_eq!(r2.service_name, "my-svc");
     }
@@ -555,7 +535,7 @@ mod tests {
     #[test]
     fn capture_content_env_false_disables() {
         let cfg = ObservabilityConfig::default();
-        let env = FakeEnv::new().set(ENV_CAPTURE_CONTENT, "false");
+        let env = FakeEnv::new().set(otel::CAPTURE_CONTENT, "false");
         let r = cfg.resolve_with_env(&env).expect("resolve");
         assert!(!r.capture_content);
     }
@@ -574,7 +554,7 @@ mod tests {
             ("no", false),
             ("off", false),
         ] {
-            let env = FakeEnv::new().set(ENV_CAPTURE_CONTENT, val);
+            let env = FakeEnv::new().set(otel::CAPTURE_CONTENT, val);
             let r = cfg.resolve_with_env(&env).expect("resolve");
             assert_eq!(r.capture_content, expected, "failed for {val}");
         }
@@ -583,7 +563,7 @@ mod tests {
     #[test]
     fn capture_content_unparseable_env_falls_back_to_default() {
         let cfg = ObservabilityConfig::default();
-        let env = FakeEnv::new().set(ENV_CAPTURE_CONTENT, "maybe");
+        let env = FakeEnv::new().set(otel::CAPTURE_CONTENT, "maybe");
         let r = cfg.resolve_with_env(&env).expect("resolve");
         assert!(r.capture_content);
     }
@@ -598,7 +578,7 @@ mod tests {
                 },
             },
         };
-        let env = FakeEnv::new().set(ENV_CAPTURE_CONTENT, "true");
+        let env = FakeEnv::new().set(otel::CAPTURE_CONTENT, "true");
         let r = cfg.resolve_with_env(&env).expect("resolve");
         assert!(!r.capture_content);
     }
@@ -609,8 +589,8 @@ mod tests {
     fn headers_from_env() {
         let cfg = ObservabilityConfig::default();
         let env = FakeEnv::new()
-            .set(ENV_ENDPOINT, "http://collector:4317")
-            .set(ENV_HEADERS, "api-key=abc,x-tenant=foo");
+            .set(otel::ENDPOINT, "http://collector:4317")
+            .set(otel::HEADERS, "api-key=abc,x-tenant=foo");
         let r = cfg.resolve_with_env(&env).expect("resolve");
         assert_eq!(r.headers.len(), 2);
         assert_eq!(r.headers["api-key"].expose_secret(), "abc");
@@ -621,8 +601,8 @@ mod tests {
     fn headers_env_with_whitespace_trimmed() {
         let cfg = ObservabilityConfig::default();
         let env = FakeEnv::new()
-            .set(ENV_ENDPOINT, "http://collector:4317")
-            .set(ENV_HEADERS, "  api-key = abc , x-foo = bar  ");
+            .set(otel::ENDPOINT, "http://collector:4317")
+            .set(otel::HEADERS, "  api-key = abc , x-foo = bar  ");
         let r = cfg.resolve_with_env(&env).expect("resolve");
         assert_eq!(r.headers["api-key"].expose_secret(), "abc");
         assert_eq!(r.headers["x-foo"].expose_secret(), "bar");
@@ -633,8 +613,8 @@ mod tests {
         let cfg = ObservabilityConfig::default();
         // traces must be enabled or env-header parsing is skipped
         let env = FakeEnv::new()
-            .set(ENV_ENDPOINT, "http://collector:4317")
-            .set(ENV_HEADERS, "no_equals_sign");
+            .set(otel::ENDPOINT, "http://collector:4317")
+            .set(otel::HEADERS, "no_equals_sign");
         let err = cfg.resolve_with_env(&env).unwrap_err();
         assert!(matches!(err, ObservabilityError::InvalidHeaderEnv { .. }));
     }
@@ -643,8 +623,8 @@ mod tests {
     fn headers_env_empty_key_errors() {
         let cfg = ObservabilityConfig::default();
         let env = FakeEnv::new()
-            .set(ENV_ENDPOINT, "http://collector:4317")
-            .set(ENV_HEADERS, "  =token");
+            .set(otel::ENDPOINT, "http://collector:4317")
+            .set(otel::HEADERS, "  =token");
         let err = cfg.resolve_with_env(&env).unwrap_err();
         assert!(matches!(err, ObservabilityError::InvalidHeaderEnv { .. }));
     }

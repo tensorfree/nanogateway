@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "e2e test reads `OPENAI_API_KEY` to drive the real OpenAI API"
+)]
+
 use crate::helpers::{GatewayProcess, start_gateway};
 
 fn start_openai_gateway() -> GatewayProcess {

@@ -1,3 +1,4 @@
+use crate::env::EnvSource;
 use http::header::HeaderName;
 use secrecy::SecretString;
 use serde::Deserialize;
@@ -194,8 +195,8 @@ impl NoneCred {
 impl BearerCred {
     /// Reads the bearer token from the configured source and assembles the
     /// `Authorization: Bearer <token>` header.
-    pub fn resolve(&self) -> Result<ResolvedCredentialKind, CredentialError> {
-        let token = resolve_source(&self.source)?;
+    pub fn resolve(&self, env: &impl EnvSource) -> Result<ResolvedCredentialKind, CredentialError> {
+        let token = resolve_source(&self.source, env)?;
         Ok(ResolvedCredentialKind::Header {
             value: SecretString::from(format!("Bearer {token}")),
             header: "Authorization".to_owned(),
@@ -207,13 +208,13 @@ impl HeaderCred {
     /// Reads the value from the configured source and validates the header
     /// name at startup so invalid names fail fast rather than causing runtime
     /// errors on every request.
-    pub fn resolve(&self) -> Result<ResolvedCredentialKind, CredentialError> {
+    pub fn resolve(&self, env: &impl EnvSource) -> Result<ResolvedCredentialKind, CredentialError> {
         let header_name = HeaderName::try_from(self.header.as_str()).map_err(|_| {
             CredentialError::InvalidHeaderName {
                 header: self.header.clone(),
             }
         })?;
-        let value = resolve_source(&self.source)?;
+        let value = resolve_source(&self.source, env)?;
         Ok(ResolvedCredentialKind::Header {
             value: SecretString::from(value),
             header: header_name.to_string(),
@@ -221,12 +222,16 @@ impl HeaderCred {
     }
 }
 
-fn resolve_source(source: &CredentialSource) -> Result<String, CredentialError> {
+fn resolve_source(
+    source: &CredentialSource,
+    env: &impl EnvSource,
+) -> Result<String, CredentialError> {
     match source {
         CredentialSource::Env(var_name) => {
-            std::env::var(var_name).map_err(|_| CredentialError::EnvVarNotFound {
-                var_name: var_name.clone(),
-            })
+            env.get_dynamic(var_name)
+                .ok_or_else(|| CredentialError::EnvVarNotFound {
+                    var_name: var_name.clone(),
+                })
         }
         CredentialSource::File(path) => {
             let contents =
@@ -354,6 +359,20 @@ impl<'de> Deserialize<'de> for LiteralOrCredentialSource {
 mod tests {
     use super::*;
 
+    /// Stand-in [`EnvSource`] for tests that exercise the file-source path:
+    /// every lookup returns `None`, so any accidental env read surfaces as a
+    /// `EnvVarNotFound` instead of silently picking up a real env var.
+    struct EmptyEnv;
+
+    impl EnvSource for EmptyEnv {
+        fn get(&self, _: crate::env::EnvKey) -> Option<String> {
+            None
+        }
+        fn get_dynamic(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
     #[test]
     fn test_parse_env_source() {
         let source = CredentialSource::parse("env::MY_API_KEY").expect("valid");
@@ -411,7 +430,7 @@ mod tests {
         let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
         tmp.write_all(b"my-secret\n\n").expect("write secret");
         let source = CredentialSource::File(tmp.path().to_path_buf());
-        let resolved = resolve_source(&source).expect("resolve");
+        let resolved = resolve_source(&source, &EmptyEnv).expect("resolve");
         assert_eq!(resolved, "my-secret");
     }
 
@@ -419,7 +438,7 @@ mod tests {
     fn test_resolve_file_missing() {
         let missing = PathBuf::from("/nonexistent/path/that/should/not/exist/credential");
         let source = CredentialSource::File(missing.clone());
-        let err = resolve_source(&source).expect_err("should fail");
+        let err = resolve_source(&source, &EmptyEnv).expect_err("should fail");
         match err {
             CredentialError::FileReadFailed { path, .. } => {
                 assert_eq!(path, missing);

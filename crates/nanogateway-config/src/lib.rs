@@ -1,6 +1,7 @@
 mod auth;
 mod credential;
 mod deep_merge;
+pub mod env;
 mod gateway;
 mod literal_or_regex;
 mod observability;
@@ -13,11 +14,12 @@ pub use credential::{
     AwsCred, BearerCred, Credential, CredentialError, CredentialKind, CredentialSource,
     GcpCredential, HeaderCred, LiteralOrCredentialSource, NoneCred, ResolvedCredentialKind,
 };
+pub use env::{EnvKey, EnvSource, StdEnvSource};
 pub use gateway::{DEFAULT_GLOBAL_OUTBOUND_HTTP_TIMEOUT_MS, GatewayConfig};
 pub use literal_or_regex::{LiteralOrRegex, is_allowed};
 pub use observability::{
-    EnvSource, ObservabilityConfig, ObservabilityError, OtlpConfig, OtlpProtocol, OtlpTracesConfig,
-    ResolvedOtlpTracesConfig, StdEnvSource,
+    ObservabilityConfig, ObservabilityError, OtlpConfig, OtlpProtocol, OtlpTracesConfig,
+    ResolvedOtlpTracesConfig,
 };
 pub use rate_limiting::{
     Bucket, BucketSet, BucketSpec, ExpandedBucket, InferenceBuckets, Interval, ModelBucketSet,

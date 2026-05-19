@@ -4,7 +4,7 @@ use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, si
 use aws_sigv4::sign::v4;
 use aws_smithy_runtime_api::client::identity::Identity;
 use aws_types::SdkConfig;
-use nanogateway_config::{AwsCred, CredentialError};
+use nanogateway_config::{AwsCred, CredentialError, EnvSource};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
@@ -58,7 +58,10 @@ impl ResolvedAwsCredential {
 /// reads the env vars immediately. For SDK mode (keys absent), builds
 /// an `SdkConfig` using the AWS default credential chain. Chain walking (the
 /// `Credential::fallback` field) is handled by the caller.
-pub async fn resolve(aws: &AwsCred) -> Result<ResolvedAwsCredential, Vec<CredentialError>> {
+pub async fn resolve(
+    aws: &AwsCred,
+    env: &impl EnvSource,
+) -> Result<ResolvedAwsCredential, Vec<CredentialError>> {
     // Exhaustive destructure of `AwsCred` (no `..`): adding a field to the
     // struct will force a compile error here, so this resolver stays in lockstep
     // with the config schema.
@@ -72,9 +75,12 @@ pub async fn resolve(aws: &AwsCred) -> Result<ResolvedAwsCredential, Vec<Credent
 
     match (access_key_id, secret_access_key) {
         (Some(ak_source), Some(sk_source)) => {
-            let ak = resolve_source(ak_source)?;
-            let sk = resolve_source(sk_source)?;
-            let st = session_token.as_ref().map(resolve_source).transpose()?;
+            let ak = resolve_source(ak_source, env)?;
+            let sk = resolve_source(sk_source, env)?;
+            let st = session_token
+                .as_ref()
+                .map(|s| resolve_source(s, env))
+                .transpose()?;
             Ok(ResolvedAwsCredential::Static {
                 access_key_id: ak,
                 secret_access_key: SecretString::from(sk),
@@ -106,10 +112,11 @@ pub async fn resolve(aws: &AwsCred) -> Result<ResolvedAwsCredential, Vec<Credent
 
 fn resolve_source(
     source: &nanogateway_config::CredentialSource,
+    env: &impl EnvSource,
 ) -> Result<String, Vec<CredentialError>> {
     match source {
         nanogateway_config::CredentialSource::Env(var_name) => {
-            std::env::var(var_name).map_err(|_| {
+            env.get_dynamic(var_name).ok_or_else(|| {
                 vec![CredentialError::EnvVarNotFound {
                     var_name: var_name.clone(),
                 }]

@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "e2e test reads `GEMINI_API_KEY` to drive the real Google AI Studio API"
+)]
+
 use crate::helpers::{GatewayProcess, start_gateway};
 
 const GOOGLE_AI_STUDIO_MODEL: &str = "gemini-2.5-flash";

@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "e2e test reads per-provider API keys (OPENAI_API_KEY, ANTHROPIC_API_KEY, etc.) to drive the real upstream"
+)]
+
 //! End-to-end *exact match* of the OpenTelemetry span tree emitted for a
 //! request driven through the gateway by an external SDK, hitting the
 //! real provider (not a canned mock).

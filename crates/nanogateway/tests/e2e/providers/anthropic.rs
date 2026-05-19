@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "e2e test reads `ANTHROPIC_API_KEY` to drive the real Anthropic API"
+)]
+
 use crate::helpers::{GatewayProcess, start_gateway};
 
 const ANTHROPIC_MODEL: &str = "claude-haiku-4-5";

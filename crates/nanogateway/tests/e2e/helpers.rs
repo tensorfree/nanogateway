@@ -1,4 +1,8 @@
 #![expect(clippy::unwrap_used)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "e2e test harness reads live env (`NEXTEST_BIN_EXE_nanogateway`, `PATH`, `NANOGATEWAY_E2E_PROXY`, `NANOGATEWAY_POSTGRES_URL`, `NANOGATEWAY_VALKEY_URL`) to wire up the gateway subprocess against real infrastructure"
+)]
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};

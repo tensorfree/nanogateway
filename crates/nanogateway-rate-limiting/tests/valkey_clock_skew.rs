@@ -1,4 +1,8 @@
 #![expect(clippy::expect_used, clippy::print_stderr)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration test reads live `NANOGATEWAY_VALKEY_URL` to find the test Valkey instance"
+)]
 
 //! Integration tests for `ValkeyBackend`'s clock-skew handling. They run the
 //! real Lua script against a real Valkey (or Redis) and assert that:

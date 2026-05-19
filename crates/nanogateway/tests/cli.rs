@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test runner harness: reads `NEXTEST_BIN_EXE_nanogateway` to locate the binary under test"
+)]
+
 use std::io::Write;
 use std::process::Command;
 

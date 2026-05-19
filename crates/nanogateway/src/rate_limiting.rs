@@ -22,7 +22,8 @@ use axum::body::Body;
 use http::StatusCode;
 use http::header::CONTENT_TYPE;
 use metrics::counter;
-use nanogateway_config::RateLimitingConfig;
+use nanogateway_config::env::valkey::{COMMAND_TIMEOUT_MS, POOL_SIZE, URL};
+use nanogateway_config::{EnvKey, EnvSource, RateLimitingConfig};
 use nanogateway_rate_limiting::backend::BackendError;
 use nanogateway_rate_limiting::backend::valkey::{ValkeyBackend, ValkeyConnectOptions};
 use nanogateway_rate_limiting::{
@@ -30,9 +31,6 @@ use nanogateway_rate_limiting::{
 };
 use thiserror::Error;
 
-const ENV_VALKEY_URL: &str = "NANOGATEWAY_VALKEY_URL";
-const ENV_POOL_SIZE: &str = "NANOGATEWAY_VALKEY_CONNECTION_POOL_SIZE";
-const ENV_COMMAND_TIMEOUT_MS: &str = "NANOGATEWAY_VALKEY_COMMAND_TIMEOUT_MS";
 const DEFAULT_POOL_SIZE: u32 = 10;
 const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 250;
 
@@ -42,10 +40,10 @@ pub type RateLimitRuntime = Arc<RateLimitManager<ValkeyBackend>>;
 #[derive(Debug, Error)]
 pub enum RateLimitInitError {
     #[error("`[rate_limiting] enabled = true` but environment variable `{0}` is not set")]
-    MissingEnvVar(&'static str),
+    MissingEnvVar(EnvKey),
     #[error("invalid `{name}` value: {source}")]
     InvalidEnvVar {
-        name: &'static str,
+        name: EnvKey,
         #[source]
         source: std::num::ParseIntError,
     },
@@ -58,11 +56,12 @@ pub enum RateLimitInitError {
 /// pre- and post-consume hooks entirely.
 pub async fn init(
     config: &RateLimitingConfig,
+    env: &impl EnvSource,
 ) -> Result<Option<RateLimitRuntime>, RateLimitInitError> {
     if !config.enabled {
         return Ok(None);
     }
-    let opts = read_env()?;
+    let opts = read_env(env)?;
     let backend = ValkeyBackend::connect(&opts)
         .await
         .map_err(RateLimitInitError::Connect)?;
@@ -70,24 +69,23 @@ pub async fn init(
     Ok(Some(Arc::new(manager)))
 }
 
-fn read_env() -> Result<ValkeyConnectOptions, RateLimitInitError> {
-    let url = std::env::var(ENV_VALKEY_URL)
-        .map_err(|_| RateLimitInitError::MissingEnvVar(ENV_VALKEY_URL))?;
-    let pool_size = match std::env::var(ENV_POOL_SIZE) {
-        Ok(s) if !s.is_empty() => {
+fn read_env(env: &impl EnvSource) -> Result<ValkeyConnectOptions, RateLimitInitError> {
+    let url = env.get(URL).ok_or(RateLimitInitError::MissingEnvVar(URL))?;
+    let pool_size = match env.get(POOL_SIZE) {
+        Some(s) if !s.is_empty() => {
             s.parse()
                 .map_err(|source| RateLimitInitError::InvalidEnvVar {
-                    name: ENV_POOL_SIZE,
+                    name: POOL_SIZE,
                     source,
                 })?
         }
         _ => DEFAULT_POOL_SIZE,
     };
-    let command_timeout_ms = match std::env::var(ENV_COMMAND_TIMEOUT_MS) {
-        Ok(s) if !s.is_empty() => {
+    let command_timeout_ms = match env.get(COMMAND_TIMEOUT_MS) {
+        Some(s) if !s.is_empty() => {
             s.parse()
                 .map_err(|source| RateLimitInitError::InvalidEnvVar {
-                    name: ENV_COMMAND_TIMEOUT_MS,
+                    name: COMMAND_TIMEOUT_MS,
                     source,
                 })?
         }

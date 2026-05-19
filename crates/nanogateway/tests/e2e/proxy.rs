@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "e2e test reads `OPENAI_API_KEY` to forward to the real provider"
+)]
+
 use super::helpers::{start_gateway, start_mock_upstream, write_mock_provider_config};
 use futures_util::StreamExt;
 

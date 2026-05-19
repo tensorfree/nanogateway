@@ -7,8 +7,8 @@ use http::request::Parts;
 use metrics::counter;
 use nanogateway_aws::{ResolvedAwsCredential, region_from_sigv4_auth_header, sign_request};
 use nanogateway_config::{
-    Config, Credential, CredentialError, CredentialKind, GatewayConfig, ProviderConfig,
-    ResolvedCredentialKind, SpecialRoute, UserIdentifier, is_allowed,
+    Config, Credential, CredentialError, CredentialKind, EnvSource, GatewayConfig, ProviderConfig,
+    ResolvedCredentialKind, SpecialRoute, StdEnvSource, UserIdentifier, is_allowed,
 };
 use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_otel::{
@@ -83,6 +83,7 @@ impl ResolvedProviderCredentials {
 /// bubble up.
 async fn resolve_credential(
     credential: &Credential,
+    env: &(impl EnvSource + Sync),
 ) -> Result<ProviderCredential, Vec<CredentialError>> {
     credential.validate().map_err(|e| vec![e])?;
 
@@ -91,7 +92,7 @@ async fn resolve_credential(
     let mut tried_fallback = false;
 
     while let Some(level) = current {
-        match resolve_kind(&level.kind).await {
+        match resolve_kind(&level.kind, env).await {
             Ok(resolved) => {
                 if tried_fallback {
                     tracing::info!(
@@ -115,21 +116,24 @@ async fn resolve_credential(
     Err(errors)
 }
 
-async fn resolve_kind(kind: &CredentialKind) -> Result<ProviderCredential, Vec<CredentialError>> {
+async fn resolve_kind(
+    kind: &CredentialKind,
+    env: &(impl EnvSource + Sync),
+) -> Result<ProviderCredential, Vec<CredentialError>> {
     match kind {
         CredentialKind::None(n) => Ok(ProviderCredential::Simple(n.resolve())),
         CredentialKind::Bearer(b) => b
-            .resolve()
+            .resolve(env)
             .map(ProviderCredential::Simple)
             .map_err(|e| vec![e]),
         CredentialKind::Header(h) => h
-            .resolve()
+            .resolve(env)
             .map(ProviderCredential::Simple)
             .map_err(|e| vec![e]),
-        CredentialKind::Aws(aws) => nanogateway_aws::resolve(aws)
+        CredentialKind::Aws(aws) => nanogateway_aws::resolve(aws, env)
             .await
             .map(ProviderCredential::Aws),
-        CredentialKind::Gcp(gcp) => nanogateway_gcp::resolve(gcp)
+        CredentialKind::Gcp(gcp) => nanogateway_gcp::resolve(gcp, env)
             .await
             .map(ProviderCredential::Gcp),
     }
@@ -137,11 +141,12 @@ async fn resolve_kind(kind: &CredentialKind) -> Result<ProviderCredential, Vec<C
 
 async fn resolve_provider_credentials(
     provider: &ProviderConfig,
+    env: &(impl EnvSource + Sync),
 ) -> Result<ResolvedProviderCredentials, Vec<CredentialError>> {
     let mut errors = Vec::new();
     let mut default = None;
 
-    match resolve_credential(&provider.credential).await {
+    match resolve_credential(&provider.credential, env).await {
         Ok(resolved) => default = Some(resolved),
         Err(errs) => errors.extend(errs),
     }
@@ -149,7 +154,7 @@ async fn resolve_provider_credentials(
     let mut special_routes = Vec::with_capacity(provider.special_routes.len());
     for special_route in &provider.special_routes {
         match special_route.credential() {
-            Some(credential) => match resolve_credential(credential).await {
+            Some(credential) => match resolve_credential(credential, env).await {
                 Ok(resolved) => special_routes.push(Some(resolved)),
                 Err(errs) => {
                     errors.extend(errs);
@@ -215,9 +220,10 @@ impl AppState {
         let mut errors = Vec::new();
         let mut resolved_credentials = HashMap::new();
         let mut providers_to_remove = Vec::new();
+        let env = StdEnvSource;
 
         for (name, provider) in &config.providers {
-            match resolve_provider_credentials(provider).await {
+            match resolve_provider_credentials(provider, &env).await {
                 Ok(resolved) => {
                     resolved_credentials.insert(name.clone(), resolved);
                 }

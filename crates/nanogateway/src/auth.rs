@@ -21,16 +21,15 @@
 use std::time::Duration;
 
 use moka::sync::Cache;
-use nanogateway_config::AuthConfig;
+use nanogateway_config::env::auth::{
+    ADMIN_API_KEY, POOL_SIZE, POSTGRES_MIGRATIONS_URL, POSTGRES_URL,
+};
+use nanogateway_config::{AuthConfig, EnvKey, EnvSource};
 use secrecy::SecretString;
 use sqlx::postgres::PgPoolOptions;
 use tensorzero_auth::postgres::AuthResult;
 use thiserror::Error;
 
-const ENV_POSTGRES_URL: &str = "NANOGATEWAY_POSTGRES_URL";
-const ENV_POSTGRES_MIGRATIONS_URL: &str = "NANOGATEWAY_POSTGRES_MIGRATIONS_URL";
-const ENV_POOL_SIZE: &str = "NANOGATEWAY_POSTGRES_CONNECTION_POOL_SIZE";
-const ENV_ADMIN_API_KEY: &str = "NANOGATEWAY_ADMIN_API_KEY";
 const DEFAULT_POOL_SIZE: u32 = 10;
 
 /// Live auth state held by the gateway after a successful [`init`].
@@ -52,7 +51,7 @@ pub struct AuthRuntime {
 #[derive(Debug, Error)]
 pub enum AuthInitError {
     #[error("`auth.required = true` but environment variable `{0}` is not set")]
-    MissingEnvVarForProxyAuth(&'static str),
+    MissingEnvVarForProxyAuth(EnvKey),
     #[error(
         "`NANOGATEWAY_ADMIN_API_KEY` is set but `NANOGATEWAY_POSTGRES_URL` is not — \
          the admin `/v1/api_keys` endpoints need a Postgres pool"
@@ -72,30 +71,33 @@ pub enum AuthInitError {
 /// unset. Callers branch on that to skip mounting both the proxy auth
 /// middleware and the admin `/v1/api_keys` routes; the admin listener
 /// still binds for `/metrics`.
-pub async fn init(config: &AuthConfig) -> Result<Option<AuthRuntime>, AuthInitError> {
-    let admin_api_key = match std::env::var(ENV_ADMIN_API_KEY) {
-        Ok(s) if !s.is_empty() => Some(SecretString::from(s)),
+pub async fn init(
+    config: &AuthConfig,
+    env: &impl EnvSource,
+) -> Result<Option<AuthRuntime>, AuthInitError> {
+    let admin_api_key = match env.get(ADMIN_API_KEY) {
+        Some(s) if !s.is_empty() => Some(SecretString::from(s)),
         _ => None,
     };
     if !config.required && admin_api_key.is_none() {
         return Ok(None);
     }
-    let postgres_url = match std::env::var(ENV_POSTGRES_URL) {
-        Ok(s) if !s.is_empty() => s,
+    let postgres_url = match env.get(POSTGRES_URL) {
+        Some(s) if !s.is_empty() => s,
         _ => {
             return Err(if config.required {
-                AuthInitError::MissingEnvVarForProxyAuth(ENV_POSTGRES_URL)
+                AuthInitError::MissingEnvVarForProxyAuth(POSTGRES_URL)
             } else {
                 AuthInitError::AdminKeyWithoutPostgres
             });
         }
     };
-    let postgres_migrations_url = match std::env::var(ENV_POSTGRES_MIGRATIONS_URL) {
-        Ok(s) if !s.is_empty() => s,
+    let postgres_migrations_url = match env.get(POSTGRES_MIGRATIONS_URL) {
+        Some(s) if !s.is_empty() => s,
         _ => postgres_url.clone(),
     };
-    let pool_size = match std::env::var(ENV_POOL_SIZE) {
-        Ok(s) if !s.is_empty() => s.parse().map_err(AuthInitError::InvalidPoolSize)?,
+    let pool_size = match env.get(POOL_SIZE) {
+        Some(s) if !s.is_empty() => s.parse().map_err(AuthInitError::InvalidPoolSize)?,
         _ => DEFAULT_POOL_SIZE,
     };
     let migration_pool = PgPoolOptions::new()
