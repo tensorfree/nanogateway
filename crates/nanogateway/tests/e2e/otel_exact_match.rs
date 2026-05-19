@@ -32,12 +32,13 @@
 //!    canonicalizes the captured spans and compares to the expected tree.
 //!
 //! Requires the relevant provider credentials in the env (`OPENAI_API_KEY`
-//! for the OpenAI test, `ANTHROPIC_API_KEY` for the Anthropic test, an
-//! AWS credential triple — `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`
-//! (+ optionally `AWS_SESSION_TOKEN` / `AWS_PROFILE`) — for the AWS
-//! Bedrock test; forwarded to the gateway so it can authenticate against
-//! the real provider) and Python 3 with the corresponding SDK package
-//! (`openai` / `anthropic` / `boto3`) on `PATH`. In CI the gateway routes
+//! for the OpenAI test, `ANTHROPIC_API_KEY` for the Anthropic test,
+//! `TOGETHER_API_KEY` for the Together test, an AWS credential triple —
+//! `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (+ optionally
+//! `AWS_SESSION_TOKEN` / `AWS_PROFILE`) — for the AWS Bedrock test;
+//! forwarded to the gateway so it can authenticate against the real
+//! provider) and Python 3 with the corresponding SDK package (`openai`,
+//! `anthropic`, `boto3`, `together`) on `PATH`. In CI the gateway routes
 //! outbound provider calls through the caching MITM proxy via
 //! `NANOGATEWAY_E2E_PROXY`, which is already plumbed by
 //! `helpers::nanogateway_bin`.
@@ -674,6 +675,113 @@ async fn test_otel_exact_match_aws_bedrock_converse() {
         ],
         gateway_subpath: "/v1/proxy/aws_bedrock",
         sdk_base_url_env: "BEDROCK_ENDPOINT_URL",
+        expected,
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_otel_exact_match_together_chat() {
+    // Together's Chat Completions API is OpenAI-compatible and rooted at
+    // `/v1/chat/completions` on `api.together.xyz`. The native `together`
+    // SDK appends `/chat/completions` to its `base_url`, so we point it at
+    // `<gateway>/v1/proxy/together/v1` — the builtin `together` provider
+    // routes `/v1/proxy/together/v1/chat/completions` to
+    // `api.together.xyz/v1/chat/completions` with the resolved bearer
+    // token.
+    //
+    // `gen_ai.provider.name` falls through to the TOML key (`together`)
+    // since Together is not in the built-in mapping in `genai_attrs.rs`.
+    let python_path = python_dir().join("together_chat_simple.py");
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.instance.id": "<REDACTED>",
+          "service.name": "nanogateway-otel-e2e",
+          "service.version": "0.0.0",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.31.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway-otel",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/together",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "nanogateway_otel::middleware",
+                "http.request.method": "POST",
+                "http.response.status_code": "200",
+                "http.route": "/v1/proxy/together",
+                "idle_ns": "<REDACTED>",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1",
+                "target": "nanogateway",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/together/v1/chat/completions",
+                "url.query": "",
+                "url.scheme": "http",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "nanogateway/src/proxy.rs",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::proxy",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "together",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "Qwen/Qwen3-235B-A22B-Instruct-2507-tput",
+                    "gen_ai.request.stream": false,
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "Qwen/Qwen3-235B-A22B-Instruct-2507-tput",
+                    "gen_ai.usage.input_tokens": 17,
+                    "gen_ai.usage.output_tokens": 2,
+                    "http.request.method": "POST",
+                    "http.response.status_code": "200",
+                    "idle_ns": "<REDACTED>",
+                    "server.address": "api.together.xyz",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    run_otel_python_exact_match(ExactMatchCase {
+        python_path: &python_path,
+        required_env_vars: &["TOGETHER_API_KEY"],
+        optional_env_vars: &[],
+        gateway_subpath: "/v1/proxy/together/v1",
+        sdk_base_url_env: "TOGETHER_BASE_URL",
         expected,
     })
     .await;
