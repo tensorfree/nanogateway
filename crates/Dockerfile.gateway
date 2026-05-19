@@ -20,5 +20,11 @@ RUN if [ "${PROFILE}" = "dev" ]; then cp -r /src/target/debug /out; else cp -r /
 FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
 WORKDIR /app
 COPY --from=builder /out/nanogateway /usr/local/bin/nanogateway
+# Static musl busybox from the official image gives the distroless runtime
+# the applets (`wget`) needed for the HEALTHCHECK below, without pulling in
+# any extra shared-library dependencies.
+COPY --from=busybox:musl /bin/busybox /bin/busybox
 EXPOSE 3000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["/bin/busybox", "wget", "-q", "-O", "/dev/null", "http://localhost:3000/health"]
 ENTRYPOINT ["/usr/local/bin/nanogateway"]

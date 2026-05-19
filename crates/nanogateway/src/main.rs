@@ -155,6 +155,11 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
         proxy_router =
             proxy_router.layer(from_fn_with_state(auth_state, tensorzero_auth_middleware));
     }
+    // Registered *after* the auth layer so liveness probes don't require
+    // a Bearer token when `auth.required = true`. Axum's `Router::layer`
+    // only wraps routes registered before the call, so routes added in
+    // afterwards are skipped by the auth middleware.
+    let proxy_router = proxy_router.route("/health", axum::routing::get(|| async { "OK" }));
     let app = proxy_router
         // Accept encoded requests and transparently decompress them.
         // Supported encodings: gzip, br, zstd.

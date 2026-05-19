@@ -2,7 +2,9 @@
 //!
 //! - [`router`] — the public proxy router served on `--bind-address`.
 //!   Requests are forwarded to upstream providers via
-//!   [`crate::proxy::proxy_handler`].
+//!   [`crate::proxy::proxy_handler`]. The unauthenticated `/health`
+//!   liveness route is added separately in `main.rs` after the auth
+//!   middleware so liveness probes don't require a Bearer token.
 //! - [`admin_router`] — the admin REST API served on `--admin-bind-address`.
 //!   Always exposes `GET /metrics` unauthenticated. Adds the `/v1/api_keys`
 //!   routes from [`crate::admin`], gated by [`crate::admin::admin_auth_middleware`],
