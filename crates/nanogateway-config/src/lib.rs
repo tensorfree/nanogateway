@@ -130,6 +130,15 @@ pub struct ProviderConfig {
     pub region_allowlist: Option<Vec<LiteralOrRegex>>,
     #[serde(default)]
     pub region_denylist: Option<Vec<LiteralOrRegex>>,
+    /// Optional default region for this provider. Used only as a fallback
+    /// when neither the URL `region_capture_group` nor the inbound SigV4
+    /// `Authorization` header yields a region. Only valid on providers whose
+    /// special routes are all region-compatible (AWS Bedrock variants) —
+    /// validated at startup. Must also satisfy `region_allowlist`/
+    /// `region_denylist` if set. An explicit empty string is rejected at load
+    /// time — omit the field instead.
+    #[serde(default, deserialize_with = "deserialize_non_empty_optional_string")]
+    pub default_region: Option<String>,
     #[serde(default)]
     pub route_allowlist: Option<Vec<LiteralOrRegex>>,
     #[serde(default)]
@@ -628,14 +637,16 @@ impl Config {
         routing::validate_routing(&config.gateway, &config.providers, &config.routing)
             .map_err(|e| ConfigError::Routing(path.to_path_buf(), e))?;
 
-        // Providers with region_allowlist/denylist may only configure
-        // region-compatible special routes (AWS Bedrock variants). A non-AWS
-        // special route on such a provider would silently bypass the region
-        // check, so reject the config at load time.
+        // Providers with region_allowlist/denylist or a `default_region` may
+        // only configure region-compatible special routes (AWS Bedrock
+        // variants). A non-AWS special route on such a provider would silently
+        // bypass the region check, so reject the config at load time. The
+        // `default_region`, if set, must also satisfy any allow/denylist.
         for (name, provider) in &config.providers {
             let has_region_list =
                 provider.region_allowlist.is_some() || provider.region_denylist.is_some();
-            if !has_region_list {
+            let has_default_region = provider.default_region.is_some();
+            if !has_region_list && !has_default_region {
                 continue;
             }
             for route in &provider.special_routes {
@@ -646,6 +657,19 @@ impl Config {
                         route_kind: route.kind(),
                     });
                 }
+            }
+            if let Some(region) = provider.default_region.as_deref()
+                && !is_allowed(
+                    region,
+                    provider.region_allowlist.as_deref(),
+                    provider.region_denylist.as_deref(),
+                )
+            {
+                return Err(ConfigError::ProviderDefaultRegionRejected {
+                    path: path.to_path_buf(),
+                    provider: name.to_string(),
+                    region: region.to_owned(),
+                });
             }
         }
 
@@ -737,12 +761,20 @@ pub enum ConfigError {
     #[error("invalid `[routing]` in config file {0}: {1}")]
     Routing(std::path::PathBuf, String),
     #[error(
-        "provider `{provider}` in {path} sets `region_allowlist`/`region_denylist` but has a special route of type `{route_kind:?}` which does not support region checks"
+        "provider `{provider}` in {path} sets `region_allowlist`/`region_denylist`/`default_region` but has a special route of type `{route_kind:?}` which does not support region checks"
     )]
     ProviderRegionIncompatibleRoute {
         path: std::path::PathBuf,
         provider: String,
         route_kind: SpecialRouteKind,
+    },
+    #[error(
+        "provider `{provider}` in {path} sets `default_region = \"{region}\"` which is rejected by the provider's `region_allowlist`/`region_denylist`"
+    )]
+    ProviderDefaultRegionRejected {
+        path: std::path::PathBuf,
+        provider: String,
+        region: String,
     },
 }
 
@@ -1471,6 +1503,91 @@ mod tests {
         );
         let err = Config::from_file(tmp.path()).unwrap_err();
         assert!(matches!(err, ConfigError::SpecialRoutes(..)));
+    }
+
+    #[test]
+    fn test_default_region_accepted_on_aws_bedrock_provider() {
+        let tmp = write_temp_config(
+            r#"
+            [providers.aws_bedrock]
+            default_region = "us-east-1"
+            "#,
+        );
+        let cfg = Config::from_file(tmp.path()).expect("parse config").config;
+        let bedrock = &cfg.providers["aws_bedrock"];
+        assert_eq!(bedrock.default_region.as_deref(), Some("us-east-1"));
+    }
+
+    #[test]
+    fn test_default_region_rejected_on_non_region_compatible_provider() {
+        // openai provider's defaults include openai_v1_chat_completions, which
+        // is not region-compatible. Adding a default region must error.
+        let tmp = write_temp_config(
+            r#"
+            [providers.openai]
+            default_region = "us-east-1"
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::ProviderRegionIncompatibleRoute { ref provider, .. }
+                    if provider == "openai"
+            ),
+            "expected ProviderRegionIncompatibleRoute, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_default_region_rejected_when_outside_allowlist() {
+        let tmp = write_temp_config(
+            r#"
+            [providers.aws_bedrock]
+            default_region = "us-west-2"
+            region_allowlist = ["us-east-1"]
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::ProviderDefaultRegionRejected { ref region, .. }
+                if region == "us-west-2"
+        ));
+    }
+
+    #[test]
+    fn test_default_region_rejected_when_in_denylist() {
+        let tmp = write_temp_config(
+            r#"
+            [providers.aws_bedrock]
+            default_region = "us-east-1"
+            region_denylist = ["us-east-1"]
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::ProviderDefaultRegionRejected { ref region, .. }
+                if region == "us-east-1"
+        ));
+    }
+
+    #[test]
+    fn test_default_region_empty_string_rejected() {
+        // `Some("")` is meaningless and would resolve to an empty AWS signing
+        // region, producing malformed upstream hostnames. Reject at load time.
+        let tmp = write_temp_config(
+            r#"
+            [providers.aws_bedrock]
+            default_region = ""
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("non-empty"),
+            "expected non-empty-string error, got: {err}"
+        );
     }
 
     /// Pins the snake_case spelling of `SpecialRouteKind` to the same set of

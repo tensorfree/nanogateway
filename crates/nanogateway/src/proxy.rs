@@ -730,14 +730,16 @@ pub async fn proxy_handler(
         .get(provider_name)
         .map(|creds| creds.for_request(matched_special_route_index));
 
-    // For AWS credentials, derive the upstream region from two possible
-    // sources and reconcile them:
+    // For AWS credentials, derive the upstream region from up to three
+    // sources, in precedence order:
     //   1. A named regex capture group in the matched `special_route`'s URL
     //      pattern (`region_capture_group`).
     //   2. The inbound SigV4 `Authorization` header's credential scope.
+    //   3. The provider's configured `default_region` (fallback).
     //
-    // If both produce a region they must match. If only one produces a region
-    // we use it. If neither does, AWS providers cannot proceed.
+    // If both (1) and (2) produce a region they must match. The default region
+    // is used only when neither (1) nor (2) yields one. If none of the three
+    // produce a region, AWS providers cannot proceed.
     let route_region: Option<&str> = matched_special_route_index.and_then(|idx| {
         let sr = &provider.special_routes[idx];
         sr.region_capture_group()
@@ -762,12 +764,15 @@ pub async fn proxy_handler(
                 }
                 (Some(r), _) => Some(r.to_owned()),
                 (None, Some(h)) => Some(h),
-                (None, None) => {
-                    return Ok(error_response(
-                        StatusCode::BAD_REQUEST,
-                        "AWS providers require either a SigV4 `Authorization: AWS4-HMAC-SHA256 ...` header on the inbound request or a `region_capture_group` URL match\n",
-                    ));
-                }
+                (None, None) => match provider.default_region.as_deref() {
+                    Some(r) => Some(r.to_owned()),
+                    None => {
+                        return Ok(error_response(
+                            StatusCode::BAD_REQUEST,
+                            "AWS providers require a SigV4 `Authorization: AWS4-HMAC-SHA256 ...` header on the inbound request, a `region_capture_group` URL match, or a `default_region` on the provider\n",
+                        ));
+                    }
+                },
             }
         }
         _ => None,

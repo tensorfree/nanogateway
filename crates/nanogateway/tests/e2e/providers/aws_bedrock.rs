@@ -332,3 +332,48 @@ async fn test_aws_bedrock_rejects_missing_authorization() {
         "expected error mentioning SigV4, got: {body}"
     );
 }
+
+// --- `default_region` on the provider: used when no URL/header region ---
+
+#[tokio::test]
+async fn test_aws_bedrock_default_region_used_without_sigv4() {
+    // Configure the provider with a `default_region` and no
+    // `region_capture_group` on its routes. With no inbound SigV4
+    // Authorization header, the gateway must resolve the region from the
+    // provider default, re-sign upstream with its real creds, and return
+    // AWS Bedrock's successful Converse response.
+    let config_toml = r#"
+        [providers.aws_bedrock]
+        default_region = "us-east-1"
+        "#;
+    let cfg = write_config(config_toml);
+    let env_vars: Vec<(String, String)> = AWS_ENV_VARS
+        .iter()
+        .filter_map(|key| std::env::var(key).ok().map(|val| (key.to_string(), val)))
+        .collect();
+    let env_refs: Vec<(&str, &str)> = env_vars
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let gw = start_gateway(Some(cfg.path()), env_refs);
+
+    let resp = http_client()
+        .post(gw.url(&format!(
+            "/v1/proxy/aws_bedrock/model/{BEDROCK_MODEL}/converse"
+        )))
+        .header("Content-Type", "application/json")
+        .body(
+            r#"{"messages":[{"role":"user","content":[{"text":"What is the capital of Japan? Reply in one word."}]}]}"#,
+        )
+        .send()
+        .await
+        .expect("request failed");
+
+    let status = resp.status();
+    let body = resp.text().await.expect("read body");
+    assert_eq!(status, 200, "body: {body}");
+    assert!(
+        body.to_ascii_lowercase().contains("tokyo"),
+        "response did not mention Tokyo: {body}"
+    );
+}
