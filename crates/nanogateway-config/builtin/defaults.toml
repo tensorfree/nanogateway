@@ -49,6 +49,13 @@ special_routes = [
     { type = "openai_v1_responses", route = "/v1/responses" },
 ]
 
+[providers.openrouter]
+hostname = "openrouter.ai"
+credential = { type = "bearer", source = "env::OPENROUTER_API_KEY" }
+special_routes = [
+    { type = "openai_v1_chat_completions", route = "/api/v1/chat/completions" },
+]
+
 [providers.together]
 hostname = "api.together.xyz"
 credential = { type = "bearer", source = "env::TOGETHER_API_KEY" }

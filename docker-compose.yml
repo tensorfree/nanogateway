@@ -12,6 +12,7 @@ services:
     environment:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       FIREWORKS_API_KEY: ${FIREWORKS_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       TOGETHER_API_KEY: ${TOGETHER_API_KEY:-}
@@ -126,7 +127,7 @@ services:
   # (read-old-write-new | read-only | read-write).
   provider-proxy:
     profiles: ["provider-proxy"]
-    image: tensorzero/provider-proxy:sha-fc38d31fbb64e7c209cfb632495c9f682151de87
+    image: tensorzero/provider-proxy:sha-e2bde73cf96b4bf8331a1eb52e4ffc666c74c581
     user: "${DOCKER_UID:-1000}:${DOCKER_GID:-1000}"
     volumes:
       - ./ci/provider-proxy-cache:/app/ci/provider-proxy-cache
@@ -136,6 +137,11 @@ services:
         "/app/ci/provider-proxy-cache",
         "--mode",
         "${PROVIDER_PROXY_CACHE_MODE:-read-old-write-new}",
+        # Don't reject openrouter.ai requests for missing
+        # `X-Title: TensorZero` / `HTTP-Referer: https://www.tensorzero.com/`
+        # headers — nanogateway is its own product and doesn't tag itself
+        # as TensorZero on the wire.
+        "--check-openrouter-headers=false",
       ]
     healthcheck:
       start_period: 10s

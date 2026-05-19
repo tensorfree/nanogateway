@@ -33,15 +33,16 @@
 //!
 //! Requires the relevant provider credentials in the env (`OPENAI_API_KEY`
 //! for the OpenAI test, `ANTHROPIC_API_KEY` for the Anthropic test,
-//! `FIREWORKS_API_KEY` for the Fireworks test, `TOGETHER_API_KEY` for
-//! the Together test, an AWS credential triple —
-//! `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (+ optionally
-//! `AWS_SESSION_TOKEN` / `AWS_PROFILE`) — for the AWS Bedrock test;
-//! forwarded to the gateway so it can authenticate against the real
-//! provider) and Python 3 with the corresponding SDK package (`openai`,
-//! `anthropic`, `boto3`, `fireworks-ai`, `together`) on `PATH`. In CI
-//! the gateway routes outbound provider calls through the caching MITM
-//! proxy via
+//! `OPENROUTER_API_KEY` for the OpenRouter test, `FIREWORKS_API_KEY` for
+//! the Fireworks test, `TOGETHER_API_KEY` for the Together test, an AWS
+//! credential triple — `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (+
+//! optionally `AWS_SESSION_TOKEN` / `AWS_PROFILE`) — for the AWS Bedrock
+//! test; forwarded to the gateway so it can authenticate against the
+//! real provider) and Python 3 with the corresponding SDK package
+//! (`openai`, `anthropic`, `boto3`, `fireworks-ai`, `together`) on
+//! `PATH`. The OpenRouter test reuses the `openai` SDK since OpenRouter
+//! speaks the OpenAI wire format. In CI the gateway routes outbound
+//! provider calls through the caching MITM proxy via
 //! `NANOGATEWAY_E2E_PROXY`, which is already plumbed by
 //! `helpers::nanogateway_bin`.
 
@@ -346,13 +347,24 @@ async fn run_otel_python_exact_match(case: ExactMatchCase<'_>) {
     })
     .await
     .expect("python task panicked");
-    assert!(
-        py_output.status.success(),
-        "python script failed (status {:?})\nstdout: {}\nstderr: {}",
-        py_output.status,
-        String::from_utf8_lossy(&py_output.stdout),
-        String::from_utf8_lossy(&py_output.stderr),
-    );
+    if !py_output.status.success() {
+        // Dump the gateway subprocess's captured logs so panics show the
+        // server-side context (e.g. why a route 404'd) instead of just the
+        // SDK's terse status code.
+        let (gw_stdout, gw_stderr) = gw.captured_output();
+        panic!(
+            "python script failed (status {:?})\n\
+             --- python stdout ---\n{}\n\
+             --- python stderr ---\n{}\n\
+             --- gateway stdout ---\n{}\n\
+             --- gateway stderr ---\n{}",
+            py_output.status,
+            String::from_utf8_lossy(&py_output.stdout),
+            String::from_utf8_lossy(&py_output.stderr),
+            gw_stdout.join("\n"),
+            gw_stderr.join("\n"),
+        );
+    }
 
     // SIGTERM the gateway and wait for it to drain the OTLP batch.
     // `spawn_blocking` mirrors the pattern in `otel.rs` — keeps the test
@@ -932,6 +944,128 @@ async fn test_otel_exact_match_together_chat() {
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/together/v1",
         sdk_base_url_env: "TOGETHER_BASE_URL",
+        extra_masked_attributes: &[],
+        expected,
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_otel_exact_match_openrouter_chat() {
+    // OpenRouter speaks the OpenAI chat-completions wire format, so the
+    // `openai` Python SDK works unchanged — we just point it at the
+    // gateway. The OpenAI SDK appends `/chat/completions` to its
+    // `base_url`, and OpenRouter's route sits under `/api/v1/` (not
+    // `/v1/` like OpenAI), so the base URL is
+    // `<gateway>/v1/proxy/openrouter/api/v1`. The `/v1/proxy/` prefix is
+    // the public-router scope introduced by #205; the builtin
+    // `openrouter` provider routes
+    // `/v1/proxy/openrouter/api/v1/chat/completions` to
+    // `openrouter.ai/api/v1/chat/completions` with the resolved bearer
+    // token.
+    //
+    // The model is supplied as `openai/gpt-4o-mini` — OpenRouter's
+    // namespaced identifier for OpenAI's gpt-4o-mini. `gen_ai.provider.name`
+    // falls through to the TOML key (`openrouter`) since there's no entry
+    // in the built-in `provider_name_for` mapping for it.
+    //
+    // The Python script pins OpenRouter to the OpenAI backend via the
+    // request body's `provider` field (see the script's comment). Without
+    // pinning, OpenRouter routes the same request between multiple
+    // OpenAI-compatible hosts whose tokenizers disagree by ±1 on
+    // `output_tokens` even at T=0, which would flake the exact-match
+    // assertion locally without the CI MITM cache.
+    let python_path = python_dir().join("openrouter_chat_simple.py");
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.instance.id": "<REDACTED>",
+          "service.name": "nanogateway-otel-e2e",
+          "service.version": "0.0.0",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.31.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway-otel",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/openrouter",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "nanogateway_otel::middleware",
+                "http.request.method": "POST",
+                "http.response.status_code": "200",
+                "http.route": "/v1/proxy/openrouter",
+                "idle_ns": "<REDACTED>",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1",
+                "target": "nanogateway",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/openrouter/api/v1/chat/completions",
+                "url.query": "",
+                "url.scheme": "http",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "nanogateway/src/upstream.rs",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello from the exact-match test.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello! How can I assist you today?\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "openrouter",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "openai/gpt-4o-mini",
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "openai/gpt-4o-mini",
+                    "gen_ai.usage.cache_read.input_tokens": 0,
+                    "gen_ai.usage.input_tokens": 14,
+                    "gen_ai.usage.output_tokens": 9,
+                    "gen_ai.usage.reasoning.output_tokens": 0,
+                    "http.request.method": "POST",
+                    "http.response.status_code": "200",
+                    "idle_ns": "<REDACTED>",
+                    "server.address": "openrouter.ai",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    run_otel_python_exact_match(ExactMatchCase {
+        python_path: &python_path,
+        required_env_vars: &["OPENROUTER_API_KEY"],
+        optional_env_vars: &[],
+        gateway_subpath: "/v1/proxy/openrouter/api/v1",
+        sdk_base_url_env: "OPENROUTER_BASE_URL",
         extra_masked_attributes: &[],
         expected,
     })

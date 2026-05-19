@@ -9,6 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 
 use axum::Json;
 use axum::body::Body;
@@ -80,6 +81,8 @@ pub struct GatewayProcess {
     child: Child,
     port: u16,
     admin_port: u16,
+    captured_stdout: Arc<Mutex<Vec<String>>>,
+    captured_stderr: Arc<Mutex<Vec<String>>>,
 }
 
 impl GatewayProcess {
@@ -89,6 +92,16 @@ impl GatewayProcess {
 
     pub fn admin_url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.admin_port)
+    }
+
+    /// Snapshot of the gateway subprocess's captured stdout/stderr lines so
+    /// far. The background drainer threads append into a shared buffer;
+    /// callers (typically test failure paths) use this to dump diagnostic
+    /// output that would otherwise be silently discarded.
+    pub fn captured_output(&self) -> (Vec<String>, Vec<String>) {
+        let stdout = self.captured_stdout.lock().unwrap().clone();
+        let stderr = self.captured_stderr.lock().unwrap().clone();
+        (stdout, stderr)
     }
 
     /// Send SIGTERM and block until the gateway exits. Used by tests that
@@ -155,7 +168,11 @@ pub fn start_gateway(
 
     let mut child = cmd.spawn().expect("failed to spawn gateway");
     let stdout = child.stdout.take().expect("stdout");
+    let stderr = child.stderr.take().expect("stderr");
     let reader = BufReader::new(stdout);
+
+    let captured_stdout: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_stderr: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
     let mut port = None;
     let mut admin_port = None;
@@ -168,6 +185,7 @@ pub fn start_gateway(
         } else if let Some(rest) = line.split_once("admin API listening on ") {
             admin_port = parse_port_from_addr(rest.1);
         }
+        captured_stdout.lock().unwrap().push(line);
         if port.is_some() && admin_port.is_some() {
             break;
         }
@@ -180,13 +198,28 @@ pub fn start_gateway(
     let admin_port = admin_port.expect("gateway did not log admin listening address");
 
     // Drain remaining stdout in a background thread to prevent the gateway
-    // from blocking on stdout writes when the pipe buffer fills up.
-    std::thread::spawn(move || for _ in lines {});
+    // from blocking on stdout writes when the pipe buffer fills up. Capture
+    // lines into the shared buffer so test failures can dump them later
+    // (the gateway logs tracing output to stdout at RUST_LOG=info).
+    let stdout_buf = Arc::clone(&captured_stdout);
+    std::thread::spawn(move || {
+        for line in lines.map_while(Result::ok) {
+            stdout_buf.lock().unwrap().push(line);
+        }
+    });
+    let stderr_buf = Arc::clone(&captured_stderr);
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            stderr_buf.lock().unwrap().push(line);
+        }
+    });
 
     GatewayProcess {
         child,
         port,
         admin_port,
+        captured_stdout,
+        captured_stderr,
     }
 }
 

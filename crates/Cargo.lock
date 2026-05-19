@@ -3531,8 +3531,8 @@ dependencies = [
 
 [[package]]
 name = "reqwest-sse-stream"
-version = "2026.5.0"
-source = "git+https://github.com/tensorzero/tensorzero?rev=6e20b54f00872e19f8d4e8bf56f721ab9f73f117#6e20b54f00872e19f8d4e8bf56f721ab9f73f117"
+version = "2026.5.2"
+source = "git+https://github.com/tensorzero/tensorzero?rev=e2bde73cf96b4bf8331a1eb52e4ffc666c74c581#e2bde73cf96b4bf8331a1eb52e4ffc666c74c581"
 dependencies = [
  "async-stream",
  "futures",
@@ -4434,8 +4434,8 @@ dependencies = [
 
 [[package]]
 name = "tensorzero-auth"
-version = "2026.5.0"
-source = "git+https://github.com/tensorzero/tensorzero?rev=6e20b54f00872e19f8d4e8bf56f721ab9f73f117#6e20b54f00872e19f8d4e8bf56f721ab9f73f117"
+version = "2026.5.2"
+source = "git+https://github.com/tensorzero/tensorzero?rev=e2bde73cf96b4bf8331a1eb52e4ffc666c74c581#e2bde73cf96b4bf8331a1eb52e4ffc666c74c581"
 dependencies = [
  "axum",
  "chrono",
@@ -4455,8 +4455,8 @@ dependencies = [
 
 [[package]]
 name = "tensorzero-http"
-version = "2026.5.0"
-source = "git+https://github.com/tensorzero/tensorzero?rev=6e20b54f00872e19f8d4e8bf56f721ab9f73f117#6e20b54f00872e19f8d4e8bf56f721ab9f73f117"
+version = "2026.5.2"
+source = "git+https://github.com/tensorzero/tensorzero?rev=e2bde73cf96b4bf8331a1eb52e4ffc666c74c581#e2bde73cf96b4bf8331a1eb52e4ffc666c74c581"
 dependencies = [
  "bytes",
  "chrono",
@@ -4479,8 +4479,8 @@ dependencies = [
 
 [[package]]
 name = "tensorzero-overhead"
-version = "2026.5.0"
-source = "git+https://github.com/tensorzero/tensorzero?rev=6e20b54f00872e19f8d4e8bf56f721ab9f73f117#6e20b54f00872e19f8d4e8bf56f721ab9f73f117"
+version = "2026.5.2"
+source = "git+https://github.com/tensorzero/tensorzero?rev=e2bde73cf96b4bf8331a1eb52e4ffc666c74c581#e2bde73cf96b4bf8331a1eb52e4ffc666c74c581"
 dependencies = [
  "http 1.4.0",
  "metrics",

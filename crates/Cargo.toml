@@ -55,12 +55,12 @@ regex = "1"
 secrecy = "0.10"
 axum = "0.8"
 reqwest = { version = "0.13", features = ["json", "stream", "gzip", "brotli", "zstd", "deflate"] }
-tensorzero-http = { git = "https://github.com/tensorzero/tensorzero", rev = "6e20b54f00872e19f8d4e8bf56f721ab9f73f117" }
-tensorzero-overhead = { git = "https://github.com/tensorzero/tensorzero", rev = "6e20b54f00872e19f8d4e8bf56f721ab9f73f117" }
+tensorzero-http = { git = "https://github.com/tensorzero/tensorzero", rev = "e2bde73cf96b4bf8331a1eb52e4ffc666c74c581" }
+tensorzero-overhead = { git = "https://github.com/tensorzero/tensorzero", rev = "e2bde73cf96b4bf8331a1eb52e4ffc666c74c581" }
 # Auth — keep `sqlx` feature set + `chrono` / `moka` versions in lockstep with
 # the upstream `tensorzero/tensorzero` workspace, since `tensorzero-auth` is
 # pulled in as a git dep and feature unification crosses workspaces.
-tensorzero-auth = { git = "https://github.com/tensorzero/tensorzero", rev = "6e20b54f00872e19f8d4e8bf56f721ab9f73f117" }
+tensorzero-auth = { git = "https://github.com/tensorzero/tensorzero", rev = "e2bde73cf96b4bf8331a1eb52e4ffc666c74c581" }
 
 serde_json = "1"
 socket2 = { version = "0.5", features = ["all"] }

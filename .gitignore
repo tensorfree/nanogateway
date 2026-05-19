@@ -6,6 +6,14 @@
 
 .claude/worktrees
 .claude/settings.local.json
+# Plugin/agent bootstrap caches written into the repo by the active
+# Claude session (e.g. the lean4-skills plugin's tools/ + docs/). Not
+# part of this Rust gateway project — ignore so they don't end up in
+# PRs.
+.claude/docs/
+.claude/tools/
+.claude/scheduled_tasks.lock
+crates/.claude/
 
 # Local GCP service-account JSON for docker-compose tests; matches the
 # default mount source in docker-compose.yml.
