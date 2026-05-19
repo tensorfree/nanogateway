@@ -38,5 +38,14 @@ hostname = "api.openai.com"
 credential = { type = "bearer", source = "env::OPENAI_API_KEY" }
 special_routes = [
     { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
+    { type = "openai_v1_embeddings", route = "/v1/embeddings" },
     { type = "openai_v1_responses", route = "/v1/responses" },
+]
+
+[providers.together]
+hostname = "api.together.xyz"
+credential = { type = "bearer", source = "env::TOGETHER_API_KEY" }
+special_routes = [
+    { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
+    { type = "openai_v1_embeddings", route = "/v1/embeddings" },
 ]

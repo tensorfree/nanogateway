@@ -1,8 +1,8 @@
 //! GCP credential resolution for nanogateway.
 //!
 //! Thin wrapper over `google-cloud-auth`'s Application Default Credentials
-//! chain. For a `Credential::Gcp` config, this crate builds a cached
-//! `Credentials` handle; per request we call `prepare_headers()` to fetch the
+//! chain. For a [`GcpCredential`] config, [`resolve`] builds a cached
+//! `Credentials` handle; per request we call [`prepare_headers`] to fetch the
 //! authorization headers (cache-hot once the token is warmed).
 
 use google_cloud_auth::credentials::{
@@ -11,13 +11,13 @@ use google_cloud_auth::credentials::{
 };
 use http::{Extensions, HeaderMap};
 use nanogateway_config::{
-    Credential, CredentialError, CredentialSource, GcpCredential, LiteralOrCredentialSource,
+    CredentialError, CredentialSource, EnvSource, GcpCredential, LiteralOrCredentialSource,
+    env::gcp::QUOTA_PROJECT,
 };
 use serde_json::Value;
 use std::path::Path;
 
 const DEFAULT_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
-const GOOGLE_CLOUD_QUOTA_PROJECT_VAR: &str = "GOOGLE_CLOUD_QUOTA_PROJECT";
 
 /// A resolved GCP credential: a cached `Credentials` handle whose `.headers()`
 /// returns the auth headers to merge into an outbound request.
@@ -26,27 +26,23 @@ pub struct ResolvedGcpCredential {
     credentials: Credentials,
 }
 
-/// Resolve a `Credential::Gcp` into a `ResolvedGcpCredential`.
+/// Resolve a [`GcpCredential`] into a [`ResolvedGcpCredential`].
 ///
 /// Startup validation: after building, this calls `.headers()` once to force
 /// the first token fetch. Any failure aborts startup with a clear error rather
 /// than deferring it to the first request. Off-GCP metadata-server fallback
 /// may block up to ~30 s when ADC is misconfigured; treat this as the "fail
 /// loudly at boot" signal.
-pub async fn resolve_gcp_credential(
-    credential: &Credential,
+///
+/// Chain walking (the `Credential::fallback` field) is handled by the caller.
+pub async fn resolve(
+    gcp: &GcpCredential,
+    env: &impl EnvSource,
 ) -> Result<ResolvedGcpCredential, Vec<CredentialError>> {
-    let Credential::Gcp(gcp) = credential else {
-        return Err(vec![CredentialError::GcpResolve(
-            "expected Credential::Gcp variant".to_owned(),
-        )]);
-    };
-
     let quota_project = resolve_quota_project(
-        std::env::var(GOOGLE_CLOUD_QUOTA_PROJECT_VAR)
-            .ok()
-            .as_deref(),
+        env.get(QUOTA_PROJECT).as_deref(),
         gcp.quota_project.as_ref(),
+        env,
     )?;
 
     let credentials = build_credentials(gcp, quota_project).map_err(|e| vec![e])?;
@@ -202,6 +198,7 @@ fn build_from_file(
 fn resolve_quota_project(
     env_value: Option<&str>,
     config: Option<&LiteralOrCredentialSource>,
+    env: &impl EnvSource,
 ) -> Result<Option<String>, Vec<CredentialError>> {
     if let Some(v) = env_value
         && !v.is_empty()
@@ -209,23 +206,29 @@ fn resolve_quota_project(
         return Ok(Some(v.to_owned()));
     }
     match config {
-        Some(src) => Ok(Some(resolve_literal_or_env(src)?)),
+        Some(src) => Ok(Some(resolve_literal_or_env(src, env)?)),
         None => Ok(None),
     }
 }
 
-fn resolve_literal_or_env(src: &LiteralOrCredentialSource) -> Result<String, Vec<CredentialError>> {
+fn resolve_literal_or_env(
+    src: &LiteralOrCredentialSource,
+    env: &impl EnvSource,
+) -> Result<String, Vec<CredentialError>> {
     match src {
         LiteralOrCredentialSource::Literal(v) => Ok(v.clone()),
         LiteralOrCredentialSource::Env(var_name) => {
-            resolve_env(&CredentialSource::Env(var_name.clone()))
+            resolve_env(&CredentialSource::Env(var_name.clone()), env)
         }
     }
 }
 
-fn resolve_env(source: &CredentialSource) -> Result<String, Vec<CredentialError>> {
+fn resolve_env(
+    source: &CredentialSource,
+    env: &impl EnvSource,
+) -> Result<String, Vec<CredentialError>> {
     match source {
-        CredentialSource::Env(var_name) => std::env::var(var_name).map_err(|_| {
+        CredentialSource::Env(var_name) => env.get_dynamic(var_name).ok_or_else(|| {
             vec![CredentialError::EnvVarNotFound {
                 var_name: var_name.clone(),
             }]
@@ -246,21 +249,29 @@ mod tests {
     use std::path::PathBuf;
     use tempfile::NamedTempFile;
 
-    #[tokio::test]
-    async fn test_resolve_rejects_non_gcp_variant() {
-        let cred = Credential::None;
-        let err = resolve_gcp_credential(&cred).await.unwrap_err();
-        assert!(matches!(err.as_slice(), [CredentialError::GcpResolve(_)]));
+    /// `EnvSource` whose lookups always return `None`. The `_resolve_quota_project_*`
+    /// tests want behavior identical to a process with the relevant vars unset;
+    /// `_test_resolve_quota_project_env_missing` wants the `Env(_)` source to fail
+    /// because the var is unset (rather than depending on the surrounding shell).
+    struct EmptyEnv;
+
+    impl EnvSource for EmptyEnv {
+        fn get(&self, _: nanogateway_config::EnvKey) -> Option<String> {
+            None
+        }
+        fn get_dynamic(&self, _: &str) -> Option<String> {
+            None
+        }
     }
 
     #[tokio::test]
     async fn test_resolve_missing_credentials_file() {
-        let cred = Credential::Gcp(GcpCredential {
+        let gcp = GcpCredential {
             credentials_file: Some(PathBuf::from("/nonexistent/path/to/gcp.json")),
             scopes: None,
             quota_project: None,
-        });
-        let err = resolve_gcp_credential(&cred).await.unwrap_err();
+        };
+        let err = resolve(&gcp, &EmptyEnv).await.unwrap_err();
         match err.as_slice() {
             [CredentialError::GcpResolve(msg)] => {
                 assert!(msg.contains("/nonexistent"), "unexpected msg: {msg}");
@@ -273,12 +284,12 @@ mod tests {
     async fn test_resolve_malformed_json() {
         let mut f = NamedTempFile::new().expect("tempfile");
         std::io::Write::write_all(&mut f, b"{ not json").expect("write");
-        let cred = Credential::Gcp(GcpCredential {
+        let gcp = GcpCredential {
             credentials_file: Some(f.path().to_path_buf()),
             scopes: None,
             quota_project: None,
-        });
-        let err = resolve_gcp_credential(&cred).await.unwrap_err();
+        };
+        let err = resolve(&gcp, &EmptyEnv).await.unwrap_err();
         match err.as_slice() {
             [CredentialError::GcpResolve(msg)] => {
                 assert!(msg.contains("parsing"), "unexpected msg: {msg}");
@@ -291,12 +302,12 @@ mod tests {
     async fn test_resolve_missing_type_field() {
         let mut f = NamedTempFile::new().expect("tempfile");
         std::io::Write::write_all(&mut f, b"{\"foo\": \"bar\"}").expect("write");
-        let cred = Credential::Gcp(GcpCredential {
+        let gcp = GcpCredential {
             credentials_file: Some(f.path().to_path_buf()),
             scopes: None,
             quota_project: None,
-        });
-        let err = resolve_gcp_credential(&cred).await.unwrap_err();
+        };
+        let err = resolve(&gcp, &EmptyEnv).await.unwrap_err();
         match err.as_slice() {
             [CredentialError::GcpResolve(msg)] => {
                 assert!(msg.contains("`type`"), "unexpected msg: {msg}");
@@ -309,12 +320,12 @@ mod tests {
     async fn test_resolve_unknown_type_field() {
         let mut f = NamedTempFile::new().expect("tempfile");
         std::io::Write::write_all(&mut f, b"{\"type\": \"api_key\"}").expect("write");
-        let cred = Credential::Gcp(GcpCredential {
+        let gcp = GcpCredential {
             credentials_file: Some(f.path().to_path_buf()),
             scopes: None,
             quota_project: None,
-        });
-        let err = resolve_gcp_credential(&cred).await.unwrap_err();
+        };
+        let err = resolve(&gcp, &EmptyEnv).await.unwrap_err();
         match err.as_slice() {
             [CredentialError::GcpResolve(msg)] => {
                 assert!(
@@ -328,14 +339,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_resolve_quota_project_env_missing() {
-        let cred = Credential::Gcp(GcpCredential {
+        let gcp = GcpCredential {
             credentials_file: None,
             scopes: None,
             quota_project: Some(LiteralOrCredentialSource::Env(
                 "_NANOGATEWAY_GCP_TEST_UNSET_VAR_zxq".to_owned(),
             )),
-        });
-        let err = resolve_gcp_credential(&cred).await.unwrap_err();
+        };
+        let err = resolve(&gcp, &EmptyEnv).await.unwrap_err();
         match err.as_slice() {
             [CredentialError::EnvVarNotFound { var_name }] => {
                 assert_eq!(var_name, "_NANOGATEWAY_GCP_TEST_UNSET_VAR_zxq");
@@ -347,14 +358,15 @@ mod tests {
     #[test]
     fn test_quota_project_env_wins_over_config() {
         let config = LiteralOrCredentialSource::Literal("from-config".to_owned());
-        let resolved = resolve_quota_project(Some("from-env"), Some(&config)).expect("resolve");
+        let resolved =
+            resolve_quota_project(Some("from-env"), Some(&config), &EmptyEnv).expect("resolve");
         assert_eq!(resolved.as_deref(), Some("from-env"));
     }
 
     #[test]
     fn test_quota_project_falls_back_to_config_when_env_unset() {
         let config = LiteralOrCredentialSource::Literal("from-config".to_owned());
-        let resolved = resolve_quota_project(None, Some(&config)).expect("resolve");
+        let resolved = resolve_quota_project(None, Some(&config), &EmptyEnv).expect("resolve");
         assert_eq!(resolved.as_deref(), Some("from-config"));
     }
 
@@ -363,19 +375,19 @@ mod tests {
         // Empty env is treated as unset, matching shell semantics where an
         // exported-but-empty var should not silently nuke a configured value.
         let config = LiteralOrCredentialSource::Literal("from-config".to_owned());
-        let resolved = resolve_quota_project(Some(""), Some(&config)).expect("resolve");
+        let resolved = resolve_quota_project(Some(""), Some(&config), &EmptyEnv).expect("resolve");
         assert_eq!(resolved.as_deref(), Some("from-config"));
     }
 
     #[test]
     fn test_quota_project_none_when_neither_set() {
-        let resolved = resolve_quota_project(None, None).expect("resolve");
+        let resolved = resolve_quota_project(None, None, &EmptyEnv).expect("resolve");
         assert!(resolved.is_none());
     }
 
     #[test]
     fn test_quota_project_uses_env_when_no_config() {
-        let resolved = resolve_quota_project(Some("from-env"), None).expect("resolve");
+        let resolved = resolve_quota_project(Some("from-env"), None, &EmptyEnv).expect("resolve");
         assert_eq!(resolved.as_deref(), Some("from-env"));
     }
 }

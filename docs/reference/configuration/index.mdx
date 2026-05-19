@@ -1,12 +1,97 @@
 ---
-title: "Configuration Reference"
-sidebarTitle: "Overview"
+title: "Overview"
 description: "TODO"
 ---
 
-TODO
+TODO: `--config` and so on.
 
-## TODO
+## Configuration Reference
+
+<ResponseField name="auth" type="object">
+
+    Configures authentication (API keys) for the gateway and the admin REST API (disabled by default).
+
+    When enabled, the admin REST API is exposed on the `--admin-bind-address` port; otherwise the admin surface is not bound at all.
+
+    TODO: link to an authentication guide
+
+    <Expandable title="properties" defaultOpen={true}>
+
+      <ResponseField name="cache" type="object">
+
+        Configures the in-process cache for API key lookups.
+
+        The cache avoids a database lookup on every authenticated request, at the cost of a short delay before key changes take effect.
+
+        <Expandable title="properties" defaultOpen={true}>
+
+          <ResponseField name="enabled" type="boolean" default="true">
+
+            Specifies whether to cache successful and unsuccessful API key lookups in process.
+
+            <Expandable title="example">
+
+            ```toml title="nanogateway.toml" icon="wrench"
+            [auth.cache]
+            enabled = false
+            ```
+
+            </Expandable>
+
+          </ResponseField>
+
+          <ResponseField name="max_entries" type="integer" default="10000">
+
+            Specifies the maximum number of cached entries. Once the cache fills, least-recently-used entries are evicted.
+
+            <Expandable title="example">
+
+            ```toml title="nanogateway.toml" icon="wrench"
+            [auth.cache]
+            max_entries = 50000
+            ```
+
+            </Expandable>
+
+          </ResponseField>
+
+          <ResponseField name="ttl_ms" type="integer" default="1000">
+
+            Specifies how long (in milliseconds) a cached entry lives before it is re-validated.
+
+            <Expandable title="example">
+
+            ```toml title="nanogateway.toml" icon="wrench"
+            [auth.cache]
+            ttl_ms = 5000
+            ```
+
+            </Expandable>
+
+          </ResponseField>
+
+        </Expandable>
+
+      </ResponseField>
+
+      <ResponseField name="enabled" type="boolean" default="false">
+
+        Specifies whether API key authentication is enabled. When `true`, the gateway requires the `NANOGATEWAY_POSTGRES_URL` environment variable to be set at startup. `NANOGATEWAY_ADMIN_API_KEY` is optional: when set, the admin REST API is exposed on the `--admin-bind-address` port; when unset, proxy authentication still runs but the admin REST API is disabled.
+
+        <Expandable title="example">
+
+        ```toml title="nanogateway.toml" icon="wrench"
+        [auth]
+        enabled = true
+        ```
+
+        </Expandable>
+
+      </ResponseField>
+
+    </Expandable>
+
+</ResponseField>
 
 <ResponseField name="observability" type="object">
 
@@ -60,12 +145,11 @@ TODO
 
           </ResponseField>
 
-          <ResponseField name="protocol" type="string">
+          <ResponseField name="protocol" type="string" default="grpc">
 
             Specifies the OTLP transport protocol. Must be either `"grpc"` (default port `4317`) or `"http/protobuf"` (default port `4318`, path `/v1/traces`).
 
             If not set, the gateway falls back to the environment variable `OTEL_EXPORTER_OTLP_PROTOCOL`.
-            If neither is set, it defaults to `"grpc"`.
 
             <Expandable title="example">
 
@@ -84,12 +168,11 @@ TODO
 
             <Expandable title="properties" defaultOpen={true}>
 
-              <ResponseField name="capture_content" type="boolean">
+              <ResponseField name="capture_content" type="boolean" default="true">
 
                 Specifies whether to record `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions`, and `gen_ai.tool.definitions` on spans.
 
                 If not set, the gateway falls back to the environment variable `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`.
-                If neither is set, it defaults to `true`.
 
                 <Expandable title="example">
 
@@ -119,11 +202,9 @@ TODO
 
               </ResponseField>
 
-              <ResponseField name="request_body_cap_bytes" type="integer">
+              <ResponseField name="request_body_cap_bytes" type="integer" default="1048576">
 
-                Specifies the cap on bytes buffered for parsing the request body. Above this, content attributes are dropped entirely and `nanogateway.otel.request_body_dropped` is set on the span.
-
-                If not set, it defaults to `1048576` (1 MiB).
+                Specifies the cap on bytes buffered for parsing the request body. Above this, content attributes are dropped entirely and `nanogateway.otel.request_body_dropped` is set on the span. The default is 1 MiB.
 
                 <Expandable title="example">
 
@@ -136,11 +217,9 @@ TODO
 
               </ResponseField>
 
-              <ResponseField name="response_body_cap_bytes" type="integer">
+              <ResponseField name="response_body_cap_bytes" type="integer" default="4194304">
 
-                Specifies the cap on bytes buffered for parsing the response body. Above this, content attributes are dropped entirely and `nanogateway.otel.body_dropped` is set on the span.
-
-                If not set, it defaults to `4194304` (4 MiB).
+                Specifies the cap on bytes buffered for parsing the response body. Above this, content attributes are dropped entirely and `nanogateway.otel.body_dropped` is set on the span. The default is 4 MiB.
 
                 <Expandable title="example">
 
@@ -161,12 +240,11 @@ TODO
 
       </ResponseField>
 
-      <ResponseField name="service_name" type="string">
+      <ResponseField name="service_name" type="string" default="nanogateway">
 
         Specifies the service name for exported observability data (e.g. traces, metrics).
 
         If not set, the gateway falls back to the environment variable `OTEL_SERVICE_NAME`.
-        If neither is set, it defaults to `"nanogateway"`.
 
         <Expandable title="example">
 
@@ -185,7 +263,7 @@ TODO
 
 <ResponseField name="providers" type="object">
 
-    Configures the upstream providers the gateway can proxy requests to. The first path segment of an incoming request selects the provider. For example, `POST /openai/v1/chat/completions` proxies to the `openai` provider.
+    Configures the upstream providers the gateway can proxy requests to. Proxy routes are served under the `/v1/proxy/` namespace, and the first path segment after that selects the provider. For example, `POST /v1/proxy/openai/v1/chat/completions` proxies to the `openai` provider.
 
     The gateway ships with built-in defaults for `anthropic`, `aws_bedrock`, `gcp_vertex`, `google_ai_studio`, and `openai`. User-supplied values are deep-merged into these defaults, so only the fields you set are overridden. To register a new provider, define a section with at least a `hostname`.
 
@@ -199,9 +277,9 @@ TODO
 
         <Expandable title="properties" defaultOpen={true}>
 
-          <ResponseField name="credential" type="object">
+          <ResponseField name="credential" type="object" default='{ type = "none" }'>
 
-            Specifies how the gateway authenticates with this provider. The shape depends on the `type` field. If not set, defaults to `{ type = "none" }`.
+            Specifies how the gateway authenticates with this provider. The shape depends on the `type` field.
 
             | Type     | Summary                                                            |
             | -------- | ------------------------------------------------------------------ |
@@ -232,11 +310,9 @@ TODO
 
                 </ResponseField>
 
-                <ResponseField name="region" type="string">
+                <ResponseField name="region" type="string" default="env::AWS_REGION">
 
                     Specifies the AWS region used for SigV4 signing. Either a literal region (e.g. `"us-east-1"`) or an `"env::VAR_NAME"` reference.
-
-                    If not set, defaults to `"env::AWS_REGION"`.
 
                     <Expandable title="example">
 
@@ -386,11 +462,9 @@ TODO
 
                 </ResponseField>
 
-                <ResponseField name="scopes" type="string[]">
+                <ResponseField name="scopes" type="string[]" default='["https://www.googleapis.com/auth/cloud-platform"]'>
 
                     Specifies the OAuth scopes requested when minting access tokens.
-
-                    If not set, defaults to `["https://www.googleapis.com/auth/cloud-platform"]`.
 
                     <Expandable title="example">
 
@@ -528,7 +602,7 @@ TODO
 
           <ResponseField name="route_allowlist" type="string[]">
 
-            Specifies the URL paths permitted on this provider. The path checked is the segment after the provider name (e.g. for `POST /openai/v1/chat/completions`, the path checked is `/v1/chat/completions`). Each entry is either a literal string or a regex prefixed with `regex::` (e.g. `"regex::^/v1/.*"`).
+            Specifies the URL paths permitted on this provider. The path checked is the segment after the provider name (e.g. for `POST /v1/proxy/openai/v1/chat/completions`, the path checked is `/v1/chat/completions`). Each entry is either a literal string or a regex prefixed with `regex::` (e.g. `"regex::^/v1/.*"`).
 
             If not set, all routes are allowed.
 
@@ -564,11 +638,9 @@ TODO
 
           </ResponseField>
 
-          <ResponseField name="special_routes" type="object[]">
+          <ResponseField name="special_routes" type="object[]" default="[]">
 
             Marks specific routes for model extraction (so `model_allowlist` / `model_denylist` apply) and per-route credential overrides.
-
-            If not set, defaults to an empty array.
 
             <Expandable title="properties" defaultOpen={true}>
 
@@ -649,11 +721,9 @@ TODO
 
           </ResponseField>
 
-          <ResponseField name="use_tls" type="boolean">
+          <ResponseField name="use_tls" type="boolean" default="true">
 
             Specifies whether the gateway connects to the upstream over HTTPS. Set to `false` for plaintext HTTP, e.g. when proxying to a local development server.
-
-            If not set, defaults to `true`.
 
             <Expandable title="example">
 

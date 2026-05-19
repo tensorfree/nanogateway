@@ -124,7 +124,7 @@ async fn test_otel_server_span_exported_with_http_attributes() {
     //    mock upstream, returning 200. The gateway opens a SERVER span,
     //    proxies, closes it.
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/health"))
+        .get(gw.url("/v1/proxy/mock/health"))
         .send()
         .await
         .expect("request failed");
@@ -164,19 +164,19 @@ async fn test_otel_server_span_exported_with_http_attributes() {
 
     // 8. Assert at least one SERVER span carries the HTTP semconv tuple
     //    PR 4 emits. We look for the `http.route` synthesized as
-    //    `/{provider}` (so `/mock` here) plus a `GET` method.
+    //    `/v1/proxy/{provider}` (so `/v1/proxy/mock` here) plus a `GET` method.
     let mut found_http_span = false;
     for (_rs, span) in all_spans(&captured) {
         let route = string_attr(&span.attributes, "http.route");
         let method = string_attr(&span.attributes, "http.request.method");
-        if route == Some("/mock") && method == Some("GET") {
+        if route == Some("/v1/proxy/mock") && method == Some("GET") {
             found_http_span = true;
             break;
         }
     }
     assert!(
         found_http_span,
-        "no SERVER span with http.route=/mock and http.request.method=GET: {captured:#?}",
+        "no SERVER span with http.route=/v1/proxy/mock and http.request.method=GET: {captured:#?}",
     );
 }
 
@@ -202,7 +202,7 @@ async fn test_otel_traceparent_propagated_to_upstream() {
     // W3C traceparent format: `00-<32 hex trace>-<16 hex span>-01`.
     let inbound_traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/headers"))
+        .get(gw.url("/v1/proxy/mock/headers"))
         .header("traceparent", inbound_traceparent)
         .send()
         .await
@@ -300,7 +300,7 @@ async fn test_otel_openai_chat_inference_emits_gen_ai_attributes() {
         "max_tokens": 64,
     });
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
         .json(&req_body)
         .send()
         .await
@@ -395,7 +395,7 @@ async fn test_otel_openai_chat_streaming_aggregates_into_gen_ai_attributes() {
     let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions/stream"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions/stream"))
         .json(&serde_json::json!({
             "model": "gpt-4o-mini",
             "messages": [{"role": "user", "content": "stream please"}],
@@ -462,7 +462,7 @@ async fn test_otel_anthropic_messages_inference_emits_gen_ai_attributes() {
     let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/messages"))
+        .post(gw.url("/v1/proxy/mock/v1/messages"))
         .json(&serde_json::json!({
             "model": "claude-3-5-sonnet",
             "max_tokens": 128,
@@ -533,6 +533,55 @@ async fn test_otel_anthropic_messages_inference_emits_gen_ai_attributes() {
 }
 
 #[tokio::test]
+async fn test_otel_anthropic_messages_lifts_claude_code_session_header() {
+    // Header → attribute mapping exercised end-to-end: the Anthropic
+    // request parser pulls `X-Claude-Code-Session-Id` off the request
+    // head and lands it on the CLIENT span as `gen_ai.conversation.id`.
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "anthropic"
+        special_routes = [{{ type = "anthropic_v1_messages", route = "/v1/messages" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let session_id = "session-e2e-abc-123";
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/proxy/mock/v1/messages"))
+        .header("x-claude-code-session-id", session_id)
+        .json(&serde_json::json!({
+            "model": "claude-3-5-sonnet",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "ping"}],
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.conversation.id"),
+        Some(session_id),
+        "gen_ai.conversation.id missing or wrong on CLIENT span: {client:#?}",
+    );
+}
+
+#[tokio::test]
 async fn test_otel_upstream_response_stream_error_records_on_span() {
     // Drive the tee's error-capture path end-to-end. The upstream returns
     // a 200 (so the gateway already wrote the response head) and then
@@ -555,7 +604,7 @@ async fn test_otel_upstream_response_stream_error_records_on_span() {
     let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
         .json(&serde_json::json!({
             "model": "gpt-4o-mini",
             "messages": [{"role": "user", "content": "ping"}],
@@ -623,7 +672,7 @@ async fn test_otel_anthropic_messages_streaming_aggregates_into_gen_ai_attribute
     let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/messages"))
+        .post(gw.url("/v1/proxy/mock/v1/messages"))
         .json(&serde_json::json!({
             "model": "claude-3-5-sonnet",
             "max_tokens": 64,
@@ -667,5 +716,544 @@ async fn test_otel_anthropic_messages_streaming_aggregates_into_gen_ai_attribute
     assert_eq!(
         string_attr(&client.attributes, "gen_ai.response.id"),
         Some("msg_mock-stream"),
+    );
+}
+
+#[tokio::test]
+async fn test_otel_google_ai_studio_inference_emits_gen_ai_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "gcp.gemini"
+        special_routes = [{{ type = "google_v1beta_models_generate_content", route = "/v1beta/models/gemini-mock:generateContent" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/proxy/mock/v1beta/models/gemini-mock:generateContent"))
+        .json(&serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+            "systemInstruction": {"parts": [{"text": "Be concise."}]},
+            "generationConfig": {"temperature": 0.5, "maxOutputTokens": 64},
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    // Provider + operation tagging.
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.provider.name"),
+        Some("gcp.gemini"),
+    );
+    // Gemini's `:generateContent` endpoint maps to the OTel GenAI
+    // `operation.name = "generate_content"` (per the spec; distinct
+    // from OpenAI/Anthropic's `chat` operation).
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.operation.name"),
+        Some("generate_content"),
+    );
+
+    // Sampling — generationConfig should flatten into the GenAI attrs.
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.request.max_tokens"),
+        Some(64),
+    );
+
+    // System instructions — from top-level systemInstruction.
+    let system = string_attr(&client.attributes, "gen_ai.system_instructions")
+        .unwrap_or_else(|| panic!("no gen_ai.system_instructions: {client:#?}"));
+    assert!(
+        system.contains("Be concise."),
+        "system instructions missing: {system}",
+    );
+
+    // Response: canned mock returned promptTokenCount=9, candidatesTokenCount=6,
+    // modelVersion="gemini-mock-001", responseId="resp_mock-001", finishReason="STOP".
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.response.id"),
+        Some("resp_mock-001"),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.response.model"),
+        Some("gemini-mock-001"),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.input_tokens"),
+        Some(9),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.output_tokens"),
+        Some(6),
+    );
+    assert!(
+        string_attr(&client.attributes, "gen_ai.response.finish_reasons")
+            .map(|s| s.contains("stop"))
+            .unwrap_or(false),
+        "finish_reasons missing 'stop' (mapped from STOP): {client:#?}",
+    );
+}
+
+#[tokio::test]
+async fn test_otel_google_ai_studio_streaming_aggregates_into_gen_ai_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "gcp.gemini"
+        special_routes = [{{ type = "google_v1beta_models_stream_generate_content", route = "/v1beta/models/gemini-mock:streamGenerateContent" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/proxy/mock/v1beta/models/gemini-mock:streamGenerateContent"))
+        .json(&serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "stream please"}]}],
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    let _body = resp.bytes().await.expect("read stream");
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    // The streaming aggregator should have concatenated the two text
+    // partials into a single output message.
+    let output_msgs = string_attr(&client.attributes, "gen_ai.output.messages")
+        .unwrap_or_else(|| panic!("no gen_ai.output.messages: {client:#?}"));
+    assert!(
+        output_msgs.contains("Hi streaming."),
+        "Gemini streaming aggregation lost text deltas: {output_msgs}",
+    );
+
+    // Usage: canned mock's final event carried promptTokenCount=9,
+    // candidatesTokenCount=4. The aggregator's "latest non-empty wins"
+    // policy should surface those.
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.input_tokens"),
+        Some(9),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.output_tokens"),
+        Some(4),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.response.id"),
+        Some("resp_mock-stream"),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.response.model"),
+        Some("gemini-mock-001"),
+    );
+    assert!(
+        string_attr(&client.attributes, "gen_ai.response.finish_reasons")
+            .map(|s| s.contains("stop"))
+            .unwrap_or(false),
+        "finish_reasons missing 'stop': {client:#?}",
+    );
+}
+
+// Image redaction (issue #69): when a multimodal request includes a
+// base64-encoded image part, the gateway must not emit the raw bytes on
+// the exported OTel span. The blob payload is replaced with
+// `<redacted: N bytes>` so operators still see that an image was
+// present and how large it was, without storing the content.
+//
+// Anthropic's wire shape for an image part:
+//   {"type":"image","source":{"type":"base64","media_type":"image/png","data":"<base64>"}}
+// The parser maps that to a `GenAiPart::Blob { modality: image, mime_type,
+// content: <base64> }`. The `content` field is what we expect to see
+// redacted on `gen_ai.input.messages`.
+#[tokio::test]
+async fn test_otel_request_image_content_is_redacted_in_span_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "anthropic"
+        special_routes = [{{ type = "anthropic_v1_messages", route = "/v1/messages" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    // A distinctive base64 string that would never appear in a redaction
+    // marker — we'll assert it is *not* substring-present on the span.
+    let raw_image_b64 = "AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHH";
+    let expected_marker = format!("<redacted: {} bytes>", raw_image_b64.len());
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/proxy/mock/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "claude-3-5-sonnet",
+            "max_tokens": 64,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "what's in this image?"},
+                    {"type": "image", "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": raw_image_b64,
+                    }}
+                ]
+            }],
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    let input_messages = string_attr(&client.attributes, "gen_ai.input.messages")
+        .unwrap_or_else(|| panic!("no gen_ai.input.messages: {client:#?}"));
+
+    // The base64 bytes must not appear anywhere on the span attribute.
+    assert!(
+        !input_messages.contains(raw_image_b64),
+        "raw image base64 leaked into gen_ai.input.messages: {input_messages}",
+    );
+    // The redaction marker must appear in place of the content.
+    assert!(
+        input_messages.contains(&expected_marker),
+        "expected redaction marker '{expected_marker}' in gen_ai.input.messages: {input_messages}",
+    );
+    // Structural signal preserved — observers should still see "image"
+    // somewhere on the messages payload (modality is kept).
+    assert!(
+        input_messages.contains("\"image\""),
+        "image modality marker missing — redactor stripped too much: {input_messages}",
+    );
+    // The accompanying text part must pass through untouched.
+    assert!(
+        input_messages.contains("what's in this image?"),
+        "text part lost during redaction: {input_messages}",
+    );
+}
+
+// Vertex shares the Gemini wire format. These tests pin that the gateway
+// dispatches Vertex-shaped requests through the same parser pipeline as
+// Google AI Studio, and the resulting span carries `gen_ai.operation.name
+// = "generate_content"` (per the OTel GenAI spec, same as AI Studio).
+
+#[tokio::test]
+async fn test_otel_gcp_vertex_inference_emits_gen_ai_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "gcp.vertex_ai"
+        special_routes = [{{ type = "gcp_vertex_v1_models_generate_content", route = "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock:generateContent" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url(
+            "/v1/proxy/mock/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock:generateContent",
+        ))
+        .json(&serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+            "generationConfig": {"temperature": 0.5, "maxOutputTokens": 64},
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.provider.name"),
+        Some("gcp.vertex_ai"),
+    );
+    // Same operation name as AI Studio — both endpoints map to the OTel
+    // GenAI spec's `generate_content` operation.
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.operation.name"),
+        Some("generate_content"),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.request.max_tokens"),
+        Some(64),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.response.id"),
+        Some("resp_mock-001"),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.input_tokens"),
+        Some(9),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.output_tokens"),
+        Some(6),
+    );
+}
+
+#[tokio::test]
+async fn test_otel_gcp_vertex_streaming_aggregates_into_gen_ai_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "gcp.vertex_ai"
+        special_routes = [{{ type = "gcp_vertex_v1_models_stream_generate_content", route = "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock:streamGenerateContent" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url(
+            "/v1/proxy/mock/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock:streamGenerateContent",
+        ))
+        .json(&serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "stream please"}]}],
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    let _body = resp.bytes().await.expect("read stream");
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    let output_msgs = string_attr(&client.attributes, "gen_ai.output.messages")
+        .unwrap_or_else(|| panic!("no gen_ai.output.messages: {client:#?}"));
+    assert!(
+        output_msgs.contains("Hi streaming."),
+        "Vertex streaming aggregation lost text deltas: {output_msgs}",
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.input_tokens"),
+        Some(9),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.output_tokens"),
+        Some(4),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.provider.name"),
+        Some("gcp.vertex_ai"),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.operation.name"),
+        Some("generate_content"),
+    );
+}
+
+// JSON-array streaming variant: Vertex (and AI Studio) return a JSON
+// array body for `streamGenerateContent` when `?alt=sse` is omitted.
+// This test pins that the gateway aggregates the same gen_ai attributes
+// out of that wire format as it does out of the SSE variant above.
+#[tokio::test]
+async fn test_otel_gcp_vertex_streaming_json_array_aggregates_into_gen_ai_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "gcp.vertex_ai"
+        special_routes = [{{ type = "gcp_vertex_v1_models_stream_generate_content", route = "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock-jsonarray:streamGenerateContent" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url(
+            "/v1/proxy/mock/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-mock-jsonarray:streamGenerateContent",
+        ))
+        .json(&serde_json::json!({
+            "contents": [{"role": "user", "parts": [{"text": "stream please"}]}],
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    let _body = resp.bytes().await.expect("read body");
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    let output_msgs = string_attr(&client.attributes, "gen_ai.output.messages")
+        .unwrap_or_else(|| panic!("no gen_ai.output.messages: {client:#?}"));
+    assert!(
+        output_msgs.contains("Hi streaming."),
+        "Vertex JSON-array streaming aggregation lost text deltas: {output_msgs}",
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.input_tokens"),
+        Some(9),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.output_tokens"),
+        Some(4),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.provider.name"),
+        Some("gcp.vertex_ai"),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.operation.name"),
+        Some("generate_content"),
+    );
+}
+
+// Bedrock Converse — non-streaming request + response pipeline. Pins
+// that the gateway parses the AWS Converse request shape into
+// `gen_ai.*` request attributes, dispatches the JSON response through
+// the Converse response parser, and lands `gen_ai.usage.*` /
+// `gen_ai.response.finish_reasons` on the inner CLIENT span.
+//
+// `gen_ai.operation.name` is "chat" (per the OTel GenAI spec — the
+// AwsBedrockConverse route maps to `chat`, same as OpenAI/Anthropic).
+#[tokio::test]
+async fn test_otel_aws_bedrock_converse_inference_emits_gen_ai_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "aws.bedrock"
+        special_routes = [{{ type = "aws_bedrock_converse", route = "/model/bedrock-mock/converse" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/proxy/mock/model/bedrock-mock/converse"))
+        .json(&serde_json::json!({
+            "messages": [{"role": "user", "content": [{"text": "ping"}]}],
+            "system": [{"text": "You are concise."}],
+            "inferenceConfig": {"maxTokens": 128, "temperature": 0.5},
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    // Provider + operation tagging. `otel_provider_name = "aws.bedrock"`
+    // is the OTel spec-blessed value — operators using the built-in
+    // `[providers.aws_bedrock]` TOML key get the same result via
+    // `provider_name_for`'s built-in mapping, no override needed.
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.provider.name"),
+        Some("aws.bedrock"),
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.operation.name"),
+        Some("chat"),
+    );
+
+    // Request side: sampling propagated from inferenceConfig, system
+    // instructions lifted from the system[].text array.
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.request.max_tokens"),
+        Some(128),
+    );
+    let system = string_attr(&client.attributes, "gen_ai.system_instructions")
+        .unwrap_or_else(|| panic!("no gen_ai.system_instructions: {client:#?}"));
+    assert!(
+        system.contains("You are concise."),
+        "system instructions missing: {system}",
+    );
+
+    // Response side: canned mock returned inputTokens=11, outputTokens=7,
+    // stopReason="end_turn".
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.input_tokens"),
+        Some(11),
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.output_tokens"),
+        Some(7),
+    );
+    assert!(
+        string_attr(&client.attributes, "gen_ai.response.finish_reasons")
+            .map(|s| s.contains("stop"))
+            .unwrap_or(false),
+        "finish_reasons missing 'stop' (mapped from end_turn): {client:#?}",
     );
 }

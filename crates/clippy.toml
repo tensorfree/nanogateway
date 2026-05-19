@@ -6,4 +6,8 @@ allow-unwrap-in-tests = true
 # without having to chase the rule's history.
 disallowed-methods = [
     { path = "tracing_subscriber::layer::Layer::with_filter", reason = "Wrap the filter in `tracing_subscriber::filter::dynamic_filter_fn` to defeat callsite caching (tokio-rs/tracing#2519). The sanctioned entry point lives in `nanogateway_otel::tracing_bug`." },
+    { path = "std::env::var", reason = "Use the `EnvSource` trait from `nanogateway-config` — see `crates/nanogateway-config/src/env.rs`. The single authorized call site is `StdEnvSource::get`." },
+    { path = "std::env::var_os", reason = "Use the `EnvSource` trait from `nanogateway-config` — see `crates/nanogateway-config/src/env.rs`. The single authorized call site is `StdEnvSource::get`." },
+    { path = "std::env::vars", reason = "Iterating the entire process env is not a supported pattern; add a named var to `nanogateway-config::env` and read it via `EnvSource`." },
+    { path = "std::env::vars_os", reason = "Iterating the entire process env is not a supported pattern; add a named var to `nanogateway-config::env` and read it via `EnvSource`." },
 ]

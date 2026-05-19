@@ -1,5 +1,5 @@
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::fmt;
 
 /// A string that is either a literal or a regex.
@@ -62,6 +62,37 @@ impl LiteralOrRegex {
                 .map(|m| m.as_str()),
         }
     }
+
+    /// If this is a regex that matches `value` and a capture group with the given
+    /// `name` participated in that match, returns the captured slice. Returns
+    /// `None` for literals, for regexes without a group of that name, or when the
+    /// regex matches but the named group did not capture (e.g. an optional group
+    /// inside an alternation).
+    pub fn capture_named<'a>(&self, value: &'a str, name: &str) -> Option<&'a str> {
+        match self {
+            LiteralOrRegex::Literal(_) => None,
+            LiteralOrRegex::Regex(compiled_regex) => compiled_regex
+                .regex
+                .captures(value)?
+                .name(name)
+                .map(|m| m.as_str()),
+        }
+    }
+
+    /// Returns `true` if this is a regex that declares a capture group with the
+    /// given `name`. Used at config-load time to validate references to named
+    /// capture groups (e.g. `region_capture_group`). Literals never declare
+    /// named groups.
+    pub fn has_capture_name(&self, name: &str) -> bool {
+        match self {
+            LiteralOrRegex::Literal(_) => false,
+            LiteralOrRegex::Regex(compiled_regex) => compiled_regex
+                .regex
+                .capture_names()
+                .flatten()
+                .any(|n| n == name),
+        }
+    }
 }
 
 /// Returns `true` if `value` is permitted by the given allowlist and denylist.
@@ -96,15 +127,6 @@ impl<'de> Deserialize<'de> for LiteralOrRegex {
     {
         let s = String::deserialize(deserializer)?;
         LiteralOrRegex::parse(&s).map_err(serde::de::Error::custom)
-    }
-}
-
-impl Serialize for LiteralOrRegex {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.to_string())
     }
 }
 
@@ -185,29 +207,9 @@ mod tests {
         );
     }
 
-    #[derive(Debug, Serialize, Deserialize, PartialEq)]
+    #[derive(Debug, Deserialize, PartialEq)]
     struct Wrapper {
         pattern: LiteralOrRegex,
-    }
-
-    #[test]
-    fn test_serde_roundtrip_literal() {
-        let w = Wrapper {
-            pattern: LiteralOrRegex::Literal("gpt-4o".into()),
-        };
-        let serialized = toml::to_string(&w).expect("serialize");
-        let deserialized: Wrapper = toml::from_str(&serialized).expect("deserialize");
-        assert_eq!(w, deserialized);
-    }
-
-    #[test]
-    fn test_serde_roundtrip_regex() {
-        let w = Wrapper {
-            pattern: LiteralOrRegex::regex("^gpt-.*").expect("valid regex"),
-        };
-        let serialized = toml::to_string(&w).expect("serialize");
-        let deserialized: Wrapper = toml::from_str(&serialized).expect("deserialize");
-        assert_eq!(w, deserialized);
     }
 
     #[test]
@@ -367,5 +369,73 @@ mod tests {
         let denylist = vec![LiteralOrRegex::regex("/v1/admin.*").expect("valid regex")];
         assert!(is_allowed("/v1/chat/completions", None, Some(&denylist)));
         assert!(!is_allowed("/v1/admin/users", None, Some(&denylist)));
+    }
+
+    // --- capture_named / has_capture_name ---
+
+    #[test]
+    fn test_capture_named_extracts_named_group() {
+        let pat =
+            LiteralOrRegex::regex("/regions/(?<region>[^/]+)/model/(?<model>[^/]+)/converse$")
+                .expect("valid");
+        assert_eq!(
+            pat.capture_named(
+                "/regions/us-west-2/model/anthropic.claude/converse",
+                "region"
+            ),
+            Some("us-west-2")
+        );
+        assert_eq!(
+            pat.capture_named(
+                "/regions/us-west-2/model/anthropic.claude/converse",
+                "model"
+            ),
+            Some("anthropic.claude")
+        );
+    }
+
+    #[test]
+    fn test_capture_named_no_match_returns_none() {
+        let pat = LiteralOrRegex::regex("/regions/(?<region>[^/]+)/converse$").expect("valid");
+        assert_eq!(pat.capture_named("/v1/chat/completions", "region"), None);
+    }
+
+    #[test]
+    fn test_capture_named_missing_name_returns_none() {
+        let pat = LiteralOrRegex::regex("/regions/(?<region>[^/]+)/converse$").expect("valid");
+        assert_eq!(
+            pat.capture_named("/regions/us-east-1/converse", "service"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_capture_named_literal_returns_none() {
+        let pat = LiteralOrRegex::Literal("/v1/chat/completions".into());
+        assert_eq!(pat.capture_named("/v1/chat/completions", "region"), None);
+    }
+
+    #[test]
+    fn test_has_capture_name_true_for_named_group() {
+        let pat = LiteralOrRegex::regex("/regions/(?<region>[^/]+)/converse$").expect("valid");
+        assert!(pat.has_capture_name("region"));
+    }
+
+    #[test]
+    fn test_has_capture_name_false_for_other_name() {
+        let pat = LiteralOrRegex::regex("/regions/(?<region>[^/]+)/converse$").expect("valid");
+        assert!(!pat.has_capture_name("service"));
+    }
+
+    #[test]
+    fn test_has_capture_name_false_for_unnamed_group_only() {
+        let pat = LiteralOrRegex::regex("/regions/([^/]+)/converse$").expect("valid");
+        assert!(!pat.has_capture_name("region"));
+    }
+
+    #[test]
+    fn test_has_capture_name_false_for_literal() {
+        let pat = LiteralOrRegex::Literal("/v1/chat/completions".into());
+        assert!(!pat.has_capture_name("region"));
     }
 }

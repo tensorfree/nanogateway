@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "e2e test reads `OPENAI_API_KEY` to drive the real OpenAI API"
+)]
+
 use crate::helpers::{GatewayProcess, start_gateway};
 
 fn start_openai_gateway() -> GatewayProcess {
@@ -10,7 +15,7 @@ async fn test_openai_chat_completions_returns_tokyo() {
     let gw = start_openai_gateway();
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/openai/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/openai/v1/chat/completions"))
         .json(&serde_json::json!({
             "model": "gpt-5-nano",
             "messages": [
@@ -37,7 +42,7 @@ async fn test_openai_responses_returns_tokyo() {
     let gw = start_openai_gateway();
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/openai/v1/responses"))
+        .post(gw.url("/v1/proxy/openai/v1/responses"))
         .json(&serde_json::json!({
             "model": "gpt-5-nano",
             "input": "What is the capital of Japan?"

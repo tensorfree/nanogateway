@@ -129,6 +129,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
+name = "arcstr"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03918c3dbd7701a85c6b9887732e2921175f26c350b4563841d0958c21d57e6d"
+
+[[package]]
 name = "arrayvec"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -144,6 +150,17 @@ dependencies = [
  "compression-core",
  "pin-project-lite",
  "tokio",
+]
+
+[[package]]
+name = "async-lock"
+version = "3.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "290f7f2596bd5b78a9fec8088ccd89180d7f9f55b94b0576823bbbdc72ee8311"
+dependencies = [
+ "event-listener",
+ "event-listener-strategy",
+ "pin-project-lite",
 ]
 
 [[package]]
@@ -274,6 +291,7 @@ dependencies = [
  "aws-credential-types",
  "aws-sigv4",
  "aws-smithy-async",
+ "aws-smithy-eventstream",
  "aws-smithy-http",
  "aws-smithy-runtime",
  "aws-smithy-runtime-api",
@@ -288,6 +306,33 @@ dependencies = [
  "pin-project-lite",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "aws-sdk-bedrockruntime"
+version = "1.130.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e2f7bca252e3c5c8f0ed12c5501bf8b0fbadb937cd9fdd71a0ebd9d7526540f"
+dependencies = [
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-sigv4",
+ "aws-smithy-async",
+ "aws-smithy-eventstream",
+ "aws-smithy-http",
+ "aws-smithy-json",
+ "aws-smithy-observability",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-types",
+ "bytes",
+ "fastrand",
+ "http 0.2.12",
+ "http 1.4.0",
+ "http-body-util",
+ "regex-lite",
+ "tracing",
 ]
 
 [[package]]
@@ -370,6 +415,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68dc0b907359b120170613b5c09ccc61304eac3998ff6274b97d93ee6490115a"
 dependencies = [
  "aws-credential-types",
+ "aws-smithy-eventstream",
  "aws-smithy-http",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
@@ -397,11 +443,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "aws-smithy-eventstream"
+version = "0.60.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "faf09d74e5e32f76b8762da505a3cd59303e367a664ca67295387baa8c1d7548"
+dependencies = [
+ "aws-smithy-types",
+ "bytes",
+ "crc32fast",
+]
+
+[[package]]
 name = "aws-smithy-http"
 version = "0.63.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba1ab2dc1c2c3749ead27180d333c42f11be8b0e934058fb4b2258ee8dbe5231"
 dependencies = [
+ "aws-smithy-eventstream",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "bytes",
@@ -532,6 +590,7 @@ dependencies = [
  "base64-simd",
  "bytes",
  "bytes-utils",
+ "futures-core",
  "http 0.2.12",
  "http 1.4.0",
  "http-body 0.4.6",
@@ -544,6 +603,8 @@ dependencies = [
  "ryu",
  "serde",
  "time",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -936,7 +997,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba5a308b75df32fe02788e748662718f03fde005016435c444eea572398219fd"
 dependencies = [
  "bytes",
+ "futures-core",
  "memchr",
+ "pin-project-lite",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -1285,6 +1350,16 @@ checksum = "e13b66accf52311f30a0db42147dadea9850cb48cd070028831ae5f5d4b856ab"
 dependencies = [
  "concurrent-queue",
  "parking",
+ "pin-project-lite",
+]
+
+[[package]]
+name = "event-listener-strategy"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
+dependencies = [
+ "event-listener",
  "pin-project-lite",
 ]
 
@@ -2377,9 +2452,9 @@ checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 
 [[package]]
 name = "metrics"
-version = "0.24.5"
+version = "0.24.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff56c2e7dce6bd462e3b8919986a617027481b1dcc703175b58cf9dd98a2f071"
+checksum = "89550ee9f79e88fef3119de263694973a8adb26c21d75322164fb8c493039fe2"
 dependencies = [
  "portable-atomic",
  "rapidhash",
@@ -2481,6 +2556,9 @@ dependencies = [
 name = "nanogateway"
 version = "0.0.0"
 dependencies = [
+ "aws-config",
+ "aws-credential-types",
+ "aws-sdk-bedrockruntime",
  "axum",
  "bytes",
  "chrono",
@@ -2495,8 +2573,11 @@ dependencies = [
  "nanogateway-config",
  "nanogateway-gcp",
  "nanogateway-otel",
+ "nanogateway-rate-limiting",
  "opentelemetry-proto",
  "prost",
+ "redis",
+ "reqwest 0.13.3",
  "secrecy",
  "serde",
  "serde_json",
@@ -2505,7 +2586,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "tensorzero-auth",
- "tensorzero-http 2026.5.0 (git+https://github.com/tensorzero/tensorzero?rev=fdac28cb635685f7afca5af0b5fa662fdaa42c98)",
+ "tensorzero-http",
  "tensorzero-overhead",
  "thiserror 2.0.18",
  "tokio",
@@ -2544,6 +2625,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "toml 1.1.2+spec-1.1.0",
+ "tracing",
+ "tracing-test",
 ]
 
 [[package]]
@@ -2598,6 +2681,21 @@ dependencies = [
  "tracing-opentelemetry",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "nanogateway-rate-limiting"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "nanogateway-config",
+ "redis",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "toml 1.1.2+spec-1.1.0",
+ "tracing",
 ]
 
 [[package]]
@@ -3229,6 +3327,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "redis"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72d32a1ac9123f0d84fda64bfc02a271d9868483162dd2d9099b5c362ece064c"
+dependencies = [
+ "arcstr",
+ "async-lock",
+ "bytes",
+ "cfg-if",
+ "combine",
+ "futures-util",
+ "itoa",
+ "percent-encoding",
+ "pin-project-lite",
+ "ryu",
+ "sha1_smol",
+ "socket2",
+ "tokio",
+ "tokio-util",
+ "url",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3410,20 +3532,6 @@ dependencies = [
 name = "reqwest-sse-stream"
 version = "2026.5.0"
 source = "git+https://github.com/tensorzero/tensorzero?rev=6e20b54f00872e19f8d4e8bf56f721ab9f73f117#6e20b54f00872e19f8d4e8bf56f721ab9f73f117"
-dependencies = [
- "async-stream",
- "futures",
- "http 1.4.0",
- "http-body 1.0.1",
- "reqwest 0.13.3",
- "sse-stream",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "reqwest-sse-stream"
-version = "2026.5.0"
-source = "git+https://github.com/tensorzero/tensorzero?rev=fdac28cb635685f7afca5af0b5fa662fdaa42c98#fdac28cb635685f7afca5af0b5fa662fdaa42c98"
 dependencies = [
  "async-stream",
  "futures",
@@ -3856,6 +3964,12 @@ dependencies = [
  "cpufeatures 0.2.17",
  "digest 0.10.7",
 ]
+
+[[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
 
 [[package]]
 name = "sha2"
@@ -4320,7 +4434,7 @@ dependencies = [
 [[package]]
 name = "tensorzero-auth"
 version = "2026.5.0"
-source = "git+https://github.com/tensorzero/tensorzero?rev=b7d3922eecf6a882c0b951b42befea1745ed8d0b#b7d3922eecf6a882c0b951b42befea1745ed8d0b"
+source = "git+https://github.com/tensorzero/tensorzero?rev=6e20b54f00872e19f8d4e8bf56f721ab9f73f117#6e20b54f00872e19f8d4e8bf56f721ab9f73f117"
 dependencies = [
  "axum",
  "chrono",
@@ -4353,31 +4467,7 @@ dependencies = [
  "opentelemetry-http",
  "pin-project",
  "reqwest 0.13.3",
- "reqwest-sse-stream 2026.5.0 (git+https://github.com/tensorzero/tensorzero?rev=6e20b54f00872e19f8d4e8bf56f721ab9f73f117)",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "tracing",
- "tracing-futures",
- "ts-rs",
-]
-
-[[package]]
-name = "tensorzero-http"
-version = "2026.5.0"
-source = "git+https://github.com/tensorzero/tensorzero?rev=fdac28cb635685f7afca5af0b5fa662fdaa42c98#fdac28cb635685f7afca5af0b5fa662fdaa42c98"
-dependencies = [
- "bytes",
- "chrono",
- "futures",
- "http 1.4.0",
- "http-body 1.0.1",
- "once_cell",
- "opentelemetry",
- "opentelemetry-http",
- "pin-project",
- "reqwest 0.13.3",
- "reqwest-sse-stream 2026.5.0 (git+https://github.com/tensorzero/tensorzero?rev=fdac28cb635685f7afca5af0b5fa662fdaa42c98)",
+ "reqwest-sse-stream",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -4393,7 +4483,7 @@ source = "git+https://github.com/tensorzero/tensorzero?rev=6e20b54f00872e19f8d4e
 dependencies = [
  "http 1.4.0",
  "metrics",
- "tensorzero-http 2026.5.0 (git+https://github.com/tensorzero/tensorzero?rev=6e20b54f00872e19f8d4e8bf56f721ab9f73f117)",
+ "tensorzero-http",
  "tracing",
  "tracing-subscriber",
 ]
@@ -4514,9 +4604,9 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tokio"
-version = "1.52.2"
+version = "1.52.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "110a78583f19d5cdb2c5ccf321d1290344e71313c6c37d43520d386027d18386"
+checksum = "8fc7f01b389ac15039e4dc9531aa973a135d7a4135281b12d7c1bc79fd57fffe"
 dependencies = [
  "bytes",
  "libc",
@@ -4861,6 +4951,27 @@ dependencies = [
  "tracing-core",
  "tracing-log",
  "tracing-serde",
+]
+
+[[package]]
+name = "tracing-test"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19a4c448db514d4f24c5ddb9f73f2ee71bfb24c526cf0c570ba142d1119e0051"
+dependencies = [
+ "tracing-core",
+ "tracing-subscriber",
+ "tracing-test-macro",
+]
+
+[[package]]
+name = "tracing-test-macro"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad06847b7afb65c7866a36664b75c40b895e318cea4f71299f013fb22965329d"
+dependencies = [
+ "quote",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -5565,6 +5676,12 @@ name = "xmlparser"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fdd20c5420375476fbd4394763288da7eb0cc0b8c11deed431a91562af7335d3"
 
 [[package]]
 name = "yoke"

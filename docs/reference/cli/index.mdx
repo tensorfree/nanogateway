@@ -1,39 +1,17 @@
 ---
-title: "CLI Reference"
-sidebarTitle: "Overview"
-description: "TODO"
+title: "Overview"
+description: "Customize the gateway with CLI flags and environment variables."
 ---
 
-TODO: By default, ...
+The TensorZero Gateway works out of the box with no arguments.
 
-## CLI Flags
+You can customize its behavior with CLI flags (e.g. `--config` to point at a TOML configuration file) and environment variables (e.g. `NANOGATEWAY_ADMIN_API_KEY` and `NANOGATEWAY_POSTGRES_URL` to turn on authentication).
 
-Optionally, you can provide the following CLI flags.
-
-<ParamField path="--bind-address">
-
-Specifies the socket address (including port) to bind the TensorZero Gateway to.
-
-TODO: By default...
-
-You can bind the gateway to IPv4 and/or IPv6 addresses.
-To bind to an IPv6 address, you can set this field to a value like `[::]:3000`.
-Depending on the operating system, this value binds only to IPv6 (e.g. Windows) or to both (e.g. Linux by default).
-
-TODO: You can also set the bind address using the `todo_configuration` or the `TENSORZERO_GATEWAY_BIND_ADDRESS` environment variable. Only one of these methods can be used at a time. See Customize the bind address and port for more details.
-
-**Example:** `--bind-address 0.0.0.0:3000` (IPv4), `--bind-address [::]:3000` (IPv6)
-
-</ParamField>
-
-<ParamField path="--config">
-
-Specifies the path to the gateway's configuration file.
-
-TODO: explain that this is optional and what defaults are loosely.
-
-See the [Configuration Reference](/reference/configuration) for more details.
-
-**Example:** `--config path/to/config.toml`
-
-</ParamField>
+<Columns cols={2}>
+  <Card title="CLI Flags" icon="terminal" href="/reference/cli/cli-flags">
+    Flags you can pass on the command line to customize startup behavior.
+  </Card>
+  <Card title="Environment Variables" icon="square-asterisk" href="/reference/cli/environment-variables">
+    Environment variables the gateway reads at startup.
+  </Card>
+</Columns>

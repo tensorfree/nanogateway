@@ -20,6 +20,7 @@ nanogateway-aws = { path = "../nanogateway-aws" }
 nanogateway-config = { path = "../nanogateway-config" }
 nanogateway-gcp = { path = "../nanogateway-gcp" }
 nanogateway-otel = { path = "../nanogateway-otel" }
+nanogateway-rate-limiting = { path = "../nanogateway-rate-limiting" }
 secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -33,8 +34,23 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
+# We explicitly depend on 'reqwest' to make sure that we get all of the decompression features.
+# (e.g. 'gzip') that we enable in our workspace 'Cargo.toml'
+reqwest = { workspace = true }
 
 [dev-dependencies]
+# AWS SDK for Bedrock — used by the aws_bedrock e2e tests to send SigV4-signed
+# requests through the gateway with fake client-side credentials.
+aws-config = { workspace = true }
+aws-credential-types = { workspace = true }
+# Skip the `rustls` default feature — it cascades into
+# `aws-smithy-http-client/legacy-rustls-ring`, which pulls the unmaintained
+# `rustls 0.21` + vulnerable `rustls-webpki 0.101` into the lockfile. HTTPS
+# still works via `default-https-client` (modern `rustls-aws-lc`).
+aws-sdk-bedrockruntime = { version = "1", default-features = false, features = [
+    "default-https-client",
+    "rt-tokio",
+] }
 futures-util = { workspace = true }
 # `e2e_tests` cascades from this crate's feature into nanogateway-otel; the
 # `OtlpTestCollector` module + `opentelemetry-proto` types are visible only
@@ -44,6 +60,8 @@ opentelemetry-proto = { workspace = true }
 # Needed for `prost::Message::encode`/`decode` when the e2e otel tests
 # hand-build / verify protobuf payloads.
 prost = { workspace = true }
+# Rate-limit e2e tests FLUSHDB the Valkey instance between cases.
+redis = { workspace = true }
 tempfile = { workspace = true }
 tokio-stream = { workspace = true }
 

@@ -16,7 +16,7 @@ async fn test_chat_completions_model_allowed_by_default() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
         .send()
@@ -40,7 +40,7 @@ async fn test_chat_completions_model_denied_by_denylist() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-6"}"#)
         .send()
@@ -66,7 +66,7 @@ async fn test_chat_completions_model_allowed_when_not_in_denylist() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
         .send()
@@ -90,7 +90,7 @@ async fn test_chat_completions_model_restricted_by_allowlist() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
         .send()
@@ -99,7 +99,7 @@ async fn test_chat_completions_model_restricted_by_allowlist() {
     assert_eq!(resp.status(), 200);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-3.5-turbo"}"#)
         .send()
@@ -123,7 +123,7 @@ async fn test_chat_completions_model_regex_denylist() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-5-preview"}"#)
         .send()
@@ -132,7 +132,7 @@ async fn test_chat_completions_model_regex_denylist() {
     assert_eq!(resp.status(), 403);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
         .send()
@@ -156,7 +156,7 @@ async fn test_chat_completions_missing_model() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"messages": []}"#)
         .send()
@@ -180,7 +180,7 @@ async fn test_chat_completions_invalid_json() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body("not json")
         .send()
@@ -205,7 +205,7 @@ async fn test_chat_completions_skipped_for_non_special_route() {
 
     // `/health` is not a special route — model check should NOT apply
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/health"))
+        .get(gw.url("/v1/proxy/mock/health"))
         .send()
         .await
         .expect("request failed");
@@ -228,7 +228,7 @@ async fn test_chat_completions_denylist_overrides_allowlist() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-6"}"#)
         .send()
@@ -237,7 +237,7 @@ async fn test_chat_completions_denylist_overrides_allowlist() {
     assert_eq!(resp.status(), 403);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
         .send()
@@ -261,7 +261,7 @@ async fn test_chat_completions_regex_allowlist() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
         .send()
@@ -270,7 +270,7 @@ async fn test_chat_completions_regex_allowlist() {
     assert_eq!(resp.status(), 200);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-3.5-turbo"}"#)
         .send()
@@ -294,7 +294,7 @@ async fn test_chat_completions_empty_allowlist_denies_all() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
         .send()
@@ -320,7 +320,7 @@ async fn test_responses_model_denylist() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/responses"))
+        .post(gw.url("/v1/proxy/mock/v1/responses"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-6"}"#)
         .send()
@@ -329,7 +329,7 @@ async fn test_responses_model_denylist() {
     assert_eq!(resp.status(), 403);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/responses"))
+        .post(gw.url("/v1/proxy/mock/v1/responses"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "gpt-4o"}"#)
         .send()
@@ -355,7 +355,7 @@ async fn test_messages_model_denylist() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/messages"))
+        .post(gw.url("/v1/proxy/mock/v1/messages"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "claude-opus-4-6"}"#)
         .send()
@@ -364,7 +364,7 @@ async fn test_messages_model_denylist() {
     assert_eq!(resp.status(), 403);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1/messages"))
+        .post(gw.url("/v1/proxy/mock/v1/messages"))
         .header("Content-Type", "application/json")
         .body(r#"{"model": "claude-sonnet-4-20250514"}"#)
         .send()
@@ -390,7 +390,7 @@ async fn test_google_generate_content_model_denied() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1beta/models/gemini-2.5-flash:generateContent"))
+        .post(gw.url("/v1/proxy/mock/v1beta/models/gemini-2.5-flash:generateContent"))
         .header("Content-Type", "application/json")
         .body(r#"{"contents": []}"#)
         .send()
@@ -399,7 +399,7 @@ async fn test_google_generate_content_model_denied() {
     assert_eq!(resp.status(), 403);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1beta/models/gemini-2.5-pro:generateContent"))
+        .post(gw.url("/v1/proxy/mock/v1beta/models/gemini-2.5-pro:generateContent"))
         .header("Content-Type", "application/json")
         .body(r#"{"contents": []}"#)
         .send()
@@ -423,7 +423,7 @@ async fn test_google_generate_content_model_allowlist() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1beta/models/gemini-2.5-pro:generateContent"))
+        .post(gw.url("/v1/proxy/mock/v1beta/models/gemini-2.5-pro:generateContent"))
         .header("Content-Type", "application/json")
         .body(r#"{"contents": []}"#)
         .send()
@@ -432,7 +432,7 @@ async fn test_google_generate_content_model_allowlist() {
     assert_eq!(resp.status(), 200);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1beta/models/gemini-2.5-flash:generateContent"))
+        .post(gw.url("/v1/proxy/mock/v1beta/models/gemini-2.5-flash:generateContent"))
         .header("Content-Type", "application/json")
         .body(r#"{"contents": []}"#)
         .send()
@@ -458,7 +458,7 @@ async fn test_google_stream_generate_content_model_denied() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1beta/models/gemini-2.5-flash:streamGenerateContent"))
+        .post(gw.url("/v1/proxy/mock/v1beta/models/gemini-2.5-flash:streamGenerateContent"))
         .header("Content-Type", "application/json")
         .body(r#"{"contents": []}"#)
         .send()
@@ -467,34 +467,9 @@ async fn test_google_stream_generate_content_model_denied() {
     assert_eq!(resp.status(), 403);
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1beta/models/gemini-2.5-pro:streamGenerateContent"))
+        .post(gw.url("/v1/proxy/mock/v1beta/models/gemini-2.5-pro:streamGenerateContent"))
         .header("Content-Type", "application/json")
         .body(r#"{"contents": []}"#)
-        .send()
-        .await
-        .expect("request failed");
-    assert_eq!(resp.status(), 200);
-}
-
-#[tokio::test]
-async fn test_google_no_body_buffering_needed() {
-    // Google routes extract model from URL, not body. Non-JSON body should not cause errors.
-    let mock_port = start_mock_upstream();
-    let tmp = write_config(&format!(
-        r#"
-        [providers.mock]
-        hostname = "127.0.0.1:{mock_port}"
-        use_tls = false
-        special_routes = [{{ type = "google_v1beta_models_generate_content", route = "regex::/v1beta/models/([^/:]+):generateContent" }}]
-        model_denylist = ["gemini-2.5-flash"]
-        "#
-    ));
-    let gw = start_gateway(Some(tmp.path()), vec![]);
-
-    // Allowed model with non-JSON body — should pass through (no body parsing needed).
-    let resp = crate::helpers::http_client()
-        .post(gw.url("/mock/v1beta/models/gemini-2.5-pro:generateContent"))
-        .body("not json at all")
         .send()
         .await
         .expect("request failed");

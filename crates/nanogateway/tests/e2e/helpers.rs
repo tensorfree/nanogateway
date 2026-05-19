@@ -1,3 +1,9 @@
+#![expect(clippy::unwrap_used)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "e2e test harness reads live env (`NEXTEST_BIN_EXE_nanogateway`, `PATH`, `NANOGATEWAY_E2E_PROXY`, `NANOGATEWAY_POSTGRES_URL`, `NANOGATEWAY_VALKEY_URL`) to wire up the gateway subprocess against real infrastructure"
+)]
+
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -11,7 +17,7 @@ use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use futures_util::stream;
-use tensorzero_http::{DEFAULT_HTTP_CLIENT_TIMEOUT, TensorzeroHttpClient};
+use tensorzero_http::TensorzeroHttpClient;
 use tokio_stream::StreamExt;
 
 /// Returns a `TensorzeroHttpClient` configured for tests. Each test call
@@ -20,12 +26,7 @@ use tokio_stream::StreamExt;
 /// (sub-clients are lazily initialized on first use). Honors
 /// `NANOGATEWAY_E2E_PROXY` to match the gateway binary under test.
 pub fn http_client() -> TensorzeroHttpClient {
-    TensorzeroHttpClient::new_with_proxy_env_var(
-        DEFAULT_HTTP_CLIENT_TIMEOUT,
-        None,
-        "NANOGATEWAY_E2E_PROXY",
-    )
-    .expect("build test HTTP client")
+    nanogateway::proxy::build_http_client(&nanogateway_config::GatewayConfig::default()).unwrap()
 }
 
 /// Returns all request headers as a JSON object.
@@ -78,11 +79,16 @@ pub fn nanogateway_bin() -> Command {
 pub struct GatewayProcess {
     child: Child,
     port: u16,
+    admin_port: u16,
 }
 
 impl GatewayProcess {
     pub fn url(&self, path: &str) -> String {
         format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    pub fn admin_url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.admin_port)
     }
 
     /// Send SIGTERM and block until the gateway exits. Used by tests that
@@ -122,14 +128,20 @@ impl Drop for GatewayProcess {
     }
 }
 
-/// Starts the gateway on port 0 (OS-assigned) and discovers the actual port
-/// by parsing the "listening on ..." log line from stdout.
+/// Starts the gateway on OS-assigned ports for both the proxy and admin
+/// listeners, then discovers the actual ports by parsing the two
+/// "listening on ..." log lines from stdout.
 pub fn start_gateway(
     config: Option<&std::path::Path>,
     env_vars: Vec<(&str, &str)>,
 ) -> GatewayProcess {
     let mut cmd = nanogateway_bin();
-    cmd.args(["--bind-address", "127.0.0.1:0"]);
+    cmd.args([
+        "--bind-address",
+        "127.0.0.1:0",
+        "--admin-bind-address",
+        "127.0.0.1:0",
+    ]);
     if let Some(path) = config {
         cmd.args(["--config", path.to_str().expect("valid path")]);
     }
@@ -145,26 +157,37 @@ pub fn start_gateway(
     let stdout = child.stdout.take().expect("stdout");
     let reader = BufReader::new(stdout);
 
-    // Parse the port from the "listening on 127.0.0.1:<port>" log line.
     let mut port = None;
+    let mut admin_port = None;
     let mut lines = reader.lines();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     for line in &mut lines {
         let line = line.expect("read line");
-        if line.contains("listening on ")
-            && let Some(p) = line.rsplit(':').next().and_then(|p| p.parse::<u16>().ok())
-        {
-            port = Some(p);
+        if let Some(rest) = line.split_once("proxy listening on ") {
+            port = parse_port_from_addr(rest.1);
+        } else if let Some(rest) = line.split_once("admin API listening on ") {
+            admin_port = parse_port_from_addr(rest.1);
+        }
+        if port.is_some() && admin_port.is_some() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
             break;
         }
     }
 
-    let port = port.expect("gateway did not log listening address");
+    let port = port.expect("gateway did not log proxy listening address");
+    let admin_port = admin_port.expect("gateway did not log admin listening address");
 
     // Drain remaining stdout in a background thread to prevent the gateway
     // from blocking on stdout writes when the pipe buffer fills up.
     std::thread::spawn(move || for _ in lines {});
 
-    GatewayProcess { child, port }
+    GatewayProcess {
+        child,
+        port,
+        admin_port,
+    }
 }
 
 /// Starts a local HTTP mock server that echoes request details back as JSON.
@@ -265,8 +288,15 @@ pub fn start_mock_upstream() -> u16 {
 ///
 /// - `POST /v1/chat/completions` — OpenAI Chat Completions (non-streaming).
 /// - `POST /v1/chat/completions/stream` — OpenAI streaming (SSE).
+/// - `POST /v1/responses` — OpenAI Responses API (non-streaming). Returns a
+///   `usage.output_tokens_details.reasoning_tokens` breakdown so the
+///   `gen_ai.usage.reasoning.output_tokens` span attribute lands.
 /// - `POST /v1/messages` — Anthropic Messages (non-streaming). Switches to
 ///   SSE when the request body sets `"stream": true`.
+/// - `POST /v1beta/models/gemini-mock:generateContent` — Gemini (Google
+///   AI Studio), non-streaming.
+/// - `POST /v1beta/models/gemini-mock:streamGenerateContent` — Gemini
+///   streaming (SSE; each event is a partial GenerateContentResponse).
 pub fn start_canned_genai_upstream() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind canned upstream");
     let port = listener.local_addr().expect("local addr").port();
@@ -325,6 +355,43 @@ pub fn start_canned_genai_upstream() -> u16 {
         )
     });
 
+    let responses_handler = post(|Json(body): Json<serde_json::Value>| async move {
+        let req_model = body
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("gpt-5")
+            .to_owned();
+        // Mirror the OpenAI Responses-API shape closely enough that
+        // `openai_responses::parse_response` populates response_id / model
+        // / output messages / status -> finish_reason / usage including
+        // the reasoning-tokens breakdown.
+        Json(serde_json::json!({
+            "id": "resp_mock-001",
+            "object": "response",
+            "created_at": 1_700_000_000,
+            "model": req_model,
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "id": "msg_mock-001",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{
+                    "type": "output_text",
+                    "text": "Hi from the canned mock.",
+                    "annotations": [],
+                }],
+            }],
+            "usage": {
+                "input_tokens": 11,
+                "output_tokens": 9,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens_details": {"reasoning_tokens": 4},
+                "total_tokens": 20,
+            },
+        }))
+    });
+
     let messages_handler = post(|Json(body): Json<serde_json::Value>| async move {
         let req_model = body
             .get("model")
@@ -370,10 +437,119 @@ pub fn start_canned_genai_upstream() -> u16 {
             .into_response()
     });
 
+    // Gemini handler — `:generateContent` returns a non-streaming
+    // GenerateContentResponse; `:streamGenerateContent` returns an SSE
+    // stream of partial GenerateContentResponse payloads. We hardcode
+    // `gemini-mock` as the model in the path so the gateway's
+    // SpecialRoute pattern can match a literal route.
+    let generate_handler = post(|Json(body): Json<serde_json::Value>| async move {
+        let req_model = body
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("gemini-mock")
+            .to_owned();
+        Json(serde_json::json!({
+            "candidates": [{
+                "content": {"role": "model", "parts": [{"text": "Hi from the canned mock."}]},
+                "finishReason": "STOP",
+                "index": 0,
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 9,
+                "candidatesTokenCount": 6,
+                "totalTokenCount": 15,
+            },
+            "modelVersion": format!("{req_model}-001"),
+            "responseId": "resp_mock-001",
+        }))
+    });
+
+    let stream_generate_handler = post(|_body: Json<serde_json::Value>| async move {
+        // Gemini streaming: each `data:` event is a partial
+        // GenerateContentResponse. Three text chunks then a final event
+        // with finishReason + usageMetadata.
+        let chunks: Vec<Result<String, std::io::Error>> = vec![
+            Ok("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Hi \"}]},\"index\":0}]}\n\n".to_owned()),
+            Ok("data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"streaming.\"}]},\"index\":0}]}\n\n".to_owned()),
+            Ok("data: {\"candidates\":[{\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":9,\"candidatesTokenCount\":4,\"totalTokenCount\":13},\"modelVersion\":\"gemini-mock-001\",\"responseId\":\"resp_mock-stream\"}\n\n".to_owned()),
+        ];
+        let stream = stream::iter(chunks);
+        (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            Body::from_stream(stream),
+        )
+    });
+
+    // JSON-array streaming variant — both AI Studio and Vertex's
+    // streamGenerateContent return this format when `?alt=sse` is not
+    // set: a single JSON-array body whose elements are partial
+    // GenerateContentResponses. Same content as the SSE handler,
+    // re-shaped as an array, served with Content-Type application/json.
+    let stream_generate_jsonarray_handler = post(|_body: Json<serde_json::Value>| async move {
+        let body = serde_json::json!([
+            {"candidates":[{"content":{"role":"model","parts":[{"text":"Hi "}]},"index":0}]},
+            {"candidates":[{"content":{"role":"model","parts":[{"text":"streaming."}]},"index":0}]},
+            {"candidates":[{"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":9,"candidatesTokenCount":4,"totalTokenCount":13},"modelVersion":"gemini-mock-001","responseId":"resp_mock-stream"},
+        ]);
+        Json(body)
+    });
+
+    // AWS Bedrock Converse handler — non-streaming. Returns a canned
+    // ConverseOutput envelope shaped per the API reference. The
+    // hardcoded `bedrock-mock` model name lines up with the
+    // `/model/bedrock-mock/converse` literal route used by the e2e test.
+    let bedrock_converse_handler = post(|_body: Json<serde_json::Value>| async move {
+        Json(serde_json::json!({
+            "output": {
+                "message": {
+                    "role": "assistant",
+                    "content": [{"text": "Hi from the canned bedrock mock."}],
+                },
+            },
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 11,
+                "outputTokens": 7,
+                "totalTokens": 18,
+            },
+            "metrics": {"latencyMs": 42},
+        }))
+    });
+
     let app = axum::Router::new()
         .route("/v1/chat/completions", chat_handler)
         .route("/v1/chat/completions/stream", chat_stream_handler)
-        .route("/v1/messages", messages_handler);
+        .route("/v1/messages", messages_handler)
+        .route("/v1/responses", responses_handler)
+        .route(
+            "/v1beta/models/gemini-mock:generateContent",
+            generate_handler.clone(),
+        )
+        .route(
+            "/v1beta/models/gemini-mock:streamGenerateContent",
+            stream_generate_handler.clone(),
+        )
+        // JSON-array streaming variant under a distinct model name so the
+        // SSE-shaped routes above keep their existing test coverage.
+        .route(
+            "/v1beta/models/gemini-mock-jsonarray:streamGenerateContent",
+            stream_generate_jsonarray_handler.clone(),
+        )
+        // Vertex shares the Gemini wire format, served at the canonical
+        // Vertex URL shape: `/v1/projects/.../locations/.../publishers/google/models/{model}:{generate,streamGenerate}Content`.
+        .route(
+            "/v1/projects/{project}/locations/{location}/publishers/google/models/gemini-mock:generateContent",
+            generate_handler,
+        )
+        .route(
+            "/v1/projects/{project}/locations/{location}/publishers/google/models/gemini-mock:streamGenerateContent",
+            stream_generate_handler,
+        )
+        .route(
+            "/v1/projects/{project}/locations/{location}/publishers/google/models/gemini-mock-jsonarray:streamGenerateContent",
+            stream_generate_jsonarray_handler,
+        )
+        .route("/model/bedrock-mock/converse", bedrock_converse_handler);
 
     listener
         .set_nonblocking(true)
@@ -501,6 +677,56 @@ pub fn postgres_url() -> String {
     url
 }
 
+/// Reads `NANOGATEWAY_VALKEY_URL`, panicking with a helpful message if it's
+/// unset or empty. Rate-limit e2e tests require Valkey — run
+/// `docker compose up valkey -d` (or point the env var at any reachable
+/// Valkey/Redis 7+ instance) before running them.
+pub fn valkey_url() -> String {
+    let url = std::env::var("NANOGATEWAY_VALKEY_URL").unwrap_or_default();
+    assert!(
+        !url.is_empty(),
+        "NANOGATEWAY_VALKEY_URL must be set for rate-limit e2e tests \
+         (e.g. `docker compose up valkey -d` then \
+         NANOGATEWAY_VALKEY_URL=redis://localhost:6379)",
+    );
+    url
+}
+
+/// Connect to Valkey and run `FLUSHDB`. Called by each rate-limit test to
+/// isolate from other runs and from earlier test cases — bucket keys would
+/// otherwise persist across tests and produce surprising 429s.
+///
+/// Note: `FLUSHDB` only clears the *currently selected* logical database, so
+/// pairing each test with its own DB via [`valkey_url_with_db`] keeps
+/// concurrent tests from clobbering each other's state.
+pub async fn flush_valkey(url: &str) {
+    let client = redis::Client::open(url).expect("open redis client");
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect to valkey");
+    let _: () = redis::cmd("FLUSHDB")
+        .query_async(&mut conn)
+        .await
+        .expect("FLUSHDB");
+}
+
+/// Returns the configured Valkey URL with its logical-database number forced
+/// to `db`. `cargo test` runs tests in parallel by default, and `FLUSHDB`
+/// scoped to a shared database would have one test wipe another's seeded
+/// state mid-run; assigning every rate-limit test its own DB number (0–15
+/// are available by default on both Valkey and Redis) restores isolation.
+///
+/// Strips a trailing `/<digits>` from the env-supplied URL so callers can
+/// pass `redis://host:6379`, `redis://host:6379/`, or `redis://host:6379/0`
+/// interchangeably; in all three cases the result is `redis://host:6379/<db>`.
+pub fn valkey_url_with_db(db: u8) -> String {
+    let base = valkey_url();
+    let trimmed = base.trim_end_matches(|c: char| c.is_ascii_digit());
+    let trimmed = trimmed.trim_end_matches('/');
+    format!("{trimmed}/{db}")
+}
+
 /// Auth-enabled gateway subprocess holding both the proxy port and the
 /// admin port the binary discovered at startup. Like [`GatewayProcess`],
 /// the child is killed on drop.
@@ -526,6 +752,40 @@ impl AuthGateway {
 }
 
 impl Drop for AuthGateway {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Auth-enabled gateway subprocess started without `NANOGATEWAY_ADMIN_API_KEY`.
+/// Both listeners bind — the admin listener serves only `/metrics`; the
+/// `/v1/api_keys` routes are not mounted.
+pub struct AuthGatewayNoAdminKey {
+    child: Child,
+    proxy_port: u16,
+    admin_port: u16,
+    /// Captured `admin /v1/api_keys routes disabled (...)` line. Tests
+    /// assert this is `Some` to confirm the gateway took the disabled
+    /// path explicitly rather than silently failing to mount the routes.
+    admin_disabled_line: Option<String>,
+}
+
+impl AuthGatewayNoAdminKey {
+    pub fn proxy_url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.proxy_port)
+    }
+
+    pub fn admin_url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.admin_port)
+    }
+
+    pub fn admin_disabled_line(&self) -> Option<&str> {
+        self.admin_disabled_line.as_deref()
+    }
+}
+
+impl Drop for AuthGatewayNoAdminKey {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -614,6 +874,103 @@ pub fn start_auth_gateway(
         admin_port,
         admin_api_key: admin_api_key.to_owned(),
     }
+}
+
+/// Spawns the gateway with `auth.required = true` but without
+/// `NANOGATEWAY_ADMIN_API_KEY`. Both listeners bind. Captures the
+/// "admin /v1/api_keys routes disabled" log line as positive evidence
+/// that the gateway took the disabled-routes path on purpose.
+pub fn start_auth_gateway_without_admin_key(
+    config_toml: &str,
+    postgres_url: &str,
+) -> AuthGatewayNoAdminKey {
+    let config_file = write_config(config_toml);
+
+    let mut cmd = nanogateway_bin();
+    cmd.args([
+        "--bind-address",
+        "127.0.0.1:0",
+        "--admin-bind-address",
+        "127.0.0.1:0",
+        "--config",
+        config_file.path().to_str().expect("valid path"),
+    ]);
+    cmd.env("NANOGATEWAY_POSTGRES_URL", postgres_url);
+    cmd.env("RUST_LOG", "info");
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().expect("failed to spawn gateway");
+    let stdout = child.stdout.take().expect("stdout");
+    let stderr = child.stderr.take().expect("stderr");
+
+    // Drain stderr in a background thread so the gateway doesn't block on
+    // log writes once stderr's pipe buffer fills up.
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for _ in reader.lines() {}
+    });
+
+    let reader = BufReader::new(stdout);
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in reader.lines() {
+            match line {
+                Ok(l) => {
+                    if line_tx.send(l).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+    });
+
+    let mut proxy_port = None;
+    let mut admin_port = None;
+    let mut admin_disabled_line = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline
+        && (proxy_port.is_none() || admin_port.is_none() || admin_disabled_line.is_none())
+    {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match line_rx.recv_timeout(remaining) {
+            Ok(line) => {
+                if let Some(rest) = line.split_once("proxy listening on ") {
+                    proxy_port = parse_port_from_addr(rest.1);
+                } else if let Some(rest) = line.split_once("admin API listening on ") {
+                    admin_port = parse_port_from_addr(rest.1);
+                } else if line.contains("admin /v1/api_keys routes disabled") {
+                    admin_disabled_line = Some(line);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let proxy_port = proxy_port.expect("gateway did not log proxy listening address");
+    let admin_port = admin_port.expect("gateway did not log admin listening address");
+
+    AuthGatewayNoAdminKey {
+        child,
+        proxy_port,
+        admin_port,
+        admin_disabled_line,
+    }
+}
+
+/// Spawns the gateway with `auth.required = false` but with both
+/// `NANOGATEWAY_POSTGRES_URL` and `NANOGATEWAY_ADMIN_API_KEY` set, so the
+/// admin `/v1/api_keys` routes mount while the proxy stays open. Returns
+/// an [`AuthGateway`] for symmetry with `start_auth_gateway` — the proxy
+/// port is reachable without a Bearer, but the admin port behaves the
+/// same as in the enforced case.
+pub fn start_admin_only_gateway(
+    config_toml: &str,
+    postgres_url: &str,
+    admin_api_key: &str,
+) -> AuthGateway {
+    start_auth_gateway(config_toml, postgres_url, admin_api_key)
 }
 
 fn parse_port_from_addr(addr: &str) -> Option<u16> {

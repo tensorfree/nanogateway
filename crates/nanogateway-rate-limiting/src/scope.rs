@@ -1,0 +1,502 @@
+//! Tree walker that resolves `(workspace, api_key, provider, model)` against
+//! the configured [`RateLimitingConfig`] tree.
+//!
+//! For each request the walker emits a [`MatchedBucket`] for every bucket
+//! that fires. The manager then runs an atomic batch against the backend.
+//!
+//! Bucket-key format (stable across restarts when the path stays put):
+//!
+//! ```text
+//! nanogateway_rl:<tree_path>:<resource>:<interval>
+//! ```
+//!
+//! Renaming the path (workspace, api-key, provider, model) or moving a
+//! bucket between resources or intervals produces a fresh key, by design —
+//! changing `capacity` / `refill_rate` does not.
+use nanogateway_config::{BucketSet, Interval, RateLimitingConfig, Resource};
+
+pub const KEY_PREFIX: &str = "nanogateway_rl";
+
+/// The slice of request state needed for bucket-tree resolution. Borrowed
+/// for the life of one pre-check call; never stored.
+#[derive(Debug, Clone)]
+pub struct RequestContext<'a> {
+    /// Auth-derived identity. `None` for unauthenticated requests
+    /// (only legal when `auth.required = false`).
+    pub auth: Option<Authenticated<'a>>,
+    /// Upstream provider name (e.g. `"openai"`).
+    pub provider: &'a str,
+    /// Model identifier as extracted from the request, if any.
+    pub model: Option<&'a str>,
+}
+
+/// Identity bundle for an authenticated request. Workspace and api-key
+/// always travel together: the api key is what resolves the workspace, so
+/// either both are known or neither is.
+#[derive(Debug, Clone)]
+pub struct Authenticated<'a> {
+    pub workspace: &'a str,
+    pub api_key_public_id: &'a str,
+}
+
+/// One bucket that fires for the current request.
+#[derive(Debug, Clone)]
+pub struct MatchedBucket {
+    /// Tree path used both as the storage key (alongside resource+interval)
+    /// and as a human-readable identifier in 429 responses.
+    pub path: String,
+    pub resource: Resource,
+    pub interval: Interval,
+    pub capacity: u64,
+    pub refill_rate: u64,
+}
+
+impl MatchedBucket {
+    /// Stable storage key for this bucket. The Valkey backend uses this
+    /// directly; `capacity` / `refill_rate` are passed alongside.
+    pub fn storage_key(&self) -> String {
+        let MatchedBucket {
+            path,
+            resource,
+            interval,
+            capacity: _,
+            refill_rate: _,
+        } = self;
+        format!(
+            "{KEY_PREFIX}:{}:{}:{}",
+            path,
+            resource.as_str(),
+            interval.as_str(),
+        )
+    }
+}
+
+/// Walk the configured tree and return every bucket that applies to `ctx`.
+///
+/// Three tiers are visited in order — global, workspace, api-key — and
+/// within each tier the walker checks the top-level inference buckets, then
+/// (if `provider` matches) the per-provider buckets, then (if `model`
+/// matches) the per-model buckets. Returned buckets carry their tree-path
+/// label so the manager can plug them straight into a 429.
+pub fn applicable_buckets(
+    cfg: &RateLimitingConfig,
+    ctx: &RequestContext<'_>,
+) -> Vec<MatchedBucket> {
+    let mut out = Vec::new();
+
+    // Tier 1: global.
+    push_bucket_set(&cfg.rules.global, "rules.global", ctx, &mut out);
+
+    // Tiers 2 & 3 only fire for authenticated requests. Workspace and
+    // api-key always travel together (the key resolves the workspace), so
+    // one `if let` gates both tiers.
+    if let Some(auth) = &ctx.auth {
+        let ws = auth.workspace;
+        let key = auth.api_key_public_id;
+
+        // Tier 2: workspace.
+        match cfg.rules.workspaces.get(ws) {
+            Some(b) => push_bucket_set(b, &format!("rules.workspaces.{ws}"), ctx, &mut out),
+            None => push_bucket_set(
+                &cfg.defaults.workspaces.bucket_set,
+                "defaults.workspaces",
+                ctx,
+                &mut out,
+            ),
+        }
+
+        // Tier 3: api-key. Resolves independently of the workspace tier; per
+        // the spec, `defaults.workspaces.<ws>.api_keys` fires whenever a key
+        // from `<ws>` makes a request and has no explicit
+        // `rules.api_keys.<key>` entry — regardless of whether the workspace
+        // itself has a rule.
+        if let Some(b) = cfg.rules.api_keys.get(key) {
+            push_bucket_set(b, &format!("rules.api_keys.{key}"), ctx, &mut out);
+        } else if let Some(p) = cfg.defaults.workspaces.per_workspace.get(ws) {
+            push_bucket_set(
+                &p.api_keys,
+                &format!("defaults.workspaces.{ws}.api_keys"),
+                ctx,
+                &mut out,
+            );
+        } else {
+            push_bucket_set(&cfg.defaults.api_keys, "defaults.api_keys", ctx, &mut out);
+        }
+    }
+
+    out
+}
+
+fn push_bucket_set(
+    set: &BucketSet,
+    path_prefix: &str,
+    ctx: &RequestContext<'_>,
+    out: &mut Vec<MatchedBucket>,
+) {
+    push_inference(&set.inference, path_prefix, out);
+    if let Some(p) = set.providers.get(ctx.provider) {
+        let p_path = format!("{path_prefix}.providers.{}", ctx.provider);
+        push_inference(&p.inference, &p_path, out);
+        if let Some(model) = ctx.model
+            && let Some(m) = p.models.get(model)
+        {
+            let m_path = format!("{p_path}.models.{model}");
+            push_inference(&m.inference, &m_path, out);
+        }
+    }
+}
+
+fn push_inference(
+    inf: &nanogateway_config::InferenceBuckets,
+    path_prefix: &str,
+    out: &mut Vec<MatchedBucket>,
+) {
+    for (name, spec, resource, interval) in inf.iter_configured() {
+        let bucket = spec.resolve(interval);
+        out.push(MatchedBucket {
+            path: format!("{path_prefix}.inference.{name}"),
+            resource,
+            interval,
+            capacity: bucket.capacity,
+            refill_rate: bucket.refill_rate,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg_from(toml_str: &str) -> RateLimitingConfig {
+        toml::from_str(toml_str).expect("parse")
+    }
+
+    fn ctx<'a>(
+        auth: Option<(&'a str, &'a str)>,
+        provider: &'a str,
+        model: Option<&'a str>,
+    ) -> RequestContext<'a> {
+        RequestContext {
+            auth: auth.map(|(workspace, api_key_public_id)| Authenticated {
+                workspace,
+                api_key_public_id,
+            }),
+            provider,
+            model,
+        }
+    }
+
+    fn paths(buckets: &[MatchedBucket]) -> Vec<String> {
+        buckets.iter().map(|b| b.path.clone()).collect()
+    }
+
+    #[test]
+    fn no_rules_no_buckets() {
+        let cfg = RateLimitingConfig::default();
+        let c = ctx(None, "openai", None);
+        assert!(applicable_buckets(&cfg, &c).is_empty());
+    }
+
+    #[test]
+    fn global_only_fires_for_unauthenticated_request() {
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.requests_per_minute = 100
+            "#,
+        );
+        let c = ctx(None, "openai", None);
+        let b = applicable_buckets(&cfg, &c);
+        assert_eq!(
+            paths(&b),
+            vec!["rules.global.inference.requests_per_minute"]
+        );
+        assert_eq!(b[0].capacity, 100);
+        assert_eq!(b[0].refill_rate, 100);
+    }
+
+    #[test]
+    fn explicit_workspace_rule_overrides_workspace_default() {
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [rules.workspaces."acme"]
+            inference.requests_per_minute = 100
+            [defaults.workspaces]
+            inference.requests_per_minute = 50
+            "#,
+        );
+        let c = ctx(Some(("acme", "pk_test")), "openai", None);
+        let b = applicable_buckets(&cfg, &c);
+        assert_eq!(
+            paths(&b),
+            vec!["rules.workspaces.acme.inference.requests_per_minute"],
+        );
+    }
+
+    #[test]
+    fn workspace_default_fires_when_no_explicit_rule() {
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [defaults.workspaces]
+            inference.requests_per_minute = 50
+            "#,
+        );
+        let c = ctx(Some(("acme", "pk_test")), "openai", None);
+        let b = applicable_buckets(&cfg, &c);
+        assert_eq!(
+            paths(&b),
+            vec!["defaults.workspaces.inference.requests_per_minute"],
+        );
+    }
+
+    #[test]
+    fn api_key_tier_resolution_precedence() {
+        // Three tiers, resolved by precedence: explicit api-key rule wins,
+        // then per-workspace api-key default, then global api-key default.
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [rules.api_keys."pk_explicit"]
+            inference.requests_per_minute = 1
+            [defaults.workspaces."acme".api_keys]
+            inference.requests_per_minute = 2
+            [defaults.api_keys]
+            inference.requests_per_minute = 3
+            "#,
+        );
+
+        let c = ctx(Some(("acme", "pk_explicit")), "openai", None);
+        let p = paths(&applicable_buckets(&cfg, &c));
+        assert_eq!(
+            p,
+            vec!["rules.api_keys.pk_explicit.inference.requests_per_minute"],
+        );
+
+        let c = ctx(Some(("acme", "pk_acme_other")), "openai", None);
+        let p = paths(&applicable_buckets(&cfg, &c));
+        assert_eq!(
+            p,
+            vec!["defaults.workspaces.acme.api_keys.inference.requests_per_minute"],
+        );
+
+        let c = ctx(Some(("other_ws", "pk_unknown")), "openai", None);
+        let p = paths(&applicable_buckets(&cfg, &c));
+        assert_eq!(p, vec!["defaults.api_keys.inference.requests_per_minute"],);
+    }
+
+    #[test]
+    fn provider_scope_only_fires_for_that_provider() {
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.requests_per_minute = 100
+            providers."openai".inference.requests_per_minute = 50
+            providers."anthropic".inference.requests_per_minute = 25
+            "#,
+        );
+        let openai = applicable_buckets(&cfg, &ctx(None, "openai", None));
+        assert_eq!(
+            paths(&openai),
+            vec![
+                "rules.global.inference.requests_per_minute",
+                "rules.global.providers.openai.inference.requests_per_minute",
+            ],
+        );
+
+        let google = applicable_buckets(&cfg, &ctx(None, "google", None));
+        assert_eq!(
+            paths(&google),
+            vec!["rules.global.inference.requests_per_minute"],
+        );
+    }
+
+    #[test]
+    fn model_scope_only_fires_for_that_model() {
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            providers."openai".models."gpt-5-mini".inference.requests_per_minute = 10
+            "#,
+        );
+        let small = applicable_buckets(&cfg, &ctx(None, "openai", Some("gpt-5-mini")));
+        assert_eq!(
+            paths(&small),
+            vec!["rules.global.providers.openai.models.gpt-5-mini.inference.requests_per_minute"],
+        );
+
+        let big = applicable_buckets(&cfg, &ctx(None, "openai", Some("gpt-5")));
+        assert!(big.is_empty());
+    }
+
+    #[test]
+    fn all_three_tiers_fire_simultaneously() {
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.requests_per_minute = 1000
+            [rules.workspaces."acme"]
+            inference.requests_per_minute = 100
+            [rules.api_keys."pk_abc"]
+            inference.requests_per_minute = 10
+            "#,
+        );
+        let c = ctx(Some(("acme", "pk_abc")), "openai", None);
+        let p = paths(&applicable_buckets(&cfg, &c));
+        assert_eq!(
+            p,
+            vec![
+                "rules.global.inference.requests_per_minute",
+                "rules.workspaces.acme.inference.requests_per_minute",
+                "rules.api_keys.pk_abc.inference.requests_per_minute",
+            ],
+        );
+    }
+
+    #[test]
+    fn storage_key_is_stable() {
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.requests_per_minute = 100
+            "#,
+        );
+        let c = ctx(None, "openai", None);
+        let b = applicable_buckets(&cfg, &c);
+        assert_eq!(
+            b[0].storage_key(),
+            "nanogateway_rl:rules.global.inference.requests_per_minute:requests:minute",
+        );
+    }
+
+    /// Auth-disabled requests skip both the workspace tier and the api-key
+    /// tier, even when those tiers carry configured rules and defaults. Only
+    /// `rules.global` may fire. Protects the `workspace = None` proxy path
+    /// from accidentally matching workspace / api-key bucket sets.
+    #[test]
+    fn unauthenticated_request_skips_workspace_and_api_key_tiers() {
+        let cfg = cfg_from(
+            r#"
+            enabled = true
+            [rules.workspaces."acme"]
+            inference.requests_per_minute = 100
+            [rules.api_keys."pk_abc"]
+            inference.requests_per_minute = 10
+            [defaults.workspaces]
+            inference.requests_per_minute = 50
+            [defaults.workspaces."acme".api_keys]
+            inference.requests_per_minute = 25
+            [defaults.api_keys]
+            inference.requests_per_minute = 5
+            "#,
+        );
+        let c = ctx(None, "openai", None);
+        assert!(
+            applicable_buckets(&cfg, &c).is_empty(),
+            "unauthenticated request must not fire workspace or api-key tiers",
+        );
+    }
+
+    /// Storage keys must be derived from `(path, resource, interval)` only —
+    /// changing `capacity` or `refill_rate` in TOML must NOT shift the key,
+    /// otherwise an operator edit would silently reset every active bucket.
+    #[test]
+    fn storage_key_is_independent_of_capacity_and_refill_rate() {
+        let shorthand = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.requests_per_minute = 100
+            "#,
+        );
+        let expanded_same_cap = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.requests_per_minute = { capacity = 100, refill_rate = 25 }
+            "#,
+        );
+        let expanded_other_cap = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.requests_per_minute = { capacity = 999, refill_rate = 10 }
+            "#,
+        );
+        let c = ctx(None, "openai", None);
+        let key_short = applicable_buckets(&shorthand, &c)[0].storage_key();
+        let key_same = applicable_buckets(&expanded_same_cap, &c)[0].storage_key();
+        let key_other = applicable_buckets(&expanded_other_cap, &c)[0].storage_key();
+        assert_eq!(
+            key_short, key_same,
+            "shorthand vs expanded with matching capacity must hash to same key",
+        );
+        assert_eq!(
+            key_short, key_other,
+            "changing capacity / refill_rate must not change the storage key",
+        );
+    }
+
+    /// Inverse of the stability test: shifting any of `path`, `resource`, or
+    /// `interval` MUST produce a fresh key. Three independent edits, three
+    /// distinct keys.
+    #[test]
+    fn storage_key_changes_when_path_or_resource_or_interval_changes() {
+        let base = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.requests_per_minute = 100
+            "#,
+        );
+        let renamed_path = cfg_from(
+            r#"
+            enabled = true
+            [rules.workspaces."acme"]
+            inference.requests_per_minute = 100
+            "#,
+        );
+        let other_resource = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.tokens_per_minute = 100
+            "#,
+        );
+        let other_interval = cfg_from(
+            r#"
+            enabled = true
+            [rules.global]
+            inference.requests_per_hour = 100
+            "#,
+        );
+        let base_key = applicable_buckets(&base, &ctx(None, "openai", None))[0].storage_key();
+        let renamed_key = applicable_buckets(
+            &renamed_path,
+            &ctx(Some(("acme", "pk_test")), "openai", None),
+        )[0]
+        .storage_key();
+        let resource_key =
+            applicable_buckets(&other_resource, &ctx(None, "openai", None))[0].storage_key();
+        let interval_key =
+            applicable_buckets(&other_interval, &ctx(None, "openai", None))[0].storage_key();
+        assert_ne!(
+            base_key, renamed_key,
+            "moving to a different scope path must change the key"
+        );
+        assert_ne!(
+            base_key, resource_key,
+            "switching resource must change the key"
+        );
+        assert_ne!(
+            base_key, interval_key,
+            "switching interval must change the key"
+        );
+    }
+}

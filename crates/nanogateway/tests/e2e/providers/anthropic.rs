@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "e2e test reads `ANTHROPIC_API_KEY` to drive the real Anthropic API"
+)]
+
 use crate::helpers::{GatewayProcess, start_gateway};
 
 const ANTHROPIC_MODEL: &str = "claude-haiku-4-5";
@@ -13,7 +18,7 @@ async fn test_anthropic_messages_returns_tokyo() {
     let gw = start_anthropic_gateway();
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/anthropic/v1/messages"))
+        .post(gw.url("/v1/proxy/anthropic/v1/messages"))
         .header("anthropic-version", ANTHROPIC_VERSION)
         .json(&serde_json::json!({
             "model": ANTHROPIC_MODEL,
@@ -43,7 +48,7 @@ async fn test_anthropic_chat_completions_returns_tokyo() {
     let gw = start_anthropic_gateway();
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/anthropic/v1/chat/completions"))
+        .post(gw.url("/v1/proxy/anthropic/v1/chat/completions"))
         .json(&serde_json::json!({
             "model": ANTHROPIC_MODEL,
             "max_tokens": 64,

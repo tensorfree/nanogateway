@@ -2,44 +2,61 @@
 //!
 //! [`init`] reads `[auth]` config + the auth-related env vars
 //! (`NANOGATEWAY_POSTGRES_URL`, `NANOGATEWAY_POSTGRES_CONNECTION_POOL_SIZE`,
-//! `NANOGATEWAY_ADMIN_API_KEY`), opens a Postgres connection pool, runs the
-//! `tensorzero-auth` migrations, and constructs the moka cache that the
-//! middleware will use.
+//! `NANOGATEWAY_ADMIN_API_KEY`), and conditionally opens a Postgres
+//! connection pool + runs the `tensorzero-auth` migrations.
 //!
-//! When `[auth] enabled = false` (the default) [`init`] returns
-//! `Ok(None)` without touching Postgres or the env vars — this commit
-//! keeps the gateway's runtime behavior unchanged for the off path.
+//! Postgres is initialized when **either** path needs it:
+//! - `auth.required = true` — the proxy enforces API keys, so the
+//!   middleware needs the pool + cache.
+//! - `NANOGATEWAY_ADMIN_API_KEY` is set — the admin `/v1/api_keys`
+//!   endpoints need the pool to read and write keys.
+//!
+//! When neither holds, [`init`] returns `Ok(None)` without touching
+//! Postgres. The admin listener still binds and serves `/metrics`
+//! (see `router.rs`), but the `/v1/api_keys` routes are not mounted.
+//!
+//! The moka cache is built only when `auth.required = true` — it is
+//! unused when the proxy doesn't enforce.
 
 use std::time::Duration;
 
 use moka::sync::Cache;
-use nanogateway_config::AuthConfig;
+use nanogateway_config::env::auth::{
+    ADMIN_API_KEY, POOL_SIZE, POSTGRES_MIGRATIONS_URL, POSTGRES_URL,
+};
+use nanogateway_config::{AuthConfig, EnvKey, EnvSource};
 use secrecy::SecretString;
 use sqlx::postgres::PgPoolOptions;
 use tensorzero_auth::postgres::AuthResult;
 use thiserror::Error;
 
-const ENV_POSTGRES_URL: &str = "NANOGATEWAY_POSTGRES_URL";
-const ENV_POSTGRES_MIGRATIONS_URL: &str = "NANOGATEWAY_POSTGRES_MIGRATIONS_URL";
-const ENV_POOL_SIZE: &str = "NANOGATEWAY_POSTGRES_CONNECTION_POOL_SIZE";
-const ENV_ADMIN_API_KEY: &str = "NANOGATEWAY_ADMIN_API_KEY";
 const DEFAULT_POOL_SIZE: u32 = 10;
 
 /// Live auth state held by the gateway after a successful [`init`].
 ///
 /// The `pool` is shared with the auth middleware and the admin router
-/// (cloned into each), the `cache` is moved into the auth middleware's
-/// state, and the `admin_api_key` is moved into the admin router's state.
+/// (cloned into each). The `cache` is moved into the auth middleware's
+/// state and is `None` when `auth.required = false` (the proxy doesn't
+/// enforce, so the cache would be unused). The `admin_api_key` is moved
+/// into the admin router's state and is `None` when
+/// `NANOGATEWAY_ADMIN_API_KEY` is unset — callers skip mounting the
+/// `/v1/api_keys` routes in that case but still serve `/metrics` on the
+/// admin listener.
 pub struct AuthRuntime {
     pub pool: sqlx::PgPool,
     pub cache: Option<Cache<String, AuthResult>>,
-    pub admin_api_key: SecretString,
+    pub admin_api_key: Option<SecretString>,
 }
 
 #[derive(Debug, Error)]
 pub enum AuthInitError {
-    #[error("`[auth] enabled = true` but environment variable `{0}` is not set")]
-    MissingEnvVar(&'static str),
+    #[error("`auth.required = true` but environment variable `{0}` is not set")]
+    MissingEnvVarForProxyAuth(EnvKey),
+    #[error(
+        "`NANOGATEWAY_ADMIN_API_KEY` is set but `NANOGATEWAY_POSTGRES_URL` is not — \
+         the admin `/v1/api_keys` endpoints need a Postgres pool"
+    )]
+    AdminKeyWithoutPostgres,
     #[error("invalid `NANOGATEWAY_POSTGRES_CONNECTION_POOL_SIZE` value: {0}")]
     InvalidPoolSize(#[source] std::num::ParseIntError),
     #[error("failed to connect to Postgres: {0}")]
@@ -48,21 +65,39 @@ pub enum AuthInitError {
     Migrate(#[source] sqlx::migrate::MigrateError),
 }
 
-/// Open the Postgres pool, run migrations, and build the cache. Returns
-/// `Ok(None)` when auth is disabled — callers should branch on that to skip
-/// the middleware mount and the admin listener entirely.
-pub async fn init(config: &AuthConfig) -> Result<Option<AuthRuntime>, AuthInitError> {
-    if !config.enabled {
+/// Open the Postgres pool, run migrations, and (when the proxy enforces
+/// auth) build the cache. Returns `Ok(None)` when neither path needs
+/// Postgres — `auth.required = false` AND `NANOGATEWAY_ADMIN_API_KEY` is
+/// unset. Callers branch on that to skip mounting both the proxy auth
+/// middleware and the admin `/v1/api_keys` routes; the admin listener
+/// still binds for `/metrics`.
+pub async fn init(
+    config: &AuthConfig,
+    env: &impl EnvSource,
+) -> Result<Option<AuthRuntime>, AuthInitError> {
+    let admin_api_key = match env.get(ADMIN_API_KEY) {
+        Some(s) if !s.is_empty() => Some(SecretString::from(s)),
+        _ => None,
+    };
+    if !config.required && admin_api_key.is_none() {
         return Ok(None);
     }
-    let postgres_url = read_required_env(ENV_POSTGRES_URL)?;
-    let postgres_migrations_url = match std::env::var(ENV_POSTGRES_MIGRATIONS_URL) {
-        Ok(s) if !s.is_empty() => s,
+    let postgres_url = match env.get(POSTGRES_URL) {
+        Some(s) if !s.is_empty() => s,
+        _ => {
+            return Err(if config.required {
+                AuthInitError::MissingEnvVarForProxyAuth(POSTGRES_URL)
+            } else {
+                AuthInitError::AdminKeyWithoutPostgres
+            });
+        }
+    };
+    let postgres_migrations_url = match env.get(POSTGRES_MIGRATIONS_URL) {
+        Some(s) if !s.is_empty() => s,
         _ => postgres_url.clone(),
     };
-    let admin_api_key = SecretString::from(read_required_env(ENV_ADMIN_API_KEY)?);
-    let pool_size = match std::env::var(ENV_POOL_SIZE) {
-        Ok(s) if !s.is_empty() => s.parse().map_err(AuthInitError::InvalidPoolSize)?,
+    let pool_size = match env.get(POOL_SIZE) {
+        Some(s) if !s.is_empty() => s.parse().map_err(AuthInitError::InvalidPoolSize)?,
         _ => DEFAULT_POOL_SIZE,
     };
     let migration_pool = PgPoolOptions::new()
@@ -80,7 +115,9 @@ pub async fn init(config: &AuthConfig) -> Result<Option<AuthRuntime>, AuthInitEr
         .connect(&postgres_url)
         .await
         .map_err(AuthInitError::Connect)?;
-    let cache = if config.cache.enabled {
+    // Cache only matters when the proxy enforces auth; when `required =
+    // false` no middleware reads it, so skip the allocation.
+    let cache = if config.required && config.cache.enabled {
         Some(
             Cache::builder()
                 .max_capacity(config.cache.max_entries)
@@ -95,11 +132,4 @@ pub async fn init(config: &AuthConfig) -> Result<Option<AuthRuntime>, AuthInitEr
         cache,
         admin_api_key,
     }))
-}
-
-fn read_required_env(name: &'static str) -> Result<String, AuthInitError> {
-    match std::env::var(name) {
-        Ok(s) if !s.is_empty() => Ok(s),
-        _ => Err(AuthInitError::MissingEnvVar(name)),
-    }
 }

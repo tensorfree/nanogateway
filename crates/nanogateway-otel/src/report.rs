@@ -89,6 +89,75 @@ pub fn report_fallible<T: Serialize>(
     }
 }
 
+/// Same as [`report_fallible`] but applies [`redact_blob_content`] to the
+/// serialized value before recording. Use for content-bearing attributes
+/// — `gen_ai.input.messages`, `gen_ai.output.messages`,
+/// `gen_ai.system_instructions` — so multimodal blob payloads (base64
+/// image / audio / video bytes) do not leak into the OTel export.
+///
+/// Non-blob parts (text, tool calls, URIs, file references) pass through
+/// untouched. The blob's `modality`, `mime_type`, and structural location
+/// in the messages array are preserved so operators can still see that
+/// "a 512KB image was here" without storing the bytes.
+pub fn report_fallible_redact_blobs<T: Serialize>(
+    span: &Span,
+    attribute: &'static str,
+    value: &Option<Fallible<T>>,
+) {
+    match value {
+        Some(Fallible::Ok(v)) => {
+            let Ok(mut json) = serde_json::to_value(v) else {
+                return;
+            };
+            redact_blob_content(&mut json);
+            // After redaction the value is always a structured container
+            // (Array of messages, or Array of system-instruction parts).
+            // JSON-encode for the span attribute.
+            if let Ok(s) = serde_json::to_string(&json) {
+                span.record(attribute, s.as_str());
+            }
+        }
+        Some(Fallible::Err(e)) => e.set_field_name(attribute),
+        None => {}
+    }
+}
+
+/// Recursively walk a `serde_json::Value` and replace the `content` field
+/// of any object whose `type == "blob"` with `"<redacted: N bytes>"`,
+/// where `N` is the byte length of the original (base64) string.
+///
+/// Matches [`nanogateway_genai_types::GenAiPart::Blob`]'s on-the-wire
+/// shape (`{"type":"blob","modality":...,"mime_type":...,"content":...}`).
+/// `modality` and `mime_type` are left alone so the redacted span still
+/// carries the "what kind of blob" signal.
+///
+/// Non-blob objects, arrays, and scalars pass through unchanged. The walk
+/// visits every node so blobs nested at any depth (top-level message
+/// parts, system instructions, or future containers) are caught.
+pub fn redact_blob_content(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            let is_blob = matches!(map.get("type"), Some(Value::String(s)) if s == "blob");
+            if is_blob && let Some(Value::String(content)) = map.get("content") {
+                let len = content.len();
+                map.insert(
+                    "content".to_owned(),
+                    Value::String(format!("<redacted: {len} bytes>")),
+                );
+            }
+            for (_, v) in map.iter_mut() {
+                redact_blob_content(v);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                redact_blob_content(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Emit the structured parse-error payload as a single attribute. Called
 /// once per side (request/response) at the end of span population.
 pub fn finish_parse_errors(span: &Span, errors: &[Arc<ParseErr>], side: ParseSide) {
@@ -119,8 +188,8 @@ mod tests {
     #[test]
     fn err_field_name_is_attached_by_report_fallible() {
         let scope = crate::loose::ParseErrorScope::enter();
-        let err = ParseErr::with_context(ParseErrorKind::UnexpectedShape, "bad");
-        crate::loose::push_parse_err(Arc::clone(&err));
+        let err = ParseErr::capture_with_context(ParseErrorKind::UnexpectedShape, "bad");
+
         let v: Option<Fallible<String>> = Some(Fallible::Err(err));
 
         let span = tracing::Span::none();
@@ -163,10 +232,112 @@ mod tests {
     #[test]
     fn finish_parse_errors_serializes_when_nonempty() {
         let span = tracing::Span::none();
-        let errors = vec![ParseErr::with_context(
+        let errors = vec![ParseErr::capture_with_context(
             ParseErrorKind::UnexpectedShape,
             "expected number",
         )];
         finish_parse_errors(&span, &errors, ParseSide::Request);
+    }
+
+    // ---------- redact_blob_content ----------
+
+    #[test]
+    fn redact_blob_content_swaps_content_with_size_marker() {
+        let mut v = json!({
+            "type": "blob",
+            "modality": "image",
+            "mime_type": "image/png",
+            "content": "AAAABBBBCCCC"
+        });
+        redact_blob_content(&mut v);
+        assert_eq!(v["modality"], "image");
+        assert_eq!(v["mime_type"], "image/png");
+        assert_eq!(v["content"], "<redacted: 12 bytes>");
+    }
+
+    #[test]
+    fn redact_blob_content_walks_messages_array() {
+        // Realistic shape: a `gen_ai.input.messages` payload — array of
+        // messages, each with a `parts` array mixing text and blob.
+        let mut v = json!([
+            {
+                "role": "user",
+                "parts": [
+                    {"type": "text", "content": "what's in this image?"},
+                    {
+                        "type": "blob",
+                        "modality": "image",
+                        "mime_type": "image/jpeg",
+                        "content": "iVBORw0KGgo..."
+                    }
+                ]
+            }
+        ]);
+        redact_blob_content(&mut v);
+        let parts = &v[0]["parts"];
+        // Text part untouched.
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[0]["content"], "what's in this image?");
+        // Blob part: content swapped, structural fields preserved.
+        assert_eq!(parts[1]["type"], "blob");
+        assert_eq!(parts[1]["modality"], "image");
+        assert_eq!(parts[1]["mime_type"], "image/jpeg");
+        assert_eq!(parts[1]["content"], "<redacted: 14 bytes>");
+    }
+
+    #[test]
+    fn redact_blob_content_leaves_non_blob_parts_untouched() {
+        // Tool calls, URIs, file refs, and arbitrary objects with a
+        // `content` field that aren't blobs must pass through unchanged.
+        let mut v = json!([
+            {"type": "text", "content": "hello"},
+            {"type": "uri", "modality": "image", "uri": "https://example.com/cat.png"},
+            {"type": "tool_call", "name": "lookup", "arguments": {"q": "x"}},
+            {"type": "reasoning", "content": "step 1: ..."}
+        ]);
+        let before = v.clone();
+        redact_blob_content(&mut v);
+        assert_eq!(v, before);
+    }
+
+    #[test]
+    fn redact_blob_content_handles_nested_blobs() {
+        // Blob nested inside a custom wrapper — the walk must still find
+        // it. Future-proofs the redactor against parts shapes that wrap
+        // blobs in additional structure.
+        let mut v = json!({
+            "outer": {
+                "items": [
+                    {"type": "blob", "modality": "audio", "content": "ZGF0YQ=="}
+                ]
+            }
+        });
+        redact_blob_content(&mut v);
+        assert_eq!(v["outer"]["items"][0]["content"], "<redacted: 8 bytes>");
+    }
+
+    #[test]
+    fn redact_blob_content_blob_without_content_field_left_alone() {
+        // Malformed blob (no `content`) — redactor must not panic and
+        // must not invent the field.
+        let mut v = json!({"type": "blob", "modality": "image"});
+        redact_blob_content(&mut v);
+        assert!(v.as_object().expect("object").get("content").is_none());
+    }
+
+    #[test]
+    fn report_fallible_redact_blobs_strips_blob_payload_before_record() {
+        // End-to-end: the wrapper used in proxy.rs serializes the input,
+        // redacts blobs, and records the JSON string. We can't easily
+        // assert on the recorded span here (tracing::Span::none() is a
+        // no-op), but we can at least confirm the call path compiles and
+        // runs without panicking on a representative payload.
+        let span = tracing::Span::none();
+        let v: Option<Fallible<Value>> = Some(Fallible::Ok(json!([
+            {"role": "user", "parts": [
+                {"type": "blob", "modality": "image", "content": "AAAA"}
+            ]}
+        ])));
+        report_fallible_redact_blobs(&span, "gen_ai.input.messages", &v);
     }
 }

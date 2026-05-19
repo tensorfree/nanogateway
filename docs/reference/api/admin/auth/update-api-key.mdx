@@ -1,0 +1,108 @@
+---
+title: "Update an API key"
+description: "Updates editable metadata on an API key."
+api: "PATCH http://localhost:3001/v1/api_keys/{public_id}"
+authMethod: "bearer"
+---
+
+## Request
+
+### Auth
+
+Requests must include an `Authorization: Bearer <token>` header, where `<token>` is the value of the `NANOGATEWAY_ADMIN_API_KEY` environment variable the gateway was started with.
+
+### Path Parameters
+
+<ParamField path="public_id" type="string" required>
+
+Public identifier of the API key.
+
+The public ID is the the 12-character portion after `sk-t0-`.
+It is also returned in the `public_id` field when you retrieve an API key via the admin API.
+
+</ParamField>
+
+### Body
+
+<ParamField body="description" type="string | null">
+
+Human-readable description for the API key.
+
+There are three ways to use this field:
+
+- Omit the field to leave the existing description unchanged.
+- Send a string to set the description to that value.
+- Send `null` to clear the description.
+
+</ParamField>
+
+## Response
+
+### Body
+
+<ResponseField name="created_at" type="string" required>
+  Timestamp (RFC 3339) at which the key was created.
+</ResponseField>
+
+<ResponseField name="description" type="string">
+  Human-readable description for the API key. Omitted when not set.
+</ResponseField>
+
+<ResponseField name="disabled_at" type="string">
+  Timestamp (RFC 3339) at which the key was disabled. Omitted when the key is
+  active.
+</ResponseField>
+
+<ResponseField name="expires_at" type="string">
+  Timestamp (RFC 3339) at which the key expires. Omitted when the key never
+  expires.
+</ResponseField>
+
+<ResponseField name="organization" type="string" required>
+  Organization the key belongs to.
+</ResponseField>
+
+<ResponseField name="public_id" type="string" required>
+  Short public identifier embedded in the API key.
+</ResponseField>
+
+<ResponseField name="workspace" type="string" required>
+  Workspace the key belongs to.
+</ResponseField>
+
+<RequestExample>
+
+```bash HTTP
+curl -X PATCH http://localhost:3001/v1/api_keys/abcdefghijkl \
+  -H "Authorization: Bearer $NANOGATEWAY_ADMIN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "description": "Production CI pipeline"
+  }'
+```
+
+```bash HTTP (clear the description)
+curl -X PATCH http://localhost:3001/v1/api_keys/abcdefghijkl \
+  -H "Authorization: Bearer $NANOGATEWAY_ADMIN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "description": null
+  }'
+```
+
+</RequestExample>
+
+<ResponseExample>
+
+```json 200
+{
+  "public_id": "abcdefghijkl",
+  "organization": "default",
+  "workspace": "default",
+  "description": "Production CI pipeline",
+  "created_at": "2026-05-11T12:00:00Z",
+  "expires_at": "2027-01-01T00:00:00Z"
+}
+```
+
+</ResponseExample>

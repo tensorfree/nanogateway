@@ -1,8 +1,8 @@
-//! End-to-end tests for `[auth] enabled = true`.
+//! End-to-end tests for `auth.required = true` and the admin REST API.
 //!
-//! Each test spawns a fresh gateway subprocess with auth on, points one
-//! provider at the in-process mock upstream from `helpers::start_mock_upstream`,
-//! and drives both the proxy port and the admin port over real HTTP.
+//! Each test spawns a fresh gateway subprocess, points one provider at
+//! the in-process mock upstream from `helpers::start_mock_upstream`, and
+//! drives both the proxy port and the admin port over real HTTP.
 //!
 //! Tests require `NANOGATEWAY_POSTGRES_URL` to point at a reachable
 //! Postgres — `docker compose up postgres -d` from the repo root works.
@@ -19,7 +19,8 @@ use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 
 use super::helpers::{
-    AuthGateway, http_client, postgres_url, start_auth_gateway, start_mock_upstream,
+    AuthGateway, http_client, nanogateway_bin, postgres_url, start_admin_only_gateway,
+    start_auth_gateway, start_auth_gateway_without_admin_key, start_mock_upstream, write_config,
 };
 
 /// Build a per-test workspace name. Combines a process-wide atomic counter
@@ -42,7 +43,7 @@ fn base_config(mock_port: u16, extra: &str) -> String {
     format!(
         r#"
         [auth]
-        enabled = true
+        required = true
 
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
@@ -87,12 +88,96 @@ async fn list_keys_in_workspace(gw: &AuthGateway, workspace: &str) -> serde_json
 
 async fn proxy_get_health(gw: &AuthGateway, bearer: Option<&str>) -> StatusCode {
     let client = http_client();
-    let mut req = client.get(gw.proxy_url("/mock/health"));
+    let mut req = client.get(gw.proxy_url("/v1/proxy/mock/health"));
     if let Some(b) = bearer {
         req = req.bearer_auth(b);
     }
     let resp = req.send().await.expect("proxy GET");
     resp.status()
+}
+
+/// When `auth.required = true` but `NANOGATEWAY_ADMIN_API_KEY` is unset,
+/// the admin listener still binds and serves `/metrics` unauthenticated,
+/// but the `/v1/api_keys` routes are not mounted (404 via the
+/// `admin_not_found` fallback). The proxy continues to enforce auth.
+#[tokio::test]
+async fn test_admin_listener_serves_metrics_only_without_admin_api_key() {
+    let postgres_url = postgres_url();
+    let mock_port = start_mock_upstream();
+    let config_toml = base_config(mock_port, "");
+    let gw = start_auth_gateway_without_admin_key(&config_toml, &postgres_url);
+
+    assert!(
+        gw.admin_disabled_line().is_some(),
+        "expected `admin /v1/api_keys routes disabled (...)` log line",
+    );
+
+    // `/metrics` is served unauthenticated on the admin listener.
+    // No Bearer is sent; the admin auth middleware must not cover this
+    // route. The body itself may be empty until a proxy request has
+    // materialized a counter — content is not what this test checks.
+    let resp = http_client()
+        .get(gw.admin_url("/metrics"))
+        .send()
+        .await
+        .expect("admin GET /metrics");
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // `/v1/api_keys` is not mounted — falls through to `admin_not_found`.
+    let resp = http_client()
+        .get(gw.admin_url("/v1/api_keys"))
+        .send()
+        .await
+        .expect("admin GET /v1/api_keys");
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(
+        body.get("error").and_then(|v| v.as_str()),
+        Some("not found")
+    );
+
+    // Proxy still enforces auth — an unauthenticated request → 401.
+    let resp = http_client()
+        .get(gw.proxy_url("/v1/proxy/mock/health"))
+        .send()
+        .await
+        .expect("proxy GET");
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// When `auth.required = false` but both `NANOGATEWAY_POSTGRES_URL` and
+/// `NANOGATEWAY_ADMIN_API_KEY` are set, the admin `/v1/api_keys` routes
+/// mount (operators can provision keys) while the proxy stays open
+/// (no Bearer is required for upstream requests).
+#[tokio::test]
+async fn test_admin_endpoints_work_when_proxy_unauthenticated() {
+    let postgres_url = postgres_url();
+    let mock_port = start_mock_upstream();
+    let config_toml = format!(
+        r#"
+        [auth]
+        required = false
+
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        "#
+    );
+    let gw = start_admin_only_gateway(&config_toml, &postgres_url, "admin-secret-open-proxy");
+
+    // Admin endpoints work with the admin Bearer.
+    let workspace = unique_workspace("open-proxy");
+    let (status, body) = create_key(&gw, json!({"workspace": workspace})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.get("api_key").and_then(|v| v.as_str()).is_some());
+
+    let listed = list_keys_in_workspace(&gw, &workspace).await;
+    let keys = listed.get("keys").and_then(|v| v.as_array()).expect("keys");
+    assert_eq!(keys.len(), 1);
+
+    // Proxy accepts requests with no Bearer header at all.
+    let status = proxy_get_health(&gw, None).await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -162,7 +247,7 @@ async fn test_proxy_rejects_expired_key() {
     let config_toml = format!(
         r#"
         [auth]
-        enabled = true
+        required = true
         # Disable the cache so the gateway re-checks the DB every request,
         # which lets us inspect the expiration path without fighting the TTL.
         [auth.cache]
@@ -504,6 +589,82 @@ async fn test_admin_get_nonexistent_returns_404() {
 }
 
 #[tokio::test]
+async fn test_admin_disable_is_idempotent_on_disabled_at() {
+    // Disabling a key that is already disabled must preserve the original
+    // `disabled_at` timestamp. The underlying UPDATE always writes `NOW()`,
+    // so the handler has to short-circuit when the key is already disabled.
+    let gw = start_with("", "admin-secret-disable-idempotent");
+    let workspace = unique_workspace("disable-idempotent");
+
+    let (status, _) = create_key(&gw, json!({"workspace": workspace})).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let listed = list_keys_in_workspace(&gw, &workspace).await;
+    let public_id = listed
+        .get("keys")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|e| e.get("public_id"))
+        .and_then(|v| v.as_str())
+        .expect("public_id")
+        .to_owned();
+
+    let disable_url = gw.admin_url(&format!("/v1/api_keys/{public_id}/disable"));
+
+    // First disable: records a fresh `disabled_at`.
+    let resp = http_client()
+        .post(&disable_url)
+        .bearer_auth(gw.admin_api_key())
+        .send()
+        .await
+        .expect("admin POST disable");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let first: serde_json::Value = resp.json().await.expect("parse json");
+    let first_disabled_at = first
+        .get("disabled_at")
+        .and_then(|v| v.as_str())
+        .expect("disabled_at on first disable")
+        .to_owned();
+
+    // Wait long enough that a re-issued UPDATE with NOW() would produce a
+    // strictly later timestamp than the first call.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Second disable: must return the original timestamp unchanged.
+    let resp = http_client()
+        .post(&disable_url)
+        .bearer_auth(gw.admin_api_key())
+        .send()
+        .await
+        .expect("admin POST disable (second)");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let second: serde_json::Value = resp.json().await.expect("parse json");
+    let second_disabled_at = second
+        .get("disabled_at")
+        .and_then(|v| v.as_str())
+        .expect("disabled_at on second disable");
+    assert_eq!(
+        second_disabled_at, first_disabled_at,
+        "second disable must not overwrite disabled_at"
+    );
+
+    // GET should also still show the original timestamp.
+    let resp = http_client()
+        .get(gw.admin_url(&format!("/v1/api_keys/{public_id}")))
+        .bearer_auth(gw.admin_api_key())
+        .send()
+        .await
+        .expect("admin GET id");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let fetched: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(
+        fetched.get("disabled_at").and_then(|v| v.as_str()),
+        Some(&*first_disabled_at),
+        "GET after second disable must reflect the original disabled_at"
+    );
+}
+
+#[tokio::test]
 async fn test_admin_disable_nonexistent_returns_404() {
     let gw = start_with("", "admin-secret-disable-not-found");
     let resp = http_client()
@@ -573,7 +734,7 @@ async fn test_proxy_does_not_forward_client_authorization() {
         .to_owned();
 
     let resp = http_client()
-        .get(gw.proxy_url("/mock/headers"))
+        .get(gw.proxy_url("/v1/proxy/mock/headers"))
         .bearer_auth(&api_key)
         .send()
         .await
@@ -583,5 +744,48 @@ async fn test_proxy_does_not_forward_client_authorization() {
     assert!(
         echoed.get("authorization").is_none(),
         "client authorization header leaked upstream: {echoed}",
+    );
+}
+
+/// When `NANOGATEWAY_ADMIN_API_KEY` is set but `NANOGATEWAY_POSTGRES_URL`
+/// is unset, the gateway must fail to start (the admin endpoints need a
+/// Postgres pool to be useful). `auth.required` is irrelevant — the
+/// missing Postgres URL is what fails.
+#[tokio::test]
+async fn test_admin_key_without_postgres_fails_startup() {
+    let config_file = write_config(
+        r#"
+        [auth]
+        required = false
+        "#,
+    );
+
+    let output = nanogateway_bin()
+        .args([
+            "--bind-address",
+            "127.0.0.1:0",
+            "--admin-bind-address",
+            "127.0.0.1:0",
+            "--config",
+            config_file.path().to_str().expect("valid path"),
+        ])
+        .env("NANOGATEWAY_ADMIN_API_KEY", "admin-secret-needs-postgres")
+        .env_remove("NANOGATEWAY_POSTGRES_URL")
+        .output()
+        .expect("spawn gateway");
+
+    assert!(
+        !output.status.success(),
+        "expected non-zero exit, got {:?}",
+        output.status,
+    );
+    // `tracing::error!` writes to stdout under the default subscriber
+    // set up in `setup_observability`, so check both streams.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("NANOGATEWAY_POSTGRES_URL"),
+        "expected logs to mention NANOGATEWAY_POSTGRES_URL; stdout={stdout}; stderr={stderr}",
     );
 }

@@ -22,6 +22,8 @@ on:
         required: true
       GEMINI_API_KEY:
         required: true
+      TOGETHER_API_KEY:
+        required: true
       AWS_ACCESS_KEY_ID:
         required: true
       AWS_SECRET_ACCESS_KEY:
@@ -45,6 +47,7 @@ jobs:
   test:
     name: Tests
     runs-on: namespace-profile-tensorzero-1x2
+    timeout-minutes: 30
     environment: e2e-tests
     permissions:
       contents: read
@@ -54,6 +57,7 @@ jobs:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      TOGETHER_API_KEY: ${{ secrets.TOGETHER_API_KEY }}
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
       AWS_REGION: ${{ vars.AWS_REGION }}
@@ -79,7 +83,7 @@ jobs:
 
       - name: Login to Docker Hub
         # Required to pull `tensorzero/provider-proxy` (private repo).
-        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
         with:
           username: tensorzero
           password: ${{ secrets.DOCKERHUB_LIMITED_TOKEN }}
@@ -109,7 +113,7 @@ jobs:
       # entries created on other runners.
       - name: Restore provider-proxy cache (GH Actions)
         if: ${{ inputs.use_provider_proxy_cache }}
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: ./ci/provider-proxy-cache/
           key: provider-proxy-cache-${{ github.run_id }}
@@ -135,11 +139,11 @@ jobs:
         # Map host UID/GID into provider-proxy so cache files written by the
         # container are owned by the runner user, keeping the R2 upload step
         # (which runs on the host) able to read them.
-        run: DOCKER_UID=$(id -u) DOCKER_GID=$(id -g) docker compose --profile provider-proxy run --rm test
+        run: DOCKER_UID=$(id -u) DOCKER_GID=$(id -g) docker compose --profile tests --profile provider-proxy run --rm -e NEXTEST_TEST_THREADS=16 test
 
       - name: Print docker compose logs on failure
         if: failure()
-        run: docker compose --profile provider-proxy logs
+        run: docker compose --profile tests --profile provider-proxy logs
 
       - name: Upload provider-proxy cache to R2
         # Only push from trusted, deterministic runs (merge queue / cron),

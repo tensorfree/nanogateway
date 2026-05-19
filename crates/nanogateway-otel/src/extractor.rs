@@ -43,10 +43,13 @@ use serde::de::DeserializeOwned;
 /// just declare their wire mirror with the usual serde derives and get the
 /// two-pass parse for free.
 ///
-/// Implementors MUST always return a `Loose<Self>` — there is no `Result<>` in
-/// the pipeline.
+/// The `&ParseErrorScope` argument is evidence that an error-collection scope
+/// is active. Implementors don't read it directly; calling
+/// [`ParseErr::capture_with_kind`] / [`ParseErr::capture_with_context`] inside
+/// `loose_parse` pushes the error into that scope automatically, so impls
+/// don't need to thread their own `Vec<Arc<ParseErr>>` through the parse.
 pub trait LooseParseFromBytes: Sized {
-    fn loose_parse(bytes: &[u8]) -> Loose<Self>;
+    fn loose_parse(bytes: &[u8], scope: &ParseErrorScope) -> Self;
 }
 
 /// Standard two-pass JSON parse:
@@ -65,22 +68,50 @@ impl<T> LooseParseFromBytes for T
 where
     T: Default + DeserializeOwned,
 {
-    fn loose_parse(bytes: &[u8]) -> Loose<Self> {
+    fn loose_parse(bytes: &[u8], _scope: &ParseErrorScope) -> Self {
         let value: serde_json::Value = match serde_json::from_slice(bytes) {
             Ok(v) => v,
             Err(e) => {
-                return Loose::empty_with_error(ParseErr::with_context(
-                    ParseErrorKind::InvalidJson,
-                    e.to_string(),
-                ));
+                ParseErr::capture_with_context(ParseErrorKind::InvalidJson, e.to_string());
+                return Self::default();
             }
         };
         match serde_json::from_value::<Self>(value) {
-            Ok(v) => Loose::ok(v),
-            Err(e) => Loose::empty_with_error(ParseErr::with_context(
-                ParseErrorKind::UnexpectedShape,
-                e.to_string(),
-            )),
+            Ok(v) => v,
+            Err(e) => {
+                ParseErr::capture_with_context(ParseErrorKind::UnexpectedShape, e.to_string());
+                Self::default()
+            }
+        }
+    }
+}
+
+/// Loose-parse from a pre-parsed [`serde_json::Value`] into a typed Rust
+/// mirror. Mirrors [`LooseParseFromBytes`] for callers that have already
+/// converted the body to a `Value` (e.g. `proxy_handler` parses the request
+/// body once for both model extraction and OTel parsing).
+///
+/// The blanket impl below covers every JSON-shaped mirror, so providers don't
+/// write a body for this trait either — request parsers just declare the
+/// usual serde derives.
+pub trait LooseParseFromValue: Sized {
+    fn loose_parse_from_value(value: &serde_json::Value, scope: &ParseErrorScope) -> Self;
+}
+
+/// `Value → Self` only — the caller has already validated the JSON syntax, so
+/// failures here are exclusively shape mismatches and surface as
+/// [`ParseErrorKind::UnexpectedShape`].
+impl<T> LooseParseFromValue for T
+where
+    T: Default + DeserializeOwned,
+{
+    fn loose_parse_from_value(value: &serde_json::Value, _scope: &ParseErrorScope) -> Self {
+        match T::deserialize(value) {
+            Ok(v) => v,
+            Err(e) => {
+                ParseErr::capture_with_context(ParseErrorKind::UnexpectedShape, e.to_string());
+                Self::default()
+            }
         }
     }
 }
@@ -92,11 +123,11 @@ where
 /// Lossy mapping into an OTel-shaped output type ([`RequestParts`] /
 /// [`ResponseParts`]).
 ///
-/// Implementors MUST always return a `Loose<T>` — failures (unknown finish
-/// reasons, malformed tool-call arguments, etc.) accumulate in the side-data
-/// without preventing the rest of the mapping from succeeding.
+/// The `&ParseErrorScope` argument is evidence that an error-collection scope
+/// is active; impls don't read it directly. Any `ParseErr`s constructed will
+/// be automatically pushed to the scope (via a thread-local)
 pub trait IntoGenAi<T> {
-    fn into_gen_ai(self) -> Loose<T>;
+    fn into_gen_ai(self, scope: &ParseErrorScope) -> T;
 }
 
 // =============================================================================
@@ -164,26 +195,26 @@ impl<Req, Resp, Stream> core::fmt::Debug for TypedExtractor<Req, Resp, Stream> {
 }
 
 /// Wrap a parse pipeline in a [`ParseErrorScope`] so per-field
-/// [`crate::Fallible`] failures (and any explicit `push_parse_err` calls
+/// [`crate::Fallible`] failures (and any `ParseErr::capture_with_*` call
 /// from stage-2 mapping) merge into the returned `Loose<T>.errors`.
+///
+/// The closure receives the live scope as evidence; pass it down to any
+/// stage that needs to call back into scope-aware machinery (e.g.
+/// [`LooseParseFromBytes::loose_parse`] or [`IntoGenAi::into_gen_ai`]).
 ///
 /// Public so per-provider modules can reuse the scope-management plumbing
 /// for non-standard pipelines (Anthropic's streaming aggregator, etc.).
-pub fn with_scope<T: Default>(f: impl FnOnce() -> Loose<T>) -> Loose<T> {
+pub fn with_scope<T>(f: impl FnOnce(&ParseErrorScope) -> T) -> Loose<T> {
     let scope = ParseErrorScope::enter();
-    let mut out = f();
-    let mut errors = scope.drain();
-    errors.append(&mut out.errors);
-    Loose {
-        value: out.value,
-        errors,
-    }
+    let value = f(&scope);
+    let errors = scope.drain();
+    Loose { value, errors }
 }
 
 /// Run the full bytes → wire mirror → OTel-shaped pipeline inside a
 /// [`ParseErrorScope`].
 ///
-/// Equivalent to `with_scope(|| Wire::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai))`,
+/// Equivalent to `with_scope(|s| Wire::loose_parse(bytes, s).into_gen_ai(s))`,
 /// but lifts the boilerplate the per-provider `parse_request` /
 /// `parse_response` / `parse_streaming_response` entry points would
 /// otherwise repeat. The dispatch in [`TypedExtractor`] uses this; so do
@@ -192,9 +223,17 @@ pub fn with_scope<T: Default>(f: impl FnOnce() -> Loose<T>) -> Loose<T> {
 pub fn loose_extract<Wire, Out>(bytes: &[u8]) -> Loose<Out>
 where
     Wire: LooseParseFromBytes + IntoGenAi<Out>,
-    Out: Default,
 {
-    with_scope(|| Wire::loose_parse(bytes).and_then(IntoGenAi::into_gen_ai))
+    with_scope(|scope| Wire::loose_parse(bytes, scope).into_gen_ai(scope))
+}
+
+/// `Value` variant of [`loose_extract`]. Used by the request-side dispatch
+/// where `proxy_handler` has already parsed the body into a `Value`.
+pub fn loose_extract_from_value<Wire, Out>(value: &serde_json::Value) -> Loose<Out>
+where
+    Wire: LooseParseFromValue + IntoGenAi<Out>,
+{
+    with_scope(|scope| Wire::loose_parse_from_value(value, scope).into_gen_ai(scope))
 }
 
 impl<Req, Resp, Stream> LooseExtractor for TypedExtractor<Req, Resp, Stream>
@@ -237,51 +276,48 @@ mod tests {
     struct DummyStream;
 
     impl LooseParseFromBytes for DummyReq {
-        fn loose_parse(bytes: &[u8]) -> Loose<Self> {
+        fn loose_parse(bytes: &[u8], _scope: &ParseErrorScope) -> Self {
             if bytes.is_empty() {
-                Loose::empty_with_error(ParseErr::kind(ParseErrorKind::InvalidJson))
-            } else {
-                Loose::ok(Self)
+                ParseErr::capture_with_kind(ParseErrorKind::InvalidJson);
             }
+            Self
         }
     }
     impl IntoGenAi<RequestParts> for DummyReq {
-        fn into_gen_ai(self) -> Loose<RequestParts> {
-            Loose::ok(RequestParts {
+        fn into_gen_ai(self, _scope: &ParseErrorScope) -> RequestParts {
+            RequestParts::chat_completion(crate::parts::ChatCompletionRequestParts {
                 model: Some(Fallible::Ok("dummy-1".into())),
-                ..RequestParts::default()
+                ..Default::default()
             })
         }
     }
 
     impl LooseParseFromBytes for DummyResp {
-        fn loose_parse(_bytes: &[u8]) -> Loose<Self> {
-            Loose::ok(Self)
+        fn loose_parse(_bytes: &[u8], _scope: &ParseErrorScope) -> Self {
+            Self
         }
     }
     impl IntoGenAi<ResponseParts> for DummyResp {
-        fn into_gen_ai(self) -> Loose<ResponseParts> {
-            Loose::ok(ResponseParts {
+        fn into_gen_ai(self, _scope: &ParseErrorScope) -> ResponseParts {
+            ResponseParts::chat_completion(crate::parts::ChatCompletionResponseParts {
                 response_id: Some(Fallible::Ok("resp_1".into())),
-                ..ResponseParts::default()
+                ..Default::default()
             })
         }
     }
 
     impl LooseParseFromBytes for DummyStream {
-        fn loose_parse(_bytes: &[u8]) -> Loose<Self> {
-            Loose::ok(Self)
+        fn loose_parse(_bytes: &[u8], _scope: &ParseErrorScope) -> Self {
+            Self
         }
     }
     impl IntoGenAi<ResponseParts> for DummyStream {
-        fn into_gen_ai(self) -> Loose<ResponseParts> {
-            Loose::with_error(
-                ResponseParts {
-                    response_id: Some(Fallible::Ok("stream_1".into())),
-                    ..ResponseParts::default()
-                },
-                ParseErr::kind(ParseErrorKind::StreamingAggregationFailed),
-            )
+        fn into_gen_ai(self, _scope: &ParseErrorScope) -> ResponseParts {
+            ParseErr::capture_with_kind(ParseErrorKind::StreamingAggregationFailed);
+            ResponseParts::chat_completion(crate::parts::ChatCompletionResponseParts {
+                response_id: Some(Fallible::Ok("stream_1".into())),
+                ..Default::default()
+            })
         }
     }
 
@@ -294,7 +330,7 @@ mod tests {
         assert!(out.is_ok());
         assert_eq!(
             out.value
-                .model
+                .model()
                 .as_ref()
                 .and_then(Fallible::as_ok)
                 .map(String::as_str),
@@ -308,7 +344,7 @@ mod tests {
         let out = ext.extract_request(b"");
         assert_eq!(
             out.value
-                .model
+                .model()
                 .as_ref()
                 .and_then(Fallible::as_ok)
                 .map(String::as_str),
@@ -323,9 +359,12 @@ mod tests {
         let ext = DummyExtractor::new();
         let out = ext.extract_response(b"any");
         assert!(out.is_ok());
+        let chat = out
+            .value
+            .as_chat_completion()
+            .expect("chat completion variant");
         assert_eq!(
-            out.value
-                .response_id
+            chat.response_id
                 .as_ref()
                 .and_then(Fallible::as_ok)
                 .map(String::as_str),
@@ -337,9 +376,12 @@ mod tests {
     fn typed_extractor_streaming_carries_aggregation_error() {
         let ext = DummyExtractor::new();
         let out = ext.extract_streaming_response(b"any");
+        let chat = out
+            .value
+            .as_chat_completion()
+            .expect("chat completion variant");
         assert_eq!(
-            out.value
-                .response_id
+            chat.response_id
                 .as_ref()
                 .and_then(Fallible::as_ok)
                 .map(String::as_str),

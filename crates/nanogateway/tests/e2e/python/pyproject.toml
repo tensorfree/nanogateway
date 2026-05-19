@@ -1,0 +1,32 @@
+# Dependency manifest for the Python scripts driven as subprocesses by the
+# `otel_exact_match` e2e tests in `tests/e2e/otel_exact_match.rs`. The tests
+# spawn `python3 <script>` against the gateway; the SDKs listed here are what
+# those scripts import (`openai`, `anthropic`, `boto3`, `together`). The
+# Dockerfile in `crates/Dockerfile.tests` installs this project into a venv
+# so the test harness's interpreter resolves all SDKs.
+#
+# This isn't a real package — `py-modules = []` tells setuptools there's
+# nothing to build, so `pip install .` only resolves and installs the
+# dependencies below.
+
+[project]
+name = "nanogateway-e2e-python"
+version = "0.0.0"
+description = "SDK dependencies for the nanogateway e2e Python test scripts."
+requires-python = ">=3.10"
+dependencies = [
+    "openai>=1.66,<2",
+    "anthropic>=0.40,<1",
+    "boto3>=1.35,<2",
+    "together>=1.3,<2",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = []
+
+[tool.uv]
+exclude-newer = "3 days"

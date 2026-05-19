@@ -78,6 +78,7 @@ pub const UNKNOWN_OPERATION: &str = "unknown";
 /// |---|---|
 /// | `OpenaiV1ChatCompletions` | `chat` |
 /// | `OpenaiV1Responses` | `chat` (closest predefined value) |
+/// | `OpenaiV1Embeddings` | `embeddings` |
 /// | `AnthropicV1Messages` | `chat` |
 /// | `AwsBedrockConverse{,Stream}` | `chat` |
 /// | `AwsBedrockInvokeModel{,WithResponseStream}` | `chat` |
@@ -85,6 +86,7 @@ pub const UNKNOWN_OPERATION: &str = "unknown";
 /// | `GcpVertexV1Models{,Stream}GenerateContent` | `generate_content` |
 pub fn operation_name_for(route: &SpecialRoute) -> &'static str {
     match route {
+        SpecialRoute::OpenaiV1Embeddings { .. } => "embeddings",
         SpecialRoute::OpenaiV1ChatCompletions { .. }
         | SpecialRoute::OpenaiV1Responses { .. }
         | SpecialRoute::AnthropicV1Messages { .. }
@@ -221,32 +223,46 @@ mod tests {
     fn operation_name_for_chat_routes() {
         for sr in [
             SpecialRoute::OpenaiV1ChatCompletions {
+                name: None,
                 route: route("/v1/chat/completions"),
                 credential: None,
+                region_capture_group: None,
             },
             SpecialRoute::OpenaiV1Responses {
+                name: None,
                 route: route("/v1/responses"),
                 credential: None,
+                region_capture_group: None,
             },
             SpecialRoute::AnthropicV1Messages {
+                name: None,
                 route: route("/v1/messages"),
                 credential: None,
+                region_capture_group: None,
             },
             SpecialRoute::AwsBedrockConverse {
+                name: None,
                 route: route("/converse"),
                 credential: None,
+                region_capture_group: None,
             },
             SpecialRoute::AwsBedrockConverseStream {
+                name: None,
                 route: route("/converse-stream"),
                 credential: None,
+                region_capture_group: None,
             },
             SpecialRoute::AwsBedrockInvokeModel {
+                name: None,
                 route: route("/invoke"),
                 credential: None,
+                region_capture_group: None,
             },
             SpecialRoute::AwsBedrockInvokeModelWithResponseStream {
+                name: None,
                 route: route("/invoke-with-response-stream"),
                 credential: None,
+                region_capture_group: None,
             },
         ] {
             assert_eq!(operation_name_for(&sr), "chat", "wrong op for {sr:?}");
@@ -257,20 +273,28 @@ mod tests {
     fn operation_name_for_generate_content_routes() {
         for sr in [
             SpecialRoute::GoogleV1betaModelsGenerateContent {
+                name: None,
                 route: route("/x"),
                 credential: None,
+                region_capture_group: None,
             },
             SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
+                name: None,
                 route: route("/x"),
                 credential: None,
+                region_capture_group: None,
             },
             SpecialRoute::GcpVertexV1ModelsGenerateContent {
+                name: None,
                 route: route("/x"),
                 credential: None,
+                region_capture_group: None,
             },
             SpecialRoute::GcpVertexV1ModelsStreamGenerateContent {
+                name: None,
                 route: route("/x"),
                 credential: None,
+                region_capture_group: None,
             },
         ] {
             assert_eq!(
@@ -279,6 +303,17 @@ mod tests {
                 "wrong op for {sr:?}"
             );
         }
+    }
+
+    #[test]
+    fn operation_name_for_embeddings_route() {
+        let sr = SpecialRoute::OpenaiV1Embeddings {
+            name: None,
+            route: route("/v1/embeddings"),
+            credential: None,
+            region_capture_group: None,
+        };
+        assert_eq!(operation_name_for(&sr), "embeddings");
     }
 
     // --- inner_span_name -----------------------------------------------------

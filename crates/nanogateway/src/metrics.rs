@@ -40,6 +40,15 @@ pub fn setup_metrics() -> Result<PrometheusHandle, BuildError> {
         Unit::Seconds,
         "Gateway-internal latency (request wall time minus union of egress HTTP intervals).",
     );
+    describe_counter!(
+        "nanogateway_rate_limit_decisions_total",
+        Unit::Count,
+        "Rate-limit decisions, labeled by outcome \
+         (allowed | exceeded | backend_error | post_consume_error | post_consume_skipped_no_usage). \
+         `post_consume_skipped_no_usage` means a request matched a tokens_per_X rule but the response \
+         carried no parseable usage, so no tokens were debited — alert on this for adversarial or \
+         provider-shape-drift detection.",
+    );
 
     Ok(metrics_handle)
 }

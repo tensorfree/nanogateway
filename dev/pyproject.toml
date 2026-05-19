@@ -1,0 +1,32 @@
+# Dependency manifest for the `dev/demo.py` helper that drives a few
+# representative requests through a locally-running gateway so the
+# emitted OTel spans can be inspected in the Phoenix viewer at
+# http://localhost:6006.
+#
+# This isn't a published package; `py-modules = []` tells setuptools
+# there's nothing to build. `uv sync` resolves and installs the
+# dependencies below into a `dev/.venv/`.
+
+[project]
+name = "nanogateway-dev-demo"
+version = "0.0.0"
+description = "Driver for the nanogateway dev OTel viewer (Phoenix)."
+requires-python = ">=3.10"
+dependencies = [
+    "openai>=1.66,<2",
+    "anthropic>=0.40,<1",
+    "httpx>=0.27,<1",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = []
+
+[tool.uv]
+# Pin dependency resolution to a recent-but-not-bleeding-edge window so
+# `uv sync` is reproducible across machines without a lockfile diff every
+# week. Matches the convention in `crates/nanogateway/tests/e2e/python/`.
+exclude-newer = "3 days"

@@ -1,3 +1,8 @@
+#![expect(
+    clippy::disallowed_methods,
+    reason = "e2e test reads `OPENAI_API_KEY` to forward to the real provider"
+)]
+
 use super::helpers::{start_gateway, start_mock_upstream, write_mock_provider_config};
 use futures_util::StreamExt;
 
@@ -6,7 +11,7 @@ async fn test_unknown_provider_returns_404() {
     let gw = start_gateway(None, vec![]);
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/unknown_provider/v1/chat/completions"))
+        .get(gw.url("/v1/proxy/unknown_provider/v1/chat/completions"))
         .send()
         .await
         .expect("request failed");
@@ -21,7 +26,7 @@ async fn test_empty_path_returns_400() {
     let gw = start_gateway(None, vec![]);
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/"))
+        .get(gw.url("/v1/proxy/"))
         .send()
         .await
         .expect("request failed");
@@ -35,7 +40,7 @@ async fn test_valid_provider_forwards_request() {
     let gw = start_gateway(None, vec![("OPENAI_API_KEY", &api_key)]);
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/openai/v1/models"))
+        .get(gw.url("/v1/proxy/openai/v1/models"))
         .send()
         .await
         .expect("request failed");
@@ -51,7 +56,7 @@ async fn test_custom_provider_from_config() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/health"))
+        .get(gw.url("/v1/proxy/mock/health"))
         .send()
         .await
         .expect("request failed");
@@ -69,7 +74,7 @@ async fn test_query_string_preserved() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/echo?foo=bar&baz=123"))
+        .get(gw.url("/v1/proxy/mock/echo?foo=bar&baz=123"))
         .send()
         .await
         .expect("request failed");
@@ -88,7 +93,7 @@ async fn test_query_string_on_bare_provider_path() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock?foo=bar"))
+        .get(gw.url("/v1/proxy/mock?foo=bar"))
         .send()
         .await
         .expect("request failed");
@@ -109,7 +114,7 @@ async fn test_response_is_streamed_not_buffered() {
     let gw = start_gateway(Some(tmp.path()), vec![]);
 
     let resp = crate::helpers::http_client()
-        .get(gw.url("/mock/slow-stream"))
+        .get(gw.url("/v1/proxy/mock/slow-stream"))
         .send()
         .await
         .expect("request failed");

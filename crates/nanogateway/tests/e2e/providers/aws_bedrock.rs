@@ -1,7 +1,38 @@
-use crate::helpers::{GatewayProcess, start_gateway};
+#![expect(
+    clippy::disallowed_methods,
+    reason = "e2e test reads `AWS_*` env vars to forward to the gateway subprocess for SigV4 signing"
+)]
+
+//! AWS Bedrock e2e tests.
+//!
+//! These tests drive the gateway with the real `aws-sdk-bedrockruntime` Rust
+//! SDK, configured against the gateway's `/v1/proxy/aws_bedrock` prefix with **fake**
+//! static credentials on the client side. The SDK signs the request with
+//! SigV4 (using the fake credentials + a real region); the gateway extracts
+//! the region from the inbound `Authorization` header and re-signs the
+//! upstream request with its real env-var credentials. So the *client* side
+//! of the request needs no AWS creds; the *gateway* side still does.
+//!
+//! These tests therefore require `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`
+//! (consumed by the gateway subprocess, *not* by the SDK in this file).
+
+use aws_config::BehaviorVersion;
+use aws_credential_types::Credentials;
+use aws_sdk_bedrockruntime::Client;
+use aws_sdk_bedrockruntime::config::Region;
+use aws_sdk_bedrockruntime::primitives::Blob;
+use aws_sdk_bedrockruntime::types::{
+    ContentBlock, ConversationRole, ConverseStreamOutput, Message,
+};
+
+use crate::helpers::{GatewayProcess, http_client, start_gateway, write_config};
 
 const BEDROCK_MODEL: &str = "global.anthropic.claude-haiku-4-5-20251001-v1:0";
 
+/// Env vars forwarded to the gateway subprocess. The gateway uses these to
+/// build its real SigV4 credentials for the upstream Bedrock call. The SDK
+/// client inside these tests does NOT read them — it uses fake creds set
+/// inline below.
 const AWS_ENV_VARS: &[&str] = &[
     "AWS_ACCESS_KEY_ID",
     "AWS_CREDENTIAL_EXPIRATION",
@@ -9,7 +40,7 @@ const AWS_ENV_VARS: &[&str] = &[
     "AWS_REGION",
     "AWS_SECRET_ACCESS_KEY",
     "AWS_SESSION_TOKEN",
-    // HOME is needed so the AWS SDK can find ~/.aws/credentials and ~/.aws/config.
+    // HOME is needed so the AWS SDK in the gateway can find ~/.aws/credentials.
     "HOME",
 ];
 
@@ -25,87 +56,315 @@ fn start_bedrock_gateway() -> GatewayProcess {
     start_gateway(None, env_refs)
 }
 
+/// Build an `aws-sdk-bedrockruntime` client pointed at the gateway with FAKE
+/// static credentials. The SDK will SigV4-sign requests using these fake
+/// creds; the gateway parses the region out of the signature and re-signs
+/// upstream with its real credentials.
+fn fake_creds_client(gw: &GatewayProcess) -> Client {
+    let creds = Credentials::new("FakeKey", "FakeSecret", None, None, "test-fake");
+    let config = aws_sdk_bedrockruntime::Config::builder()
+        .behavior_version(BehaviorVersion::latest())
+        .endpoint_url(gw.url("/v1/proxy/aws_bedrock"))
+        .region(Region::new("us-east-1"))
+        .credentials_provider(creds)
+        .build();
+    Client::from_conf(config)
+}
+
+fn tokyo_user_message() -> Message {
+    Message::builder()
+        .role(ConversationRole::User)
+        .content(ContentBlock::Text(
+            "What is the capital of Japan? Reply in one word.".to_owned(),
+        ))
+        .build()
+        .expect("build message")
+}
+
 // --- Converse (non-streaming) ---
 
 #[tokio::test]
-async fn test_aws_bedrock_converse_returns_tokyo() {
+async fn test_aws_bedrock_sdk_converse_returns_tokyo() {
     let gw = start_bedrock_gateway();
+    let client = fake_creds_client(&gw);
 
-    let resp = crate::helpers::http_client()
-        .post(gw.url(&format!("/aws_bedrock/model/{BEDROCK_MODEL}/converse")))
-        .header("Content-Type", "application/json")
-        .json(&serde_json::json!({
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [{"text": "What is the capital of Japan? Reply in one word."}]
-                }
-            ]
-        }))
+    let resp = client
+        .converse()
+        .model_id(BEDROCK_MODEL)
+        .messages(tokyo_user_message())
         .send()
         .await
-        .expect("request failed");
+        .expect("converse should succeed");
 
-    let status = resp.status();
-    let body = resp.text().await.expect("read body");
-    assert_eq!(status, 200, "body: {body}");
+    let text = resp
+        .output()
+        .and_then(|o| o.as_message().ok())
+        .map(|m| {
+            m.content()
+                .iter()
+                .filter_map(|b| b.as_text().ok())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
     assert!(
-        body.to_ascii_lowercase().contains("tokyo"),
-        "body did not mention Tokyo: {body}"
+        text.to_ascii_lowercase().contains("tokyo"),
+        "response did not mention Tokyo: {text:?}"
     );
 }
 
 // --- Converse Stream ---
 
 #[tokio::test]
-async fn test_aws_bedrock_converse_stream_returns_tokyo() {
+async fn test_aws_bedrock_sdk_converse_stream_returns_tokyo() {
     let gw = start_bedrock_gateway();
+    let client = fake_creds_client(&gw);
 
-    let resp = crate::helpers::http_client()
-        .post(gw.url(&format!(
-            "/aws_bedrock/model/{BEDROCK_MODEL}/converse-stream"
-        )))
-        .header("Content-Type", "application/json")
-        .json(&serde_json::json!({
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [{"text": "What is the capital of Japan? Reply in one word."}]
-                }
-            ]
-        }))
+    let mut stream = client
+        .converse_stream()
+        .model_id(BEDROCK_MODEL)
+        .messages(tokyo_user_message())
         .send()
         .await
-        .expect("request failed");
+        .expect("converse_stream should succeed");
 
-    let status = resp.status();
-    let body = resp.text().await.expect("read body");
-    assert_eq!(status, 200, "body: {body}");
+    let mut buf = String::new();
+    while let Some(event) = stream
+        .stream
+        .recv()
+        .await
+        .expect("stream event should decode")
+    {
+        if let ConverseStreamOutput::ContentBlockDelta(delta) = event
+            && let Some(d) = delta.delta()
+            && let Ok(t) = d.as_text()
+        {
+            buf.push_str(t);
+        }
+    }
     assert!(
-        body.to_ascii_lowercase().contains("tokyo"),
-        "body did not mention Tokyo: {body}"
+        buf.to_ascii_lowercase().contains("tokyo"),
+        "streamed text did not mention Tokyo: {buf:?}"
     );
 }
 
 // --- Invoke Model (non-streaming, Anthropic Messages format) ---
 
 #[tokio::test]
-async fn test_aws_bedrock_invoke_model_returns_tokyo() {
+async fn test_aws_bedrock_sdk_invoke_model_returns_tokyo() {
+    let gw = start_bedrock_gateway();
+    let client = fake_creds_client(&gw);
+
+    let body = serde_json::json!({
+        "anthropic_version": "bedrock-2023-05-31",
+        "max_tokens": 64,
+        "messages": [
+            {
+                "role": "user",
+                "content": "What is the capital of Japan? Reply in one word."
+            }
+        ]
+    });
+
+    let resp = client
+        .invoke_model()
+        .model_id(BEDROCK_MODEL)
+        .content_type("application/json")
+        .body(Blob::new(
+            serde_json::to_vec(&body).expect("serialize body"),
+        ))
+        .send()
+        .await
+        .expect("invoke_model should succeed");
+
+    let bytes = resp.body().as_ref();
+    let text = String::from_utf8_lossy(bytes);
+    assert!(
+        text.to_ascii_lowercase().contains("tokyo"),
+        "response body did not mention Tokyo: {text}"
+    );
+}
+
+// --- Invoke Model with Response Stream ---
+
+#[tokio::test]
+async fn test_aws_bedrock_sdk_invoke_model_with_response_stream_returns_ok() {
+    let gw = start_bedrock_gateway();
+    let client = fake_creds_client(&gw);
+
+    let body = serde_json::json!({
+        "anthropic_version": "bedrock-2023-05-31",
+        "max_tokens": 64,
+        "messages": [
+            {
+                "role": "user",
+                "content": "What is the capital of Japan? Reply in one word."
+            }
+        ]
+    });
+
+    let mut resp = client
+        .invoke_model_with_response_stream()
+        .model_id(BEDROCK_MODEL)
+        .content_type("application/json")
+        .body(Blob::new(
+            serde_json::to_vec(&body).expect("serialize body"),
+        ))
+        .send()
+        .await
+        .expect("invoke_model_with_response_stream should succeed");
+
+    let mut received = 0usize;
+    while let Some(event) = resp.body.recv().await.expect("stream event should decode") {
+        if let Ok(chunk) = event.as_chunk()
+            && let Some(blob) = chunk.bytes()
+        {
+            received += blob.as_ref().len();
+        }
+    }
+    assert!(received > 0, "expected non-empty streaming response");
+}
+
+// --- Gateway-side region parsing: non-SigV4 Authorization is rejected ---
+
+#[tokio::test]
+async fn test_aws_bedrock_rejects_non_sigv4_authorization() {
+    // Bypass the SDK; send a raw POST with a Bearer Authorization. The gateway
+    // can't parse a region out of that, so it must return 400.
     let gw = start_bedrock_gateway();
 
-    let resp = crate::helpers::http_client()
-        .post(gw.url(&format!("/aws_bedrock/model/{BEDROCK_MODEL}/invoke")))
+    let resp = http_client()
+        .post(gw.url(&format!(
+            "/v1/proxy/aws_bedrock/model/{BEDROCK_MODEL}/converse"
+        )))
         .header("Content-Type", "application/json")
-        .json(&serde_json::json!({
-            "anthropic_version": "bedrock-2023-05-31",
-            "max_tokens": 64,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": "What is the capital of Japan? Reply in one word."
-                }
-            ]
-        }))
+        .header("Authorization", "Bearer not-a-sigv4-header")
+        .body(r#"{"messages":[]}"#)
+        .send()
+        .await
+        .expect("request failed");
+
+    let status = resp.status();
+    let body = resp.text().await.expect("read body");
+    assert_eq!(status, 400, "body: {body}");
+    assert!(
+        body.contains("AWS4-HMAC-SHA256") || body.contains("SigV4"),
+        "expected error mentioning SigV4, got: {body}"
+    );
+}
+
+// --- region_capture_group: URL region reconciled against SigV4 header ---
+
+#[tokio::test]
+async fn test_aws_bedrock_region_capture_group_mismatch_returns_400() {
+    // Add an aws_bedrock special route whose regex declares a named
+    // `region` capture group, and mark that group as the region source.
+    // Special_routes arrays replace the defaults wholesale, so we restate
+    // them here alongside the new prefixed-region variant.
+    let config_toml = r#"
+        [providers.aws_bedrock]
+        special_routes = [
+            { type = "aws_bedrock_converse", name = "in_region_converse",
+              route = "regex::/in-region/(?<region>[^/]+)/model/([^/]+)/converse$",
+              region_capture_group = "region" },
+            { type = "aws_bedrock_converse", route = "regex::/model/([^/]+)/converse$" },
+            { type = "aws_bedrock_converse_stream",
+              route = "regex::/model/([^/]+)/converse-stream$" },
+            { type = "aws_bedrock_invoke_model", route = "regex::/model/([^/]+)/invoke$" },
+            { type = "aws_bedrock_invoke_model_with_response_stream",
+              route = "regex::/model/([^/]+)/invoke-with-response-stream$" },
+        ]
+        "#;
+    let cfg = write_config(config_toml);
+
+    // No AWS env vars: the gateway resolves AWS credentials in SDK mode at
+    // startup but never invokes them — the request rejects before signing.
+    let gw = start_gateway(Some(cfg.path()), vec![]);
+
+    // The SigV4 header parses for region only; the actual signature is
+    // discarded since the gateway re-signs with its own credentials. URL
+    // captures `us-west-2`; header advertises `us-east-1` → 400 mismatch.
+    let resp = http_client()
+        .post(gw.url(&format!(
+            "/v1/proxy/aws_bedrock/in-region/us-west-2/model/{BEDROCK_MODEL}/converse"
+        )))
+        .header("Content-Type", "application/json")
+        .header(
+            "Authorization",
+            "AWS4-HMAC-SHA256 \
+             Credential=AKIAFAKEKEY/20250101/us-east-1/bedrock/aws4_request, \
+             SignedHeaders=host, Signature=ignored",
+        )
+        .body(r#"{"messages":[]}"#)
+        .send()
+        .await
+        .expect("request failed");
+
+    let status = resp.status();
+    let body = resp.text().await.expect("read body");
+    assert_eq!(status, 400, "body: {body}");
+    assert_eq!(
+        body,
+        "AWS region mismatch: URL says 'us-west-2', SigV4 `Authorization` header says 'us-east-1'\n"
+    );
+}
+
+#[tokio::test]
+async fn test_aws_bedrock_rejects_missing_authorization() {
+    let gw = start_bedrock_gateway();
+
+    let resp = http_client()
+        .post(gw.url(&format!(
+            "/v1/proxy/aws_bedrock/model/{BEDROCK_MODEL}/converse"
+        )))
+        .header("Content-Type", "application/json")
+        .body(r#"{"messages":[]}"#)
+        .send()
+        .await
+        .expect("request failed");
+
+    let status = resp.status();
+    let body = resp.text().await.expect("read body");
+    assert_eq!(status, 400, "body: {body}");
+    assert!(
+        body.contains("AWS4-HMAC-SHA256") || body.contains("SigV4"),
+        "expected error mentioning SigV4, got: {body}"
+    );
+}
+
+// --- `default_region` on the provider: used when no URL/header region ---
+
+#[tokio::test]
+async fn test_aws_bedrock_default_region_used_without_sigv4() {
+    // Configure the provider with a `default_region` and no
+    // `region_capture_group` on its routes. With no inbound SigV4
+    // Authorization header, the gateway must resolve the region from the
+    // provider default, re-sign upstream with its real creds, and return
+    // AWS Bedrock's successful Converse response.
+    let config_toml = r#"
+        [providers.aws_bedrock]
+        default_region = "us-east-1"
+        "#;
+    let cfg = write_config(config_toml);
+    let env_vars: Vec<(String, String)> = AWS_ENV_VARS
+        .iter()
+        .filter_map(|key| std::env::var(key).ok().map(|val| (key.to_string(), val)))
+        .collect();
+    let env_refs: Vec<(&str, &str)> = env_vars
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let gw = start_gateway(Some(cfg.path()), env_refs);
+
+    let resp = http_client()
+        .post(gw.url(&format!(
+            "/v1/proxy/aws_bedrock/model/{BEDROCK_MODEL}/converse"
+        )))
+        .header("Content-Type", "application/json")
+        .body(
+            r#"{"messages":[{"role":"user","content":[{"text":"What is the capital of Japan? Reply in one word."}]}]}"#,
+        )
         .send()
         .await
         .expect("request failed");
@@ -115,40 +374,6 @@ async fn test_aws_bedrock_invoke_model_returns_tokyo() {
     assert_eq!(status, 200, "body: {body}");
     assert!(
         body.to_ascii_lowercase().contains("tokyo"),
-        "body did not mention Tokyo: {body}"
+        "response did not mention Tokyo: {body}"
     );
-}
-
-// --- Invoke Model with Response Stream ---
-// The response is an AWS event stream with base64-encoded JSON chunks.
-// "Tokyo" appears inside base64-encoded content_block_delta events.
-
-#[tokio::test]
-async fn test_aws_bedrock_invoke_model_with_response_stream_returns_ok() {
-    let gw = start_bedrock_gateway();
-
-    let resp = crate::helpers::http_client()
-        .post(gw.url(&format!(
-            "/aws_bedrock/model/{BEDROCK_MODEL}/invoke-with-response-stream"
-        )))
-        .header("Content-Type", "application/json")
-        .json(&serde_json::json!({
-            "anthropic_version": "bedrock-2023-05-31",
-            "max_tokens": 64,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": "What is the capital of Japan? Reply in one word."
-                }
-            ]
-        }))
-        .send()
-        .await
-        .expect("request failed");
-
-    let status = resp.status();
-    let body = resp.bytes().await.expect("read body");
-    assert_eq!(status, 200, "body: {body:?}");
-    // The response is a binary event stream; just verify it's non-empty and 200.
-    assert!(!body.is_empty(), "expected non-empty streaming response");
 }

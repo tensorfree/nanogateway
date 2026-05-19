@@ -1,5 +1,10 @@
 services:
+  # Profile-gated so `docker compose up` brings up only the supporting
+  # services (postgres, valkey) for host-side `cargo nextest run`. CI and
+  # anyone wanting the fully containerized run opts in with `--profile
+  # tests`.
   test:
+    profiles: ["tests"]
     image: tensorzero/nanogateway-test:${NANOGATEWAY_TEST_TAG:-local}
     build:
       context: crates/
@@ -8,6 +13,7 @@ services:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      TOGETHER_API_KEY: ${TOGETHER_API_KEY:-}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
       AWS_REGION: ${AWS_REGION:-}
@@ -15,14 +21,20 @@ services:
       GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT:-}
       # When set, the gateway's reqwest client routes outbound provider calls
       # through the MITM cache (gated by the `e2e_tests` feature, which is on
-      # for nextest archive builds). Default empty so `docker compose run
-      # --rm test` works locally without spinning up the proxy; CI sets this
-      # to `http://provider-proxy:3003` and runs `--profile provider-proxy`.
+      # for nextest archive builds). Default empty so `docker compose
+      # --profile tests run --rm test` works locally without spinning up the
+      # proxy; CI sets this to `http://provider-proxy:3003` and additionally
+      # passes `--profile provider-proxy`.
       NANOGATEWAY_E2E_PROXY: ${NANOGATEWAY_E2E_PROXY:-}
       # Auth-enabled e2e tests connect to the postgres service below via this
       # URL. The auth tests skip themselves when the var is unset, so this
       # only matters when the postgres service is up.
       NANOGATEWAY_POSTGRES_URL: ${NANOGATEWAY_POSTGRES_URL:-postgres://nanogateway:nanogateway@postgres:5432/nanogateway}
+      # Rate-limiting integration tests connect to the valkey service below
+      # via this URL. Tests skip themselves when unset; the rate-limiting
+      # crate's tests pin themselves to specific logical DBs (11–15), so the
+      # base URL here intentionally has no `/<db>` suffix.
+      NANOGATEWAY_VALKEY_URL: ${NANOGATEWAY_VALKEY_URL:-redis://valkey:6379}
     volumes:
       # Bind the host SA-key file into the container at a fixed path. When the
       # host var is unset (local dev without GCP creds), the default points at a
@@ -39,6 +51,8 @@ services:
         required: false
       postgres:
         condition: service_healthy
+      valkey:
+        condition: service_healthy
 
   postgres:
     image: postgres:18-alpine
@@ -54,9 +68,58 @@ services:
       timeout: 1s
       retries: 30
 
+  valkey:
+    image: valkey/valkey:8-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 1s
+      timeout: 1s
+      retries: 30
+
+  # Arize Phoenix — local OTel viewer for the `gen_ai.*` semantic conventions
+  # the gateway emits. Profile-gated so `docker compose up` keeps a minimal
+  # surface; `docker compose --profile dev up -d` brings up Phoenix on
+  # http://localhost:6006 (UI + OTLP/HTTP at `/v1/traces`).
+  #
+  # Phoenix is purpose-built for LLM tracing — messages render as chat
+  # threads, tool calls are structured, prompts/completions/streaming are
+  # first-class. See `dev/README.md` for the one-command flow.
+  #
+  # No volume by design: this is a dev viewer, not a long-lived store.
+  # `docker compose --profile dev down` wipes the traces with the container.
+  phoenix:
+    profiles: ["dev"]
+    # Pin to a major to avoid surprise UI/wire breakage on `docker compose
+    # pull`; the `15` tag tracks 15.x patches.
+    image: arizephoenix/phoenix:15
+    ports:
+      # UI + OTLP/HTTP. Gateway env:
+      #   OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:6006/v1/traces
+      #   OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+      - "6006:6006"
+      # OTLP/gRPC. Unused by the gateway (we ship http/protobuf), exposed
+      # for parity if someone wires another producer.
+      - "4317:4317"
+    healthcheck:
+      # Phoenix's base image is Python; using `python -c` avoids depending
+      # on curl/wget being present, which varies across the image variants.
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:6006/healthz', timeout=1).status==200 else 1)",
+        ]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 5s
+
   # Caching MITM proxy that records (and replays) provider HTTPS calls made by
-  # the gateway during e2e tests. Profile-gated so `docker compose run --rm
-  # test` still works locally without it. Pinned to a tensorzero/tensorzero
+  # the gateway during e2e tests. Profile-gated so `docker compose --profile
+  # tests run --rm test` still works locally without it. Pinned to a tensorzero/tensorzero
   # SHA: the provider-proxy crate lives there and is not republished under a
   # stable tag. Cache mode is configurable via PROVIDER_PROXY_CACHE_MODE
   # (read-old-write-new | read-only | read-write).

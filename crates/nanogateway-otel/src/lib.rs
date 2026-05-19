@@ -38,16 +38,14 @@ pub use capture_content::{
     is_content_suppressed_in,
 };
 pub use extractor::{
-    IntoGenAi, LooseExtractor, LooseParseFromBytes, TypedExtractor, loose_extract, with_scope,
+    IntoGenAi, LooseExtractor, LooseParseFromBytes, LooseParseFromValue, TypedExtractor,
+    loose_extract, loose_extract_from_value, with_scope,
 };
 pub use genai_attrs::{
     UNKNOWN_OPERATION, inject_traceparent, inner_span_name, operation_name_for, provider_name_for,
     unmapped_span_name,
 };
-pub use loose::{
-    Fallible, Loose, ParseErr, ParseError, ParseErrorKind, ParseErrorScope, ParseStage,
-    push_parse_err,
-};
+pub use loose::{Fallible, Loose, ParseErr, ParseErrorKind, ParseErrorScope, ParseStage};
 pub use middleware::{
     HttpTraceState, http_trace_middleware, parse_server_address, parse_server_port,
 };
@@ -55,8 +53,14 @@ pub use parsers::{
     RequestParser, ResponseParser, has_request_parser, has_response_parser, parse_request_for,
     parse_response_for, request_parser_for, response_parser_for, streaming_response_parser_for,
 };
-pub use parts::{RequestParts, ResponseParts, SamplingParams, TokenUsage};
-pub use report::{ParseSide, finish_parse_errors, report_fallible};
+pub use parts::{
+    ChatCompletionRequestParts, ChatCompletionResponseParts, EmbeddingsRequestParts,
+    EmbeddingsResponseParts, RequestParts, ResponseParts, SamplingParams, TokenUsage,
+};
+pub use report::{
+    ParseSide, finish_parse_errors, redact_blob_content, report_fallible,
+    report_fallible_redact_blobs,
+};
 pub use span_leak_detector::SpanLeakDetector;
 pub use subscriber::{
     DelayedOtelEnable, InFlightOtelOnlySpan, LogFormat, OVERHEAD_HISTOGRAM_NAME,
