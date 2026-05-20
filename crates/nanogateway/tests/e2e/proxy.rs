@@ -3,7 +3,11 @@
     reason = "e2e test reads `OPENAI_API_KEY` to forward to the real provider"
 )]
 
-use super::helpers::{start_gateway, start_mock_upstream, write_mock_provider_config};
+use std::io::Write;
+
+use super::helpers::{
+    start_gateway, start_mock_upstream, unreachable_port, write_mock_provider_config,
+};
 use futures_util::StreamExt;
 
 #[tokio::test]
@@ -148,5 +152,69 @@ async fn test_response_is_streamed_not_buffered() {
         total_time.as_millis() >= 800,
         "total time was {}ms — mock should take ~1s",
         total_time.as_millis()
+    );
+}
+
+/// Proxy with the upstream pointed at a port that has nothing listening.
+/// The proxy uses the same `UpstreamEnvelope` shape as the gateway-surface
+/// direct dispatch: 503 + `{error: {message, requests: [{provider,
+/// status_code: null, response_headers: [], response_body: <reqwest msg>}]}}`.
+/// Upstream HTTP responses (any status) still pass through verbatim; only
+/// the no-response case synthesizes the envelope.
+#[tokio::test]
+async fn test_proxy_network_error_returns_envelope_503() {
+    let dead_port = unreachable_port();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{dead_port}"
+            use_tls = false
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/v1/proxy/mock/v1/health"))
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 503);
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json"),
+    );
+    let body: serde_json::Value = resp.json().await.expect("envelope body must be JSON");
+    let message = body["error"]["message"]
+        .as_str()
+        .expect("error.message string");
+    assert!(
+        message.contains("mock") && message.contains("request failed"),
+        "error.message should call out the provider and failure mode; got `{message}`",
+    );
+    let requests = body["error"]["requests"]
+        .as_array()
+        .expect("error.requests array");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["provider"], "mock");
+    assert!(
+        requests[0]["status_code"].is_null(),
+        "network-error entries must serialize `status_code` as JSON null",
+    );
+    assert!(
+        !requests[0]["response_body"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty(),
+        "response_body must carry the reqwest error message for diagnostics",
     );
 }

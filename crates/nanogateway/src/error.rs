@@ -5,9 +5,34 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use http::header::CONTENT_TYPE;
 use nanogateway_rate_limiting::RateLimitError;
+use serde::Serialize;
 use thiserror::Error;
 
 use crate::rate_limiting;
+
+/// One upstream attempt's contribution to the [`NanogatewayError::UpstreamEnvelope::requests`]
+/// array. Serializes to the wire shape:
+///
+/// ```json
+/// {
+///     "provider": "openai",
+///     "status_code": 429,
+///     "response_headers": [["key", "value"], ...],
+///     "response_body": "..."
+/// }
+/// ```
+///
+/// `status_code` is `null` for entries that never received an upstream response
+/// (network / DNS / TLS errors, mid-stream read failures). `response_headers`
+/// is an array of `[name, value]` pairs to preserve multi-value header order
+/// without collapsing into a JSON object.
+#[derive(Debug, Clone, Serialize)]
+pub struct RequestEntry {
+    pub provider: String,
+    pub status_code: Option<u16>,
+    pub response_headers: Vec<(String, String)>,
+    pub response_body: String,
+}
 
 #[derive(Debug, Error)]
 pub enum NanogatewayError {
@@ -74,8 +99,27 @@ pub enum NanogatewayError {
     #[error(transparent)]
     RateLimit(#[from] RateLimitError),
 
+    /// Legacy variant from the original `gateway_handler::dispatch_direct`
+    /// defensive fallback. The proxy surface no longer emits this — the
+    /// network-error path now builds [`UpstreamEnvelope`] directly. The
+    /// variant is kept only because the unmodified gateway code still
+    /// references it; subsequent PRs in this series remove the last
+    /// reference and delete the variant.
     #[error("upstream request failed")]
     UpstreamRequestFailed,
+
+    /// Failure envelope for upstream-related errors: a 503 (network/non-2xx
+    /// upstream response, all-targets-failed) or 504 (routing-entry total
+    /// deadline) carrying a structured list of failed upstream attempts.
+    /// Constructed by both surfaces — `gateway_handler` (direct dispatch +
+    /// routing entries; wired up in follow-up PRs) and `proxy_handler` (the
+    /// network-error path, wired up here).
+    #[error("{message}")]
+    UpstreamEnvelope {
+        status: StatusCode,
+        message: String,
+        requests: Vec<RequestEntry>,
+    },
 
     #[error("invalid upstream header value")]
     InvalidUpstreamHeader,
@@ -118,6 +162,7 @@ impl NanogatewayError {
             E::UnknownProvider(_) | E::UnknownGatewayRoute => StatusCode::NOT_FOUND,
             E::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
             E::UpstreamRequestFailed => StatusCode::BAD_GATEWAY,
+            E::UpstreamEnvelope { status, .. } => *status,
             E::RoutingEntryTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,
             E::InvalidUpstreamHeader
             | E::AwsSigningFailed
@@ -133,32 +178,86 @@ impl NanogatewayError {
 
 impl IntoResponse for NanogatewayError {
     fn into_response(self) -> Response {
-        // RateLimit owns its own response shape (429 + JSON body + `Retry-After`,
-        // or 503 JSON envelope). Delegate so its existing test coverage and
-        // wire format remain authoritative.
-        if let NanogatewayError::RateLimit(ref err) = self {
-            return rate_limiting::error_response(err);
-        }
+        match self {
+            // RateLimit owns its own response shape (429 + JSON body +
+            // `Retry-After`, or 503 JSON envelope). Delegate so its existing
+            // test coverage and wire format remain authoritative.
+            NanogatewayError::RateLimit(err) => rate_limiting::error_response(&err),
 
-        let status = self.status_code();
-        // Plain-text body terminated by `\n` mirrors the legacy
-        // `error_response` helpers' output so existing tests and clients
-        // matching on the textual body keep working unchanged.
-        let body = format!("{self}\n");
-        Response::builder()
-            .status(status)
-            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(Body::from(body))
-            .unwrap_or_else(|_| {
-                // Unreachable: `status` came from `StatusCode` and the body is
-                // a static `String`, neither of which can fail
-                // `Response::builder`. Defensive fallback matches the old
-                // helper's behavior.
-                let mut resp = Response::new(Body::empty());
-                *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-                resp
-            })
+            // Legacy carve-out: keeps the original 502 + text/plain
+            // `"upstream request failed\n"` shape. Proxy clients on the
+            // gateway surface still depend on it. Follow-up PRs in this
+            // series delete the last emitter and remove the variant.
+            NanogatewayError::UpstreamRequestFailed => {
+                let body = format!("{}\n", NanogatewayError::UpstreamRequestFailed);
+                Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                    .body(Body::from(body))
+                    .unwrap_or_else(|_| {
+                        let mut resp = Response::new(Body::empty());
+                        *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                        resp
+                    })
+            }
+
+            // Upstream-failure envelope: 503 or 504 carrying a `requests[]`
+            // array of failed upstream attempts.
+            NanogatewayError::UpstreamEnvelope {
+                status,
+                message,
+                requests,
+            } => json_response(
+                status,
+                serde_json::json!({
+                    "error": {
+                        "message": message,
+                        "requests": requests,
+                    }
+                }),
+            ),
+
+            // Default: uniform JSON shape `{"error": {"message": "<display>"}}`
+            // for self-generated errors (validation, allowlist denial, schema
+            // mismatch, AWS/GCP credential failures, unknown routes, etc.).
+            // The status code stays the variant-specific value from
+            // `status_code()`. Upstream responses (any status) still forward
+            // verbatim via `commit_attempt` — this envelope only fires for
+            // errors the gateway generates itself.
+            other => {
+                let status = other.status_code();
+                let message = other.to_string();
+                json_response(
+                    status,
+                    serde_json::json!({ "error": { "message": message } }),
+                )
+            }
+        }
     }
+}
+
+/// Serialize `body` to `application/json` and emit at the given status.
+/// If `serde_json::to_vec` fails (effectively impossible for the shapes we
+/// build), bail with a 500 rather than emitting a misleading
+/// success-shaped status with an empty body.
+fn json_response(status: StatusCode, body: serde_json::Value) -> Response {
+    let bytes = match serde_json::to_vec(&body) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            return resp;
+        }
+    };
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| {
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            resp
+        })
 }
 
 #[cfg(test)]
@@ -210,6 +309,15 @@ mod tests {
             StatusCode::BAD_GATEWAY,
         );
         assert_eq!(
+            NanogatewayError::UpstreamEnvelope {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: "boom".into(),
+                requests: Vec::new(),
+            }
+            .status_code(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+        assert_eq!(
             NanogatewayError::AwsSigningFailed.status_code(),
             StatusCode::INTERNAL_SERVER_ERROR,
         );
@@ -234,9 +342,14 @@ mod tests {
             timeout_ms: 50,
         };
         let resp = err.into_response();
-        let (status, body, _ct) = body_bytes(resp).await;
+        let (status, body, ct) = body_bytes(resp).await;
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
-        assert_eq!(body, "routing entry `fast` timed out after 50 ms\n");
+        assert_eq!(ct.as_deref(), Some("application/json"));
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json body");
+        assert_eq!(
+            parsed["error"]["message"].as_str(),
+            Some("routing entry `fast` timed out after 50 ms"),
+        );
     }
 
     async fn body_bytes(resp: Response) -> (StatusCode, String, Option<String>) {
@@ -254,13 +367,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn into_response_renders_plain_text_with_trailing_newline() {
+    async fn into_response_renders_json_envelope_with_message_field() {
         let err = NanogatewayError::UnknownProvider("openai".into());
         let resp = err.into_response();
         let (status, body, ct) = body_bytes(resp).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(body, "unknown provider: openai\n");
-        assert_eq!(ct.as_deref(), Some("text/plain; charset=utf-8"));
+        assert_eq!(ct.as_deref(), Some("application/json"));
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json body");
+        assert_eq!(
+            parsed["error"]["message"].as_str(),
+            Some("unknown provider: openai"),
+        );
+    }
+
+    #[tokio::test]
+    async fn into_response_upstream_envelope_renders_503_json_with_requests() {
+        let err = NanogatewayError::UpstreamEnvelope {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "upstream `openai` request failed: dns lookup failed".to_owned(),
+            requests: vec![RequestEntry {
+                provider: "openai".to_owned(),
+                status_code: None,
+                response_headers: Vec::new(),
+                response_body: "dns lookup failed".to_owned(),
+            }],
+        };
+        let resp = err.into_response();
+        let (status, body, ct) = body_bytes(resp).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(ct.as_deref(), Some("application/json"));
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert!(
+            parsed["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("dns lookup failed"),
+        );
+        let requests = parsed["error"]["requests"]
+            .as_array()
+            .expect("requests array");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["provider"], "openai");
+        assert!(
+            requests[0]["status_code"].is_null(),
+            "network-error entries must serialize `status_code` as JSON null",
+        );
+    }
+
+    #[tokio::test]
+    async fn into_response_upstream_envelope_504_status_is_preserved() {
+        let err = NanogatewayError::UpstreamEnvelope {
+            status: StatusCode::GATEWAY_TIMEOUT,
+            message: "routing entry `fast` timed out after 50 ms".to_owned(),
+            requests: Vec::new(),
+        };
+        let resp = err.into_response();
+        let (status, body, _) = body_bytes(resp).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(
+            parsed["error"]["message"],
+            "routing entry `fast` timed out after 50 ms",
+        );
     }
 
     #[tokio::test]
@@ -270,11 +438,16 @@ mod tests {
             header: "us-west-2".into(),
         };
         let resp = err.into_response();
-        let (status, body, _ct) = body_bytes(resp).await;
+        let (status, body, ct) = body_bytes(resp).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(
-            body,
-            "AWS region mismatch: URL says 'us-east-1', SigV4 `Authorization` header says 'us-west-2'\n",
+        assert_eq!(ct.as_deref(), Some("application/json"));
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json body");
+        let message = parsed["error"]["message"]
+            .as_str()
+            .expect("error.message string");
+        assert!(
+            message.contains("us-east-1") && message.contains("us-west-2"),
+            "both region values must appear in error.message, got `{message}`",
         );
     }
 

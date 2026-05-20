@@ -304,9 +304,13 @@ async fn test_aws_bedrock_region_capture_group_mismatch_returns_400() {
     let status = resp.status();
     let body = resp.text().await.expect("read body");
     assert_eq!(status, 400, "body: {body}");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&body).expect("self-generated errors render as JSON");
     assert_eq!(
-        body,
-        "AWS region mismatch: URL says 'us-west-2', SigV4 `Authorization` header says 'us-east-1'\n"
+        parsed["error"]["message"].as_str(),
+        Some(
+            "AWS region mismatch: URL says 'us-west-2', SigV4 `Authorization` header says 'us-east-1'",
+        ),
     );
 }
 

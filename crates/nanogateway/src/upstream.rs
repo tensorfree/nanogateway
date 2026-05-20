@@ -55,7 +55,7 @@ use secrecy::ExposeSecret;
 use std::sync::Arc;
 use tracing::{Instrument, field};
 
-use crate::error::NanogatewayError;
+use crate::error::{NanogatewayError, RequestEntry};
 use crate::proxy::{AppState, ProviderCredential};
 use crate::rate_limiting;
 
@@ -174,6 +174,18 @@ impl From<NanogatewayError> for SendError {
 
 /// Legacy one-shot wrapper: composes phase 1 + phase 2 and always commits
 /// whatever the upstream returned. Used by `/v1/proxy/{provider}/...`.
+///
+/// Failure modes:
+///   - Network/connect/DNS/TLS error reaching the upstream → 503
+///     [`NanogatewayError::UpstreamEnvelope`] with a single
+///     [`RequestEntry`] carrying `status_code: null` and the formatted
+///     reqwest error in `response_body`. Same shape as the gateway
+///     surface's direct-dispatch network-error path.
+///   - Internal failure before the upstream send (route gate, rate-limit
+///     pre-check, AWS signing, etc.) → the typed `NanogatewayError`
+///     renders directly via `IntoResponse`.
+///   - Upstream HTTP response of *any* status → passes through verbatim
+///     via `commit_attempt` (proxy is a transparent passthrough).
 pub async fn send_once(
     state: &Arc<AppState>,
     provider: &ProviderConfig,
@@ -181,13 +193,32 @@ pub async fn send_once(
     attempt: ResolvedAttempt<'_>,
     parts: &Parts,
 ) -> Result<axum::response::Response, NanogatewayError> {
+    let provider_name = attempt.provider_name.to_owned();
     let upstream = send_attempt(state, provider, credential, attempt, parts)
         .await
         .map_err(|e| match e {
-            SendError::Network(_) => NanogatewayError::UpstreamRequestFailed,
+            SendError::Network(msg) => NanogatewayError::UpstreamEnvelope {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                message: format!("upstream `{provider_name}` request failed: {msg}"),
+                requests: vec![network_request_entry(&provider_name, &msg)],
+            },
             SendError::Internal(err) => err,
         })?;
     commit_attempt(state, upstream).await
+}
+
+/// Build a [`RequestEntry`] for an attempt that never received an upstream
+/// response (network / DNS / TLS error). `status_code` is `None` so the
+/// envelope serializes the field as JSON `null`; `response_body` carries
+/// the formatted reqwest error message so operators can see the failure
+/// mode.
+pub fn network_request_entry(provider_name: &str, msg: &str) -> RequestEntry {
+    RequestEntry {
+        provider: provider_name.to_owned(),
+        status_code: None,
+        response_headers: Vec::new(),
+        response_body: msg.to_owned(),
+    }
 }
 
 /// Phase 1 — run the route-policy gate, the rate-limit pre-check, build
