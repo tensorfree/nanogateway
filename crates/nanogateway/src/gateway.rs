@@ -407,12 +407,12 @@ async fn dispatch_direct(
         kind,
         url_model_range,
     };
-    // Direct dispatch doesn't go through the fallback walker, so pass
-    // `has_alternative = false`: a retriable upstream status (5xx/429)
-    // commits the real upstream response. The only way back through
-    // `Retriable` here is a network/connect/DNS/TLS failure, which we
-    // surface as the canonical typed `UpstreamRequestFailed` 502 — same
-    // shape `send_once` returned before the two-phase split.
+    // Direct dispatch wraps every upstream failure into the gateway's
+    // `UpstreamEnvelope`: network errors and any non-2xx upstream response
+    // both flow back as `AttemptOutcome::Wrapped` and surface as a 503
+    // envelope. 2xx upstream responses still pass through verbatim.
+    // `has_alternative = false` is moot in wrap mode but kept for type
+    // shape until PR 5 removes the knob.
     match dispatch_resolved(
         &state,
         provider_name.as_str(),
@@ -420,11 +420,40 @@ async fn dispatch_direct(
         matched_special_route_index,
         &inbound,
         false,
+        true,
     )
     .await
     {
         AttemptOutcome::Committed(resp) => Ok(resp),
+        AttemptOutcome::Wrapped(entry) => Err(direct_dispatch_envelope(entry)),
+        // Unreachable in wrap mode: `dispatch_resolved` only emits
+        // `Retriable` when `wrap_failures = false`. Surface as the
+        // canonical typed 502 so any accidental rewire fails loudly.
         AttemptOutcome::Retriable(_) => Err(NanogatewayError::UpstreamRequestFailed),
+    }
+}
+
+/// Build the 503 `UpstreamEnvelope` for a single-attempt direct dispatch
+/// that wrapped. The message distinguishes the two failure modes so
+/// operators can tell at a glance whether the upstream was unreachable
+/// (`status_code: null`) or returned an error response (`status_code:
+/// <code>`).
+fn direct_dispatch_envelope(entry: crate::error::RequestEntry) -> NanogatewayError {
+    let message = match entry.status_code {
+        Some(code) => format!(
+            "upstream `{provider}` returned HTTP {code}",
+            provider = entry.provider,
+        ),
+        None => format!(
+            "upstream `{provider}` request failed: {body}",
+            provider = entry.provider,
+            body = entry.response_body,
+        ),
+    };
+    NanogatewayError::UpstreamEnvelope {
+        status: http::StatusCode::SERVICE_UNAVAILABLE,
+        message,
+        requests: vec![entry],
     }
 }
 

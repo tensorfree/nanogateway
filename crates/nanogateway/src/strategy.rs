@@ -42,9 +42,12 @@ use nanogateway_aws::region_from_sigv4_auth_header;
 use nanogateway_config::{LiteralOrRegex, SpecialRouteKind, Strategy, is_allowed};
 use tensorzero_auth::middleware::RequestApiKeyExtension;
 
-use crate::error::NanogatewayError;
+use crate::error::{NanogatewayError, RequestEntry};
 use crate::proxy::{AppState, ProviderCredential, UNAUTHENTICATED_WORKSPACE};
-use crate::upstream::{ResolvedAttempt, SendError, commit_attempt, send_attempt};
+use crate::upstream::{
+    ResolvedAttempt, SendError, commit_attempt, drain_attempt_into_entry, network_request_entry,
+    send_attempt,
+};
 
 /// Inbound request context handed to the strategy executor. Bundles the
 /// request data the executor needs to forward upstream plus the gateway-side
@@ -84,9 +87,16 @@ pub struct InboundContext {
 ///   includes network/connect/DNS/TLS errors; also includes upstream
 ///   5xx/429 *only* when the caller said `has_alternative = true` (i.e.
 ///   there's a sibling target to try next).
+/// - `Wrapped` — a `RequestEntry` ready to be embedded in an
+///   `UpstreamEnvelope`. Produced when the caller asked for
+///   `wrap_failures = true` (PR 4: gateway direct dispatch). Both
+///   network errors and non-2xx upstream responses funnel into this
+///   variant on the wrap path; PR 5 will collapse `Retriable` into
+///   `Wrapped` once routing entries adopt the same envelope.
 pub enum AttemptOutcome {
     Committed(axum::response::Response),
     Retriable(AttemptError),
+    Wrapped(RequestEntry),
 }
 
 /// A retriable failure recorded against a single attempt. Carried in the
@@ -342,6 +352,10 @@ async fn execute_request_leaf(
             matched_special_route_index,
             inbound,
             attempt_has_alternative,
+            // `wrap_failures = false`: routing entries keep the legacy
+            // `Retriable`/`Committed` semantics in PR 4. PR 5 will collapse
+            // them to the wrap path.
+            false,
         )
         .await
         {
@@ -353,6 +367,15 @@ async fn execute_request_leaf(
                 };
                 tokio::time::sleep(delay).await;
                 attempt_idx += 1;
+            }
+            // Unreachable: routing entries pass `wrap_failures = false` so
+            // `Wrapped` never fires here. PR 5 flips the path; PR 4 keeps
+            // a defensive branch so any accidental rewire surfaces as a
+            // 500 instead of a silent panic.
+            AttemptOutcome::Wrapped(_) => {
+                return WalkOutcome::Committed(
+                    NanogatewayError::ResponseBuildFailed.into_response(),
+                );
             }
         }
     }
@@ -368,14 +391,23 @@ async fn execute_request_leaf(
 /// route index. The `kind` in `inbound` must agree with the matched route's
 /// kind.
 ///
-/// `has_alternative` controls how a retriable upstream HTTP status (5xx/429)
-/// is reported. `true` (a fallback sibling is available) returns
-/// [`AttemptOutcome::Retriable`] so the walker can advance. `false` (no
-/// alternative — direct dispatch, single-target routing entry, or the last
-/// target of a fallback chain) commits the real upstream response so the
-/// client sees the actual status, headers, and body. Network errors always
-/// return `Retriable` regardless; the walker/caller decides how to surface
-/// them.
+/// `wrap_failures` (added in PR 4 for the gateway direct-dispatch path)
+/// short-circuits the rest of this contract: when `true`, every upstream
+/// failure — network errors AND non-2xx HTTP responses — produces
+/// [`AttemptOutcome::Wrapped`] carrying a [`RequestEntry`] for the caller
+/// to embed in an [`crate::error::NanogatewayError::UpstreamEnvelope`].
+/// `has_alternative` is ignored in this mode. PR 5 will collapse the
+/// routing-entry path into the same mode and remove the knob.
+///
+/// When `wrap_failures = false` (existing routing-entry path), the
+/// historical semantics still apply:
+///   - `has_alternative = true` (a fallback sibling is available) returns
+///     [`AttemptOutcome::Retriable`] so the walker can advance on
+///     5xx/429.
+///   - `has_alternative = false` (no alternative) commits the real
+///     upstream response so the client sees the actual status, headers,
+///     and body.
+///   - Network errors always return `Retriable` regardless.
 pub async fn dispatch_resolved(
     state: &Arc<AppState>,
     provider_name: &str,
@@ -383,6 +415,7 @@ pub async fn dispatch_resolved(
     matched_special_route_index: usize,
     inbound: &InboundContext,
     has_alternative: bool,
+    wrap_failures: bool,
 ) -> AttemptOutcome {
     match dispatch_resolved_inner(
         state,
@@ -391,6 +424,7 @@ pub async fn dispatch_resolved(
         matched_special_route_index,
         inbound,
         has_alternative,
+        wrap_failures,
     )
     .await
     {
@@ -406,6 +440,7 @@ async fn dispatch_resolved_inner(
     matched_special_route_index: usize,
     inbound: &InboundContext,
     has_alternative: bool,
+    wrap_failures: bool,
 ) -> Result<AttemptOutcome, NanogatewayError> {
     let InboundContext {
         parts,
@@ -557,14 +592,21 @@ async fn dispatch_resolved_inner(
         body: rewritten_body,
         parsed_body: Some(rewritten_parsed),
     };
-    // Phase 1: send + peek status. A network failure becomes a retriable
-    // attempt error so the fallback walker can advance to the next target.
-    // An internal failure (route gate, rate-limit pre-check, AWS signing,
-    // etc.) renders the typed `NanogatewayError` via `IntoResponse` and
-    // commits — those aren't retriable.
+    // Phase 1: send + peek status. A network failure either wraps into a
+    // `RequestEntry` (PR 4 wrap-failures mode) or surfaces as a retriable
+    // attempt error (legacy routing path). An internal failure (route gate,
+    // rate-limit pre-check, AWS signing, etc.) renders the typed
+    // `NanogatewayError` via `IntoResponse` and commits — those aren't
+    // retriable or wrappable.
     let upstream = match send_attempt(state, provider, credential, attempt, parts).await {
         Ok(u) => u,
         Err(SendError::Network(msg)) => {
+            if wrap_failures {
+                return Ok(AttemptOutcome::Wrapped(network_request_entry(
+                    provider_name,
+                    &msg,
+                )));
+            }
             return Ok(AttemptOutcome::Retriable(AttemptError {
                 provider: provider_name.to_owned(),
                 model: model.to_owned(),
@@ -576,13 +618,22 @@ async fn dispatch_resolved_inner(
         }
     };
 
-    // Peek upstream status. 5xx/429 → if the walker has a sibling target
-    // to try, drop the response without committing to the client so the
-    // walker can advance. With no alternative (direct dispatch, single
-    // Request, or the last target of a fallback chain), commit the
-    // upstream response as-is so the client sees the real status,
-    // headers, and body (e.g. a 429 with `Retry-After`) instead of a
-    // synthetic 502.
+    // Wrap-failures mode (PR 4): every non-2xx upstream response is drained
+    // into a `RequestEntry` instead of committed. 2xx responses still flow
+    // through phase 2 below for the normal stream-back path.
+    if wrap_failures && !upstream.status.is_success() {
+        let entry = drain_attempt_into_entry(state, upstream).await;
+        return Ok(AttemptOutcome::Wrapped(entry));
+    }
+
+    // Legacy routing-entry path: peek upstream status. 5xx/429 → if the
+    // walker has a sibling target to try, drop the response without
+    // committing to the client so the walker can advance. With no
+    // alternative (single Request, or the last target of a fallback
+    // chain), commit the upstream response as-is so the client sees the
+    // real status, headers, and body (e.g. a 429 with `Retry-After`)
+    // instead of a synthetic 502. PR 5 will replace this branch with
+    // unconditional wrapping.
     //
     // Rate-limit accounting for the dropped path: the per-request
     // `requests_per_X` bucket is already debited inside `send_attempt`'s
