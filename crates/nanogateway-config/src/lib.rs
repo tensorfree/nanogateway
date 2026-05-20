@@ -2017,6 +2017,76 @@ mod tests {
     }
 
     #[test]
+    fn test_routing_max_delay_s_inf_rejected() {
+        let tmp = write_temp_config(
+            r#"
+            [routing.bad]
+            special_route = "openai_v1_chat_completions"
+            strategy = { type = "request", provider = "openai", model = "gpt-5-mini",
+                         retries = 2, max_delay_s = inf }
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::Routing(..)), "got: {err}");
+        assert!(
+            err.to_string().contains("max_delay_s"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_routing_max_delay_s_nan_rejected() {
+        let tmp = write_temp_config(
+            r#"
+            [routing.bad]
+            special_route = "openai_v1_chat_completions"
+            strategy = { type = "request", provider = "openai", model = "gpt-5-mini",
+                         retries = 2, max_delay_s = nan }
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::Routing(..)), "got: {err}");
+        assert!(
+            err.to_string().contains("max_delay_s"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_routing_max_delay_s_below_one_rejected() {
+        let tmp = write_temp_config(
+            r#"
+            [routing.bad]
+            special_route = "openai_v1_chat_completions"
+            strategy = { type = "request", provider = "openai", model = "gpt-5-mini",
+                         retries = 2, max_delay_s = 0.5 }
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::Routing(..)), "got: {err}");
+        assert!(
+            err.to_string().contains("max_delay_s"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_routing_max_delay_s_not_checked_when_no_retries() {
+        // With retries = 0, max_delay_s is unused, so a sub-1.0 value must
+        // not be rejected — operators shouldn't have to touch the default
+        // just to disable retries.
+        let tmp = write_temp_config(
+            r#"
+            [routing.ok]
+            special_route = "openai_v1_chat_completions"
+            strategy = { type = "request", provider = "openai", model = "gpt-5-mini",
+                         max_delay_s = 0.5 }
+            "#,
+        );
+        let _ = Config::from_file(tmp.path()).expect("parse config");
+    }
+
+    #[test]
     fn test_routing_empty_fallback_rejected() {
         let tmp = write_temp_config(
             r#"

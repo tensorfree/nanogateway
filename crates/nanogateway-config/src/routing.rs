@@ -168,6 +168,27 @@ fn validate_strategy(
                     matching.kind().as_str(),
                 ));
             }
+            // `max_delay_s` is only consumed when `retries > 0`. We still
+            // require it to be a finite number (TOML accepts `inf`/`nan`,
+            // which would later panic in `Duration::from_secs_f32`) and to
+            // be at least 1.0s, matching the retry backoff's hard floor.
+            if req.retries > 0 {
+                if !req.max_delay_s.is_finite() {
+                    return Err(format!(
+                        "routing entry `{entry_name}`: `max_delay_s = {}` is not a finite \
+                         number; set a positive finite value (seconds)",
+                        req.max_delay_s,
+                    ));
+                }
+                if req.max_delay_s < 1.0 {
+                    return Err(format!(
+                        "routing entry `{entry_name}`: `max_delay_s = {}` is below the \
+                         minimum of 1.0s; the retry backoff floor is 1s, so a smaller cap \
+                         would not take effect",
+                        req.max_delay_s,
+                    ));
+                }
+            }
         }
         Strategy::Fallback(fb) => {
             if fb.targets.is_empty() {

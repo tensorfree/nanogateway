@@ -130,6 +130,27 @@ fn is_retriable_status(status: StatusCode) -> bool {
     status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
 }
 
+/// Build the per-leaf exponential backoff for `Strategy::Request` retries.
+/// Starts at 1s, factor 2.0, with the un-jittered step capped at
+/// `req.max_delay_s`. Iterator length is bounded at `req.retries` (so
+/// `.next()` returns `None` after exactly that many sleeps).
+///
+/// Note on jitter: backon's `with_jitter` adds a random `[0, step]` to the
+/// current step, so actual delays land in `[step, 2 * step]`. With a
+/// `max_delay_s` cap on `step`, real sleeps can be up to `2 * max_delay_s`.
+/// That's fine for our use — `max_delay_s` is an order-of-magnitude knob,
+/// not a precise ceiling.
+fn build_retry_backoff(retries: usize, max_delay_s: f32) -> backon::ExponentialBackoff {
+    backon::BackoffBuilder::build(
+        backon::ExponentialBuilder::default()
+            .with_min_delay(Duration::from_secs(1))
+            .with_max_delay(Duration::from_secs_f32(max_delay_s.max(0.0)))
+            .with_factor(2.0)
+            .with_jitter()
+            .with_max_times(retries),
+    )
+}
+
 /// Build the aggregate JSON response returned when every target in a
 /// fallback chain fails. Status is 502 (Bad Gateway) — all failures here
 /// are clearly-retriable, so they all map to "upstream unavailable".
@@ -259,7 +280,8 @@ fn execute_strategy<'a>(
 }
 
 /// Run a single `Strategy::Request` leaf: validate provider + special-route
-/// lookup, then call `dispatch_resolved`. Drift-detection branches return
+/// lookup, then call `dispatch_resolved` in a retry loop driven by
+/// `req.retries` / `req.max_delay_s`. Drift-detection branches return
 /// `Committed` with a 500 — those aren't retriable since they indicate a
 /// config-shape problem that would recur on retry.
 async fn execute_request_leaf(
@@ -288,19 +310,53 @@ async fn execute_request_leaf(
             NanogatewayError::RoutingEntrySchemaMismatch.into_response(),
         );
     }
-    match dispatch_resolved(
-        state,
-        req.provider.as_str(),
-        req.model.as_str(),
-        matched_special_route_index,
-        inbound,
-        has_alternative,
-    )
-    .await
-    {
-        AttemptOutcome::Committed(resp) => WalkOutcome::Committed(resp),
-        AttemptOutcome::Retriable(err) => WalkOutcome::AllRetriable(vec![err]),
+
+    // Retry loop. `req.retries` is the number of *retries* (not total
+    // attempts) — total = 1 initial + `retries` retries. Backoff resets per
+    // `Request` leaf; sibling fallback targets each get their own.
+    //
+    // `has_alternative` on each attempt: every non-final attempt has a
+    // retry waiting, so a retriable upstream status (5xx/429) must surface
+    // as `Retriable` to drive the loop forward. The final attempt inherits
+    // the caller's `has_alternative` — when there's no sibling fallback
+    // target left either, that final attempt commits the real upstream
+    // response instead of synthesizing a 502.
+    //
+    // `inbound` is passed by reference; `dispatch_resolved` clones the
+    // fields it actually forwards (`Bytes` is Arc-backed, `parsed_body` is
+    // cheap to shallow-clone), so the retry loop doesn't pay for an
+    // outer-level clone per attempt.
+    let total_attempts = req.retries.saturating_add(1);
+    let mut backoff = build_retry_backoff(req.retries, req.max_delay_s);
+    // Every retriable attempt is recorded in walker order so the aggregate
+    // 502 payload reflects all failed attempts, not just the last one.
+    let mut errors: Vec<AttemptError> = Vec::with_capacity(total_attempts);
+    let mut attempt_idx: usize = 0;
+    loop {
+        let is_last_attempt = attempt_idx + 1 == total_attempts;
+        let attempt_has_alternative = !is_last_attempt || has_alternative;
+        match dispatch_resolved(
+            state,
+            req.provider.as_str(),
+            req.model.as_str(),
+            matched_special_route_index,
+            inbound,
+            attempt_has_alternative,
+        )
+        .await
+        {
+            AttemptOutcome::Committed(resp) => return WalkOutcome::Committed(resp),
+            AttemptOutcome::Retriable(err) => {
+                errors.push(err);
+                let Some(delay) = backoff.next() else {
+                    break;
+                };
+                tokio::time::sleep(delay).await;
+                attempt_idx += 1;
+            }
+        }
     }
+    WalkOutcome::AllRetriable(errors)
 }
 
 /// Shared post-resolution dispatch: runs the pre-send pipeline (allowlists,
@@ -832,6 +888,46 @@ mod tests {
             .expect("attempts array");
         assert_eq!(attempts[0]["kind"], "upstream_status");
         assert_eq!(attempts[0]["detail"], "upstream returned HTTP 503");
+    }
+
+    #[test]
+    fn build_retry_backoff_yields_exactly_n_delays() {
+        let backoff = build_retry_backoff(3, 8.0);
+        let delays: Vec<_> = backoff.collect();
+        assert_eq!(delays.len(), 3, "retries=3 must yield exactly 3 delays");
+        // Un-jittered step doubles per retry (capped at max_delay_s=8s):
+        // 1s, 2s, 4s. backon's `with_jitter` adds [0, step] to each, so the
+        // actual delay is in [step, 2 * step]. We assert that loose upper.
+        let upper_caps = [2.0_f32, 4.0, 8.0];
+        for (i, d) in delays.iter().enumerate() {
+            assert!(
+                d.as_secs_f32() <= upper_caps[i] + 0.01,
+                "retry {i} delay {d:?} exceeded 2x cap {:?}",
+                upper_caps[i],
+            );
+        }
+    }
+
+    #[test]
+    fn build_retry_backoff_zero_retries_yields_nothing() {
+        let backoff = build_retry_backoff(0, 10.0);
+        assert_eq!(backoff.count(), 0);
+    }
+
+    #[test]
+    fn build_retry_backoff_caps_at_max_delay() {
+        // retries=5, factor=2, start=1s → un-jittered steps 1,2,4,4,4 (capped at 4).
+        // With backon's jitter (adds [0, step] to step), actual delays land
+        // in [step, 2 * step], so the loose ceiling is 2 * 4 = 8s.
+        let backoff = build_retry_backoff(5, 4.0);
+        let delays: Vec<_> = backoff.collect();
+        assert_eq!(delays.len(), 5);
+        for d in &delays {
+            assert!(
+                d.as_secs_f32() <= 8.0 + 0.01,
+                "delay {d:?} exceeded 2 * max_delay_s",
+            );
+        }
     }
 
     #[test]

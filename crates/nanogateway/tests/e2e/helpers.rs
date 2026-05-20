@@ -678,11 +678,16 @@ pub fn start_failing_stream_upstream() -> u16 {
 /// and JSON body. Used by error-propagation tests to pin how the gateway
 /// treats specific upstream signals — e.g. a `503` body that must round-trip
 /// to the client, or a `429` with `Retry-After` whose header must forward.
+///
+/// Returns `(port, attempts)`, where `attempts` is an `AtomicUsize` the
+/// mock bumps once per request received. Tests that exercise retry loops
+/// read it to verify the gateway actually re-hit the upstream the expected
+/// number of times.
 pub fn start_status_mock_upstream(
     status: u16,
     headers: Vec<(String, String)>,
     body: serde_json::Value,
-) -> u16 {
+) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind status mock");
     let port = listener.local_addr().expect("local addr").port();
 
@@ -690,14 +695,18 @@ pub fn start_status_mock_upstream(
         axum::http::StatusCode::from_u16(status).expect("status code in valid HTTP range");
     let header_pairs = Arc::new(headers);
     let body_bytes = Arc::new(serde_json::to_vec(&body).expect("serialize mock body"));
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     let make_handler = {
         let header_pairs = Arc::clone(&header_pairs);
         let body_bytes = Arc::clone(&body_bytes);
+        let attempts = Arc::clone(&attempts);
         move || {
             let header_pairs = Arc::clone(&header_pairs);
             let body_bytes = Arc::clone(&body_bytes);
+            let attempts = Arc::clone(&attempts);
             async move {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut builder = axum::response::Response::builder()
                     .status(status_code)
                     .header(axum::http::header::CONTENT_TYPE, "application/json");
@@ -731,7 +740,7 @@ pub fn start_status_mock_upstream(
     for _ in 0..50 {
         std::thread::sleep(std::time::Duration::from_millis(50));
         if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
-            return port;
+            return (port, attempts);
         }
     }
     panic!("status mock did not start");
