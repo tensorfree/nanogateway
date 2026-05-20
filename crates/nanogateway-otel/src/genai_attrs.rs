@@ -175,10 +175,10 @@ impl Injector for HeaderInjector<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nanogateway_config::LiteralOrRegex;
+    use nanogateway_config::{LiteralOrRegex, Route};
 
-    fn route(literal: &str) -> LiteralOrRegex {
-        LiteralOrRegex::Literal(literal.into())
+    fn route(literal: &str) -> Route {
+        Route::path_only(LiteralOrRegex::Literal(literal.into()))
     }
 
     // --- provider_name_for ---------------------------------------------------

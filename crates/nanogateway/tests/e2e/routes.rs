@@ -247,6 +247,149 @@ async fn test_route_regex_denylist() {
 }
 
 #[tokio::test]
+async fn test_route_allowlist_method_specific_allows_matching_method_only() {
+    // Allowlist entry `{ method = "GET", path = "/echo" }` permits GET /echo
+    // but blocks POST /echo. Confirms the new object-form `Route` plumbs the
+    // method through to the upstream allowlist gate.
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            route_allowlist = [{{ method = "GET", path = "/echo" }}]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/v1/proxy/mock/echo"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/proxy/mock/echo"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 403);
+}
+
+#[tokio::test]
+async fn test_route_denylist_method_specific_blocks_matching_method_only() {
+    // Denylist entry `{ method = "POST", path = "/echo" }` blocks POST /echo
+    // but lets GET /echo through (no allowlist set ⇒ default allow-all).
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            route_denylist = [{{ method = "POST", path = "/echo" }}]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/v1/proxy/mock/echo"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/proxy/mock/echo"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 403);
+}
+
+#[tokio::test]
+async fn test_route_allowlist_method_case_insensitive() {
+    // TOML methods are parsed case-insensitively — `"get"` should match
+    // canonical `GET` requests.
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            route_allowlist = [{{ method = "get", path = "/health" }}]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/v1/proxy/mock/health"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn test_route_allowlist_object_form_without_method_matches_any_method() {
+    // Per design choice: object form with no `method` key behaves identically
+    // to a bare string entry — match any HTTP method. `/headers` accepts
+    // both GET and POST on the mock upstream, so both should pass through.
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            route_allowlist = [{{ path = "/headers" }}]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/v1/proxy/mock/headers"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/proxy/mock/headers"))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
 async fn test_workspace_denylist_blocks_unauthenticated_when_auth_off() {
     // With `[auth]` off, anonymous requests are attributed to
     // "tensorzero::unauthenticated", so a denylist that names that

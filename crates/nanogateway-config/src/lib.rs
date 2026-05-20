@@ -6,6 +6,7 @@ mod gateway;
 mod literal_or_regex;
 mod observability;
 mod rate_limiting;
+mod route;
 mod routing;
 mod user_identifier;
 
@@ -16,7 +17,7 @@ pub use credential::{
 };
 pub use env::{EnvKey, EnvSource, StdEnvSource};
 pub use gateway::{DEFAULT_GLOBAL_OUTBOUND_HTTP_TIMEOUT_MS, GatewayConfig};
-pub use literal_or_regex::{LiteralOrRegex, is_allowed};
+pub use literal_or_regex::{LiteralOrRegex, is_allowed, is_route_allowed};
 pub use observability::{
     ObservabilityConfig, ObservabilityError, OtlpConfig, OtlpProtocol, OtlpTracesConfig,
     ResolvedOtlpTracesConfig,
@@ -26,6 +27,7 @@ pub use rate_limiting::{
     PerWorkspaceDefaults, ProviderBucketSet, RESERVED_SUB_KEYS, RateLimitingConfig,
     RateLimitingDefaults, RateLimitingRules, Resource, WorkspaceDefaults,
 };
+pub use route::Route;
 pub use routing::{
     AttemptTimeouts, FallbackStrategy, NonstreamingTimeouts, RequestStrategy, RoutingEntry,
     Strategy, StreamingTimeouts,
@@ -164,11 +166,11 @@ pub struct ProviderConfig {
     /// dispatch surface goes through the same check — operators only
     /// configure it once, and there's no surface that can bypass it.
     #[serde(default)]
-    pub route_allowlist: Option<Vec<LiteralOrRegex>>,
+    pub route_allowlist: Option<Vec<Route>>,
     /// See [`Self::route_allowlist`] for the semantics of the path that's
     /// checked. Denylist wins over allowlist.
     #[serde(default)]
-    pub route_denylist: Option<Vec<LiteralOrRegex>>,
+    pub route_denylist: Option<Vec<Route>>,
     #[serde(default)]
     pub special_routes: Vec<SpecialRoute>,
     #[serde(default = "default_use_tls")]
@@ -252,7 +254,7 @@ pub enum SpecialRoute {
         /// same `type`: at most one such sibling may be unnamed.
         #[serde(default)]
         name: Option<String>,
-        route: LiteralOrRegex,
+        route: Route,
         #[serde(default)]
         credential: Option<Credential>,
         /// Optional name of a regex capture group in `route` whose value is the
@@ -265,7 +267,7 @@ pub enum SpecialRoute {
     AwsBedrockInvokeModel {
         #[serde(default)]
         name: Option<String>,
-        route: LiteralOrRegex,
+        route: Route,
         #[serde(default)]
         credential: Option<Credential>,
         #[serde(default)]
@@ -274,7 +276,7 @@ pub enum SpecialRoute {
     AwsBedrockConverse {
         #[serde(default)]
         name: Option<String>,
-        route: LiteralOrRegex,
+        route: Route,
         #[serde(default)]
         credential: Option<Credential>,
         #[serde(default)]
@@ -283,7 +285,7 @@ pub enum SpecialRoute {
     AwsBedrockConverseStream {
         #[serde(default)]
         name: Option<String>,
-        route: LiteralOrRegex,
+        route: Route,
         #[serde(default)]
         credential: Option<Credential>,
         #[serde(default)]
@@ -292,7 +294,7 @@ pub enum SpecialRoute {
     AwsBedrockInvokeModelWithResponseStream {
         #[serde(default)]
         name: Option<String>,
-        route: LiteralOrRegex,
+        route: Route,
         #[serde(default)]
         credential: Option<Credential>,
         #[serde(default)]
@@ -301,7 +303,7 @@ pub enum SpecialRoute {
     GcpVertexV1ModelsGenerateContent {
         #[serde(default)]
         name: Option<String>,
-        route: LiteralOrRegex,
+        route: Route,
         #[serde(default)]
         credential: Option<Credential>,
         #[serde(default)]
@@ -310,7 +312,7 @@ pub enum SpecialRoute {
     GcpVertexV1ModelsStreamGenerateContent {
         #[serde(default)]
         name: Option<String>,
-        route: LiteralOrRegex,
+        route: Route,
         #[serde(default)]
         credential: Option<Credential>,
         #[serde(default)]
@@ -319,7 +321,7 @@ pub enum SpecialRoute {
     GoogleV1betaModelsGenerateContent {
         #[serde(default)]
         name: Option<String>,
-        route: LiteralOrRegex,
+        route: Route,
         #[serde(default)]
         credential: Option<Credential>,
         #[serde(default)]
@@ -328,7 +330,7 @@ pub enum SpecialRoute {
     GoogleV1betaModelsStreamGenerateContent {
         #[serde(default)]
         name: Option<String>,
-        route: LiteralOrRegex,
+        route: Route,
         #[serde(default)]
         credential: Option<Credential>,
         #[serde(default)]
@@ -337,7 +339,7 @@ pub enum SpecialRoute {
     OpenaiV1ChatCompletions {
         #[serde(default)]
         name: Option<String>,
-        route: LiteralOrRegex,
+        route: Route,
         #[serde(default)]
         credential: Option<Credential>,
         #[serde(default)]
@@ -346,7 +348,7 @@ pub enum SpecialRoute {
     OpenaiV1Embeddings {
         #[serde(default)]
         name: Option<String>,
-        route: LiteralOrRegex,
+        route: Route,
         #[serde(default)]
         credential: Option<Credential>,
         #[serde(default)]
@@ -355,7 +357,7 @@ pub enum SpecialRoute {
     OpenaiV1Responses {
         #[serde(default)]
         name: Option<String>,
-        route: LiteralOrRegex,
+        route: Route,
         #[serde(default)]
         credential: Option<Credential>,
         #[serde(default)]
@@ -400,7 +402,7 @@ impl SpecialRoute {
     }
 
     /// Returns the route pattern for this special route.
-    pub fn route(&self) -> &LiteralOrRegex {
+    pub fn route(&self) -> &Route {
         match self {
             SpecialRoute::AnthropicV1Messages { route, .. }
             | SpecialRoute::AwsBedrockConverse { route, .. }
@@ -781,7 +783,7 @@ fn validate_special_routes(config: &Config) -> Result<(), String> {
             // fall back to stripping the inbound gateway prefix and forwarding
             // the canonical path — ignoring the configured regex entirely).
             if special_route.must_check_model_in_body()
-                && matches!(special_route.route(), LiteralOrRegex::Regex(_))
+                && matches!(special_route.route().path(), LiteralOrRegex::Regex(_))
             {
                 return Err(format!(
                     "special_route of type `{kind}` in provider '{provider_name}' uses a \
@@ -1082,7 +1084,12 @@ mod tests {
         let openai_compat_route = google
             .special_routes
             .iter()
-            .find(|route| route.route().matches("/v1beta/openai/chat/completions"))
+            .find(|route| {
+                route
+                    .route()
+                    .path()
+                    .matches("/v1beta/openai/chat/completions")
+            })
             .expect("google openai-compatible route should exist");
         match openai_compat_route.credential().map(|c| &c.kind) {
             Some(CredentialKind::Bearer(b)) => {
@@ -1250,6 +1257,75 @@ mod tests {
     }
 
     #[test]
+    fn test_config_from_file_route_allowlist_mixed_string_and_object_forms() {
+        // The new `Route` type accepts both bare strings (current behavior)
+        // and `{ method = "...", path = "..." }` tables in the same list.
+        let tmp = write_temp_config(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:9999"
+            use_tls = false
+            route_allowlist = [
+                "/health",
+                { method = "POST", path = "/v1/messages" },
+                { path = "/echo" },
+            ]
+            "#,
+        );
+        let config = Config::from_file(tmp.path()).expect("parse config").config;
+        let mock = &config.providers["mock"];
+        let list = mock.route_allowlist.as_ref().expect("route_allowlist set");
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].method, None);
+        assert_eq!(list[0].path, LiteralOrRegex::Literal("/health".into()));
+        assert_eq!(list[1].method, Some(http::Method::POST));
+        assert_eq!(list[1].path, LiteralOrRegex::Literal("/v1/messages".into()));
+        assert_eq!(list[2].method, None);
+        assert_eq!(list[2].path, LiteralOrRegex::Literal("/echo".into()));
+    }
+
+    #[test]
+    fn test_config_from_file_special_route_with_method_object_form() {
+        // `special_routes[*].route` accepts the object form too. Confirm the
+        // method round-trips into `SpecialRoute.route()` for runtime dispatch.
+        let tmp = write_temp_config(
+            r#"
+            [providers.openai]
+            special_routes = [
+                { type = "openai_v1_chat_completions", route = { method = "POST", path = "/v1/chat/completions" } },
+            ]
+            "#,
+        );
+        let config = Config::from_file(tmp.path()).expect("parse config").config;
+        let openai = &config.providers["openai"];
+        let chat = openai
+            .special_routes
+            .iter()
+            .find(|sr| matches!(sr, SpecialRoute::OpenaiV1ChatCompletions { .. }))
+            .expect("chat completions route");
+        assert_eq!(chat.route().method, Some(http::Method::POST));
+        assert_eq!(
+            chat.route().path,
+            LiteralOrRegex::Literal("/v1/chat/completions".into())
+        );
+    }
+
+    #[test]
+    fn test_config_from_file_bad_invalid_method_in_route() {
+        // Methods are validated at config-load time. A non-token method is
+        // rejected.
+        let tmp = write_temp_config(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:9999"
+            use_tls = false
+            route_allowlist = [{ method = "INVA LID", path = "/x" }]
+            "#,
+        );
+        assert!(Config::from_file(tmp.path()).is_err());
+    }
+
+    #[test]
     fn test_config_from_file_bad_nonexistent_file() {
         let path = std::path::Path::new("/tmp/nonexistent_nanogateway_config.toml");
         let err = Config::from_file(path).unwrap_err();
@@ -1336,8 +1412,9 @@ mod tests {
 
     #[test]
     fn test_must_check_model_in_url() {
-        let route =
-            LiteralOrRegex::Literal("/v1beta/models/gemini-2.0-flash:generateContent".into());
+        let route = Route::path_only(LiteralOrRegex::Literal(
+            "/v1beta/models/gemini-2.0-flash:generateContent".into(),
+        ));
         let google = SpecialRoute::GoogleV1betaModelsGenerateContent {
             name: None,
             route: route.clone(),
@@ -1352,13 +1429,13 @@ mod tests {
         };
         let openai = SpecialRoute::OpenaiV1ChatCompletions {
             name: None,
-            route: LiteralOrRegex::Literal("/v1/chat/completions".into()),
+            route: Route::path_only(LiteralOrRegex::Literal("/v1/chat/completions".into())),
             credential: None,
             region_capture_group: None,
         };
         let anthropic = SpecialRoute::AnthropicV1Messages {
             name: None,
-            route: LiteralOrRegex::Literal("/v1/messages".into()),
+            route: Route::path_only(LiteralOrRegex::Literal("/v1/messages".into())),
             credential: None,
             region_capture_group: None,
         };
@@ -1372,7 +1449,9 @@ mod tests {
     #[test]
     fn test_check_model_in_url_no_capture_group() {
         // Regex without a capture group — matches but cannot extract the model.
-        let route = LiteralOrRegex::parse("regex::/v1beta/models/[^/]+:generateContent").unwrap();
+        let route = Route::path_only(
+            LiteralOrRegex::parse("regex::/v1beta/models/[^/]+:generateContent").unwrap(),
+        );
         let special = SpecialRoute::GoogleV1betaModelsGenerateContent {
             name: None,
             route,
@@ -1382,15 +1461,16 @@ mod tests {
 
         let path = "/v1beta/models/gemini-2.0-flash:generateContent";
         assert!(special.must_check_model_in_url());
-        assert!(special.route().matches(path));
+        assert!(special.route().path().matches(path));
         // capture returns None because there is no capture group
         assert!(special.check_model_in_url(path).is_none());
     }
 
     #[test]
     fn test_check_model_in_url_with_capture_group() {
-        let route =
-            LiteralOrRegex::parse("regex::/v1beta/models/([^/:]+):generateContent").unwrap();
+        let route = Route::path_only(
+            LiteralOrRegex::parse("regex::/v1beta/models/([^/:]+):generateContent").unwrap(),
+        );
         let special = SpecialRoute::GoogleV1betaModelsGenerateContent {
             name: None,
             route,
@@ -1405,9 +1485,10 @@ mod tests {
 
     #[test]
     fn test_gcp_vertex_special_routes_capture_model() {
-        let route =
+        let route = Route::path_only(
             LiteralOrRegex::parse("regex::/publishers/[^/]+/models/([^/:]+):generateContent")
-                .unwrap();
+                .unwrap(),
+        );
         let special = SpecialRoute::GcpVertexV1ModelsGenerateContent {
             name: None,
             route,
@@ -1419,7 +1500,7 @@ mod tests {
         let path = "/v1/projects/my-proj/locations/global/publishers/google/models/gemini-3-flash-preview:generateContent";
         assert!(special.must_check_model_in_url());
         assert!(!special.must_check_model_in_body());
-        assert!(special.route().matches(path));
+        assert!(special.route().path().matches(path));
         assert_eq!(
             special.check_model_in_url(path),
             Some("gemini-3-flash-preview")
@@ -1435,9 +1516,10 @@ mod tests {
 
     #[test]
     fn test_gcp_vertex_stream_special_route_does_not_match_non_stream() {
-        let route =
+        let route = Route::path_only(
             LiteralOrRegex::parse("regex::/publishers/[^/]+/models/([^/:]+):streamGenerateContent")
-                .unwrap();
+                .unwrap(),
+        );
         let special = SpecialRoute::GcpVertexV1ModelsStreamGenerateContent {
             name: None,
             route,
@@ -1446,7 +1528,7 @@ mod tests {
         };
         let non_stream = "/v1/projects/p/locations/global/publishers/google/models/gemini-3-flash-preview:generateContent";
         assert!(
-            !special.route().matches(non_stream),
+            !special.route().path().matches(non_stream),
             "stream route must not match :generateContent"
         );
     }

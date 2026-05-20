@@ -19,6 +19,7 @@ edition = "2024"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
+serde-untagged = "0.1"
 aws-config = "1"
 backon = "1"
 aws-credential-types = "1"

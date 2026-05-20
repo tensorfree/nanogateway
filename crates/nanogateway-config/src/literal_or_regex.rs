@@ -1,3 +1,5 @@
+use crate::route::Route;
+use http::Method;
 use regex::Regex;
 use serde::Deserialize;
 use std::fmt;
@@ -106,6 +108,23 @@ pub fn is_allowed(
 ) -> bool {
     let allowed = allowlist.is_none_or(|list| list.iter().any(|p| p.matches(value)));
     let denied = denylist.is_some_and(|list| list.iter().any(|p| p.matches(value)));
+    allowed && !denied
+}
+
+/// Returns `true` if `(method, path)` is permitted by the given allowlist and denylist.
+///
+/// - `None` allowlist = allow all. `Some([])` allowlist = deny all.
+/// - `None` denylist = deny nothing. The denylist takes precedence over the allowlist.
+/// - A route entry with `method = None` matches any HTTP method; with
+///   `method = Some(m)` it matches only when the request method equals `m`.
+pub fn is_route_allowed(
+    method: &Method,
+    path: &str,
+    allowlist: Option<&[Route]>,
+    denylist: Option<&[Route]>,
+) -> bool {
+    let allowed = allowlist.is_none_or(|list| list.iter().any(|r| r.matches(method, path)));
+    let denied = denylist.is_some_and(|list| list.iter().any(|r| r.matches(method, path)));
     allowed && !denied
 }
 
@@ -369,6 +388,78 @@ mod tests {
         let denylist = vec![LiteralOrRegex::regex("/v1/admin.*").expect("valid regex")];
         assert!(is_allowed("/v1/chat/completions", None, Some(&denylist)));
         assert!(!is_allowed("/v1/admin/users", None, Some(&denylist)));
+    }
+
+    // --- is_route_allowed ---
+
+    #[test]
+    fn is_route_allowed_none_allows_all() {
+        assert!(is_route_allowed(&Method::POST, "/v1/x", None, None));
+    }
+
+    #[test]
+    fn is_route_allowed_empty_allowlist_denies() {
+        assert!(!is_route_allowed(&Method::POST, "/v1/x", Some(&[]), None));
+    }
+
+    #[test]
+    fn is_route_allowed_method_specific_allow() {
+        let allow = vec![Route {
+            method: Some(Method::GET),
+            path: LiteralOrRegex::Literal("/health".into()),
+        }];
+        assert!(is_route_allowed(
+            &Method::GET,
+            "/health",
+            Some(&allow),
+            None
+        ));
+        assert!(!is_route_allowed(
+            &Method::POST,
+            "/health",
+            Some(&allow),
+            None
+        ));
+        assert!(!is_route_allowed(
+            &Method::GET,
+            "/other",
+            Some(&allow),
+            None
+        ));
+    }
+
+    #[test]
+    fn is_route_allowed_method_specific_deny() {
+        let deny = vec![Route {
+            method: Some(Method::POST),
+            path: LiteralOrRegex::Literal("/echo".into()),
+        }];
+        assert!(is_route_allowed(&Method::GET, "/echo", None, Some(&deny)));
+        assert!(!is_route_allowed(&Method::POST, "/echo", None, Some(&deny)));
+    }
+
+    #[test]
+    fn is_route_allowed_denylist_overrides_allowlist() {
+        let allow = vec![Route::path_only(
+            LiteralOrRegex::regex(".*").expect("valid"),
+        )];
+        let deny = vec![Route {
+            method: Some(Method::POST),
+            path: LiteralOrRegex::Literal("/v1/x".into()),
+        }];
+        assert!(!is_route_allowed(
+            &Method::POST,
+            "/v1/x",
+            Some(&allow),
+            Some(&deny)
+        ));
+        // GET is still allowed via the wildcard allowlist.
+        assert!(is_route_allowed(
+            &Method::GET,
+            "/v1/x",
+            Some(&allow),
+            Some(&deny)
+        ));
     }
 
     // --- capture_named / has_capture_name ---

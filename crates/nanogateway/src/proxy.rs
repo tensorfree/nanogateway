@@ -313,7 +313,7 @@ pub async fn proxy_handler(
     let matched_special_route_index = provider
         .special_routes
         .iter()
-        .position(|sr| sr.route().matches(path_without_provider));
+        .position(|sr| sr.route().matches(&parts.method, path_without_provider));
 
     // Parse the request body once, up front, so downstream consumers
     // (model extraction, OTel request-side parsing, etc.) share a single

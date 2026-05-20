@@ -387,6 +387,19 @@ async fn dispatch_direct(
         },
     };
 
+    // If the matched route declares a method constraint, the inbound request
+    // method must match — otherwise the client asked for a kind whose
+    // configured method differs from what they sent, which is a schema
+    // mismatch on the gateway surface.
+    if let Some(required) = provider.special_routes[matched_special_route_index]
+        .route()
+        .method
+        .as_ref()
+        && required != parts.method
+    {
+        return Err(NanogatewayError::ProviderSchemaMismatch);
+    }
+
     let inbound = InboundContext {
         parts,
         body,

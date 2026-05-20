@@ -164,10 +164,10 @@ mod tests {
     use crate::parsers::shared::test_helpers::{
         loose_chat, loose_chat_response, loose_embeddings, loose_embeddings_response, opt_ok,
     };
-    use nanogateway_config::LiteralOrRegex;
+    use nanogateway_config::{LiteralOrRegex, Route};
 
-    fn lit(s: &str) -> LiteralOrRegex {
-        LiteralOrRegex::Literal(s.into())
+    fn lit(s: &str) -> Route {
+        Route::path_only(LiteralOrRegex::Literal(s.into()))
     }
 
     fn empty_parts() -> http::request::Parts {

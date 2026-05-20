@@ -52,8 +52,8 @@ pub enum NanogatewayError {
     )]
     AwsRegionMissing,
 
-    #[error("route not allowed: {route}")]
-    RouteNotAllowed { route: String },
+    #[error("route not allowed: {method} {route}")]
+    RouteNotAllowed { method: http::Method, route: String },
     #[error("workspace not allowed: {workspace}")]
     WorkspaceNotAllowed { workspace: String },
     #[error("model not allowed: {model}")]
@@ -187,6 +187,7 @@ mod tests {
         );
         assert_eq!(
             NanogatewayError::RouteNotAllowed {
+                method: http::Method::POST,
                 route: "/foo".into()
             }
             .status_code(),

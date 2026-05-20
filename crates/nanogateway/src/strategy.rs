@@ -516,7 +516,10 @@ async fn dispatch_resolved_inner(
     //   path, so fall back to strip-and-substitute against the gateway URL.
     //   This assumes the provider's URL pattern shares the canonical shape
     //   of the gateway route (true for all built-in URL-based routes).
-    let upstream_path = match provider.special_routes[matched_special_route_index].route() {
+    let upstream_path = match provider.special_routes[matched_special_route_index]
+        .route()
+        .path()
+    {
         LiteralOrRegex::Literal(path) => path.clone(),
         LiteralOrRegex::Regex(_) => {
             let original = parts.uri.path();

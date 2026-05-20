@@ -42,7 +42,7 @@ use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HeaderName};
 use http::request::Parts;
 use nanogateway_aws::sign_request;
-use nanogateway_config::{ProviderConfig, ResolvedCredentialKind, is_allowed};
+use nanogateway_config::{ProviderConfig, ResolvedCredentialKind, is_route_allowed};
 use nanogateway_otel::{
     CapturedBody, Fallible, ParseSide, ResponseParser, UNKNOWN_OPERATION, finish_parse_errors,
     has_request_parser, inject_traceparent, inner_span_name, is_content_suppressed,
@@ -227,12 +227,14 @@ pub async fn send_attempt(
     // that's policy-denied doesn't debit any `requests_per_X` bucket — there
     // is no refund path on the `Ticket` once `pre_check` consumes it, so the
     // ordering here is load-bearing.
-    if !is_allowed(
+    if !is_route_allowed(
+        &parts.method,
         &path_for_route_check,
         provider.route_allowlist.as_deref(),
         provider.route_denylist.as_deref(),
     ) {
         return Err(SendError::Internal(NanogatewayError::RouteNotAllowed {
+            method: parts.method.clone(),
             route: path_for_route_check,
         }));
     }
