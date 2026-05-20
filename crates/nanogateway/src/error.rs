@@ -477,6 +477,64 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn into_response_upstream_envelope_serializes_null_status_for_network_entry() {
+        let err = NanogatewayError::UpstreamEnvelope {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "upstream `openai` request failed".to_owned(),
+            requests: vec![RequestEntry {
+                provider: "openai".to_owned(),
+                status_code: None,
+                response_headers: Vec::new(),
+                response_body: "dns lookup failed".to_owned(),
+            }],
+        };
+        let resp = err.into_response();
+        let (_, body, _) = body_bytes(resp).await;
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        // `null`, not 0 or missing. `serde_json::Value::Null` is the literal
+        // expected by the wire contract for network-error entries.
+        assert!(parsed["error"]["requests"][0]["status_code"].is_null());
+    }
+
+    #[tokio::test]
+    async fn into_response_upstream_envelope_preserves_request_order() {
+        let err = NanogatewayError::UpstreamEnvelope {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "all targets failed".to_owned(),
+            requests: vec![
+                RequestEntry {
+                    provider: "a".to_owned(),
+                    status_code: Some(500),
+                    response_headers: Vec::new(),
+                    response_body: String::new(),
+                },
+                RequestEntry {
+                    provider: "b".to_owned(),
+                    status_code: Some(503),
+                    response_headers: Vec::new(),
+                    response_body: String::new(),
+                },
+                RequestEntry {
+                    provider: "c".to_owned(),
+                    status_code: None,
+                    response_headers: Vec::new(),
+                    response_body: String::new(),
+                },
+            ],
+        };
+        let resp = err.into_response();
+        let (_, body, _) = body_bytes(resp).await;
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let providers: Vec<&str> = parsed["error"]["requests"]
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(|e| e["provider"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(providers, vec!["a", "b", "c"]);
+    }
+
     #[test]
     fn rate_limit_from_conversion_is_wired() {
         let rl = RateLimitError::BackendUnavailable(
