@@ -673,6 +673,84 @@ pub fn start_failing_stream_upstream() -> u16 {
     panic!("failing upstream did not start");
 }
 
+/// Starts a mock upstream that responds to `POST /v1/chat/completions` (and
+/// any other path, via the axum fallback) with a fixed status code, headers,
+/// and JSON body. Used by error-propagation tests to pin how the gateway
+/// treats specific upstream signals — e.g. a `503` body that must round-trip
+/// to the client, or a `429` with `Retry-After` whose header must forward.
+pub fn start_status_mock_upstream(
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: serde_json::Value,
+) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind status mock");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let status_code =
+        axum::http::StatusCode::from_u16(status).expect("status code in valid HTTP range");
+    let header_pairs = Arc::new(headers);
+    let body_bytes = Arc::new(serde_json::to_vec(&body).expect("serialize mock body"));
+
+    let make_handler = {
+        let header_pairs = Arc::clone(&header_pairs);
+        let body_bytes = Arc::clone(&body_bytes);
+        move || {
+            let header_pairs = Arc::clone(&header_pairs);
+            let body_bytes = Arc::clone(&body_bytes);
+            async move {
+                let mut builder = axum::response::Response::builder()
+                    .status(status_code)
+                    .header(axum::http::header::CONTENT_TYPE, "application/json");
+                for (name, value) in header_pairs.iter() {
+                    builder = builder.header(name, value);
+                }
+                builder
+                    .body(Body::from((*body_bytes).clone()))
+                    .expect("build response")
+            }
+        }
+    };
+
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", post(make_handler.clone()))
+        .fallback(post(make_handler));
+
+    listener
+        .set_nonblocking(true)
+        .expect("set_nonblocking on status mock");
+
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .expect("create runtime")
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("from_std");
+                axum::serve(listener, app).await.expect("serve");
+            });
+    });
+
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+            return port;
+        }
+    }
+    panic!("status mock did not start");
+}
+
+/// Returns a port we briefly bound and then released — subsequent `connect`s
+/// fail with ECONNREFUSED on loopback. Used as a deterministic "unreachable
+/// upstream" sink for `SendError::Network` paths.
+///
+/// Some test runners can race the kernel into reusing the port; callers
+/// should point a config at this port immediately and not hold it across
+/// long sleeps.
+pub fn unreachable_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind probe");
+    let port = listener.local_addr().expect("local addr").port();
+    drop(listener);
+    port
+}
+
 /// Writes a config file that points a provider at a local mock server (plain HTTP).
 pub fn write_mock_provider_config(mock_port: u16) -> tempfile::NamedTempFile {
     let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");

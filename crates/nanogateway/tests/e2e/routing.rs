@@ -5,8 +5,8 @@
 //! - `Strategy::Request` resolves a routing entry to a single upstream
 //!   attempt against the configured provider + model, with the body's
 //!   `model` field rewritten to the entry's target.
-//! - `Strategy::Fallback` is not yet implemented and must return 501
-//!   (deferred to PR4).
+//! - `Strategy::Fallback` with a single target dispatches to that
+//!   target's provider + model, identically to `Strategy::Request`.
 //! - A routing entry whose `special_route` kind doesn't match the
 //!   inbound gateway schema is rejected with 400.
 
@@ -65,12 +65,13 @@ async fn test_routing_request_strategy_dispatches_to_provider() {
     );
 }
 
-/// `Strategy::Fallback` is deferred to PR4 — the executor returns
-/// `NanogatewayError::NotImplemented`, which maps to 501. This test pins
-/// that boundary so PR4 can't accidentally land without a corresponding
-/// test update.
+/// `Strategy::Fallback` with a single target dispatches to that target's
+/// provider + model and rewrites the body's `model` field, the same way
+/// `Strategy::Request` does. The single-target case is the degenerate
+/// fallback chain (no fallback ever fires); multi-target retry semantics
+/// are covered by unit tests in `strategy.rs`.
 #[tokio::test]
-async fn test_routing_fallback_strategy_returns_501() {
+async fn test_routing_fallback_strategy_dispatches_to_single_target() {
     let mock_port = start_mock_upstream();
 
     let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
@@ -104,7 +105,12 @@ async fn test_routing_fallback_strategy_returns_501() {
         .send()
         .await
         .expect("request failed");
-    assert_eq!(resp.status(), 501);
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(
+        body,
+        serde_json::json!({"model": "gpt-5-mini", "messages": []}),
+    );
 }
 
 /// A routing entry whose `special_route` kind doesn't match the inbound

@@ -30,17 +30,16 @@
 
 use std::sync::{Arc, LazyLock};
 
-use axum::extract::{Extension, State};
+use axum::extract::State;
 use bytes::Bytes;
 use http::request::Parts;
 use metrics::counter;
 use nanogateway_config::SpecialRouteKind;
 use regex::Regex;
-use tensorzero_auth::middleware::RequestApiKeyExtension;
 
 use crate::error::NanogatewayError;
 use crate::proxy::AppState;
-use crate::strategy::{InboundContext, dispatch_resolved, execute_routing_entry};
+use crate::strategy::{AttemptOutcome, InboundContext, dispatch_resolved, execute_routing_entry};
 
 /// Static route table mapping inbound `/v1/gateway/<schema>/...` paths to a
 /// [`SpecialRouteKind`]. URL-based schemas (Google, Vertex, Bedrock) include
@@ -266,7 +265,6 @@ fn extract_model_token(
 ///   [`execute_routing_entry`]; `Strategy::Fallback` returns 501.
 pub async fn gateway_handler(
     State(state): State<Arc<AppState>>,
-    request_api_key: Option<Extension<RequestApiKeyExtension>>,
     parts: Parts,
     body: Bytes,
 ) -> Result<axum::response::Response, NanogatewayError> {
@@ -301,7 +299,6 @@ pub async fn gateway_handler(
         ModelRef::Direct { provider, model } => {
             dispatch_direct(
                 state,
-                request_api_key,
                 parts,
                 parsed_body,
                 body,
@@ -329,9 +326,8 @@ pub async fn gateway_handler(
                 parsed_body,
                 kind,
                 url_model_range,
-                request_api_key,
             };
-            execute_routing_entry(state, name, inbound).await
+            execute_routing_entry(state, name, &inbound).await
         }
     }
 }
@@ -344,7 +340,6 @@ pub async fn gateway_handler(
 )]
 async fn dispatch_direct(
     state: Arc<AppState>,
-    request_api_key: Option<Extension<RequestApiKeyExtension>>,
     parts: Parts,
     parsed_body: serde_json::Value,
     body: Bytes,
@@ -391,22 +386,33 @@ async fn dispatch_direct(
             }
         },
     };
+
     let inbound = InboundContext {
         parts,
         body,
         parsed_body,
         kind,
         url_model_range,
-        request_api_key,
     };
-    dispatch_resolved(
+    // Direct dispatch doesn't go through the fallback walker, so pass
+    // `has_alternative = false`: a retriable upstream status (5xx/429)
+    // commits the real upstream response. The only way back through
+    // `Retriable` here is a network/connect/DNS/TLS failure, which we
+    // surface as the canonical typed `UpstreamRequestFailed` 502 — same
+    // shape `send_once` returned before the two-phase split.
+    match dispatch_resolved(
         &state,
         provider_name.as_str(),
         model.as_str(),
         matched_special_route_index,
-        inbound,
+        &inbound,
+        false,
     )
     .await
+    {
+        AttemptOutcome::Committed(resp) => Ok(resp),
+        AttemptOutcome::Retriable(_) => Err(NanogatewayError::UpstreamRequestFailed),
+    }
 }
 
 #[cfg(test)]

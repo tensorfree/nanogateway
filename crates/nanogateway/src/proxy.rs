@@ -501,7 +501,7 @@ pub async fn proxy_handler(
         body,
         parsed_body,
     };
-    send_once(&state, provider, credential, attempt, parts).await
+    send_once(&state, provider, credential, attempt, &parts).await
 }
 
 #[cfg(test)]

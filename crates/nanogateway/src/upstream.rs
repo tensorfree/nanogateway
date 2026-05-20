@@ -1,5 +1,5 @@
 //! Single-attempt upstream send: the I/O core shared by `proxy_handler`,
-//! `gateway_handler`, and (in PR3+) the routing strategy executor.
+//! `gateway_handler`, and the routing strategy executor.
 //!
 //! The caller is responsible for all pre-rate-limit pre-decision work:
 //! provider lookup, special-route matching, workspace/model/region
@@ -9,19 +9,35 @@
 //! (optional) AWS region, a final hostname, a final path, the resolved
 //! bare model name and authenticated identity for the rate-limit key, and
 //! the request bytes ready to forward — it builds a [`ResolvedAttempt`]
-//! and calls [`send_once`].
+//! and calls one of the entry points below.
 //!
-//! [`send_once`] owns: route-policy enforcement, rate-limit pre-check,
-//! outbound URL/header construction, AWS SigV4 signing, the inner CLIENT
-//! span, request-body parsing for OTel, the upstream `.send()`, the
-//! response-body tee, and the post-flight rate-limit debit. Centralizing
-//! both the route gate *and* the rate-limit pre-check here means every
-//! dispatch surface (and every leg of a future fallback chain) goes through
-//! the same checks in the same order — and a route-denied request can no
-//! longer silently debit a `requests_per_X` bucket.
+//! Two-phase API:
+//! - [`send_attempt`] handles route-policy enforcement, rate-limit
+//!   pre-check, URL/header construction, AWS SigV4 signing, inner CLIENT
+//!   span construction, request-body parsing for OTel, traceparent
+//!   injection, and the outbound `.send()`. It returns an
+//!   [`UpstreamAttempt`] carrying the upstream response + the span state
+//!   and the rate-limit ticket needed to commit. Callers (the strategy
+//!   executor) can peek [`UpstreamAttempt::status`] before deciding
+//!   whether to commit or abandon (the latter advances the fallback
+//!   walker on a retriable status).
+//! - [`commit_attempt`] consumes an [`UpstreamAttempt`] and produces the
+//!   axum `Response` (sets up the response-body tee + spawns the
+//!   post-flight rate-limit / parse task).
+//!
+//! [`send_once`] is the legacy one-shot wrapper that composes phase 1 +
+//! phase 2 and always commits whatever the upstream returned — used by
+//! the existing `/v1/proxy/{provider}/...` surface, which has no
+//! fallback semantics.
+//!
+//! Centralizing both the route gate *and* the rate-limit pre-check here
+//! means every dispatch surface (and every leg of a future fallback
+//! chain) goes through the same checks in the same order — and a
+//! route-denied request can no longer silently debit a `requests_per_X`
+//! bucket.
 
 use axum::body::Body;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HeaderName};
 use http::request::Parts;
@@ -50,11 +66,13 @@ const RESPONSE_BODY_CAP_BYTES: usize = 4 * 1024 * 1024;
 
 /// One fully-resolved upstream attempt. The caller has already validated
 /// the request, matched a special route, resolved credentials/region, and
-/// computed the upstream hostname + path. [`send_once`] takes it from here.
+/// computed the upstream hostname + path. [`send_once`] /
+/// [`send_attempt`] take it from here.
 ///
 /// Borrows from `state` (provider + credential) are passed alongside as
-/// arguments to [`send_once`] rather than stored here, so this struct stays
-/// `'static`-friendly for callers that build it across `.await` points.
+/// arguments to the entry points rather than stored here, so this struct
+/// stays compact. The `'a` lifetime ties `provider_name` and `auth` to
+/// the `state` borrow held by the caller across the `.await`.
 pub struct ResolvedAttempt<'a> {
     /// Provider key in `state.config.providers`, used for span attributes
     /// (`gen_ai.provider.name`, unmapped span name) and as the `provider`
@@ -87,9 +105,9 @@ pub struct ResolvedAttempt<'a> {
     /// rate-limit rules with a `models.<m>` leaf will simply not fire.
     ///
     /// Owned (rather than borrowed) so the caller can extract the model
-    /// from `parsed_body` and then hand `parsed_body` *itself* through to
-    /// `send_once` without a borrow conflict — the body is mid-move when
-    /// the attempt is assembled, so a `&str` here would be invalidated.
+    /// from `parsed_body` and then hand `parsed_body` *itself* through
+    /// without a borrow conflict — the body is mid-move when the attempt
+    /// is assembled, so a `&str` here would be invalidated.
     pub model: Option<String>,
     /// Authenticated identity for the rate-limit key's workspace + api-key
     /// tiers. `None` for unauthenticated requests (only legal when
@@ -104,19 +122,87 @@ pub struct ResolvedAttempt<'a> {
     pub parsed_body: Option<serde_json::Value>,
 }
 
-/// Single-attempt upstream send. See module-level docs for the boundary.
-///
-/// `provider` and `credential` are the same references the caller already
-/// resolved (lookups into `state.config.providers` and
-/// `state.resolved_credentials`); passing them through avoids redundant
-/// hashmap hits in the hot path.
+/// State carried between phase 1 ([`send_attempt`]) and phase 2
+/// ([`commit_attempt`]) of a single upstream attempt. Holds the live
+/// upstream response so the caller can either commit it (forward to the
+/// client) or drop it (advance the fallback walker on a retriable
+/// status). Also carries the rate-limit ticket acquired in phase 1 so
+/// phase 2 can run the post-flight debit.
+pub struct UpstreamAttempt {
+    pub status: StatusCode,
+    upstream_resp: tensorzero_http::TensorzeroResponseWrapper,
+    inner_span: tracing::Span,
+    resp_headers: HeaderMap,
+    /// Owned `String` (not a borrow) so the attempt can live across the
+    /// `.await` between phases — the original `ResolvedAttempt<'a>`
+    /// borrow doesn't survive into here.
+    provider_name: String,
+    matched_special_route_index: Option<usize>,
+    /// Rate-limit ticket acquired in phase 1's pre-check. Threaded
+    /// through to the post-flight `post_consume` task in phase 2.
+    rate_limit_ticket: Option<rate_limiting::TicketHandle>,
+}
+
+impl UpstreamAttempt {
+    /// HTTP status the upstream returned.
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+}
+
+/// Failure modes of phase 1 ([`send_attempt`]).
+#[derive(Debug)]
+pub enum SendError {
+    /// Network/connect/DNS/TLS error reaching the upstream. String is the
+    /// formatted `reqwest::Error` for operator diagnostics. Callers map
+    /// this to a retriable attempt error so the fallback walker can
+    /// advance to the next target.
+    Network(String),
+    /// Internal failure that happened before we contacted the upstream
+    /// (e.g. AWS signing failed, malformed credential header, rate-limit
+    /// pre-check denied). Carries the typed [`NanogatewayError`] so the
+    /// caller can render it via `IntoResponse` while preserving the
+    /// status code and message.
+    Internal(NanogatewayError),
+}
+
+impl From<NanogatewayError> for SendError {
+    fn from(err: NanogatewayError) -> Self {
+        SendError::Internal(err)
+    }
+}
+
+/// Legacy one-shot wrapper: composes phase 1 + phase 2 and always commits
+/// whatever the upstream returned. Used by `/v1/proxy/{provider}/...`.
 pub async fn send_once(
     state: &Arc<AppState>,
     provider: &ProviderConfig,
     credential: Option<&ProviderCredential>,
     attempt: ResolvedAttempt<'_>,
-    parts: Parts,
+    parts: &Parts,
 ) -> Result<axum::response::Response, NanogatewayError> {
+    let upstream = send_attempt(state, provider, credential, attempt, parts)
+        .await
+        .map_err(|e| match e {
+            SendError::Network(_) => NanogatewayError::UpstreamRequestFailed,
+            SendError::Internal(err) => err,
+        })?;
+    commit_attempt(state, upstream).await
+}
+
+/// Phase 1 — run the route-policy gate, the rate-limit pre-check, build
+/// the outbound request, and send it. Returns an [`UpstreamAttempt`]
+/// holding the (un-consumed) upstream response so the caller can peek
+/// the status before deciding whether to commit the body to the client.
+///
+/// See module-level docs for the boundary between phase 1 and phase 2.
+pub async fn send_attempt(
+    state: &Arc<AppState>,
+    provider: &ProviderConfig,
+    credential: Option<&ProviderCredential>,
+    attempt: ResolvedAttempt<'_>,
+    parts: &Parts,
+) -> Result<UpstreamAttempt, SendError> {
     let ResolvedAttempt {
         provider_name,
         matched_special_route_index,
@@ -146,29 +232,31 @@ pub async fn send_once(
         provider.route_allowlist.as_deref(),
         provider.route_denylist.as_deref(),
     ) {
-        return Err(NanogatewayError::RouteNotAllowed {
+        return Err(SendError::Internal(NanogatewayError::RouteNotAllowed {
             route: path_for_route_check,
-        });
+        }));
     }
 
     // Rate-limit pre-check — atomic consume across every matching
     // `requests_per_X` bucket plus a balance check on every matching
     // `tokens_per_X` bucket. On failure the request short-circuits with
     // 429/503; on success the returned ticket flows through to the
-    // post-flight `post_consume` task below (or, when there's no parser,
-    // to the standalone debit task that fires `post_consume(None)` to
-    // emit the no-usage skip metric).
+    // post-flight `post_consume` task in `commit_attempt` (or, when
+    // there's no parser, to the standalone debit task that fires
+    // `post_consume(None)` to emit the no-usage skip metric).
     //
-    // Centralizing this here (rather than in each handler) means each leg
-    // of a future fallback/routing chain naturally gets its own pre-check
-    // when the strategy executor calls `send_once` per attempt.
+    // Centralizing this here (rather than in each handler) means each
+    // leg of a future fallback/routing chain naturally gets its own
+    // pre-check when the strategy executor calls `send_attempt` per
+    // attempt.
     let rate_limit_ticket = rate_limiting::pre_check(
         state.rate_limit.clone(),
         auth,
         provider_name,
         model.as_deref(),
     )
-    .await?;
+    .await
+    .map_err(NanogatewayError::from)?;
 
     let method = &parts.method;
     let headers = &parts.headers;
@@ -368,7 +456,7 @@ pub async fn send_once(
     {
         let route = &provider.special_routes[idx];
         if has_request_parser(route) {
-            let loose = parse_request_for(route, &parts, parsed);
+            let loose = parse_request_for(route, parts, parsed);
             record_request_parts(&inner_span, &loose);
         }
     }
@@ -394,7 +482,7 @@ pub async fn send_once(
             inner_span.record("otel.status_code", "ERROR");
             inner_span.record("error.type", "upstream_request_failed");
             tracing::error!("upstream request failed: {e}");
-            NanogatewayError::UpstreamRequestFailed
+            SendError::Network(e.to_string())
         })?;
 
     let status = upstream_resp.status();
@@ -404,6 +492,44 @@ pub async fn send_once(
         inner_span.record("error.type", status.as_str());
     }
     let resp_headers = upstream_resp.headers().clone();
+
+    Ok(UpstreamAttempt {
+        status,
+        upstream_resp,
+        inner_span,
+        resp_headers,
+        provider_name: provider_name.to_owned(),
+        matched_special_route_index,
+        rate_limit_ticket,
+    })
+}
+
+/// Phase 2 — given an [`UpstreamAttempt`], set up the response-body tee +
+/// spawn the post-flight rate-limit / parse task and return the axum
+/// `Response` to forward to the client.
+///
+/// Re-looks up `provider` by name from `state.config.providers`. This
+/// can only fail if the provider vanished between phase 1 and phase 2,
+/// which can't actually happen because `AppState` is built once at
+/// startup and never mutated — but we degrade to a 500 rather than
+/// panic.
+pub async fn commit_attempt(
+    state: &Arc<AppState>,
+    attempt: UpstreamAttempt,
+) -> Result<axum::response::Response, NanogatewayError> {
+    let UpstreamAttempt {
+        status,
+        upstream_resp,
+        inner_span,
+        resp_headers,
+        provider_name,
+        matched_special_route_index,
+        rate_limit_ticket,
+    } = attempt;
+
+    let Some(provider) = state.config.providers.get(provider_name.as_str()) else {
+        return Err(NanogatewayError::ResponseBuildFailed);
+    };
 
     // ---- Response-body tee (§7) -------------------------------------------
     // Wrap the upstream stream so each chunk forwards to the client AND
