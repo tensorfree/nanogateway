@@ -30,7 +30,7 @@ pub use routing::{
     AttemptTimeouts, FallbackStrategy, NonstreamingTimeouts, RequestStrategy, RoutingEntry,
     Strategy, StreamingTimeouts,
 };
-pub use user_identifier::{RESERVED_PREFIX, UserIdentifier, UserIdentifierError};
+pub use user_identifier::{RESERVED_SEPARATOR, UserIdentifier, UserIdentifierError};
 
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};

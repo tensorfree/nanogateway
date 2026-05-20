@@ -4,8 +4,8 @@
 //! Use [`UserIdentifier`] for fields where the user *creates* a named thing —
 //! e.g. a provider key in `[providers.<name>]` or the `workspace` field on
 //! a freshly-minted API key. These are namespaces the user owns, so values
-//! starting with `tensorzero::` are rejected at deserialization to keep
-//! that prefix reserved for built-in resources.
+//! containing `::` are rejected at deserialization: the `::` separator is
+//! reserved for built-in resources (which live under `tensorzero::`).
 //!
 //! Do not use this type where the user *refers* to an existing resource
 //! (e.g. a provider's `workspace_allowlist`) — those need to be able to
@@ -16,9 +16,10 @@ use std::borrow::Borrow;
 use std::fmt;
 use std::ops::Deref;
 
-/// Reserved namespace prefix. Anything starting with this is off-limits for
-/// user-supplied identifiers.
-pub const RESERVED_PREFIX: &str = "tensorzero::";
+/// Reserved separator. Any user-supplied identifier containing this substring
+/// is rejected; the `::` separator is set aside for the `tensorzero::`
+/// namespace that holds built-in resources.
+pub const RESERVED_SEPARATOR: &str = "::";
 
 /// A user-supplied identifier (provider key, rule name, tag key, workspace
 /// name, …). See the module-level docs for when to use it.
@@ -40,14 +41,14 @@ impl UserIdentifier {
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[error(
-    "user-defined identifier must not start with the reserved `{RESERVED_PREFIX}` prefix; got `{value}`"
+    "user-defined identifier must not contain the reserved `{RESERVED_SEPARATOR}` separator (reserved for the `tensorzero::` namespace); got `{value}`"
 )]
 pub struct UserIdentifierError {
     pub value: String,
 }
 
 fn validate(s: String) -> Result<UserIdentifier, UserIdentifierError> {
-    if s.starts_with(RESERVED_PREFIX) {
+    if s.contains(RESERVED_SEPARATOR) {
         Err(UserIdentifierError { value: s })
     } else {
         Ok(UserIdentifier(s))
@@ -117,10 +118,27 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bare_prefix() {
-        // The prefix on its own is still off-limits — guards against future
-        // sentinels named just `tensorzero::`.
-        assert!(UserIdentifier::try_from("tensorzero::").is_err());
+    fn rejects_bare_separator() {
+        // The separator on its own is still off-limits — guards against future
+        // sentinels named just `::`.
+        assert!(UserIdentifier::try_from("::").is_err());
+    }
+
+    #[test]
+    fn rejects_any_double_colon() {
+        // Any `::` is off-limits, not just the `tensorzero::` prefix — the
+        // separator itself is reserved.
+        assert!(UserIdentifier::try_from("foo::bar").is_err());
+        assert!(UserIdentifier::try_from("a::b::c").is_err());
+        assert!(UserIdentifier::try_from("trailing::").is_err());
+        assert!(UserIdentifier::try_from("::leading").is_err());
+    }
+
+    #[test]
+    fn accepts_single_colon() {
+        // A single colon is fine — only `::` is reserved.
+        let id: UserIdentifier = "foo:bar".try_into().expect("valid");
+        assert_eq!(id.as_str(), "foo:bar");
     }
 
     #[derive(Debug, Deserialize)]
