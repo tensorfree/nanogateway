@@ -42,6 +42,8 @@ pub enum NanogatewayError {
     UnknownRoutingEntry(String),
     #[error("routing entry's `special_route` type does not match the gateway schema")]
     RoutingEntrySchemaMismatch,
+    #[error("routing entry `{entry}` timed out after {timeout_ms} ms")]
+    RoutingEntryTimeout { entry: String, timeout_ms: u64 },
     #[error("AWS region mismatch: URL says '{url}', SigV4 `Authorization` header says '{header}'")]
     AwsRegionMismatch { url: String, header: String },
     #[error(
@@ -116,6 +118,7 @@ impl NanogatewayError {
             E::UnknownProvider(_) | E::UnknownGatewayRoute => StatusCode::NOT_FOUND,
             E::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
             E::UpstreamRequestFailed => StatusCode::BAD_GATEWAY,
+            E::RoutingEntryTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,
             E::InvalidUpstreamHeader
             | E::AwsSigningFailed
             | E::GcpAuthFailed
@@ -213,6 +216,26 @@ mod tests {
             NanogatewayError::InvalidUpstreamHeader.status_code(),
             StatusCode::INTERNAL_SERVER_ERROR,
         );
+        assert_eq!(
+            NanogatewayError::RoutingEntryTimeout {
+                entry: "fast".into(),
+                timeout_ms: 50,
+            }
+            .status_code(),
+            StatusCode::GATEWAY_TIMEOUT,
+        );
+    }
+
+    #[tokio::test]
+    async fn into_response_routing_entry_timeout_renders_504_with_entry_and_ms() {
+        let err = NanogatewayError::RoutingEntryTimeout {
+            entry: "fast".into(),
+            timeout_ms: 50,
+        };
+        let resp = err.into_response();
+        let (status, body, _ct) = body_bytes(resp).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(body, "routing entry `fast` timed out after 50 ms\n");
     }
 
     async fn body_bytes(resp: Response) -> (StatusCode, String, Option<String>) {

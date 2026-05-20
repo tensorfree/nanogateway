@@ -14,3 +14,4 @@ mod proxy;
 mod rate_limiting;
 mod regions;
 mod routes;
+mod routing;

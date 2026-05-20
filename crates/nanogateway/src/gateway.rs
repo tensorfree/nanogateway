@@ -8,12 +8,13 @@
 //! called:
 //!
 //! - `model = "openai::gpt-5-mini"` — direct provider call.
-//! - `model = "my_rule"` — routing-entry resolution (PR3 — stubbed below
-//!   with 501).
+//! - `model = "my_rule"` — routing-entry resolution via the strategy
+//!   executor in `crate::strategy`.
 //!
 //! This module owns the schema route table, the model-token parser, and the
 //! `gateway_handler` axum entrypoint. The actual upstream send is delegated
-//! to `crate::upstream::send_once` once we've resolved provider/model and
+//! to `crate::strategy::dispatch_resolved` (and onward to
+//! `crate::upstream::send_once`) once we've resolved provider/model and
 //! rewritten the body.
 //!
 //! v1 dispatch scope:
@@ -24,23 +25,22 @@
 //! - AWS-credentialed providers (Bedrock) → region is derived from the
 //!   inbound SigV4 `Authorization` header (the gateway URL doesn't carry
 //!   region). Requests without a SigV4 header are rejected with 400.
-//! - Routing-entry resolution → 501 (PR3).
+//! - Routing-entry resolution → `Strategy::Request` is fully wired through
+//!   the strategy executor; `Strategy::Fallback` returns 501 (PR4).
 
 use std::sync::{Arc, LazyLock};
 
 use axum::extract::{Extension, State};
 use bytes::Bytes;
-use http::HeaderMap;
 use http::request::Parts;
 use metrics::counter;
-use nanogateway_aws::region_from_sigv4_auth_header;
-use nanogateway_config::{LiteralOrRegex, SpecialRouteKind, is_allowed};
+use nanogateway_config::SpecialRouteKind;
 use regex::Regex;
 use tensorzero_auth::middleware::RequestApiKeyExtension;
 
 use crate::error::NanogatewayError;
-use crate::proxy::{AppState, ProviderCredential, UNAUTHENTICATED_WORKSPACE};
-use crate::upstream::{ResolvedAttempt, send_once};
+use crate::proxy::AppState;
+use crate::strategy::{InboundContext, dispatch_resolved, execute_routing_entry};
 
 /// Static route table mapping inbound `/v1/gateway/<schema>/...` paths to a
 /// [`SpecialRouteKind`]. URL-based schemas (Google, Vertex, Bedrock) include
@@ -236,16 +236,6 @@ pub fn parse_model_token(token: &str) -> Result<ModelRef<'_>, ParseModelTokenErr
     }
 }
 
-/// Strip the `/v1/gateway/<schema>/` prefix from an inbound path, yielding
-/// the upstream path the provider expects (e.g.
-/// `/v1/gateway/openai/v1/chat/completions` → `/v1/chat/completions`).
-/// Returns `None` if the path doesn't start with `/v1/gateway/<something>/`.
-fn strip_gateway_prefix(path: &str) -> Option<String> {
-    let rest = path.strip_prefix("/v1/gateway/")?;
-    let slash_idx = rest.find('/')?;
-    Some(rest[slash_idx..].to_owned())
-}
-
 /// Pull the model token from the inbound request — either the URL capture
 /// (URL-based schemas) or the `model` field of the parsed JSON body
 /// (body-based schemas). The body is parsed once upfront by the caller, so
@@ -265,82 +255,15 @@ fn extract_model_token(
     Ok(model)
 }
 
-/// Rewrite the `model` field in a parsed JSON body to `resolved` and
-/// re-serialize. Returns the new bytes and the (now-mutated) `Value` so
-/// `send_once` can reuse it for OTel request parsing without reparsing.
-fn rewrite_body_model(
-    mut parsed: serde_json::Value,
-    resolved: &str,
-) -> Result<(Bytes, serde_json::Value), NanogatewayError> {
-    if let Some(slot) = parsed.get_mut("model") {
-        *slot = serde_json::Value::String(resolved.to_owned());
-    } else {
-        return Err(NanogatewayError::MissingModelInBody);
-    }
-    let bytes = serde_json::to_vec(&parsed).map_err(|_| NanogatewayError::ResponseBuildFailed)?;
-    Ok((Bytes::from(bytes), parsed))
-}
-
-/// Derive the AWS region for a gateway-surface dispatch. Two sources, in
-/// precedence order:
-///   1. The inbound SigV4 `Authorization` header's credential scope.
-///   2. The provider's configured `default_region` (fallback).
-///
-/// Gateway URLs don't carry region — proxy paths can match a
-/// `region_capture_group` regex but gateway schemas are URL-shape-stable —
-/// so unlike `proxy_handler` there's no third (URL-capture) source. Returns
-/// 400 if neither source yields a region.
-fn resolve_gateway_aws_region(
-    headers: &HeaderMap,
-    default_region: Option<&str>,
-) -> Result<String, NanogatewayError> {
-    let header_region = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| region_from_sigv4_auth_header(v).ok());
-    header_region
-        .or_else(|| default_region.map(str::to_owned))
-        .ok_or(NanogatewayError::AwsRegionMissing)
-}
-
-/// Splice `resolved` into `path` at the byte `range` of the URL-captured
-/// model token, returning the new path. Used to substitute the captured
-/// model token (e.g. `openai::gpt-5`) with the resolved provider model
-/// (e.g. `gpt-5`) for URL-based gateway schemas.
-///
-/// `range` must be the exact byte range the route regex captured from
-/// the inbound path (i.e. `Match::range()` of capture group 1). Searching
-/// for the captured string with `path.find(token)` looks correct but
-/// silently mutates the *first* textual occurrence — which would be the
-/// wrong segment whenever the same text appears earlier in the URL
-/// (e.g. a Vertex project/location whose name happens to match the model).
-/// Returns `None` if the range is out of bounds or doesn't fall on a UTF-8
-/// boundary (neither can happen with a real `regex::Match`, but the guard
-/// keeps misuse from panicking).
-fn rewrite_url_model_in_path(
-    path: &str,
-    range: std::ops::Range<usize>,
-    resolved: &str,
-) -> Option<String> {
-    if range.start > range.end || range.end > path.len() {
-        return None;
-    }
-    if !path.is_char_boundary(range.start) || !path.is_char_boundary(range.end) {
-        return None;
-    }
-    let mut out = path.to_owned();
-    out.replace_range(range, resolved);
-    Some(out)
-}
-
 /// Axum handler for `/v1/gateway/<schema>/...`.
 ///
 /// v1 dispatch scope:
-/// - `provider::model` against a body-based, non-AWS provider: end-to-end
-///   through [`send_once`].
-/// - URL-based schemas (Google, Vertex, Bedrock) or AWS-credentialed
-///   providers: 501 (deferred).
-/// - Routing entries: 501 (PR3).
+/// - `provider::model` against a body-based provider: end-to-end through
+///   [`dispatch_resolved`].
+/// - URL-based schemas: full direct dispatch with URL model-token rewrite.
+/// - AWS-credentialed providers: region from SigV4 header.
+/// - Routing entries: `Strategy::Request` dispatches via
+///   [`execute_routing_entry`]; `Strategy::Fallback` returns 501.
 pub async fn gateway_handler(
     State(state): State<Arc<AppState>>,
     request_api_key: Option<Extension<RequestApiKeyExtension>>,
@@ -368,13 +291,14 @@ pub async fn gateway_handler(
     let parsed_ref =
         parse_model_token(&token).map_err(|e| NanogatewayError::InvalidModelToken(e.as_str()))?;
 
+    // Hoist the fields we need out of `gateway_match` so we can move `parts`
+    // and `body` into the dispatch path without tripping on
+    // `gateway_match`'s borrow against `parts.uri`.
+    let kind = gateway_match.kind;
+    let url_model_range = gateway_match.url_model.as_ref().map(|c| c.range.clone());
+
     match parsed_ref {
         ModelRef::Direct { provider, model } => {
-            // Hoist the fields we need out of `gateway_match` so we can move
-            // `parts` and `body` into `dispatch_direct` without the borrow
-            // checker tripping on `gateway_match`'s lifetime against `parts.uri`.
-            let kind = gateway_match.kind;
-            let url_model_range = gateway_match.url_model.as_ref().map(|c| c.range.clone());
             dispatch_direct(
                 state,
                 request_api_key,
@@ -389,22 +313,31 @@ pub async fn gateway_handler(
             .await
         }
         ModelRef::Routing(name) => {
-            let Some(entry) = state.config.routing.get(name) else {
+            // Verify the routing entry exists + kind matches before
+            // building the inbound context. The entry borrow is dropped
+            // before we move `state` into `execute_routing_entry`.
+            let Some(entry_special_route) = state.config.routing.get(name).map(|e| e.special_route)
+            else {
                 return Err(NanogatewayError::UnknownRoutingEntry(name.to_owned()));
             };
-            if entry.special_route != gateway_match.kind {
+            if entry_special_route != kind {
                 return Err(NanogatewayError::RoutingEntrySchemaMismatch);
             }
-            Err(NanogatewayError::NotImplemented(
-                "routing-entry dispatch via `/v1/gateway/...` is not yet implemented (PR3)",
-            ))
+            let inbound = InboundContext {
+                parts,
+                body,
+                parsed_body,
+                kind,
+                url_model_range,
+                request_api_key,
+            };
+            execute_routing_entry(state, name, inbound).await
         }
     }
 }
 
-/// `ModelRef::Direct` path: validate provider+model, run the same pre-send
-/// gates `proxy_handler` does (workspace/model allowlist, rate-limit), then
-/// hand off to [`send_once`].
+/// `ModelRef::Direct` path: pick a matching `special_route` by kind, build
+/// the inbound context, and hand off to [`dispatch_resolved`].
 #[expect(
     clippy::too_many_arguments,
     reason = "Threads inbound context + parsed gateway state into a single dispatch step; splitting would just pass tuples."
@@ -458,146 +391,22 @@ async fn dispatch_direct(
             }
         },
     };
-    // Workspace allowlist.
-    let workspace = request_api_key
-        .as_ref()
-        .map(|Extension(ext)| ext.key_info.workspace.as_str())
-        .unwrap_or(UNAUTHENTICATED_WORKSPACE);
-    if !is_allowed(
-        workspace,
-        provider.workspace_allowlist.as_deref(),
-        provider.workspace_denylist.as_deref(),
-    ) {
-        return Err(NanogatewayError::WorkspaceNotAllowed {
-            workspace: workspace.to_owned(),
-        });
-    }
-
-    // Model allowlist (against the *resolved* model, not the gateway token).
-    if !is_allowed(
-        &model,
-        provider.model_allowlist.as_deref(),
-        provider.model_denylist.as_deref(),
-    ) {
-        return Err(NanogatewayError::ModelNotAllowed { model });
-    }
-
-    // Two rewrite paths:
-    //   - Body-based (OpenAI, Anthropic): rewrite the JSON body's `model`
-    //     field; the upstream URL path is the gateway path with the
-    //     `/v1/gateway/<schema>/` prefix stripped.
-    //   - URL-based (Google, Vertex): rewrite the model token in the URL
-    //     path; the body forwards verbatim (the schemas don't carry
-    //     `model` in the body).
-    let url_based = url_model_range.is_some();
-    let (rewritten_body, rewritten_parsed) = if url_based {
-        (body, parsed_body)
-    } else {
-        rewrite_body_model(parsed_body, &model)?
+    let inbound = InboundContext {
+        parts,
+        body,
+        parsed_body,
+        kind,
+        url_model_range,
+        request_api_key,
     };
-
-    // Resolve credential / region / hostname. For AWS-credentialed providers
-    // the region must come from the inbound SigV4 `Authorization` header
-    // (the gateway URL doesn't carry region the way provider-proxy paths can),
-    // and the upstream hostname is built from the credential's
-    // `service_subdomain` + region + parent hostname.
-    // NOTE: in the future we will substantially generalize AWS credential handling
-    // and this should get refactored
-    let credential = state
-        .resolved_credentials
-        .get(provider_name.as_str())
-        .map(|creds| creds.for_request(Some(matched_special_route_index)));
-    let (aws_region, hostname) = match credential {
-        Some(ProviderCredential::Aws(aws_cred)) => {
-            let region =
-                resolve_gateway_aws_region(&parts.headers, provider.default_region.as_deref())?;
-            if !is_allowed(
-                &region,
-                provider.region_allowlist.as_deref(),
-                provider.region_denylist.as_deref(),
-            ) {
-                return Err(NanogatewayError::RegionNotAllowed { region });
-            }
-            let hostname = format!(
-                "{}.{}.{}",
-                aws_cred.service_subdomain(),
-                region,
-                provider.hostname,
-            );
-            (Some(region), hostname)
-        }
-        _ => (None, provider.hostname.clone()),
-    };
-
-    // Auth identity for the rate-limit key (the pre-check itself runs
-    // inside `send_once`, after the route gate).
-    let rl_auth = request_api_key
-        .as_ref()
-        .map(|ext| nanogateway_rate_limiting::Authenticated {
-            workspace: ext.key_info.workspace.as_str(),
-            api_key_public_id: ext.key_info.public_id.as_str(),
-        });
-    // Derive the upstream path from the *matched* `special_route`'s
-    // configured `route`, not from blindly stripping `/v1/gateway/<schema>/`.
-    // Stripping ignores provider-specific path overrides — e.g. the built-in
-    // `google_ai_studio` `openai_v1_chat_completions` route lives at
-    // `/v1beta/openai/chat/completions`, so a request like
-    // `POST /v1/gateway/openai/v1/chat/completions` with
-    // `model = "google_ai_studio::..."` must reach the configured literal,
-    // not the canonical schema path.
-    //
-    // - Literal routes (body-based schemas, plus any provider override):
-    //   use the literal directly.
-    // - Regex routes (URL-based schemas only — `validate_special_routes`
-    //   rejects regex routes on body-based schemas, so `url_model_range`
-    //   is always `Some` here in practice): the regex doesn't yield a
-    //   literal path, so fall back to strip-and-substitute against the
-    //   gateway URL. This assumes the provider's URL pattern shares the
-    //   canonical shape of the gateway route (true for all built-in
-    //   URL-based routes).
-    let upstream_path = match provider.special_routes[matched_special_route_index].route() {
-        LiteralOrRegex::Literal(path) => path.clone(),
-        LiteralOrRegex::Regex(_) => {
-            // Splice the resolved model into the captured byte range of the
-            // *original* path first, then strip the gateway prefix. The
-            // range came from the gateway-route regex, so it indexes into
-            // `parts.uri.path()`.
-            let original = parts.uri.path();
-            let rewritten_original = match url_model_range.clone() {
-                Some(range) => match rewrite_url_model_in_path(original, range, &model) {
-                    Some(p) => p,
-                    None => {
-                        return Err(NanogatewayError::ResponseBuildFailed);
-                    }
-                },
-                None => original.to_owned(),
-            };
-            match strip_gateway_prefix(&rewritten_original) {
-                Some(p) => p,
-                None => {
-                    return Err(NanogatewayError::ResponseBuildFailed);
-                }
-            }
-        }
-    };
-    let downstream_path = match parts.uri.query() {
-        Some(qs) => format!("{upstream_path}?{qs}"),
-        None => upstream_path.clone(),
-    };
-
-    let attempt = ResolvedAttempt {
-        provider_name: provider_name.as_str(),
-        matched_special_route_index: Some(matched_special_route_index),
-        aws_region,
-        hostname,
-        downstream_path,
-        path_for_route_check: upstream_path,
-        model: Some(model),
-        auth: rl_auth,
-        body: rewritten_body,
-        parsed_body: Some(rewritten_parsed),
-    };
-    send_once(&state, provider, credential, attempt, parts).await
+    dispatch_resolved(
+        &state,
+        provider_name.as_str(),
+        model.as_str(),
+        matched_special_route_index,
+        inbound,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -866,59 +675,6 @@ mod tests {
     }
 
     #[test]
-    fn strip_gateway_prefix_body_based() {
-        assert_eq!(
-            strip_gateway_prefix("/v1/gateway/openai/v1/chat/completions").as_deref(),
-            Some("/v1/chat/completions"),
-        );
-        assert_eq!(
-            strip_gateway_prefix("/v1/gateway/anthropic/v1/messages").as_deref(),
-            Some("/v1/messages"),
-        );
-    }
-
-    #[test]
-    fn strip_gateway_prefix_url_based() {
-        assert_eq!(
-            strip_gateway_prefix("/v1/gateway/google/v1beta/models/X:generateContent").as_deref(),
-            Some("/v1beta/models/X:generateContent"),
-        );
-        assert_eq!(
-            strip_gateway_prefix(
-                "/v1/gateway/gcp_vertex/v1/projects/p/locations/l/publishers/g/models/X:generateContent"
-            )
-            .as_deref(),
-            Some("/v1/projects/p/locations/l/publishers/g/models/X:generateContent"),
-        );
-    }
-
-    #[test]
-    fn strip_gateway_prefix_rejects_non_gateway() {
-        assert!(strip_gateway_prefix("/v1/proxy/openai/v1/chat/completions").is_none());
-        assert!(strip_gateway_prefix("/").is_none());
-        assert!(strip_gateway_prefix("/v1/gateway/openai").is_none()); // no trailing path
-    }
-
-    #[test]
-    fn rewrite_body_model_replaces_existing_field() {
-        let parsed: serde_json::Value =
-            serde_json::from_str(r#"{"model": "openai::gpt-5", "messages": []}"#).unwrap();
-        let (bytes, new_parsed) = rewrite_body_model(parsed, "gpt-5-mini").expect("rewrites");
-        assert_eq!(new_parsed["model"].as_str(), Some("gpt-5-mini"));
-        let roundtrip: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(roundtrip["model"].as_str(), Some("gpt-5-mini"));
-        // Untouched fields survive.
-        assert_eq!(roundtrip["messages"], serde_json::json!([]));
-    }
-
-    #[test]
-    fn rewrite_body_model_rejects_missing_field() {
-        let parsed: serde_json::Value = serde_json::from_str(r#"{"messages": []}"#).unwrap();
-        let err = rewrite_body_model(parsed, "gpt-5-mini").unwrap_err();
-        assert!(matches!(err, NanogatewayError::MissingModelInBody));
-    }
-
-    #[test]
     fn match_gateway_path_url_based_accepts_provider_model_token() {
         // The URL form `provider::model` contains `::` — the regex must
         // greedy-capture it as the model token while still terminating on
@@ -947,74 +703,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rewrite_url_model_replaces_provider_model_token() {
-        // Inbound path with the captured token at a known byte range →
-        // splice in the resolved model.
-        let path = "/v1beta/models/openai::gpt-5:generateContent";
-        let start = path
-            .find("openai::gpt-5")
-            .expect("token present in fixture");
-        let range = start..start + "openai::gpt-5".len();
-        let out = rewrite_url_model_in_path(path, range, "gpt-5-mini").expect("rewrites");
-        assert_eq!(out, "/v1beta/models/gpt-5-mini:generateContent");
-    }
-
-    #[test]
-    fn rewrite_url_model_preserves_path_around_token() {
-        let path = "/v1/projects/p/locations/l/publishers/google/models/X:generateContent";
-        let start = path.rfind('X').expect("token present in fixture");
-        let range = start..start + 1;
-        let out = rewrite_url_model_in_path(path, range, "gemini-2.0-flash").expect("rewrites");
-        assert_eq!(
-            out,
-            "/v1/projects/p/locations/l/publishers/google/models/gemini-2.0-flash:generateContent",
-        );
-    }
-
-    #[test]
-    fn rewrite_url_model_returns_none_when_range_out_of_bounds() {
-        let path = "/v1beta/models/foo:generateContent";
-        assert!(rewrite_url_model_in_path(path, 0..path.len() + 1, "baz").is_none());
-        // `start > end` — constructed via the struct literal so clippy's
-        // `reversed_empty_ranges` lint doesn't flag the test intent.
-        let reversed = std::ops::Range { start: 5, end: 3 };
-        assert!(rewrite_url_model_in_path(path, reversed, "baz").is_none());
-    }
-
-    /// Regression test for the prior `path.find(token)`-based splice: when
-    /// the captured model text *also* appears earlier in the URL (e.g. a
-    /// Vertex `projects/<name>` segment whose name collides with the
-    /// resolved model token), `find` would mutate the *first* occurrence
-    /// and ship a malformed URL upstream. The range-based splice must
-    /// only touch the captured segment.
-    #[test]
-    fn rewrite_url_model_uses_exact_capture_range_when_token_text_appears_earlier() {
-        // The captured model token (`gcp_vertex::gemini-2.0-flash`) also
-        // appears as the project name. The regex's capture range points
-        // at the *second* occurrence (after `/models/`).
-        let path = "/v1/gateway/gcp_vertex/v1/projects/gcp_vertex::gemini-2.0-flash/locations/l/publishers/google/models/gcp_vertex::gemini-2.0-flash:generateContent";
-        let m = match_gateway_path(path).expect("matches");
-        let capture = m
-            .url_model
-            .as_ref()
-            .expect("URL-based route captures a model");
-        assert_eq!(
-            capture.value, "gcp_vertex::gemini-2.0-flash",
-            "regex captures the model segment",
-        );
-
-        let out = rewrite_url_model_in_path(path, capture.range.clone(), "gemini-2.0-flash")
-            .expect("rewrites");
-        // Only the `/models/...` segment was rewritten — the project name
-        // stayed put. A `find`-based splice would mutate the project
-        // segment instead and ship an invalid URL.
-        assert_eq!(
-            out,
-            "/v1/gateway/gcp_vertex/v1/projects/gcp_vertex::gemini-2.0-flash/locations/l/publishers/google/models/gemini-2.0-flash:generateContent",
-        );
-    }
-
     /// `match_gateway_path` must surface the capture's byte range for
     /// URL-based routes so the dispatcher can splice precisely. For
     /// body-based routes `url_model` is `None` (no URL capture).
@@ -1032,146 +720,5 @@ mod tests {
         let body_path = "/v1/gateway/openai/v1/chat/completions";
         let body_m = match_gateway_path(body_path).expect("matches");
         assert!(body_m.url_model.is_none());
-    }
-
-    #[test]
-    fn resolve_gateway_aws_region_extracts_from_sigv4_header() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            http::header::AUTHORIZATION,
-            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20240101/us-east-1/bedrock/aws4_request, \
-             SignedHeaders=host;x-amz-date, Signature=deadbeef"
-                .parse()
-                .unwrap(),
-        );
-        let region = resolve_gateway_aws_region(&headers, None).expect("parses");
-        assert_eq!(region, "us-east-1");
-    }
-
-    /// SigV4 header beats `default_region` when both are present — clients
-    /// that bother to sign deserve to land in the region they signed for.
-    #[test]
-    fn resolve_gateway_aws_region_header_wins_over_default() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            http::header::AUTHORIZATION,
-            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20240101/us-east-1/bedrock/aws4_request, \
-             SignedHeaders=host;x-amz-date, Signature=deadbeef"
-                .parse()
-                .unwrap(),
-        );
-        let region = resolve_gateway_aws_region(&headers, Some("us-west-2")).expect("parses");
-        assert_eq!(region, "us-east-1");
-    }
-
-    /// `default_region` fills in when no SigV4 header is present — operators
-    /// who want the gateway to talk to Bedrock without forcing clients to
-    /// sign should be able to configure it.
-    #[test]
-    fn resolve_gateway_aws_region_falls_back_to_default_region() {
-        let headers = HeaderMap::new();
-        let region = resolve_gateway_aws_region(&headers, Some("us-west-2")).expect("parses");
-        assert_eq!(region, "us-west-2");
-    }
-
-    /// `default_region` also fills in when the header is present but not
-    /// SigV4 — a `Bearer` token (or anything else) on an AWS-credentialed
-    /// provider falls through to the default instead of 400ing.
-    #[test]
-    fn resolve_gateway_aws_region_falls_back_when_header_is_non_sigv4() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            http::header::AUTHORIZATION,
-            "Bearer sk-foo".parse().unwrap(),
-        );
-        let region = resolve_gateway_aws_region(&headers, Some("us-west-2")).expect("parses");
-        assert_eq!(region, "us-west-2");
-    }
-
-    #[test]
-    fn resolve_gateway_aws_region_rejects_missing_authorization() {
-        let headers = HeaderMap::new();
-        let err = resolve_gateway_aws_region(&headers, None).unwrap_err();
-        assert!(matches!(err, NanogatewayError::AwsRegionMissing));
-    }
-
-    #[test]
-    fn resolve_gateway_aws_region_rejects_non_sigv4_authorization() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            http::header::AUTHORIZATION,
-            "Bearer sk-foo".parse().unwrap(),
-        );
-        let err = resolve_gateway_aws_region(&headers, None).unwrap_err();
-        assert!(matches!(err, NanogatewayError::AwsRegionMissing));
-    }
-
-    proptest::proptest! {
-        /// `match_gateway_path` → `rewrite_url_model_in_path` round-trip
-        /// against a Vertex-shape URL: for any segments the generator
-        /// produces (drawn from a tiny alphabet so cross-segment
-        /// collisions happen often), the splice mutates only the captured
-        /// model segment. Bytes before/after the capture stay
-        /// byte-identical to the input, and the rewritten URL re-parses
-        /// to the same kind with the replacement as its captured model.
-        ///
-        /// Vertex picked because its 4-segment template (`project`,
-        /// `location`, `publisher`, `model`) is the surface most prone to
-        /// the `find(token)` bug — any of the leading segments can
-        /// collide textually with the model token. Google AI Studio and
-        /// Bedrock have at most one leading segment each, so they're
-        /// strict subsets of this coverage.
-        #[test]
-        fn rewrite_url_model_only_touches_capture_for_vertex(
-            // Tiny alphabet maximizes textual collisions across segments.
-            // `[a-c0-9]` excludes `/` (would break path matching) and `:`
-            // (would race the anchored `:generateContent` suffix).
-            project in "[a-c0-9]{1,8}",
-            location in "[a-c0-9]{1,8}",
-            publisher in "[a-c0-9]{1,8}",
-            model in "[a-c0-9]{1,8}",
-            replacement in "[a-c0-9]{1,8}",
-        ) {
-            let path = format!(
-                "/v1/gateway/gcp_vertex/v1/projects/{project}/locations/{location}/publishers/{publisher}/models/{model}:generateContent",
-            );
-            let m = match_gateway_path(&path)
-                .expect("generated path always matches the Vertex gateway route");
-            proptest::prop_assert_eq!(m.kind, SpecialRouteKind::GcpVertexV1ModelsGenerateContent);
-            let capture = m
-                .url_model
-                .as_ref()
-                .expect("URL-based route always carries a capture");
-            // The capture lands on the model segment specifically — not
-            // an earlier collision with project/location/publisher.
-            proptest::prop_assert_eq!(capture.value, &model);
-            proptest::prop_assert_eq!(&path[capture.range.clone()], &model);
-
-            let out = rewrite_url_model_in_path(&path, capture.range.clone(), &replacement)
-                .expect("range from `match_gateway_path` is always in bounds + on char boundary");
-
-            // Prefix bytes are byte-identical to the input.
-            proptest::prop_assert_eq!(&out[..capture.range.start], &path[..capture.range.start]);
-            // The replacement sits at the capture's start.
-            let suffix_start = capture.range.start + replacement.len();
-            proptest::prop_assert_eq!(&out[capture.range.start..suffix_start], &replacement);
-            // Suffix bytes are byte-identical to the input's post-capture tail.
-            proptest::prop_assert_eq!(&out[suffix_start..], &path[capture.range.end..]);
-            // Length math.
-            proptest::prop_assert_eq!(
-                out.len(),
-                path.len() - (capture.range.end - capture.range.start) + replacement.len(),
-            );
-            // The rewritten URL still parses to the same kind, and its
-            // capture is the replacement (i.e. we didn't accidentally
-            // shift the segment boundaries).
-            let m2 = match_gateway_path(&out)
-                .expect("rewritten path still matches the Vertex gateway route");
-            proptest::prop_assert_eq!(m2.kind, m.kind);
-            proptest::prop_assert_eq!(
-                m2.url_model.as_ref().map(|c| c.value),
-                Some(replacement.as_str()),
-            );
-        }
     }
 }

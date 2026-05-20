@@ -10,4 +10,5 @@ pub mod error;
 pub mod gateway;
 pub mod proxy;
 pub mod rate_limiting;
+pub mod strategy;
 pub mod upstream;
