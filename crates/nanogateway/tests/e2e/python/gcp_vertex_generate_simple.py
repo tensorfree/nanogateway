@@ -25,12 +25,26 @@ token before forwarding upstream.
 """
 
 import os
+from collections.abc import Iterator
 
 import google.auth
 from google import genai
 from google.genai.types import GenerateContentConfig, HttpOptions, ThinkingConfig
 
 from _harness.interface import TestConfig
+
+# `thinking_budget=0` disables reasoning on the Gemini 2.5 / 3 families
+# that support it. Without this, the model spends its output budget on
+# hidden reasoning tokens before emitting any user-visible text (so a
+# tight `max_output_tokens=64` returns zero text parts under
+# `finish_reason=length`). Disabling it also drops
+# `gen_ai.usage.reasoning.output_tokens` from the OTel span, making the
+# asserted span shape match a plain chat completion.
+_GENERATE_CONFIG = GenerateContentConfig(
+    temperature=0.0,
+    max_output_tokens=64,
+    thinking_config=ThinkingConfig(thinking_budget=0),
+)
 
 
 class Client:
@@ -54,22 +68,10 @@ class Client:
         )
 
     def send_request(self, prompt: str) -> str:
-        # `thinking_budget=0` disables reasoning on the Gemini 2.5 / 3
-        # families that support it. Without this, the model spends its
-        # output budget on hidden reasoning tokens before emitting any
-        # user-visible text (so a tight `max_output_tokens=64` returns
-        # zero text parts under `finish_reason=length`). Disabling it
-        # also drops `gen_ai.usage.reasoning.output_tokens` from the
-        # OTel span, making the asserted span shape match a plain chat
-        # completion.
         response = self._client.models.generate_content(
             model=self._cfg.model,
             contents=prompt,
-            config=GenerateContentConfig(
-                temperature=0.0,
-                max_output_tokens=64,
-                thinking_config=ThinkingConfig(thinking_budget=0),
-            ),
+            config=_GENERATE_CONFIG,
         )
         if not response.candidates:
             raise RuntimeError(f"no candidates in response: {response}")
@@ -78,3 +80,28 @@ class Client:
             return ""
         parts = [part.text for part in candidate.content.parts if part.text]
         return "".join(parts)
+
+    def send_streaming(self, prompt: str) -> Iterator[str]:
+        # `generate_content_stream` yields partial `GenerateContentResponse`
+        # objects in arrival order. Parse `candidates[0].content.parts`
+        # directly rather than using the `.text` convenience accessor:
+        # `.text` raises `ValueError` when a chunk contains a non-text
+        # part (e.g. a function-call delta or a usage-only final chunk),
+        # which would surface as a client exception even though the
+        # stream itself is fine. Mirrors the defensive shape of
+        # `send_request` above.
+        stream = self._client.models.generate_content_stream(
+            model=self._cfg.model,
+            contents=prompt,
+            config=_GENERATE_CONFIG,
+        )
+        for chunk in stream:
+            if not chunk.candidates:
+                continue
+            candidate = chunk.candidates[0]
+            if not candidate.content or not candidate.content.parts:
+                continue
+            for part in candidate.content.parts:
+                text = getattr(part, "text", None)
+                if text:
+                    yield text

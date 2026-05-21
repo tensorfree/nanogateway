@@ -10,6 +10,8 @@ the `openai` Python SDK works unchanged — we just point it at the
 gateway.
 """
 
+from collections.abc import Iterator
+
 from openai import OpenAI
 
 from _harness.interface import TestConfig
@@ -33,3 +35,18 @@ class Client:
         if not response.choices:
             raise RuntimeError("no choices in response")
         return response.choices[0].message.content or ""
+
+    def send_streaming(self, prompt: str) -> Iterator[str]:
+        stream = self._client.chat.completions.create(
+            model=self._cfg.model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.0,
+            max_tokens=64,
+            stream=True,
+        )
+        for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta.content
+            if delta:
+                yield delta

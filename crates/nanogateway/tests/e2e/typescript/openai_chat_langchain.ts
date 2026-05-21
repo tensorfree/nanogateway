@@ -48,4 +48,18 @@ export class Client implements GatewayClientTest {
     }
     return content;
   }
+
+  async *sendStreaming(prompt: string): AsyncIterable<string> {
+    // `.stream()` returns an async iterable of `AIMessageChunk` whose
+    // `content` is either a string (vanilla text deltas) or an array
+    // of content blocks (image/tool messages). For chat-completion
+    // text we only care about the string path.
+    const stream = await this.chat.stream([{ role: "user", content: prompt }]);
+    for await (const chunk of stream) {
+      const piece = chunk.content;
+      if (typeof piece === "string" && piece.length > 0) {
+        yield piece;
+      }
+    }
+  }
 }

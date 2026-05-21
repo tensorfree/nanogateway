@@ -7,6 +7,8 @@ itself, so the URL should include only the `/v1/proxy/<provider>`
 prefix.
 """
 
+from collections.abc import Iterator
+
 from anthropic import Anthropic
 
 from _harness.interface import TestConfig
@@ -30,3 +32,15 @@ class Client:
             raise RuntimeError("no content in response")
         parts = [block.text for block in response.content if getattr(block, "type", None) == "text"]
         return "".join(parts)
+
+    def send_streaming(self, prompt: str) -> Iterator[str]:
+        # `messages.stream` is the high-level helper that surfaces a
+        # `text_stream` iterator — it parses the SSE event types
+        # (`content_block_delta` etc.) for us and yields raw text
+        # fragments in arrival order.
+        with self._client.messages.stream(
+            model=self._cfg.model,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=64,
+        ) as stream:
+            yield from stream.text_stream

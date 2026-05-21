@@ -13,6 +13,8 @@ env-var AWS credentials. So this client needs no real AWS creds; the
 gateway subprocess does.
 """
 
+from collections.abc import Iterator
+
 import boto3
 
 from _harness.interface import TestConfig
@@ -49,3 +51,24 @@ class Client:
             raise RuntimeError("no content in response")
         parts = [block.get("text", "") for block in content if "text" in block]
         return "".join(parts)
+
+    def send_streaming(self, prompt: str) -> Iterator[str]:
+        # `converse_stream` yields `vnd.amazon.eventstream` events; the
+        # boto3 helper parses them into Python dicts under the `stream`
+        # key. Each `contentBlockDelta` event carries an incremental text
+        # fragment in `delta.text`.
+        response = self._client.converse_stream(
+            modelId=self._cfg.model,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [{"text": prompt}],
+                }
+            ],
+            inferenceConfig={"maxTokens": 64, "temperature": 0.0},
+        )
+        for event in response.get("stream", []):
+            delta = event.get("contentBlockDelta", {}).get("delta", {})
+            text = delta.get("text")
+            if text:
+                yield text

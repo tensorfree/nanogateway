@@ -13,9 +13,16 @@ exercises the path Fireworks documents as the primary one for Python
 consumers.
 """
 
+from collections.abc import Iterator
+
 from fireworks import Fireworks
 
 from _harness.interface import TestConfig
+
+# deepseek-v4-pro is a hybrid reasoning model; with thinking enabled the
+# reasoning tokens get counted in `output_tokens` and vary run-to-run
+# even at temperature=0, breaking the otel exact-match assertion.
+_FIREWORKS_THINKING_OFF = {"type": "disabled"}
 
 
 class Client:
@@ -32,12 +39,24 @@ class Client:
             messages=[{"role": "user", "content": prompt}],
             temperature=0.0,
             max_tokens=64,
-            # deepseek-v4-pro is a hybrid reasoning model; with thinking
-            # enabled the reasoning tokens get counted in `output_tokens`
-            # and vary run-to-run even at temperature=0, breaking the
-            # otel exact-match assertion.
-            thinking={"type": "disabled"},
+            thinking=_FIREWORKS_THINKING_OFF,
         )
         if not response.choices:
             raise RuntimeError("no choices in response")
         return response.choices[0].message.content or ""
+
+    def send_streaming(self, prompt: str) -> Iterator[str]:
+        stream = self._client.chat.completions.create(
+            model=self._cfg.model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.0,
+            max_tokens=64,
+            thinking=_FIREWORKS_THINKING_OFF,
+            stream=True,
+        )
+        for chunk in stream:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta.content
+            if delta:
+                yield delta

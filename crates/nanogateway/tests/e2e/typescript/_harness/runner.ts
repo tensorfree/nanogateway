@@ -13,8 +13,15 @@
 //                          hit, including any `/v1/proxy/<provider>/...`
 //                          suffix the SDK needs.
 //   NANOGATEWAY_API_KEY    optional, defaults to "fake-nanogateway-key".
+//                          Real provider key (dynamic cell) or
+//                          gateway-issued bearer (gateway-auth cell);
+//                          ignored in builtin.
 //   NANOGATEWAY_MODEL      optional, defaults to `Client.DEFAULT_MODEL`.
 //   NANOGATEWAY_PROMPT     optional, defaults to `Client.DEFAULT_PROMPT`.
+//   NANOGATEWAY_AUTH_MODE  optional, one of 'builtin' | 'dynamic' |
+//                          'gateway-auth'. Defaults to 'builtin'.
+//   NANOGATEWAY_STREAM     optional, '1' to drive `sendStreaming`, '0'
+//                          (the default) to drive `sendRequest`.
 //
 // Exit codes:
 //
@@ -23,7 +30,9 @@
 //   2   the harness was misconfigured (missing module arg, missing
 //       required env var, etc.).
 
-import type { GatewayClientTest, TestConfig } from "./interface.ts";
+import type { AuthMode, GatewayClientTest, TestConfig } from "./interface.ts";
+
+const AUTH_MODES: readonly AuthMode[] = ["builtin", "dynamic", "gateway-auth"];
 
 function die(msg: string, code: number): number {
   process.stderr.write(`${msg}\n`);
@@ -34,6 +43,16 @@ interface ClientCtor {
   new (): GatewayClientTest;
   readonly DEFAULT_MODEL?: string;
   readonly DEFAULT_PROMPT?: string;
+}
+
+function parseAuthMode(raw: string | undefined): AuthMode | { error: string } {
+  const value = raw && raw.length > 0 ? raw : "builtin";
+  if ((AUTH_MODES as readonly string[]).includes(value)) {
+    return value as AuthMode;
+  }
+  return {
+    error: `NANOGATEWAY_AUTH_MODE must be one of ${AUTH_MODES.join("/")} (got ${JSON.stringify(value)})`,
+  };
 }
 
 async function main(argv: string[]): Promise<number> {
@@ -49,6 +68,21 @@ async function main(argv: string[]): Promise<number> {
   if (!baseUrl) {
     return die("NANOGATEWAY_BASE_URL is required", 2);
   }
+
+  const authModeResult = parseAuthMode(process.env.NANOGATEWAY_AUTH_MODE);
+  if (typeof authModeResult !== "string") {
+    return die(authModeResult.error, 2);
+  }
+  const authMode = authModeResult;
+
+  const streamEnv = process.env.NANOGATEWAY_STREAM ?? "0";
+  if (streamEnv !== "0" && streamEnv !== "1") {
+    return die(
+      `NANOGATEWAY_STREAM must be '0' or '1' (got ${JSON.stringify(streamEnv)})`,
+      2,
+    );
+  }
+  const stream = streamEnv === "1";
 
   let mod: { Client?: ClientCtor };
   try {
@@ -83,13 +117,24 @@ async function main(argv: string[]): Promise<number> {
   }
   const apiKey = process.env.NANOGATEWAY_API_KEY || "fake-nanogateway-key";
 
-  const cfg: TestConfig = { baseUrl, apiKey, model, prompt };
+  const cfg: TestConfig = { baseUrl, apiKey, model, prompt, authMode };
 
   let response: string;
   try {
     const client = new ClientCls();
     await client.setup(cfg);
-    response = await client.sendRequest(cfg.prompt);
+    if (stream) {
+      // The matrix helper asserts on the full concatenated stream
+      // body (substring contains "Tokyo"), so collapsing chunks here
+      // keeps clients free of join-boilerplate.
+      const chunks: string[] = [];
+      for await (const piece of client.sendStreaming(cfg.prompt)) {
+        chunks.push(piece);
+      }
+      response = chunks.join("");
+    } else {
+      response = await client.sendRequest(cfg.prompt);
+    }
   } catch (exc) {
     const name = exc instanceof Error ? exc.constructor.name : "Error";
     const message = exc instanceof Error ? exc.message : String(exc);
