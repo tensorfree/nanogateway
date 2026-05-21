@@ -1,34 +1,30 @@
 //! Strategy executor for `[routing]` entries.
 //!
 //! [`execute_routing_entry`] walks the strategy tree: a `Strategy::Request`
-//! leaf runs one attempt through [`dispatch_resolved`]; a
-//! `Strategy::Fallback` tries each target in order, accumulating retriable
-//! errors and short-circuiting on the first committed response. When every
-//! target ended in a *network* error (no upstream response at all), the
-//! walker returns an aggregate 502 listing each attempt's
-//! `{provider, model, kind, detail}`.
-//!
-//! Retriable classification covers network/connect/DNS/TLS failures
-//! visible to `send_attempt` (phase 1) AND upstream HTTP 5xx / 429
-//! returned before the response body has been committed to the client.
-//! The two-phase upstream API exposes the status code on
-//! [`UpstreamAttempt`] so the walker can decide whether to commit
-//! ([`commit_attempt`]) or advance to the next target. To avoid hiding
-//! the real upstream signal, a retriable status only becomes
-//! `AttemptOutcome::Retriable` when there is a sibling target left to
-//! try; the last (or only) target in a chain commits its upstream
-//! response as-is so the client sees the actual status, headers, and
-//! body. See `has_alternative` on [`dispatch_resolved`].
+//! leaf runs one attempt through [`dispatch_resolved`] (with retries); a
+//! `Strategy::Fallback` tries each target in order, accumulating per-
+//! attempt [`RequestEntry`]s and short-circuiting on the first committed
+//! response. When every target's every attempt ended in failure (network
+//! error or any non-2xx upstream response), the walker lifts the
+//! accumulated entries into a 503
+//! [`crate::error::NanogatewayError::UpstreamEnvelope`].
 //!
 //! Shared dispatch core. The gateway surface's `ModelRef::Direct` path and
 //! the strategy executor both terminate in [`dispatch_resolved`], which
 //! takes a fully-resolved `(provider, model, special_route)` triple plus
 //! the inbound request and runs the same pre-send pipeline as
 //! `proxy_handler` (workspace + model allowlist, body/URL rewrite, AWS
-//! region resolution) before handing off to [`send_once`]. The
+//! region resolution) before handing off to [`send_attempt`]. The
 //! route-policy gate and the rate-limit pre-check both live *inside*
-//! `send_once`, so every leg of a future fallback chain shares the same
+//! `send_attempt`, so every leg of a fallback chain shares the same
 //! checks in the same order.
+//!
+//! Every upstream failure — network/DNS/TLS error AND any non-2xx HTTP
+//! response — flows back as [`AttemptOutcome::Wrapped`], whether the
+//! caller is single-attempt direct dispatch or a multi-target routing
+//! entry. The only way back through [`AttemptOutcome::Committed`] is a
+//! 2xx upstream response (which streams back to the client) or a pre-send
+//! error already rendered via `IntoResponse`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,9 +38,12 @@ use nanogateway_aws::region_from_sigv4_auth_header;
 use nanogateway_config::{LiteralOrRegex, SpecialRouteKind, Strategy, is_allowed};
 use tensorzero_auth::middleware::RequestApiKeyExtension;
 
-use crate::error::NanogatewayError;
+use crate::error::{NanogatewayError, RequestEntry};
 use crate::proxy::{AppState, ProviderCredential, UNAUTHENTICATED_WORKSPACE};
-use crate::upstream::{ResolvedAttempt, SendError, commit_attempt, send_attempt};
+use crate::upstream::{
+    ResolvedAttempt, SendError, commit_attempt, drain_attempt_into_entry, network_request_entry,
+    send_attempt,
+};
 
 /// Inbound request context handed to the strategy executor. Bundles the
 /// request data the executor needs to forward upstream plus the gateway-side
@@ -76,58 +75,15 @@ pub struct InboundContext {
 /// Outcome of a single upstream attempt.
 ///
 /// - `Committed` — an HTTP response ready to forward to the client. This
-///   covers normal responses (2xx/3xx/4xx), pre-send error responses, and
-///   — when the caller said `has_alternative = false` — retriable upstream
-///   statuses (5xx/429) that get committed as-is so the client sees the
-///   real upstream signal instead of a synthetic 502.
-/// - `Retriable` — a failure the fallback walker can advance past. Always
-///   includes network/connect/DNS/TLS errors; also includes upstream
-///   5xx/429 *only* when the caller said `has_alternative = true` (i.e.
-///   there's a sibling target to try next).
+///   covers normal responses (2xx upstream pass-through) and pre-send
+///   error responses already rendered via `IntoResponse`.
+/// - `Wrapped` — a [`RequestEntry`] for inclusion in an
+///   [`crate::error::NanogatewayError::UpstreamEnvelope`]. Produced by
+///   every upstream failure: network errors AND any non-2xx upstream
+///   response.
 pub enum AttemptOutcome {
     Committed(axum::response::Response),
-    Retriable(AttemptError),
-}
-
-/// A retriable failure recorded against a single attempt. Carried in the
-/// aggregate error response when all targets in a fallback chain fail.
-#[derive(Debug, Clone)]
-pub struct AttemptError {
-    pub provider: String,
-    pub model: String,
-    pub kind: AttemptErrorKind,
-}
-
-#[derive(Debug, Clone)]
-pub enum AttemptErrorKind {
-    /// Network/connect/DNS/TLS error reaching the upstream.
-    Network(String),
-    /// Upstream returned a retriable HTTP status (5xx or 429) before the
-    /// response body was committed to the client. Wraps the raw status.
-    UpstreamStatus(u16),
-}
-
-impl AttemptErrorKind {
-    fn as_short_label(&self) -> &'static str {
-        match self {
-            AttemptErrorKind::Network(_) => "network_error",
-            AttemptErrorKind::UpstreamStatus(_) => "upstream_status",
-        }
-    }
-
-    fn detail(&self) -> String {
-        match self {
-            AttemptErrorKind::Network(msg) => msg.clone(),
-            AttemptErrorKind::UpstreamStatus(s) => format!("upstream returned HTTP {s}"),
-        }
-    }
-}
-
-/// Returns true if an upstream HTTP status should advance the fallback
-/// walker. 5xx + 429 are clearly-retriable; everything else (2xx/3xx/4xx
-/// other than 429) commits the response to the client.
-fn is_retriable_status(status: StatusCode) -> bool {
-    status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
+    Wrapped(RequestEntry),
 }
 
 /// Build the per-leaf exponential backoff for `Strategy::Request` retries.
@@ -151,38 +107,6 @@ fn build_retry_backoff(retries: usize, max_delay_s: f32) -> backon::ExponentialB
     )
 }
 
-/// Build the aggregate JSON response returned when every target in a
-/// fallback chain fails. Status is 502 (Bad Gateway) — all failures here
-/// are clearly-retriable, so they all map to "upstream unavailable".
-///
-/// Only the walker uses this. Single-attempt callers (direct dispatch,
-/// top-level `Strategy::Request`) preserve the upstream signal: a
-/// retriable status commits the real upstream response, and a network
-/// error surfaces as `NanogatewayError::UpstreamRequestFailed`.
-fn aggregate_error_response(errors: Vec<AttemptError>) -> axum::response::Response {
-    let body = serde_json::json!({
-        "error": {
-            "message": "all routing-entry targets failed",
-            "attempts": errors.iter().map(|e| serde_json::json!({
-                "provider": e.provider,
-                "model": e.model,
-                "kind": e.kind.as_short_label(),
-                "detail": e.kind.detail(),
-            })).collect::<Vec<_>>(),
-        }
-    });
-    let bytes = serde_json::to_vec(&body).unwrap_or_default();
-    axum::response::Response::builder()
-        .status(StatusCode::BAD_GATEWAY)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(axum::body::Body::from(bytes))
-        .unwrap_or_else(|_| {
-            let mut resp = axum::response::Response::new(axum::body::Body::empty());
-            *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-            resp
-        })
-}
-
 /// Execute a `[routing]` entry against an inbound gateway request. Looks up
 /// the entry from `state.config.routing[entry_name]` and walks its strategy
 /// tree. PR1 validates everything we look up here; runtime `None`s
@@ -204,11 +128,7 @@ pub async fn execute_routing_entry(
     // requests via reqwest's future-drop semantics; rate-limit `Ticket`s on
     // `send_once`'s stack drop without a post-flight debit, same as any
     // other inner abort.
-    // Top-level walk: there's no further routing entry to advance to, so
-    // the outermost has_alternative is `false`. The fallback walker
-    // computes per-child has_alternative from this plus the position
-    // within the immediate fallback.
-    let walk = execute_strategy(&state, &entry.strategy, entry_kind, inbound, false);
+    let walk = execute_strategy(&state, &entry.strategy, entry_kind, inbound);
     let outcome = match entry.timeout_ms {
         Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), walk).await {
             Ok(o) => o,
@@ -221,31 +141,30 @@ pub async fn execute_routing_entry(
         },
         None => walk.await,
     };
-    Ok(match outcome {
-        WalkOutcome::Committed(r) => r,
-        WalkOutcome::AllRetriable(errors) => aggregate_error_response(errors),
-    })
+    match outcome {
+        WalkOutcome::Committed(r) => Ok(r),
+        WalkOutcome::AllWrapped(entries) => Err(NanogatewayError::UpstreamEnvelope {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "all routing-entry targets failed".to_owned(),
+            requests: entries,
+        }),
+    }
 }
 
-/// Walker result: either a committed response (success or terminal error
-/// surfaced by an upstream) or a flat list of every retriable attempt the
-/// walker tried and lost.
+/// Walker result: either a committed response (a 2xx upstream stream or a
+/// pre-send error response already rendered via `IntoResponse`) or a flat
+/// list of every upstream-failure entry the walker accumulated. Callers
+/// (currently [`execute_routing_entry`]) lift `AllWrapped` into the 503
+/// [`crate::error::NanogatewayError::UpstreamEnvelope`].
 enum WalkOutcome {
     Committed(axum::response::Response),
-    AllRetriable(Vec<AttemptError>),
+    AllWrapped(Vec<RequestEntry>),
 }
 
-/// Recursive strategy walker. `Strategy::Request` runs one attempt;
-/// `Strategy::Fallback` tries each target in order, collecting retriable
-/// errors and short-circuiting on the first committed response.
-///
-/// `has_alternative` says whether *this* strategy's failure would advance
-/// to a sibling target in the enclosing walk. The `Fallback` arm computes
-/// each child's effective flag as `(i < last_idx) || has_alternative`: a
-/// non-last child always has a sibling to fall through to, and the last
-/// child inherits the parent's flag. A `false` flag at the leaf means
-/// retriable upstream statuses (5xx/429) get committed instead of
-/// converted to `Retriable`, so the client sees the real upstream signal.
+/// Recursive strategy walker. `Strategy::Request` runs one attempt (with
+/// retries); `Strategy::Fallback` tries each target in order, accumulating
+/// every failed attempt's [`RequestEntry`] across siblings and short-
+/// circuiting on the first committed response.
 ///
 /// Returns a boxed future so the recursive `Fallback` case type-checks
 /// without infinite size.
@@ -254,26 +173,19 @@ fn execute_strategy<'a>(
     strategy: &'a Strategy,
     entry_kind: SpecialRouteKind,
     inbound: &'a InboundContext,
-    has_alternative: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WalkOutcome> + Send + 'a>> {
     Box::pin(async move {
         match strategy {
-            Strategy::Request(req) => {
-                execute_request_leaf(state, entry_kind, req, inbound, has_alternative).await
-            }
+            Strategy::Request(req) => execute_request_leaf(state, entry_kind, req, inbound).await,
             Strategy::Fallback(fb) => {
-                let mut errors: Vec<AttemptError> = Vec::new();
-                let last_idx = fb.targets.len().saturating_sub(1);
-                for (i, child) in fb.targets.iter().enumerate() {
-                    let child_has_alternative = i < last_idx || has_alternative;
-                    match execute_strategy(state, child, entry_kind, inbound, child_has_alternative)
-                        .await
-                    {
+                let mut entries: Vec<RequestEntry> = Vec::new();
+                for child in &fb.targets {
+                    match execute_strategy(state, child, entry_kind, inbound).await {
                         WalkOutcome::Committed(resp) => return WalkOutcome::Committed(resp),
-                        WalkOutcome::AllRetriable(child_errors) => errors.extend(child_errors),
+                        WalkOutcome::AllWrapped(child_entries) => entries.extend(child_entries),
                     }
                 }
-                WalkOutcome::AllRetriable(errors)
+                WalkOutcome::AllWrapped(entries)
             }
         }
     })
@@ -289,7 +201,6 @@ async fn execute_request_leaf(
     entry_kind: SpecialRouteKind,
     req: &nanogateway_config::RequestStrategy,
     inbound: &InboundContext,
-    has_alternative: bool,
 ) -> WalkOutcome {
     let Some(provider) = state.config.providers.get(req.provider.as_str()) else {
         return WalkOutcome::Committed(NanogatewayError::ResponseBuildFailed.into_response());
@@ -313,14 +224,9 @@ async fn execute_request_leaf(
 
     // Retry loop. `req.retries` is the number of *retries* (not total
     // attempts) — total = 1 initial + `retries` retries. Backoff resets per
-    // `Request` leaf; sibling fallback targets each get their own.
-    //
-    // `has_alternative` on each attempt: every non-final attempt has a
-    // retry waiting, so a retriable upstream status (5xx/429) must surface
-    // as `Retriable` to drive the loop forward. The final attempt inherits
-    // the caller's `has_alternative` — when there's no sibling fallback
-    // target left either, that final attempt commits the real upstream
-    // response instead of synthesizing a 502.
+    // `Request` leaf; sibling fallback targets each get their own. Every
+    // failed attempt is recorded as its own `RequestEntry` so the envelope
+    // reflects each retry, not just the final attempt.
     //
     // `inbound` is passed by reference; `dispatch_resolved` clones the
     // fields it actually forwards (`Bytes` is Arc-backed, `parsed_body` is
@@ -328,61 +234,53 @@ async fn execute_request_leaf(
     // outer-level clone per attempt.
     let total_attempts = req.retries.saturating_add(1);
     let mut backoff = build_retry_backoff(req.retries, req.max_delay_s);
-    // Every retriable attempt is recorded in walker order so the aggregate
-    // 502 payload reflects all failed attempts, not just the last one.
-    let mut errors: Vec<AttemptError> = Vec::with_capacity(total_attempts);
-    let mut attempt_idx: usize = 0;
+    let mut entries: Vec<RequestEntry> = Vec::with_capacity(total_attempts);
     loop {
-        let is_last_attempt = attempt_idx + 1 == total_attempts;
-        let attempt_has_alternative = !is_last_attempt || has_alternative;
         match dispatch_resolved(
             state,
             req.provider.as_str(),
             req.model.as_str(),
             matched_special_route_index,
             inbound,
-            attempt_has_alternative,
         )
         .await
         {
             AttemptOutcome::Committed(resp) => return WalkOutcome::Committed(resp),
-            AttemptOutcome::Retriable(err) => {
-                errors.push(err);
+            AttemptOutcome::Wrapped(entry) => {
+                entries.push(entry);
                 let Some(delay) = backoff.next() else {
                     break;
                 };
                 tokio::time::sleep(delay).await;
-                attempt_idx += 1;
             }
         }
     }
-    WalkOutcome::AllRetriable(errors)
+    WalkOutcome::AllWrapped(entries)
 }
 
 /// Shared post-resolution dispatch: runs the pre-send pipeline (allowlists,
 /// body/URL rewrite, AWS region resolution), builds a [`ResolvedAttempt`],
-/// and hands off to [`send_attempt`] / [`commit_attempt`]. The route-policy
-/// gate and the rate-limit pre-check both live inside `send_attempt`.
+/// and hands off to [`send_attempt`]. The route-policy gate and the
+/// rate-limit pre-check both live inside `send_attempt`.
 ///
 /// Callers must have already picked the provider + model + matched special
 /// route index. The `kind` in `inbound` must agree with the matched route's
 /// kind.
 ///
-/// `has_alternative` controls how a retriable upstream HTTP status (5xx/429)
-/// is reported. `true` (a fallback sibling is available) returns
-/// [`AttemptOutcome::Retriable`] so the walker can advance. `false` (no
-/// alternative — direct dispatch, single-target routing entry, or the last
-/// target of a fallback chain) commits the real upstream response so the
-/// client sees the actual status, headers, and body. Network errors always
-/// return `Retriable` regardless; the walker/caller decides how to surface
-/// them.
+/// Returns:
+///   - [`AttemptOutcome::Committed`] for a 2xx upstream response (streamed
+///     back to the client by phase 2) or for a pre-send error already
+///     rendered via `IntoResponse`.
+///   - [`AttemptOutcome::Wrapped`] for every upstream failure — network/
+///     DNS/TLS errors and any non-2xx HTTP response — carrying a
+///     [`RequestEntry`] for the caller to embed in an
+///     [`crate::error::NanogatewayError::UpstreamEnvelope`].
 pub async fn dispatch_resolved(
     state: &Arc<AppState>,
     provider_name: &str,
     model: &str,
     matched_special_route_index: usize,
     inbound: &InboundContext,
-    has_alternative: bool,
 ) -> AttemptOutcome {
     match dispatch_resolved_inner(
         state,
@@ -390,7 +288,6 @@ pub async fn dispatch_resolved(
         model,
         matched_special_route_index,
         inbound,
-        has_alternative,
     )
     .await
     {
@@ -405,7 +302,6 @@ async fn dispatch_resolved_inner(
     model: &str,
     matched_special_route_index: usize,
     inbound: &InboundContext,
-    has_alternative: bool,
 ) -> Result<AttemptOutcome, NanogatewayError> {
     let InboundContext {
         parts,
@@ -557,45 +453,30 @@ async fn dispatch_resolved_inner(
         body: rewritten_body,
         parsed_body: Some(rewritten_parsed),
     };
-    // Phase 1: send + peek status. A network failure becomes a retriable
-    // attempt error so the fallback walker can advance to the next target.
-    // An internal failure (route gate, rate-limit pre-check, AWS signing,
-    // etc.) renders the typed `NanogatewayError` via `IntoResponse` and
-    // commits — those aren't retriable.
+    // Phase 1: send + peek status. Every upstream failure wraps into a
+    // `RequestEntry` for the routing-envelope path. Internal failures
+    // (route gate, rate-limit pre-check, AWS signing, etc.) render the
+    // typed `NanogatewayError` via `IntoResponse` and commit — those are
+    // pre-send errors, not upstream failures.
     let upstream = match send_attempt(state, provider, credential, attempt, parts).await {
         Ok(u) => u,
         Err(SendError::Network(msg)) => {
-            return Ok(AttemptOutcome::Retriable(AttemptError {
-                provider: provider_name.to_owned(),
-                model: model.to_owned(),
-                kind: AttemptErrorKind::Network(msg),
-            }));
+            return Ok(AttemptOutcome::Wrapped(network_request_entry(
+                provider_name,
+                &msg,
+            )));
         }
         Err(SendError::Internal(err)) => {
             return Ok(AttemptOutcome::Committed(err.into_response()));
         }
     };
 
-    // Peek upstream status. 5xx/429 → if the walker has a sibling target
-    // to try, drop the response without committing to the client so the
-    // walker can advance. With no alternative (direct dispatch, single
-    // Request, or the last target of a fallback chain), commit the
-    // upstream response as-is so the client sees the real status,
-    // headers, and body (e.g. a 429 with `Retry-After`) instead of a
-    // synthetic 502.
-    //
-    // Rate-limit accounting for the dropped path: the per-request
-    // `requests_per_X` bucket is already debited inside `send_attempt`'s
-    // pre-check and that debit is not refundable. What we skip is the
-    // post-flight `post_consume` step — i.e. the `tokens_per_X` debit
-    // (the ticket falls out of scope and the bucket is never debited
-    // since the dropped 5xx/429 didn't produce usable usage).
-    if has_alternative && is_retriable_status(upstream.status) {
-        return Ok(AttemptOutcome::Retriable(AttemptError {
-            provider: provider_name.to_owned(),
-            model: model.to_owned(),
-            kind: AttemptErrorKind::UpstreamStatus(upstream.status.as_u16()),
-        }));
+    // Non-2xx upstream responses get drained into a `RequestEntry`; 2xx
+    // responses still flow through phase 2 below for the normal
+    // stream-back path.
+    if !upstream.status.is_success() {
+        let entry = drain_attempt_into_entry(state, upstream).await;
+        return Ok(AttemptOutcome::Wrapped(entry));
     }
 
     // Phase 2: commit the response (tee + spawn parse/rate-limit task).
@@ -827,70 +708,47 @@ mod tests {
         assert!(strip_gateway_prefix("/v1/gateway/openai").is_none()); // no trailing path
     }
 
-    /// Build the JSON payload the aggregate-error response embeds, without
-    /// going through the axum Response machinery. Mirrors the format inside
-    /// [`aggregate_error_response`] so the test pins the wire shape.
-    fn aggregate_error_json(errors: &[AttemptError]) -> serde_json::Value {
-        serde_json::json!({
-            "error": {
-                "message": "all routing-entry targets failed",
-                "attempts": errors.iter().map(|e| serde_json::json!({
-                    "provider": e.provider,
-                    "model": e.model,
-                    "kind": e.kind.as_short_label(),
-                    "detail": e.kind.detail(),
-                })).collect::<Vec<_>>(),
-            }
-        })
-    }
-
+    /// Synthesize a `Vec<RequestEntry>` and assert the walker preserves
+    /// caller order across fallback siblings and per-leaf retries. The
+    /// walker has no public construction path for `WalkOutcome::AllWrapped`,
+    /// so the test exercises the construction by hand and verifies the
+    /// downstream `UpstreamEnvelope` payload would carry the same order.
     #[test]
-    fn aggregate_error_response_status_is_bad_gateway() {
-        let resp = aggregate_error_response(vec![AttemptError {
-            provider: "openai".into(),
-            model: "gpt-5".into(),
-            kind: AttemptErrorKind::Network("dns lookup failed".into()),
-        }]);
-        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    fn walk_outcome_all_wrapped_preserves_order() {
+        let entries = vec![
+            RequestEntry {
+                provider: "a".into(),
+                status_code: Some(500),
+                response_headers: Vec::new(),
+                response_body: String::new(),
+            },
+            RequestEntry {
+                provider: "a".into(),
+                status_code: Some(500),
+                response_headers: Vec::new(),
+                response_body: String::new(),
+            },
+            RequestEntry {
+                provider: "b".into(),
+                status_code: None,
+                response_headers: Vec::new(),
+                response_body: "dns failure".into(),
+            },
+        ];
+        let envelope = NanogatewayError::UpstreamEnvelope {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "all routing-entry targets failed".into(),
+            requests: entries,
+        };
+        let NanogatewayError::UpstreamEnvelope { requests, .. } = envelope else {
+            panic!("envelope variant");
+        };
+        let providers: Vec<&str> = requests.iter().map(|e| e.provider.as_str()).collect();
         assert_eq!(
-            resp.headers()
-                .get(http::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok()),
-            Some("application/json"),
+            providers,
+            vec!["a", "a", "b"],
+            "walker-order must survive into the envelope payload",
         );
-    }
-
-    #[test]
-    fn aggregate_error_json_shape_single() {
-        let body = aggregate_error_json(&[AttemptError {
-            provider: "openai".into(),
-            model: "gpt-5".into(),
-            kind: AttemptErrorKind::Network("dns lookup failed".into()),
-        }]);
-        let attempts = body
-            .pointer("/error/attempts")
-            .and_then(|v| v.as_array())
-            .expect("attempts array");
-        assert_eq!(attempts.len(), 1);
-        assert_eq!(attempts[0]["provider"], "openai");
-        assert_eq!(attempts[0]["model"], "gpt-5");
-        assert_eq!(attempts[0]["kind"], "network_error");
-        assert_eq!(attempts[0]["detail"], "dns lookup failed");
-    }
-
-    #[test]
-    fn aggregate_error_json_shape_upstream_status() {
-        let body = aggregate_error_json(&[AttemptError {
-            provider: "openai".into(),
-            model: "gpt-5".into(),
-            kind: AttemptErrorKind::UpstreamStatus(503),
-        }]);
-        let attempts = body
-            .pointer("/error/attempts")
-            .and_then(|v| v.as_array())
-            .expect("attempts array");
-        assert_eq!(attempts[0]["kind"], "upstream_status");
-        assert_eq!(attempts[0]["detail"], "upstream returned HTTP 503");
     }
 
     #[test]
@@ -931,72 +789,5 @@ mod tests {
                 "delay {d:?} exceeded 2 * max_delay_s",
             );
         }
-    }
-
-    #[test]
-    fn is_retriable_status_classifies_5xx_and_429() {
-        assert!(is_retriable_status(StatusCode::INTERNAL_SERVER_ERROR));
-        assert!(is_retriable_status(StatusCode::BAD_GATEWAY));
-        assert!(is_retriable_status(StatusCode::SERVICE_UNAVAILABLE));
-        assert!(is_retriable_status(StatusCode::TOO_MANY_REQUESTS));
-        assert!(!is_retriable_status(StatusCode::OK));
-        assert!(!is_retriable_status(StatusCode::BAD_REQUEST));
-        assert!(!is_retriable_status(StatusCode::FORBIDDEN));
-        assert!(!is_retriable_status(StatusCode::NOT_FOUND));
-    }
-
-    #[test]
-    fn aggregate_error_json_shape_multiple() {
-        let body = aggregate_error_json(&[
-            AttemptError {
-                provider: "openai".into(),
-                model: "gpt-5".into(),
-                kind: AttemptErrorKind::Network("connect refused".into()),
-            },
-            AttemptError {
-                provider: "azure".into(),
-                model: "gpt-5".into(),
-                kind: AttemptErrorKind::Network("tls handshake failed".into()),
-            },
-        ]);
-        let attempts = body
-            .pointer("/error/attempts")
-            .and_then(|v| v.as_array())
-            .expect("attempts array");
-        assert_eq!(attempts.len(), 2);
-        assert_eq!(attempts[0]["provider"], "openai");
-        assert_eq!(attempts[1]["provider"], "azure");
-    }
-
-    /// Realistic multi-provider fallback: first target hits a network
-    /// error, second target reaches the upstream but gets a retriable
-    /// HTTP status. The aggregate must preserve walker order and tag
-    /// each entry with the right kind/detail so callers can tell which
-    /// failure mode hit which provider.
-    #[test]
-    fn aggregate_error_json_shape_mixed_kinds_preserves_walker_order() {
-        let body = aggregate_error_json(&[
-            AttemptError {
-                provider: "openai".into(),
-                model: "gpt-5".into(),
-                kind: AttemptErrorKind::Network("dns lookup failed".into()),
-            },
-            AttemptError {
-                provider: "azure".into(),
-                model: "gpt-5".into(),
-                kind: AttemptErrorKind::UpstreamStatus(503),
-            },
-        ]);
-        let attempts = body
-            .pointer("/error/attempts")
-            .and_then(|v| v.as_array())
-            .expect("attempts array");
-        assert_eq!(attempts.len(), 2);
-        assert_eq!(attempts[0]["provider"], "openai");
-        assert_eq!(attempts[0]["kind"], "network_error");
-        assert_eq!(attempts[0]["detail"], "dns lookup failed");
-        assert_eq!(attempts[1]["provider"], "azure");
-        assert_eq!(attempts[1]["kind"], "upstream_status");
-        assert_eq!(attempts[1]["detail"], "upstream returned HTTP 503");
     }
 }

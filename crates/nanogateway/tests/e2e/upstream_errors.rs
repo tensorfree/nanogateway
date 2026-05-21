@@ -1,23 +1,19 @@
-//! End-to-end coverage for the gateway's upstream-error handling. Pins the
-//! contract that retriable upstream statuses (5xx, 429) and network failures
-//! produce the right wire response depending on whether the strategy walker
-//! has a sibling target available to try next:
+//! End-to-end coverage for the gateway's upstream-error handling.
 //!
-//! - **No alternative** (direct dispatch, single-target routing entry, or
-//!   the last target of a fallback chain) — the real upstream status/body/
-//!   headers forward to the client. The gateway does *not* synthesize a 502
-//!   when the upstream itself gave us a concrete signal.
-//! - **Alternative exists** (non-last target of a fallback chain) — the
-//!   gateway drops the upstream response and walks to the next target.
-//! - **Network error with no upstream signal anywhere** — direct dispatch
-//!   surfaces the typed `UpstreamRequestFailed` 502 (plain-text body);
-//!   routing entries surface the strategy walker's aggregate-error 502
-//!   (JSON envelope listing each failed attempt).
+//! Gateway endpoints (`/v1/gateway/...`) wrap every upstream failure into a
+//! 503 `{error: {message, requests: [...]}}` envelope:
+//!   - non-2xx upstream responses get drained (bounded at 64 KiB / 5 s) and
+//!     each attempt contributes one entry with the upstream's status code,
+//!     headers, and body;
+//!   - network/DNS/TLS failures contribute a `status_code: null` entry
+//!     whose `response_body` carries the formatted reqwest error;
+//!   - the only passthrough case is a 2xx upstream — that streams back to
+//!     the client untouched.
 //!
-//! Together these tests defend the fix landed for the two P1 review
-//! comments on PR #240 (Codex bugbot, 2026-05-20): "Preserve upstream
-//! error responses for direct dispatch" and "Keep single-request routing
-//! entries from collapsing to 502".
+//! Covers both the gateway direct-dispatch path (`provider::model`) and the
+//! routing-entry path (`Strategy::Request` retries + `Strategy::Fallback`
+//! siblings). Common helpers (`start_status_mock_upstream`,
+//! `start_mock_upstream`, `unreachable_port`) live in `tests/e2e/helpers.rs`.
 
 use std::io::Write;
 
@@ -26,11 +22,13 @@ use super::helpers::{
 };
 
 /// Direct dispatch (`mock::gpt-5-mini`) against an upstream that returns
-/// `503 {"error": "backend exploded"}`. The gateway must forward the real
-/// status code and JSON body so the client sees the upstream signal — not
-/// the synthetic aggregate-error 502 that pre-fix code would emit.
+/// `503 {"error": "backend exploded"}`. The gateway wraps the upstream
+/// response into the 503 envelope: the outer status is 503, the cause
+/// message says `returned HTTP 503`, and the upstream's status/body/
+/// headers are preserved inside `requests[0]` so callers can recover
+/// every detail.
 #[tokio::test]
-async fn test_direct_dispatch_forwards_upstream_503_body_and_status() {
+async fn test_direct_dispatch_wraps_upstream_503_into_envelope() {
     let mock_body = serde_json::json!({"error": "backend exploded"});
     let (mock_port, _) = start_status_mock_upstream(503, vec![], mock_body.clone());
 
@@ -63,22 +61,50 @@ async fn test_direct_dispatch_forwards_upstream_503_body_and_status() {
     assert_eq!(
         resp.status(),
         503,
-        "direct dispatch must forward the upstream 503, not synthesize a 502",
+        "gateway direct dispatch wraps upstream failures into 503 + envelope",
     );
-    let body: serde_json::Value = resp.json().await.expect("upstream body must round-trip");
     assert_eq!(
-        body, mock_body,
-        "direct dispatch must forward the upstream body verbatim — pre-fix \
-         code replaced it with the aggregate-error JSON",
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json"),
+    );
+    let body: serde_json::Value = resp.json().await.expect("envelope body must be JSON");
+    let message = body["error"]["message"]
+        .as_str()
+        .expect("error.message string");
+    assert!(
+        message.contains("returned HTTP 503"),
+        "error.message should call out the upstream status; got `{message}`",
+    );
+    assert!(
+        message.contains("mock"),
+        "error.message should reference the upstream provider; got `{message}`",
+    );
+    let requests = body["error"]["requests"]
+        .as_array()
+        .expect("error.requests array");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["provider"], "mock");
+    assert_eq!(requests[0]["status_code"], 503);
+    let captured_body = requests[0]["response_body"]
+        .as_str()
+        .expect("response_body string");
+    let captured: serde_json::Value =
+        serde_json::from_str(captured_body).expect("captured body round-trips as JSON");
+    assert_eq!(
+        captured, mock_body,
+        "upstream body must round-trip verbatim inside requests[0].response_body",
     );
 }
 
 /// Direct dispatch against an upstream that returns `429` with a
-/// `Retry-After: 30` header. The gateway must forward both the status and
-/// the header so clients can implement upstream backoff — the specific
-/// regression called out in the Codex review.
+/// `Retry-After: 30` header. The gateway wraps both into the envelope: the
+/// outer status is 503 (not 429), but the upstream's status and headers
+/// survive inside `requests[0]` so clients that want to honor the upstream
+/// backoff can dig in.
 #[tokio::test]
-async fn test_direct_dispatch_forwards_upstream_429_retry_after_header() {
+async fn test_direct_dispatch_wraps_upstream_429_with_headers() {
     let (mock_port, _) = start_status_mock_upstream(
         429,
         vec![("retry-after".to_owned(), "30".to_owned())],
@@ -111,23 +137,41 @@ async fn test_direct_dispatch_forwards_upstream_429_retry_after_header() {
         .await
         .expect("request failed");
 
-    assert_eq!(resp.status(), 429, "must forward upstream 429");
     assert_eq!(
-        resp.headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok()),
+        resp.status(),
+        503,
+        "every non-2xx upstream wraps to outer 503 — the upstream status \
+         survives inside requests[0].status_code, not on the outer response",
+    );
+    let body: serde_json::Value = resp.json().await.expect("envelope body must be JSON");
+    let requests = body["error"]["requests"]
+        .as_array()
+        .expect("error.requests array");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["status_code"], 429);
+    let headers = requests[0]["response_headers"]
+        .as_array()
+        .expect("response_headers array");
+    let retry_after = headers.iter().find_map(|pair| {
+        let arr = pair.as_array()?;
+        let name = arr.first()?.as_str()?;
+        let value = arr.get(1)?.as_str()?;
+        name.eq_ignore_ascii_case("retry-after").then_some(value)
+    });
+    assert_eq!(
+        retry_after,
         Some("30"),
-        "must forward upstream `Retry-After` so clients can back off",
+        "upstream `Retry-After` must be preserved inside the envelope's \
+         `response_headers` array so clients can extract it programmatically",
     );
 }
 
 /// Direct dispatch with the provider hostname pointed at a port that has
-/// nothing listening. The gateway must return the canonical typed
-/// `UpstreamRequestFailed` 502 (plain-text body `upstream request failed\n`)
-/// — not the routing-walker's aggregate JSON envelope, which is meaningless
-/// for non-routing-entry traffic.
+/// nothing listening. With no upstream response to capture, the envelope's
+/// single `requests[]` entry carries `status_code: null` and embeds the
+/// reqwest error string in `response_body`.
 #[tokio::test]
-async fn test_direct_dispatch_network_error_returns_typed_502() {
+async fn test_direct_dispatch_network_error_returns_envelope_503() {
     let dead_port = unreachable_port();
 
     let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
@@ -156,22 +200,38 @@ async fn test_direct_dispatch_network_error_returns_typed_502() {
         .await
         .expect("request failed");
 
-    assert_eq!(resp.status(), 502);
-    let content_type = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_owned();
-    let body = resp.text().await.expect("body");
-    assert!(
-        content_type.starts_with("text/plain"),
-        "typed 502 uses text/plain; got `{content_type}` with body `{body}`",
-    );
+    assert_eq!(resp.status(), 503);
     assert_eq!(
-        body, "upstream request failed\n",
-        "direct dispatch network error must surface as the typed \
-         `UpstreamRequestFailed` body, not the aggregate-error JSON",
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json"),
+    );
+    let body: serde_json::Value = resp.json().await.expect("envelope body must be JSON");
+    let message = body["error"]["message"]
+        .as_str()
+        .expect("error.message string");
+    assert!(
+        message.contains("request failed"),
+        "network-error message should call out the failure mode; got `{message}`",
+    );
+    let requests = body["error"]["requests"]
+        .as_array()
+        .expect("error.requests array");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["provider"], "mock");
+    assert!(
+        requests[0]["status_code"].is_null(),
+        "network-error entries must serialize `status_code` as JSON null; \
+         got {:?}",
+        requests[0]["status_code"],
+    );
+    let response_body = requests[0]["response_body"]
+        .as_str()
+        .expect("response_body string");
+    assert!(
+        !response_body.is_empty(),
+        "response_body must carry the reqwest error message for diagnostics",
     );
 }
 
@@ -214,13 +274,21 @@ async fn test_single_request_routing_entry_forwards_upstream_503() {
         .await
         .expect("request failed");
 
-    assert_eq!(
-        resp.status(),
-        503,
-        "single Request routing entry must forward upstream 503, not collapse to aggregate 502",
-    );
-    let body: serde_json::Value = resp.json().await.expect("body");
-    assert_eq!(body, mock_body);
+    assert_eq!(resp.status(), 503);
+    let body: serde_json::Value = resp.json().await.expect("envelope body must be JSON");
+    let requests = body["error"]["requests"]
+        .as_array()
+        .expect("error.requests array");
+    assert_eq!(requests.len(), 1, "single-target routing entry → 1 entry");
+    assert_eq!(requests[0]["provider"], "mock");
+    assert_eq!(requests[0]["status_code"], 503);
+    let captured: serde_json::Value = serde_json::from_str(
+        requests[0]["response_body"]
+            .as_str()
+            .expect("response_body string"),
+    )
+    .expect("captured body round-trips");
+    assert_eq!(captured, mock_body);
 }
 
 /// Two-target fallback `[bad → good]` where the first target returns 503
@@ -287,12 +355,11 @@ async fn test_fallback_advances_past_5xx_to_next_target() {
 }
 
 /// Two-target fallback where both targets return 503 with distinguishable
-/// bodies. The walker must:
-///   1. drop the first target's 503 (it has a sibling — `has_alternative=true`),
-///   2. commit the second target's 503 (no sibling left — `has_alternative=false`).
-/// Pre-fix code would have collapsed both into the aggregate-error 502.
+/// bodies. The walker drains both upstream responses into `RequestEntry`s
+/// and lifts them into the 503 envelope — caller sees both upstream bodies
+/// inside `error.requests[]`, walker order preserved.
 #[tokio::test]
-async fn test_fallback_last_target_commits_upstream_503() {
+async fn test_fallback_last_target_wraps_both_upstream_503s_into_envelope() {
     let first_body = serde_json::json!({"error": "first failure"});
     let second_body = serde_json::json!({"error": "second failure"});
     let (first_port, _) = start_status_mock_upstream(503, vec![], first_body.clone());
@@ -338,28 +405,46 @@ async fn test_fallback_last_target_commits_upstream_503() {
         .await
         .expect("request failed");
 
+    assert_eq!(resp.status(), 503);
+    let body: serde_json::Value = resp.json().await.expect("envelope body must be JSON");
+    let requests = body["error"]["requests"]
+        .as_array()
+        .expect("error.requests array");
     assert_eq!(
-        resp.status(),
-        503,
-        "last target's 503 must commit — gateway must NOT synthesize a 502 \
-         aggregate when the last attempt produced a real upstream signal",
+        requests.len(),
+        2,
+        "both fallback targets produced upstream responses; both must appear in `requests[]`",
     );
-    let body: serde_json::Value = resp.json().await.expect("body");
+    let providers: Vec<&str> = requests
+        .iter()
+        .map(|e| e["provider"].as_str().unwrap_or_default())
+        .collect();
     assert_eq!(
-        body, second_body,
-        "client must see the LAST target's response body, not the first \
-         target's (already dropped) and not the aggregate-error JSON",
+        providers,
+        vec!["first", "second"],
+        "envelope must preserve walker order",
     );
+    let first_captured: serde_json::Value = serde_json::from_str(
+        requests[0]["response_body"]
+            .as_str()
+            .expect("response_body string"),
+    )
+    .expect("first body round-trips");
+    assert_eq!(first_captured, first_body);
+    let second_captured: serde_json::Value = serde_json::from_str(
+        requests[1]["response_body"]
+            .as_str()
+            .expect("response_body string"),
+    )
+    .expect("second body round-trips");
+    assert_eq!(second_captured, second_body);
 }
 
 /// Two-target fallback where *neither* target is reachable (both point at
-/// `unreachable_port()`s). With no upstream signal to commit anywhere, the
-/// walker bubbles every attempt as `Retriable::Network` and
-/// `execute_routing_entry` returns the aggregate JSON 502 listing both
-/// failed attempts. This pins the aggregate-error path itself so a future
-/// "always commit" change can't silently delete it.
+/// `unreachable_port()`s). Both legs produce `status_code: null` entries
+/// and `execute_routing_entry` lifts them into the 503 envelope.
 #[tokio::test]
-async fn test_fallback_all_network_errors_returns_aggregate_502() {
+async fn test_fallback_all_network_errors_returns_envelope_503() {
     let dead_a = unreachable_port();
     let dead_b = unreachable_port();
 
@@ -403,43 +488,48 @@ async fn test_fallback_all_network_errors_returns_aggregate_502() {
         .await
         .expect("request failed");
 
-    assert_eq!(resp.status(), 502);
-    let body: serde_json::Value = resp.json().await.expect("aggregate body is JSON");
-    let attempts = body
-        .pointer("/error/attempts")
-        .and_then(|v| v.as_array())
-        .expect("aggregate body must carry `error.attempts`");
+    assert_eq!(resp.status(), 503);
+    let body: serde_json::Value = resp.json().await.expect("envelope body must be JSON");
+    let requests = body["error"]["requests"]
+        .as_array()
+        .expect("error.requests array");
     assert_eq!(
-        attempts.len(),
+        requests.len(),
         2,
-        "every leg of the fallback must show up in the aggregate",
+        "every leg of the fallback must show up in `requests[]`",
     );
-    let providers: Vec<&str> = attempts
+    let providers: Vec<&str> = requests
         .iter()
-        .map(|a| a["provider"].as_str().unwrap_or_default())
+        .map(|e| e["provider"].as_str().unwrap_or_default())
         .collect();
     assert_eq!(
         providers,
         vec!["dead_a", "dead_b"],
-        "aggregate must preserve walker order",
+        "envelope must preserve walker order",
     );
-    for attempt in attempts {
-        assert_eq!(
-            attempt["kind"].as_str(),
-            Some("network_error"),
-            "every attempt was a network failure",
+    for entry in requests {
+        assert!(
+            entry["status_code"].is_null(),
+            "network-error entries must serialize `status_code` as JSON null; got {:?}",
+            entry["status_code"],
+        );
+        assert!(
+            !entry["response_body"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty(),
+            "network-error entries must carry the reqwest error msg in response_body",
         );
     }
 }
 
 /// Fallback whose first target has `retries = 1` and points at an
 /// unreachable port, plus a second unreachable target. Every attempt is a
-/// network failure, so the walker bubbles the lot as `Retriable::Network`
-/// and `execute_routing_entry` returns the aggregate 502. The body must
-/// list *all* attempts — both retries against the first target plus the
-/// second target — not just the last error per leaf.
+/// network failure, so the walker accumulates a `RequestEntry` per attempt
+/// (including each retry) and `execute_routing_entry` returns the 503
+/// envelope listing all of them in walker order.
 #[tokio::test]
-async fn test_fallback_aggregates_retries_in_502_body() {
+async fn test_fallback_aggregates_retries_in_503_envelope() {
     let dead_a = unreachable_port();
     let dead_b = unreachable_port();
 
@@ -483,42 +573,38 @@ async fn test_fallback_aggregates_retries_in_502_body() {
         .await
         .expect("request failed");
 
-    assert_eq!(resp.status(), 502);
-    let body: serde_json::Value = resp.json().await.expect("aggregate body is JSON");
-    let attempts = body
-        .pointer("/error/attempts")
-        .and_then(|v| v.as_array())
-        .expect("aggregate body must carry `error.attempts`");
+    assert_eq!(resp.status(), 503);
+    let body: serde_json::Value = resp.json().await.expect("envelope body must be JSON");
+    let requests = body["error"]["requests"]
+        .as_array()
+        .expect("error.requests array");
     assert_eq!(
-        attempts.len(),
+        requests.len(),
         3,
-        "aggregate must include every failed attempt: 2 from `dead_a` (1 initial + 1 retry) \
+        "envelope must include every failed attempt: 2 from `dead_a` (1 initial + 1 retry) \
          plus 1 from `dead_b`",
     );
-    let providers: Vec<&str> = attempts
+    let providers: Vec<&str> = requests
         .iter()
-        .map(|a| a["provider"].as_str().unwrap_or_default())
+        .map(|e| e["provider"].as_str().unwrap_or_default())
         .collect();
     assert_eq!(
         providers,
         vec!["dead_a", "dead_a", "dead_b"],
-        "aggregate must preserve walker order — both retries of the first target \
+        "envelope must preserve walker order — both retries of the first target \
          appear before the second target",
     );
 }
 
 /// Single-target routing entry with `retries = 1` against an upstream that
-/// always returns 503. Defends the retries × fallback-error-handling
-/// interaction: the retry loop must run the configured number of attempts
-/// AND the *final* attempt must commit the upstream 503 (because the entry
-/// has no fallback sibling — `has_alternative = false` at the leaf). Pre-
-/// merge, a buggy interaction could have collapsed the final 503 into the
-/// aggregate-error 502; this test pins that semantic.
+/// always returns 503. After exhausting retries, the walker produces two
+/// `RequestEntry`s (initial + retry) and `execute_routing_entry` lifts
+/// them into the 503 envelope.
 ///
 /// `retries = 1` keeps the test short (~1–2s of backoff). Backoff floor is
 /// 1s, so a smaller value wouldn't shorten the wait.
 #[tokio::test]
-async fn test_single_request_retries_exhaust_then_commits_upstream_503() {
+async fn test_single_request_retries_exhaust_then_wraps_upstream_503() {
     let mock_body = serde_json::json!({"error": "always 503"});
     let (mock_port, attempts) = start_status_mock_upstream(503, vec![], mock_body.clone());
 
@@ -552,23 +638,30 @@ async fn test_single_request_retries_exhaust_then_commits_upstream_503() {
         .await
         .expect("request failed");
 
+    assert_eq!(resp.status(), 503);
+    let body: serde_json::Value = resp.json().await.expect("envelope body must be JSON");
+    let requests = body["error"]["requests"]
+        .as_array()
+        .expect("error.requests array");
     assert_eq!(
-        resp.status(),
-        503,
-        "after exhausting retries the final attempt's upstream 503 must \
-         commit — even with the retry loop in the picture, a single-target \
-         entry with no fallback sibling must preserve the upstream signal",
+        requests.len(),
+        2,
+        "retries = 1 yields 2 entries (1 initial + 1 retry) in the envelope",
     );
-    let body: serde_json::Value = resp.json().await.expect("body");
-    assert_eq!(
-        body, mock_body,
-        "client must see the real upstream body, not aggregate-error JSON",
-    );
+    for entry in requests {
+        assert_eq!(entry["provider"], "mock");
+        assert_eq!(entry["status_code"], 503);
+        let captured: serde_json::Value = serde_json::from_str(
+            entry["response_body"]
+                .as_str()
+                .expect("response_body string"),
+        )
+        .expect("captured body round-trips");
+        assert_eq!(captured, mock_body);
+    }
     assert_eq!(
         attempts.load(std::sync::atomic::Ordering::Relaxed),
         2,
-        "retries = 1 must run exactly 2 attempts (1 initial + 1 retry); \
-         anything less means the retry loop short-circuited and the test \
-         isn't actually exercising the merged path",
+        "retries = 1 must run exactly 2 upstream calls (1 initial + 1 retry)",
     );
 }

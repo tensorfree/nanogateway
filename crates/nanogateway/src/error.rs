@@ -99,21 +99,11 @@ pub enum NanogatewayError {
     #[error(transparent)]
     RateLimit(#[from] RateLimitError),
 
-    /// Legacy variant from the original `gateway_handler::dispatch_direct`
-    /// defensive fallback. The proxy surface no longer emits this — the
-    /// network-error path now builds [`UpstreamEnvelope`] directly. The
-    /// variant is kept only because the unmodified gateway code still
-    /// references it; subsequent PRs in this series remove the last
-    /// reference and delete the variant.
-    #[error("upstream request failed")]
-    UpstreamRequestFailed,
-
     /// Failure envelope for upstream-related errors: a 503 (network/non-2xx
     /// upstream response, all-targets-failed) or 504 (routing-entry total
     /// deadline) carrying a structured list of failed upstream attempts.
     /// Constructed by both surfaces — `gateway_handler` (direct dispatch +
-    /// routing entries; wired up in follow-up PRs) and `proxy_handler` (the
-    /// network-error path, wired up here).
+    /// routing entries) and `proxy_handler` (network-error path).
     #[error("{message}")]
     UpstreamEnvelope {
         status: StatusCode,
@@ -161,7 +151,6 @@ impl NanogatewayError {
             | E::RegionNotAllowed { .. } => StatusCode::FORBIDDEN,
             E::UnknownProvider(_) | E::UnknownGatewayRoute => StatusCode::NOT_FOUND,
             E::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
-            E::UpstreamRequestFailed => StatusCode::BAD_GATEWAY,
             E::UpstreamEnvelope { status, .. } => *status,
             E::RoutingEntryTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,
             E::InvalidUpstreamHeader
@@ -183,23 +172,6 @@ impl IntoResponse for NanogatewayError {
             // `Retry-After`, or 503 JSON envelope). Delegate so its existing
             // test coverage and wire format remain authoritative.
             NanogatewayError::RateLimit(err) => rate_limiting::error_response(&err),
-
-            // Legacy carve-out: keeps the original 502 + text/plain
-            // `"upstream request failed\n"` shape. Proxy clients on the
-            // gateway surface still depend on it. Follow-up PRs in this
-            // series delete the last emitter and remove the variant.
-            NanogatewayError::UpstreamRequestFailed => {
-                let body = format!("{}\n", NanogatewayError::UpstreamRequestFailed);
-                Response::builder()
-                    .status(StatusCode::BAD_GATEWAY)
-                    .header(CONTENT_TYPE, "text/plain; charset=utf-8")
-                    .body(Body::from(body))
-                    .unwrap_or_else(|_| {
-                        let mut resp = Response::new(Body::empty());
-                        *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-                        resp
-                    })
-            }
 
             // Upstream-failure envelope: 503 or 504 carrying a `requests[]`
             // array of failed upstream attempts.
@@ -303,10 +275,6 @@ mod tests {
         assert_eq!(
             NanogatewayError::NotImplemented("stub").status_code(),
             StatusCode::NOT_IMPLEMENTED,
-        );
-        assert_eq!(
-            NanogatewayError::UpstreamRequestFailed.status_code(),
-            StatusCode::BAD_GATEWAY,
         );
         assert_eq!(
             NanogatewayError::UpstreamEnvelope {
@@ -475,6 +443,64 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("application/json"),
         );
+    }
+
+    #[tokio::test]
+    async fn into_response_upstream_envelope_serializes_null_status_for_network_entry() {
+        let err = NanogatewayError::UpstreamEnvelope {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "upstream `openai` request failed".to_owned(),
+            requests: vec![RequestEntry {
+                provider: "openai".to_owned(),
+                status_code: None,
+                response_headers: Vec::new(),
+                response_body: "dns lookup failed".to_owned(),
+            }],
+        };
+        let resp = err.into_response();
+        let (_, body, _) = body_bytes(resp).await;
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        // `null`, not 0 or missing. `serde_json::Value::Null` is the literal
+        // expected by the wire contract for network-error entries.
+        assert!(parsed["error"]["requests"][0]["status_code"].is_null());
+    }
+
+    #[tokio::test]
+    async fn into_response_upstream_envelope_preserves_request_order() {
+        let err = NanogatewayError::UpstreamEnvelope {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "all targets failed".to_owned(),
+            requests: vec![
+                RequestEntry {
+                    provider: "a".to_owned(),
+                    status_code: Some(500),
+                    response_headers: Vec::new(),
+                    response_body: String::new(),
+                },
+                RequestEntry {
+                    provider: "b".to_owned(),
+                    status_code: Some(503),
+                    response_headers: Vec::new(),
+                    response_body: String::new(),
+                },
+                RequestEntry {
+                    provider: "c".to_owned(),
+                    status_code: None,
+                    response_headers: Vec::new(),
+                    response_body: String::new(),
+                },
+            ],
+        };
+        let resp = err.into_response();
+        let (_, body, _) = body_bytes(resp).await;
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let providers: Vec<&str> = parsed["error"]["requests"]
+            .as_array()
+            .expect("array")
+            .iter()
+            .map(|e| e["provider"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(providers, vec!["a", "b", "c"]);
     }
 
     #[test]

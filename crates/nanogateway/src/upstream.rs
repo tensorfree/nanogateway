@@ -39,6 +39,7 @@
 use axum::body::Body;
 use axum::http::{HeaderMap, StatusCode};
 use bytes::Bytes;
+use futures_util::StreamExt;
 use http::header::{CONTENT_TYPE, HeaderName};
 use http::request::Parts;
 use nanogateway_aws::sign_request;
@@ -53,6 +54,7 @@ use nanogateway_otel::{
 use nanogateway_rate_limiting::{Authenticated, ResponseTokenUsage};
 use secrecy::ExposeSecret;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{Instrument, field};
 
 use crate::error::{NanogatewayError, RequestEntry};
@@ -63,6 +65,21 @@ use crate::rate_limiting;
 /// value will plumb through `AppState` in a follow-up. Matches §10's
 /// default of 4 MiB.
 const RESPONSE_BODY_CAP_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum bytes captured from an upstream response body when wrapping it
+/// into a [`RequestEntry`] for the gateway error envelope. Most LLM error
+/// bodies are <2 KiB JSON; 64 KiB leaves room for verbose tracebacks without
+/// bloating the error payload or copying multi-MB success-shape responses
+/// onto an error path.
+const ENVELOPE_BODY_CAP_BYTES: usize = 64 * 1024;
+
+/// Hard ceiling on how long [`drain_attempt_into_entry`] will wait while
+/// reading the upstream response body. If we trip this, we emit the bytes
+/// captured so far plus a `...[truncated: read timeout]` marker so callers
+/// can tell the body was cut short. The companion size-based cap
+/// ([`ENVELOPE_BODY_CAP_BYTES`]) appends `...[truncated: body cap]` for the
+/// same reason.
+const ENVELOPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One fully-resolved upstream attempt. The caller has already validated
 /// the request, matched a special route, resolved credentials/region, and
@@ -667,6 +684,115 @@ fn port_for(scheme: &str, hostname: &str) -> u16 {
     parse_server_port(hostname).unwrap_or(if scheme == "https" { 443 } else { 80 })
 }
 
+/// Drain an [`UpstreamAttempt`] into a [`RequestEntry`] for inclusion in
+/// the gateway's upstream-failure envelope. Buffers up to
+/// [`ENVELOPE_BODY_CAP_BYTES`] of the response body under a hard
+/// [`ENVELOPE_DRAIN_TIMEOUT`] ceiling (truncation appends a marker so
+/// callers can tell the body was cut), filters sensitive headers, and
+/// spawns the post-flight rate-limit settler so the per-request bucket
+/// debit isn't lost just because we didn't commit the response to the
+/// client.
+///
+/// Wired up by PRs 4–6; PR 3 adds the helper so callers can pull it in
+/// without further infrastructure churn.
+pub async fn drain_attempt_into_entry(
+    _state: &Arc<AppState>,
+    attempt: UpstreamAttempt,
+) -> RequestEntry {
+    let UpstreamAttempt {
+        status,
+        upstream_resp,
+        inner_span,
+        resp_headers,
+        provider_name,
+        matched_special_route_index: _,
+        rate_limit_ticket,
+    } = attempt;
+
+    let response_headers = response_headers_for_envelope(&resp_headers);
+
+    let mut stream = upstream_resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    let drain = async {
+        let mut capped = false;
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    let remaining = ENVELOPE_BODY_CAP_BYTES.saturating_sub(buf.len());
+                    if remaining == 0 {
+                        capped = true;
+                        break;
+                    }
+                    let take = bytes.len().min(remaining);
+                    buf.extend_from_slice(&bytes[..take]);
+                    if buf.len() >= ENVELOPE_BODY_CAP_BYTES {
+                        capped = true;
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        capped
+    };
+    let (timed_out, capped) = match tokio::time::timeout(ENVELOPE_DRAIN_TIMEOUT, drain).await {
+        Ok(capped) => (false, capped),
+        Err(_) => (true, false),
+    };
+    let mut response_body = String::from_utf8_lossy(&buf).into_owned();
+    if timed_out {
+        response_body.push_str("...[truncated: read timeout]");
+    } else if capped {
+        response_body.push_str("...[truncated: body cap]");
+    }
+
+    // Settle the rate-limit ticket. Mirrors `commit_attempt`'s no-parser
+    // branch: the per-request bucket debit is already done in phase 1's
+    // `pre_check`; this step emits the skipped-no-usage metric so the
+    // bucket state is consistent across success/failure paths.
+    tokio::spawn(
+        async move {
+            rate_limiting::post_consume(rate_limit_ticket, None).await;
+        }
+        .instrument(inner_span.clone()),
+    );
+
+    RequestEntry {
+        provider: provider_name,
+        status_code: Some(status.as_u16()),
+        response_headers,
+        response_body,
+    }
+}
+
+/// Lower-cased header names whose values are dropped before embedding the
+/// upstream response headers into an [`UpstreamEnvelope`]. Cookies can
+/// carry session secrets if a misconfigured upstream forwards them; the
+/// envelope is logged on the error path, so dropping them here is the
+/// safest default.
+const ENVELOPE_HEADER_REDACT: &[&str] = &["set-cookie", "set-cookie2"];
+
+/// Convert an upstream `HeaderMap` into the `Vec<(name, value)>` shape the
+/// envelope serializes. Drops the redact set; renders non-ASCII header
+/// values as the empty string (lossy `to_str().unwrap_or("")`).
+fn response_headers_for_envelope(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            let n = name.as_str();
+            !ENVELOPE_HEADER_REDACT
+                .iter()
+                .any(|skip| skip.eq_ignore_ascii_case(n))
+        })
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                value.to_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect()
+}
+
 /// Drain the tee's captured body onto the inner CLIENT span. Records the
 /// disconnect / over-cap markers regardless of parsing outcome; runs the
 /// supplied parser when present; gates content writes on the §10.1
@@ -1180,6 +1306,64 @@ mod tests {
         let headers = HeaderMap::new();
         let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
         assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn response_headers_for_envelope_drops_set_cookie_variants() {
+        let headers = header_map(&[
+            ("set-cookie", "session=abc; Path=/"),
+            ("Set-Cookie", "tracker=xyz"),
+            ("set-cookie2", "legacy=foo"),
+            ("retry-after", "30"),
+            ("content-type", "application/json"),
+        ]);
+        let pairs = response_headers_for_envelope(&headers);
+        let names: Vec<&str> = pairs.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(
+            !names.iter().any(|n| n.eq_ignore_ascii_case("set-cookie")),
+            "set-cookie must be dropped",
+        );
+        assert!(
+            !names.iter().any(|n| n.eq_ignore_ascii_case("set-cookie2")),
+            "set-cookie2 must be dropped",
+        );
+        assert!(
+            names.iter().any(|n| n.eq_ignore_ascii_case("retry-after")),
+            "retry-after must pass through",
+        );
+        assert!(
+            names.iter().any(|n| n.eq_ignore_ascii_case("content-type")),
+            "content-type must pass through",
+        );
+    }
+
+    #[test]
+    fn response_headers_for_envelope_preserves_multi_valued_headers() {
+        // Upstreams sometimes send the same header multiple times. The
+        // envelope shape is an array of [name, value] pairs precisely so
+        // multi-value headers (e.g. `via`, `vary`) survive without
+        // collapsing into a single comma-joined value.
+        let headers = header_map(&[
+            ("via", "1.1 cache-a"),
+            ("via", "1.1 cache-b"),
+            ("x-trace", "deadbeef"),
+        ]);
+        let pairs = response_headers_for_envelope(&headers);
+        let via_values: Vec<&str> = pairs
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case("via"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(via_values, vec!["1.1 cache-a", "1.1 cache-b"]);
+    }
+
+    #[test]
+    fn network_request_entry_builds_null_status_envelope() {
+        let entry = network_request_entry("openai", "dns lookup failed");
+        assert_eq!(entry.provider, "openai");
+        assert!(entry.status_code.is_none());
+        assert!(entry.response_headers.is_empty());
+        assert_eq!(entry.response_body, "dns lookup failed");
     }
 
     #[test]

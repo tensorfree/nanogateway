@@ -12,6 +12,7 @@ backon = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
+futures-util = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
 metrics = { workspace = true }
@@ -53,7 +54,6 @@ aws-sdk-bedrockruntime = { version = "1", default-features = false, features = [
     "default-https-client",
     "rt-tokio",
 ] }
-futures-util = { workspace = true }
 # `e2e_tests` cascades from this crate's feature into nanogateway-otel; the
 # `OtlpTestCollector` module + `opentelemetry-proto` types are visible only
 # under that feature.
