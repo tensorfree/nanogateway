@@ -5,6 +5,7 @@ members = [
     "nanogateway-config",
     "nanogateway-gcp",
     "nanogateway-genai-types",
+    "nanogateway-loadtest",
     "nanogateway-otel",
     "nanogateway-rate-limiting",
 ]
