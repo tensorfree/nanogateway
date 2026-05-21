@@ -1,42 +1,35 @@
-#!/usr/bin/env python3
-"""Drive a single Baseten Chat Completions request through the gateway.
+"""Baseten Chat Completions client for the e2e harness.
 
-Invoked as a subprocess by the otel-exact-match e2e harness in
-`tests/e2e/otel_exact_match.rs`. Reads:
+Driven by `python -m _harness.runner baseten_chat_simple` from the
+otel-exact-match harness. The runner passes the gateway base URL via
+`NANOGATEWAY_BASE_URL`; the OpenAI SDK appends `/chat/completions`
+itself.
 
-  - BASETEN_BASE_URL: the gateway base URL with the
-    `/v1/proxy/baseten/v1` suffix (the OpenAI SDK appends
-    `/chat/completions` itself).
-
-Baseten's Model APIs (https://docs.baseten.co/quickstart) speak the
-OpenAI chat-completions wire format, so the `openai` Python SDK works
-unchanged — we just point it at the gateway.
-
-Exits non-zero on any SDK / response error so the harness fails loudly.
+Baseten's Model APIs speak the OpenAI chat-completions wire format, so
+the `openai` Python SDK works unchanged — we just point it at the
+gateway.
 """
-
-import os
-import sys
 
 from openai import OpenAI
 
-
-def main() -> int:
-    client = OpenAI(
-        base_url=os.environ["BASETEN_BASE_URL"],
-        api_key="fake-nanogateway-key",  # The real key is applied by nanogateway
-    )
-    response = client.chat.completions.create(
-        model="moonshotai/Kimi-K2.6",
-        messages=[{"role": "user", "content": "Please respond with only the word 'Hello'."}],
-        temperature=0.0,
-        max_tokens=64,
-    )
-    if not response.choices:
-        print("no choices in response", file=sys.stderr)
-        return 1
-    return 0
+from _harness.interface import TestConfig
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+class Client:
+    DEFAULT_MODEL = "moonshotai/Kimi-K2.6"
+    DEFAULT_PROMPT = "Please respond with only the word 'Hello'."
+
+    def setup(self, cfg: TestConfig) -> None:
+        self._cfg = cfg
+        self._client = OpenAI(base_url=cfg.base_url, api_key=cfg.api_key)
+
+    def send_request(self, prompt: str) -> str:
+        response = self._client.chat.completions.create(
+            model=self._cfg.model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.0,
+            max_tokens=64,
+        )
+        if not response.choices:
+            raise RuntimeError("no choices in response")
+        return response.choices[0].message.content or ""

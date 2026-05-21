@@ -1,39 +1,32 @@
-#!/usr/bin/env python3
-"""Drive a single Anthropic Messages request through the gateway.
+"""Anthropic Messages client for the e2e harness.
 
-Invoked as a subprocess by the otel-exact-match e2e harness in
-`tests/e2e/otel_exact_match.rs`. Reads:
-
-  - ANTHROPIC_BASE_URL: the gateway base URL with the
-    `/v1/proxy/<provider>` suffix (the Anthropic SDK appends `/v1/messages`
-    itself).
-
-Exits non-zero on any SDK / response error so the harness fails loudly.
+Driven by `python -m _harness.runner anthropic_messages_simple` from
+the otel-exact-match harness. The runner passes the gateway base URL
+via `NANOGATEWAY_BASE_URL`; the Anthropic SDK appends `/v1/messages`
+itself, so the URL should include only the `/v1/proxy/<provider>`
+prefix.
 """
-
-import os
-import sys
 
 from anthropic import Anthropic
 
-
-def main() -> int:
-    client = Anthropic(
-        base_url=os.environ["ANTHROPIC_BASE_URL"],
-        api_key="fake-nanogateway-key",  # The real key is applied by nanogateway
-    )
-    response = client.messages.create(
-        model="claude-haiku-4-5",
-        messages=[
-            {"role": "user", "content": "Please respond with only the word 'Hello'."}
-        ],
-        max_tokens=64,
-    )
-    if not response.content:
-        print("no content in response", file=sys.stderr)
-        return 1
-    return 0
+from _harness.interface import TestConfig
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+class Client:
+    DEFAULT_MODEL = "claude-haiku-4-5"
+    DEFAULT_PROMPT = "Please respond with only the word 'Hello'."
+
+    def setup(self, cfg: TestConfig) -> None:
+        self._cfg = cfg
+        self._client = Anthropic(base_url=cfg.base_url, api_key=cfg.api_key)
+
+    def send_request(self, prompt: str) -> str:
+        response = self._client.messages.create(
+            model=self._cfg.model,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=64,
+        )
+        if not response.content:
+            raise RuntimeError("no content in response")
+        parts = [block.text for block in response.content if getattr(block, "type", None) == "text"]
+        return "".join(parts)

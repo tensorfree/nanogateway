@@ -28,3 +28,4 @@ node_modules/
 # the repo, but a local install leaves this metadata dir behind.
 *.egg-info/
 scratch/
+**/__pycache__/*

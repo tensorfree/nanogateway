@@ -1,38 +1,32 @@
-#!/usr/bin/env python3
-"""Drive a single OpenAI Chat Completions request through the gateway.
+"""OpenAI Chat Completions client for the e2e harness.
 
-Invoked as a subprocess by the otel-exact-match e2e harness in
-`tests/e2e/otel_exact_match.rs`. Reads:
-
-  - OPENAI_BASE_URL: the gateway base URL with the
-    `/v1/proxy/<provider>/v1` suffix (the OpenAI SDK appends
-    `/chat/completions` itself).
-
-Exits non-zero on any SDK / response error so the harness fails loudly.
+Driven by `python -m _harness.runner openai_chat_simple` from the
+otel-exact-match harness in `tests/e2e/otel_exact_match.rs`. The runner
+passes the gateway base URL via `NANOGATEWAY_BASE_URL`; the gateway's
+builtin `openai` provider routes `/v1/proxy/openai/v1/chat/completions`
+to `api.openai.com/v1/chat/completions` with the resolved bearer token.
 """
-
-import os
-import sys
 
 from openai import OpenAI
 
-
-def main() -> int:
-    client = OpenAI(
-        base_url=os.environ["OPENAI_BASE_URL"],
-        api_key="fake-nanogateway-key",  # The real key is applied by nanogateway
-    )
-    response = client.chat.completions.create(
-        model="gpt-4o-mini",
-        messages=[{"role": "user", "content": "Hello from the exact-match test."}],
-        temperature=0.0,
-        max_tokens=64,
-    )
-    if not response.choices:
-        print("no choices in response", file=sys.stderr)
-        return 1
-    return 0
+from _harness.interface import TestConfig
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+class Client:
+    DEFAULT_MODEL = "gpt-4o-mini"
+    DEFAULT_PROMPT = "Hello from the exact-match test."
+
+    def setup(self, cfg: TestConfig) -> None:
+        self._cfg = cfg
+        self._client = OpenAI(base_url=cfg.base_url, api_key=cfg.api_key)
+
+    def send_request(self, prompt: str) -> str:
+        response = self._client.chat.completions.create(
+            model=self._cfg.model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.0,
+            max_tokens=64,
+        )
+        if not response.choices:
+            raise RuntimeError("no choices in response")
+        return response.choices[0].message.content or ""

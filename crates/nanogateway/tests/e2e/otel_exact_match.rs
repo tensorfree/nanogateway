@@ -24,10 +24,12 @@
 //!
 //! 1. Brings up the in-process `OtlpTestCollector` and the gateway
 //!    binary pointed at the real provider (builtin defaults).
-//! 2. Invokes a Python script (path supplied by the caller) which drives
-//!    a real SDK call against the gateway. The SDK's `*_BASE_URL` env
-//!    var is set on the child so the script doesn't need to know the
-//!    gateway port.
+//! 2. Spawns the shared `python -m _harness.runner <module>` entrypoint
+//!    against the named client module, which drives a real SDK call
+//!    against the gateway. `NANOGATEWAY_BASE_URL` is set on the child
+//!    so the client doesn't need to know the gateway port; per-module
+//!    `Client.DEFAULT_MODEL` / `DEFAULT_PROMPT` defaults preserve the
+//!    exact prompts and models these expected span trees are pinned to.
 //! 3. SIGTERMs the gateway so the OTLP exporter flushes its batch, then
 //!    canonicalizes the captured spans and compares to the expected tree.
 //!
@@ -265,12 +267,15 @@ fn python_dir() -> PathBuf {
 }
 
 /// Inputs to [`run_otel_python_exact_match`]. Bundles the provider-
-/// specific pieces — which env vars to forward, which subpath of the
-/// gateway to hand to the SDK, and which env var the SDK reads for its
-/// base URL — so the shared harness stays generic across providers.
+/// specific pieces — which env vars to forward and which subpath of
+/// the gateway to hand to the SDK — so the shared harness stays
+/// generic across providers.
 struct ExactMatchCase<'a> {
-    /// Python script to run against the gateway.
-    python_path: &'a Path,
+    /// Python module name passed to the `_harness.runner` entrypoint
+    /// (e.g. `"openai_chat_simple"`). The module lives under
+    /// `tests/e2e/python/` and exposes a `Client` class implementing
+    /// the `GatewayClientTest` Protocol.
+    client_module: &'a str,
     /// Env vars whose values are forwarded into the gateway subprocess
     /// and whose absence panics the test up front. Use for per-provider
     /// API keys (e.g. `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`) — failing
@@ -287,9 +292,6 @@ struct ExactMatchCase<'a> {
     /// (e.g. `/v1/proxy/openai/v1` for OpenAI, `/v1/proxy/anthropic` for
     /// Anthropic — the Anthropic SDK adds the `/v1/messages` suffix itself).
     gateway_subpath: &'a str,
-    /// Env var the Python SDK reads for its base URL (e.g.
-    /// `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `BEDROCK_ENDPOINT_URL`).
-    sdk_base_url_env: &'a str,
     /// Additional attribute keys to redact when canonicalizing the
     /// captured span tree. Use for provider-specific fields whose values
     /// vary across live calls in a way the CI MITM cache can't pin —
@@ -336,12 +338,22 @@ async fn run_otel_python_exact_match(case: ExactMatchCase<'_>) {
     let gw = start_gateway(None, env_pairs);
 
     let base_url = gw.url(case.gateway_subpath);
-    let python_path = case.python_path.to_owned();
-    let sdk_base_url_env = case.sdk_base_url_env.to_owned();
+    let client_module = case.client_module.to_owned();
+    let python_cwd = python_dir();
     let py_output = tokio::task::spawn_blocking(move || {
+        // Invoke the shared runner entrypoint with the named client
+        // module. `current_dir` makes both `_harness` and the client
+        // module importable as top-level packages without any sys.path
+        // manipulation. The runner reads NANOGATEWAY_BASE_URL; other
+        // env-var inputs (model, prompt, auth mode, stream flag) fall
+        // back to per-Client defaults so this helper stays uniform
+        // across providers.
         Command::new("python3")
-            .arg(&python_path)
-            .env(&sdk_base_url_env, &base_url)
+            .arg("-m")
+            .arg("_harness.runner")
+            .arg(&client_module)
+            .current_dir(&python_cwd)
+            .env("NANOGATEWAY_BASE_URL", &base_url)
             .output()
             .expect("spawn python3")
     })
@@ -395,7 +407,6 @@ async fn test_otel_exact_match_openai_chat() {
     // we hand it, so we point it at `<gateway>/v1/proxy/openai/v1` — the
     // builtin `openai` provider routes `/v1/proxy/openai/v1/chat/completions`
     // to `api.openai.com/v1/chat/completions` with the resolved bearer token.
-    let python_path = python_dir().join("openai_chat_simple.py");
     let expected = r#"{
   "resource_spans": [
     {
@@ -481,11 +492,10 @@ async fn test_otel_exact_match_openai_chat() {
   ]
 }"#;
     run_otel_python_exact_match(ExactMatchCase {
-        python_path: &python_path,
+        client_module: "openai_chat_simple",
         required_env_vars: &["OPENAI_API_KEY"],
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/openai/v1",
-        sdk_base_url_env: "OPENAI_BASE_URL",
         extra_masked_attributes: &[],
         expected,
     })
@@ -498,7 +508,6 @@ async fn test_otel_exact_match_anthropic_messages() {
     // point it at `<gateway>/v1/proxy/anthropic` — the builtin `anthropic`
     // provider routes `/v1/proxy/anthropic/v1/messages` to
     // `api.anthropic.com/v1/messages` with the resolved `X-API-Key` header.
-    let python_path = python_dir().join("anthropic_messages_simple.py");
     let expected = r#"{
   "resource_spans": [
     {
@@ -583,11 +592,10 @@ async fn test_otel_exact_match_anthropic_messages() {
   ]
 }"#;
     run_otel_python_exact_match(ExactMatchCase {
-        python_path: &python_path,
+        client_module: "anthropic_messages_simple",
         required_env_vars: &["ANTHROPIC_API_KEY"],
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/anthropic",
-        sdk_base_url_env: "ANTHROPIC_BASE_URL",
         extra_masked_attributes: &[],
         expected,
     })
@@ -614,7 +622,6 @@ async fn test_otel_exact_match_aws_bedrock_converse() {
     // Bedrock's `global.anthropic.*-v1:0` alias. boto3 URL-encodes `:`
     // as `%3A` in the path component, so `url.path` and
     // `gen_ai.request.model` carry the encoded form.
-    let python_path = python_dir().join("aws_bedrock_converse_simple.py");
     let expected = r#"{
   "resource_spans": [
     {
@@ -698,7 +705,7 @@ async fn test_otel_exact_match_aws_bedrock_converse() {
   ]
 }"#;
     run_otel_python_exact_match(ExactMatchCase {
-        python_path: &python_path,
+        client_module: "aws_bedrock_converse_simple",
         // AWS creds resolve through several sources (env vars, profile,
         // IMDS) — `required_env_vars` would panic if the caller is using
         // a profile or instance role instead of static keys. The Rust
@@ -717,7 +724,6 @@ async fn test_otel_exact_match_aws_bedrock_converse() {
             "HOME",
         ],
         gateway_subpath: "/v1/proxy/aws_bedrock",
-        sdk_base_url_env: "BEDROCK_ENDPOINT_URL",
         extra_masked_attributes: &[],
         expected,
     })
@@ -740,7 +746,6 @@ async fn test_otel_exact_match_fireworks_chat() {
     // since Fireworks is not in the built-in mapping in `genai_attrs.rs`.
     // `gen_ai.usage.cache_read.input_tokens` is redacted via
     // `extra_masked_attributes` — see the comment on that field below.
-    let python_path = python_dir().join("fireworks_chat_simple.py");
     let expected = r#"{
   "resource_spans": [
     {
@@ -825,11 +830,10 @@ async fn test_otel_exact_match_fireworks_chat() {
   ]
 }"#;
     run_otel_python_exact_match(ExactMatchCase {
-        python_path: &python_path,
+        client_module: "fireworks_chat_simple",
         required_env_vars: &["FIREWORKS_API_KEY"],
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/fireworks/inference",
-        sdk_base_url_env: "FIREWORKS_BASE_URL",
         // Fireworks' automatic prompt-prefix cache warms across runs, so
         // `gen_ai.usage.cache_read.input_tokens` is non-deterministic on
         // direct live calls (cold-cache reads 0; a follow-up within the
@@ -854,7 +858,6 @@ async fn test_otel_exact_match_together_chat() {
     //
     // `gen_ai.provider.name` falls through to the TOML key (`together`)
     // since Together is not in the built-in mapping in `genai_attrs.rs`.
-    let python_path = python_dir().join("together_chat_simple.py");
     let expected = r#"{
   "resource_spans": [
     {
@@ -939,11 +942,10 @@ async fn test_otel_exact_match_together_chat() {
   ]
 }"#;
     run_otel_python_exact_match(ExactMatchCase {
-        python_path: &python_path,
+        client_module: "together_chat_simple",
         required_env_vars: &["TOGETHER_API_KEY"],
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/together/v1",
-        sdk_base_url_env: "TOGETHER_BASE_URL",
         extra_masked_attributes: &[],
         expected,
     })
@@ -963,7 +965,6 @@ async fn test_otel_exact_match_baseten_chat() {
     //
     // `gen_ai.provider.name` falls through to the TOML key (`baseten`)
     // since Baseten is not in the built-in mapping in `genai_attrs.rs`.
-    let python_path = python_dir().join("baseten_chat_simple.py");
     let expected = r#"{
   "resource_spans": [
     {
@@ -1049,11 +1050,10 @@ async fn test_otel_exact_match_baseten_chat() {
   ]
 }"#;
     run_otel_python_exact_match(ExactMatchCase {
-        python_path: &python_path,
+        client_module: "baseten_chat_simple",
         required_env_vars: &["BASETEN_API_KEY"],
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/baseten/v1",
-        sdk_base_url_env: "BASETEN_BASE_URL",
         extra_masked_attributes: &[],
         expected,
     })
@@ -1085,7 +1085,6 @@ async fn test_otel_exact_match_openrouter_chat() {
     // OpenAI-compatible hosts whose tokenizers disagree by ±1 on
     // `output_tokens` even at T=0, which would flake the exact-match
     // assertion locally without the CI MITM cache.
-    let python_path = python_dir().join("openrouter_chat_simple.py");
     let expected = r#"{
   "resource_spans": [
     {
@@ -1171,11 +1170,10 @@ async fn test_otel_exact_match_openrouter_chat() {
   ]
 }"#;
     run_otel_python_exact_match(ExactMatchCase {
-        python_path: &python_path,
+        client_module: "openrouter_chat_simple",
         required_env_vars: &["OPENROUTER_API_KEY"],
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/openrouter/api/v1",
-        sdk_base_url_env: "OPENROUTER_BASE_URL",
         extra_masked_attributes: &[],
         expected,
     })
