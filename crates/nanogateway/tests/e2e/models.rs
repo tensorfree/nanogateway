@@ -383,7 +383,7 @@ async fn test_google_generate_content_model_denied() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes = [{{ type = "google_v1beta_models_generate_content", route = "regex::/v1beta/models/([^/:]+):generateContent" }}]
+        special_routes = [{{ type = "google_v1beta_models_generate_content", route = "regex::/v1beta/models/(?<model>[^/:]+):generateContent" }}]
         model_denylist = ["gemini-2.5-flash"]
         "#
     ));
@@ -416,7 +416,7 @@ async fn test_google_generate_content_model_allowlist() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes = [{{ type = "google_v1beta_models_generate_content", route = "regex::/v1beta/models/([^/:]+):generateContent" }}]
+        special_routes = [{{ type = "google_v1beta_models_generate_content", route = "regex::/v1beta/models/(?<model>[^/:]+):generateContent" }}]
         model_allowlist = ["gemini-2.5-pro"]
         "#
     ));
@@ -451,7 +451,7 @@ async fn test_google_stream_generate_content_model_denied() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        special_routes = [{{ type = "google_v1beta_models_stream_generate_content", route = "regex::/v1beta/models/([^/:]+):streamGenerateContent" }}]
+        special_routes = [{{ type = "google_v1beta_models_stream_generate_content", route = "regex::/v1beta/models/(?<model>[^/:]+):streamGenerateContent" }}]
         model_denylist = ["gemini-2.5-flash"]
         "#
     ));

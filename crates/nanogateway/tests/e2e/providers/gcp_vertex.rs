@@ -63,6 +63,45 @@ async fn test_gcp_vertex_generate_content_returns_tokyo() {
     );
 }
 
+/// Issues a Vertex request against a real regional location to verify the
+/// gateway rewrites the upstream hostname to `{region}-aiplatform.googleapis.com`
+/// based on the `region_capture_group` extracted from the URL.
+#[tokio::test]
+async fn test_gcp_vertex_regional_endpoint_returns_tokyo() {
+    let gw = start_vertex_gateway();
+    let project =
+        std::env::var("GOOGLE_CLOUD_PROJECT").expect("GOOGLE_CLOUD_PROJECT must be set for e2e");
+
+    // `gemini-2.5-flash` is broadly available across regional endpoints (the
+    // `gemini-3-*-preview` family the other tests use is currently only served
+    // from the `global` location).
+    let path = format!(
+        "/v1/proxy/gcp_vertex/v1/projects/{project}/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent"
+    );
+    let resp = crate::helpers::http_client()
+        .post(gw.url(&path))
+        .header("Content-Type", "application/json")
+        .json(&serde_json::json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": "What is the capital of Japan? Reply in one word."}]
+                }
+            ]
+        }))
+        .send()
+        .await
+        .expect("request failed");
+
+    let status = resp.status();
+    let body = resp.text().await.expect("read body");
+    assert_eq!(status, 200, "body: {body}");
+    assert!(
+        body.to_ascii_lowercase().contains("tokyo"),
+        "body did not mention Tokyo: {body}"
+    );
+}
+
 #[tokio::test]
 async fn test_gcp_vertex_stream_generate_content_returns_tokyo() {
     let gw = start_vertex_gateway();

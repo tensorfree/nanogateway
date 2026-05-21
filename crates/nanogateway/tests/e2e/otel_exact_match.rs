@@ -102,6 +102,14 @@ fn any_value_to_json(value: &AnyValue) -> Value {
 /// Everything else (model snapshot, finish reason, token counts, output
 /// text) is deterministic at T=0 and asserted exactly.
 ///
+/// `url.path` gets a structured redaction: GCP Vertex URLs embed a
+/// caller-supplied project id between `/projects/` and the next `/`,
+/// which varies per environment but isn't otherwise dynamic. Replace
+/// only that segment so the surrounding path (the
+/// `locations/<region>/...` portion that proves the route-driven
+/// hostname rewrite) is still asserted exactly. Paths without
+/// `/projects/` pass through unchanged.
+///
 /// `extra` is a per-test list of additional attribute keys to redact —
 /// used by providers whose live API leaks state that the CI MITM cache
 /// can't pin (e.g. Fireworks' automatic prompt cache, where
@@ -118,9 +126,34 @@ fn mask_attribute(key: &str, value: Value, extra: &[&str]) -> Value {
         // Resource-level: the OTel SDK auto-generates a fresh UUIDv7 per
         // gateway process.
         | "service.instance.id" => json!("<REDACTED>"),
+        "url.path" => match value.as_str() {
+            Some(s) => Value::String(redact_url_path_project(s)),
+            None => value,
+        },
         other if extra.contains(&other) => json!("<REDACTED>"),
         _ => value,
     }
+}
+
+/// Replace the GCP project segment in `url.path` (the substring between
+/// `/projects/` and the next `/`) with `<REDACTED>`. Other paths pass
+/// through unchanged. Pulled out of [`mask_attribute`] so it can be
+/// unit-tested without dragging in the full OTel KeyValue dance.
+fn redact_url_path_project(path: &str) -> String {
+    let Some(start_offset) = path.find("/projects/") else {
+        return path.to_owned();
+    };
+    let project_start = start_offset + "/projects/".len();
+    let Some(end_rel) = path[project_start..].find('/') else {
+        // `/projects/<id>` with no trailing segment — still redact the id.
+        return format!("{}/projects/<REDACTED>", &path[..start_offset]);
+    };
+    let project_end = project_start + end_rel;
+    format!(
+        "{}<REDACTED>{}",
+        &path[..project_start],
+        &path[project_end..],
+    )
 }
 
 /// Build a sorted-key attribute map. Sorting is essential because the
@@ -292,6 +325,11 @@ struct ExactMatchCase<'a> {
     /// (e.g. `/v1/proxy/openai/v1` for OpenAI, `/v1/proxy/anthropic` for
     /// Anthropic — the Anthropic SDK adds the `/v1/messages` suffix itself).
     gateway_subpath: &'a str,
+    /// Extra env vars passed to the Python child *only* (not forwarded
+    /// to the gateway). Use this for test-side knobs the script needs
+    /// to parameterize one shared script across multiple cases (e.g.
+    /// region + model id for the GCP Vertex global vs. regional tests).
+    python_only_env: &'a [(&'a str, &'a str)],
     /// Additional attribute keys to redact when canonicalizing the
     /// captured span tree. Use for provider-specific fields whose values
     /// vary across live calls in a way the CI MITM cache can't pin —
@@ -340,6 +378,18 @@ async fn run_otel_python_exact_match(case: ExactMatchCase<'_>) {
     let base_url = gw.url(case.gateway_subpath);
     let client_module = case.client_module.to_owned();
     let python_cwd = python_dir();
+    let python_only_env: Vec<(String, String)> = case
+        .python_only_env
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    // Also forward whatever values the harness already forwarded to the
+    // gateway — the Python SDKs sometimes need the same creds (e.g.
+    // `google-genai` reads `GOOGLE_APPLICATION_CREDENTIALS` to resolve
+    // ADC for client-side bearer tokens, separately from the gateway's
+    // own ADC resolution). Forwarding once on each side keeps the env
+    // surface symmetric.
+    let forwarded_for_python = forwarded.clone();
     let py_output = tokio::task::spawn_blocking(move || {
         // Invoke the shared runner entrypoint with the named client
         // module. `current_dir` makes both `_harness` and the client
@@ -348,14 +398,19 @@ async fn run_otel_python_exact_match(case: ExactMatchCase<'_>) {
         // env-var inputs (model, prompt, auth mode, stream flag) fall
         // back to per-Client defaults so this helper stays uniform
         // across providers.
-        Command::new("python3")
-            .arg("-m")
+        let mut cmd = Command::new("python3");
+        cmd.arg("-m")
             .arg("_harness.runner")
             .arg(&client_module)
             .current_dir(&python_cwd)
-            .env("NANOGATEWAY_BASE_URL", &base_url)
-            .output()
-            .expect("spawn python3")
+            .env("NANOGATEWAY_BASE_URL", &base_url);
+        for (key, value) in &forwarded_for_python {
+            cmd.env(key, value);
+        }
+        for (key, value) in &python_only_env {
+            cmd.env(key, value);
+        }
+        cmd.output().expect("spawn python3")
     })
     .await
     .expect("python task panicked");
@@ -496,6 +551,7 @@ async fn test_otel_exact_match_openai_chat() {
         required_env_vars: &["OPENAI_API_KEY"],
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/openai/v1",
+        python_only_env: &[],
         extra_masked_attributes: &[],
         expected,
     })
@@ -596,6 +652,7 @@ async fn test_otel_exact_match_anthropic_messages() {
         required_env_vars: &["ANTHROPIC_API_KEY"],
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/anthropic",
+        python_only_env: &[],
         extra_masked_attributes: &[],
         expected,
     })
@@ -724,6 +781,7 @@ async fn test_otel_exact_match_aws_bedrock_converse() {
             "HOME",
         ],
         gateway_subpath: "/v1/proxy/aws_bedrock",
+        python_only_env: &[],
         extra_masked_attributes: &[],
         expected,
     })
@@ -834,6 +892,7 @@ async fn test_otel_exact_match_fireworks_chat() {
         required_env_vars: &["FIREWORKS_API_KEY"],
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/fireworks/inference",
+        python_only_env: &[],
         // Fireworks' automatic prompt-prefix cache warms across runs, so
         // `gen_ai.usage.cache_read.input_tokens` is non-deterministic on
         // direct live calls (cold-cache reads 0; a follow-up within the
@@ -843,6 +902,222 @@ async fn test_otel_exact_match_fireworks_chat() {
         extra_masked_attributes: &["gen_ai.usage.cache_read.input_tokens"],
         expected,
     })
+    .await;
+}
+
+/// Render the expected GCP Vertex `generateContent` span tree for one
+/// (region, model) pair. Used by both the global and regional
+/// `gcp_vertex` exact-match tests so the structural shape stays in one
+/// place — only the region-derived `server.address` + the per-model
+/// usage counters / response text differ between the two cases.
+///
+/// `server.address` is the load-bearing field for the route-driven
+/// hostname refactor: regional locations get the `{region}-`-prefixed
+/// hostname, `global` keeps the bare `aiplatform.googleapis.com`.
+fn gcp_vertex_expected_span_tree(
+    region: &str,
+    model: &str,
+    server_address: &str,
+    response_text: &str,
+    input_tokens: u32,
+    output_tokens: u32,
+) -> String {
+    let output_messages = format!(
+        "[{{\\\"role\\\":\\\"assistant\\\",\\\"parts\\\":[{{\\\"type\\\":\\\"text\\\",\\\"content\\\":\\\"{response_text}\\\"}}],\\\"finish_reason\\\":\\\"stop\\\"}}]",
+    );
+    // The `google-genai` SDK pins its Vertex path prefix at `v1beta1`
+    // (not `v1`) — the gateway's special routes match on suffix so both
+    // work, but the captured span records whatever the SDK actually
+    // sent. `url.path` keeps `<REDACTED>` in the project slot because
+    // `mask_attribute` redacts `/projects/<id>/` at canonicalization
+    // time. Region and model stay literal so the regional rewrite is
+    // verifiable. `gen_ai.response.id` is generated fresh per call by
+    // Vertex (even at `temperature=0.0`); like the OpenAI test it gets
+    // masked to `<REDACTED>`.
+    format!(
+        r#"{{
+  "resource_spans": [
+    {{
+      "resource": {{
+        "attributes": {{
+          "service.instance.id": "<REDACTED>",
+          "service.name": "nanogateway-otel-e2e",
+          "service.version": "0.0.0",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.31.0"
+        }}
+      }},
+      "scope_spans": [
+        {{
+          "scope_name": "nanogateway-otel",
+          "scope_version": "",
+          "spans": [
+            {{
+              "name": "POST /v1/proxy/gcp_vertex",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {{
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "nanogateway_otel::middleware",
+                "http.request.method": "POST",
+                "http.response.status_code": "200",
+                "http.route": "/v1/proxy/gcp_vertex",
+                "idle_ns": "<REDACTED>",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1",
+                "target": "nanogateway",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/gcp_vertex/v1beta1/projects/<REDACTED>/locations/{region}/publishers/google/models/{model}:generateContent",
+                "url.query": "",
+                "url.scheme": "http",
+                "user_agent.original": "<REDACTED>"
+              }},
+              "children": [
+                {{
+                  "name": "generate_content {model}",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {{
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "nanogateway/src/upstream.rs",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{{\"role\":\"user\",\"parts\":[{{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}}]}}]",
+                    "gen_ai.operation.name": "generate_content",
+                    "gen_ai.output.messages": "{output_messages}",
+                    "gen_ai.provider.name": "gcp.vertex_ai",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "{model}",
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "{model}",
+                    "gen_ai.usage.input_tokens": {input_tokens},
+                    "gen_ai.usage.output_tokens": {output_tokens},
+                    "http.request.method": "POST",
+                    "http.response.status_code": "200",
+                    "idle_ns": "<REDACTED>",
+                    "server.address": "{server_address}",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  }},
+                  "children": []
+                }}
+              ]
+            }}
+          ]
+        }}
+      ]
+    }}
+  ]
+}}"#,
+    )
+}
+
+/// Run one GCP Vertex `generateContent` exact-match test. Shared by the
+/// global and regional cases — they differ only in which region/model
+/// the SDK targets and what the expected span tree looks like.
+async fn run_gcp_vertex_exact_match(
+    region: &str,
+    model: &str,
+    server_address: &str,
+    response_text: &str,
+    input_tokens: u32,
+    output_tokens: u32,
+) {
+    let expected = gcp_vertex_expected_span_tree(
+        region,
+        model,
+        server_address,
+        response_text,
+        input_tokens,
+        output_tokens,
+    );
+    run_otel_python_exact_match(ExactMatchCase {
+        client_module: "gcp_vertex_generate_simple",
+        // Project id is *not* threaded through env vars: `google-genai`
+        // discovers it from ADC's quota project on the Python side, and
+        // the gateway never needs it (Vertex puts it in the URL path,
+        // which the SDK fills in from that same discovery).
+        //
+        // The ADC env vars below (`GOOGLE_APPLICATION_CREDENTIALS`,
+        // `HOME` so the SDK can find the well-known ADC file) flow
+        // through the same forward-if-present channel as AWS uses; they
+        // are also forwarded to the Python child so `google-genai` can
+        // resolve its own client-side bearer token (the gateway
+        // re-signs on the upstream hop with its own ADC token).
+        required_env_vars: &[],
+        optional_env_vars: &[
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_CLOUD_QUOTA_PROJECT",
+            "HOME",
+        ],
+        gateway_subpath: "/v1/proxy/gcp_vertex",
+        // The runner reads `NANOGATEWAY_MODEL` for the model id, so pass
+        // it through here rather than via `Client.DEFAULT_MODEL` —
+        // global and regional cases target different models. The region
+        // is provider-specific and read directly by the Python client.
+        python_only_env: &[("NANOGATEWAY_MODEL", model), ("GCP_VERTEX_REGION", region)],
+        extra_masked_attributes: &[],
+        expected: &expected,
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_otel_exact_match_gcp_vertex_global() {
+    // `locations/global` is the Vertex sentinel that the route-driven
+    // hostname construction handles as a special case: it keeps the
+    // bare `aiplatform.googleapis.com` rather than prefixing with the
+    // region. Pinning the `server.address` to the bare hostname here
+    // guards against a regression where the `global == bare` branch
+    // gets removed or reordered.
+    //
+    // `gemini-3-flash-preview` is the global-only model the rest of
+    // our GCP e2e suite uses; matching that keeps both suites pinned
+    // to the same MITM cache entry.
+    run_gcp_vertex_exact_match(
+        "global",
+        "gemini-3-flash-preview",
+        "aiplatform.googleapis.com",
+        "Hello",
+        9,
+        1,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_otel_exact_match_gcp_vertex_regional() {
+    // `generateContent` against a real regional Vertex endpoint
+    // (`us-central1`, not `global`) is the load-bearing case for the
+    // route-driven hostname construction: the gateway rewrites the
+    // upstream hostname to `us-central1-aiplatform.googleapis.com` based
+    // on the `region_capture_group` in the matched `gcp_vertex_v1_models_
+    // generate_content` route, not on the GCP credential type.
+    //
+    // `gemini-2.5-flash` is broadly available on regional endpoints; the
+    // `gemini-3-*-preview` family used by the global test currently only
+    // serves from `locations/global`.
+    //
+    // Token counts, response model snapshot, and output text are pinned
+    // by `temperature=0.0` + the caching MITM proxy `NANOGATEWAY_E2E_PROXY`.
+    // Like the other exact-match tests, the first run after a model or
+    // proxy-cache refresh may surface a small diff to update.
+    run_gcp_vertex_exact_match(
+        "us-central1",
+        "gemini-2.5-flash",
+        "us-central1-aiplatform.googleapis.com",
+        "Hello",
+        9,
+        1,
+    )
     .await;
 }
 
@@ -946,6 +1221,7 @@ async fn test_otel_exact_match_together_chat() {
         required_env_vars: &["TOGETHER_API_KEY"],
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/together/v1",
+        python_only_env: &[],
         extra_masked_attributes: &[],
         expected,
     })
@@ -1056,6 +1332,7 @@ async fn test_otel_exact_match_baseten_chat() {
         gateway_subpath: "/v1/proxy/baseten/v1",
         extra_masked_attributes: &[],
         expected,
+        python_only_env: &[],
     })
     .await;
 }
@@ -1174,8 +1451,44 @@ async fn test_otel_exact_match_openrouter_chat() {
         required_env_vars: &["OPENROUTER_API_KEY"],
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/openrouter/api/v1",
+        python_only_env: &[],
         extra_masked_attributes: &[],
         expected,
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_url_path_project_basic() {
+        assert_eq!(
+            redact_url_path_project(
+                "/v1/proxy/gcp_vertex/v1/projects/my-proj-123/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent",
+            ),
+            "/v1/proxy/gcp_vertex/v1/projects/<REDACTED>/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent",
+        );
+    }
+
+    #[test]
+    fn redact_url_path_project_passes_through_unaffected_paths() {
+        // No `/projects/` segment — paths from OpenAI/Anthropic/Together
+        // should be asserted byte-for-byte without modification.
+        let openai = "/v1/proxy/openai/v1/chat/completions";
+        assert_eq!(redact_url_path_project(openai), openai);
+        let anthropic = "/v1/proxy/anthropic/v1/messages";
+        assert_eq!(redact_url_path_project(anthropic), anthropic);
+    }
+
+    #[test]
+    fn redact_url_path_project_trailing_id() {
+        // Defensive: `/projects/<id>` with no trailing segment still
+        // redacts the id rather than falling through.
+        assert_eq!(
+            redact_url_path_project("/v1/projects/proj-abc"),
+            "/v1/projects/<REDACTED>",
+        );
+    }
 }

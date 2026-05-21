@@ -17,26 +17,26 @@ special_routes = [
 hostname = "amazonaws.com"
 credential = { type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime" }
 special_routes = [
-    { type = "aws_bedrock_converse", route = "regex::/model/([^/]+)/converse$" },
-    { type = "aws_bedrock_converse_stream", route = "regex::/model/([^/]+)/converse-stream$" },
-    { type = "aws_bedrock_invoke_model", route = "regex::/model/([^/]+)/invoke$" },
-    { type = "aws_bedrock_invoke_model_with_response_stream", route = "regex::/model/([^/]+)/invoke-with-response-stream$" },
+    { type = "aws_bedrock_converse", route = "regex::/model/(?<model>[^/]+)/converse$" },
+    { type = "aws_bedrock_converse_stream", route = "regex::/model/(?<model>[^/]+)/converse-stream$" },
+    { type = "aws_bedrock_invoke_model", route = "regex::/model/(?<model>[^/]+)/invoke$" },
+    { type = "aws_bedrock_invoke_model_with_response_stream", route = "regex::/model/(?<model>[^/]+)/invoke-with-response-stream$" },
 ]
 
 [providers.gcp_vertex]
 hostname = "aiplatform.googleapis.com"
 credential = { type = "gcp" }
 special_routes = [
-    { type = "gcp_vertex_v1_models_generate_content", route = "regex::/publishers/[^/]+/models/([^/:]+):generateContent" },
-    { type = "gcp_vertex_v1_models_stream_generate_content", route = "regex::/publishers/[^/]+/models/([^/:]+):streamGenerateContent" },
+    { type = "gcp_vertex_v1_models_generate_content", route = "regex::/locations/(?<region>[^/]+)/publishers/[^/]+/models/(?<model>[^/:]+):generateContent", region_capture_group = "region" },
+    { type = "gcp_vertex_v1_models_stream_generate_content", route = "regex::/locations/(?<region>[^/]+)/publishers/[^/]+/models/(?<model>[^/:]+):streamGenerateContent", region_capture_group = "region" },
 ]
 
 [providers.google_ai_studio]
 hostname = "generativelanguage.googleapis.com"
 credential = { type = "header", source = "env::GEMINI_API_KEY", header = "x-goog-api-key" }
 special_routes = [
-    { type = "google_v1beta_models_generate_content", route = "regex::/v1beta/models/([^/:]+):generateContent" },
-    { type = "google_v1beta_models_stream_generate_content", route = "regex::/v1beta/models/([^/:]+):streamGenerateContent" },
+    { type = "google_v1beta_models_generate_content", route = "regex::/v1beta/models/(?<model>[^/:]+):generateContent" },
+    { type = "google_v1beta_models_stream_generate_content", route = "regex::/v1beta/models/(?<model>[^/:]+):streamGenerateContent" },
     { type = "openai_v1_chat_completions", route = "/v1beta/openai/chat/completions", credential = { type = "bearer", source = "env::GEMINI_API_KEY" } },
 ]
 

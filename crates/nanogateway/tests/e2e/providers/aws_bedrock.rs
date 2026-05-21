@@ -266,14 +266,14 @@ async fn test_aws_bedrock_region_capture_group_mismatch_returns_400() {
         [providers.aws_bedrock]
         special_routes = [
             { type = "aws_bedrock_converse", name = "in_region_converse",
-              route = "regex::/in-region/(?<region>[^/]+)/model/([^/]+)/converse$",
+              route = "regex::/in-region/(?<region>[^/]+)/model/(?<model>[^/]+)/converse$",
               region_capture_group = "region" },
-            { type = "aws_bedrock_converse", route = "regex::/model/([^/]+)/converse$" },
+            { type = "aws_bedrock_converse", route = "regex::/model/(?<model>[^/]+)/converse$" },
             { type = "aws_bedrock_converse_stream",
-              route = "regex::/model/([^/]+)/converse-stream$" },
-            { type = "aws_bedrock_invoke_model", route = "regex::/model/([^/]+)/invoke$" },
+              route = "regex::/model/(?<model>[^/]+)/converse-stream$" },
+            { type = "aws_bedrock_invoke_model", route = "regex::/model/(?<model>[^/]+)/invoke$" },
             { type = "aws_bedrock_invoke_model_with_response_stream",
-              route = "regex::/model/([^/]+)/invoke-with-response-stream$" },
+              route = "regex::/model/(?<model>[^/]+)/invoke-with-response-stream$" },
         ]
         "#;
     let cfg = write_config(config_toml);

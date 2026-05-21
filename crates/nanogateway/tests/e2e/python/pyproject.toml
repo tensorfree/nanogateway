@@ -24,6 +24,11 @@ dependencies = [
     "boto3>=1.35,<2",
     "fireworks-ai>=1.2.0a0,<2",
     "together>=1.3,<2",
+    # 2.0+ is needed for `ThinkingConfig.thinking_budget` — the
+    # `gcp_vertex_generate_simple.py` script sets `thinking_budget=0`
+    # to disable reasoning on Gemini 2.5 / 3 so the response shape stays
+    # a plain chat completion (no `usage.reasoning.output_tokens`).
+    "google-genai>=2.0,<3",
 ]
 
 [build-system]

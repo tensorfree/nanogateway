@@ -1,0 +1,80 @@
+"""GCP Vertex `generateContent` client for the e2e harness.
+
+Driven by `python -m _harness.runner gcp_vertex_generate_simple` from
+the otel-exact-match harness. The runner passes the gateway base URL
+via `NANOGATEWAY_BASE_URL` and the model id via `NANOGATEWAY_MODEL`;
+the region is read directly from `GCP_VERTEX_REGION` (set per-test by
+the Rust harness so a single Client covers both the `global`
+shortcut and real regions like `us-central1`).
+
+The project id is *not* read from `GOOGLE_CLOUD_PROJECT` — the test
+harness intentionally doesn't thread it through. Instead the client
+discovers it via `google.auth.default()`, which walks the same ADC
+chain the rest of `google-genai` uses (ADC's quota project, then the
+gcloud default config). We have to do this discovery ourselves rather
+than lean on the SDK's own resolution because passing
+`HttpOptions(base_url=...)` to `genai.Client` short-circuits the SDK's
+project/location auto-discovery — it assumes a caller pointing at a
+custom URL knows what they want.
+
+Uses the `google-genai` SDK in Vertex mode (`vertexai=True`) rather
+than hand-rolled HTTP so the client side of the call matches what real
+users write. The SDK still resolves ADC and signs the request with a
+bearer token; the gateway strips that and re-signs with its own ADC
+token before forwarding upstream.
+"""
+
+import os
+
+import google.auth
+from google import genai
+from google.genai.types import GenerateContentConfig, HttpOptions, ThinkingConfig
+
+from _harness.interface import TestConfig
+
+
+class Client:
+    DEFAULT_PROMPT = "Please respond with only the word 'Hello'."
+
+    def setup(self, cfg: TestConfig) -> None:
+        self._cfg = cfg
+        region = os.environ["GCP_VERTEX_REGION"]
+        _, project = google.auth.default()
+        if project is None:
+            raise RuntimeError(
+                "ADC did not surface a project id — run "
+                "`gcloud auth application-default login` or set "
+                "`GOOGLE_CLOUD_PROJECT`/`GOOGLE_CLOUD_QUOTA_PROJECT`"
+            )
+        self._client = genai.Client(
+            vertexai=True,
+            project=project,
+            location=region,
+            http_options=HttpOptions(base_url=cfg.base_url),
+        )
+
+    def send_request(self, prompt: str) -> str:
+        # `thinking_budget=0` disables reasoning on the Gemini 2.5 / 3
+        # families that support it. Without this, the model spends its
+        # output budget on hidden reasoning tokens before emitting any
+        # user-visible text (so a tight `max_output_tokens=64` returns
+        # zero text parts under `finish_reason=length`). Disabling it
+        # also drops `gen_ai.usage.reasoning.output_tokens` from the
+        # OTel span, making the asserted span shape match a plain chat
+        # completion.
+        response = self._client.models.generate_content(
+            model=self._cfg.model,
+            contents=prompt,
+            config=GenerateContentConfig(
+                temperature=0.0,
+                max_output_tokens=64,
+                thinking_config=ThinkingConfig(thinking_budget=0),
+            ),
+        )
+        if not response.candidates:
+            raise RuntimeError(f"no candidates in response: {response}")
+        candidate = response.candidates[0]
+        if not candidate.content or not candidate.content.parts:
+            return ""
+        parts = [part.text for part in candidate.content.parts if part.text]
+        return "".join(parts)

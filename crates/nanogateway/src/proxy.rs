@@ -405,14 +405,13 @@ pub async fn proxy_handler(
     // If both (1) and (2) produce a region they must match. The default region
     // is used only when neither (1) nor (2) yields one. If none of the three
     // produce a region, AWS providers cannot proceed.
-    let route_region: Option<&str> = matched_special_route_index.and_then(|idx| {
-        let sr = &provider.special_routes[idx];
-        sr.region_capture_group()
-            .and_then(|name| sr.route().capture_named(path_without_provider, name))
-    });
-
     let aws_region: Option<String> = match credential {
         Some(ProviderCredential::Aws(_)) => {
+            let route_region: Option<&str> = matched_special_route_index.and_then(|idx| {
+                let sr = &provider.special_routes[idx];
+                sr.region_capture_group()
+                    .and_then(|name| sr.route().capture_named(path_without_provider, name))
+            });
             let header_region: Option<String> = headers
                 .get("authorization")
                 .and_then(|v| v.to_str().ok())
@@ -438,9 +437,31 @@ pub async fn proxy_handler(
         _ => None,
     };
 
-    // Region allowlist/denylist. Only applies for AWS credentials, where the
-    // region was derived above from the URL capture and/or SigV4 header.
-    if let Some(region) = aws_region.as_deref()
+    // Dispatch to the upstream: rewrite the hostname based on the matched
+    // route (AWS Bedrock → `{subdomain}.{region}.{base}`, GCP Vertex →
+    // `{region}-{base}` with `global` keeping the bare host, others
+    // unchanged) and resolve the per-request `region` for the allowlist
+    // check. GCP region resolution lives on the route — the proxy handler
+    // doesn't need to know about Vertex's URL space directly. The AWS
+    // construction also pulls `service_subdomain` from the credential —
+    // only AWS credentials carry it, so a non-AWS credential paired with an
+    // AWS route falls back to the bare hostname.
+    let aws_service_subdomain = match credential {
+        Some(ProviderCredential::Aws(aws_cred)) => Some(aws_cred.service_subdomain()),
+        _ => None,
+    };
+    let routing = provider.upstream_routing(
+        matched_special_route_index,
+        path_without_provider,
+        aws_region.as_deref(),
+        aws_service_subdomain,
+    );
+
+    // Region allowlist/denylist. Applies to whichever region the route
+    // resolved for this request — AWS uses the SigV4/URL/default chain above
+    // (passed through `aws_region`); GCP uses the URL/default chain handled
+    // inside `provider.upstream_routing`.
+    if let Some(region) = routing.region.as_deref()
         && !is_allowed(
             region,
             provider.region_allowlist.as_deref(),
@@ -464,19 +485,7 @@ pub async fn proxy_handler(
             workspace: ext.key_info.workspace.as_str(),
             api_key_public_id: ext.key_info.public_id.as_str(),
         });
-    // For AWS credentials, derive the full hostname from the credential's
-    // service_subdomain and the per-request region resolved above. This must
-    // happen per-request because special routes can override the credential
-    // and the region comes from the URL/SigV4 header rather than the credential.
-    let hostname = match (credential, aws_region.as_deref()) {
-        (Some(ProviderCredential::Aws(aws_cred)), Some(region)) => format!(
-            "{}.{}.{}",
-            aws_cred.service_subdomain(),
-            region,
-            provider.hostname,
-        ),
-        _ => provider.hostname.clone(),
-    };
+    let hostname = routing.hostname;
 
     let downstream_path = match uri.query() {
         Some(qs) => format!("{path_without_provider}?{qs}"),
