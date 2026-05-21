@@ -3,6 +3,9 @@
     reason = "e2e test reads GCP env (`GOOGLE_APPLICATION_CREDENTIALS`, `GOOGLE_CLOUD_PROJECT`, etc.) to forward to the gateway subprocess"
 )]
 
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
 use crate::helpers::{GatewayProcess, start_gateway};
 
 // Global endpoint model that accepts `locations/global` for generateContent.
@@ -148,6 +151,63 @@ async fn test_gcp_vertex_regional_endpoint_returns_tokyo() {
         body.to_ascii_lowercase().contains("tokyo"),
         "body did not mention Tokyo: {body}"
     );
+}
+
+/// Drive the `clients.gcp_vertex` Python SDK smoke through the F1
+/// harness (`python -m _harness.runner`) against `/v1/proxy/gcp_vertex`
+/// in builtin-credential mode. Confirms the `google-genai` Vertex SDK
+/// can complete a `generateContent` round-trip end-to-end through the
+/// gateway and surface the model's response text.
+///
+/// This is the first of the four cells called for in #272 (P7); the
+/// other three — builtin+stream, dynamic, gateway-auth — block on the
+/// remaining F1 work (`send_streaming`, `auth_mode`, proxy config TOMLs)
+/// in #248 and will be added once that lands.
+#[tokio::test]
+async fn test_gcp_vertex_python_sdk_smoke_builtin() {
+    let gw = start_vertex_gateway();
+    let base_url = gw.url("/v1/proxy/gcp_vertex");
+
+    // Forward whatever ADC env the gateway is already using to the
+    // Python child too — `google-genai` resolves its own client-side
+    // bearer token from the same ADC chain (the gateway then strips
+    // that and re-signs with its own ADC token).
+    let mut cmd = Command::new("python3");
+    cmd.arg("-m")
+        .arg("_harness.runner")
+        .arg("clients.gcp_vertex")
+        .current_dir(python_dir())
+        .env("NANOGATEWAY_BASE_URL", &base_url);
+    for key in GCP_ENV_VARS {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
+    }
+
+    let output = tokio::task::spawn_blocking(move || cmd.output().expect("spawn python3"))
+        .await
+        .expect("python task panicked");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "python runner failed (status {:?})\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
+        output.status,
+    );
+    assert!(
+        stdout.to_ascii_lowercase().contains("tokyo"),
+        "response did not mention Tokyo: {stdout}",
+    );
+}
+
+/// Directory holding the bundled Python harness + client modules.
+/// Resolved at compile time so the path is independent of cwd.
+fn python_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("e2e")
+        .join("python")
 }
 
 #[tokio::test]
