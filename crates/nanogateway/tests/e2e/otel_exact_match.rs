@@ -37,16 +37,17 @@
 //! for the OpenAI test, `ANTHROPIC_API_KEY` for the Anthropic test,
 //! `OPENROUTER_API_KEY` for the OpenRouter test, `BASETEN_API_KEY` for
 //! the Baseten test, `FIREWORKS_API_KEY` for the Fireworks test,
-//! `TOGETHER_API_KEY` for the Together test, an AWS credential triple —
-//! `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (+ optionally
-//! `AWS_SESSION_TOKEN` / `AWS_PROFILE`) — for the AWS Bedrock test;
-//! forwarded to the gateway so it can authenticate against the real
-//! provider) and Python 3 with the corresponding SDK package (`openai`,
-//! `anthropic`, `boto3`, `fireworks-ai`, `together`) on `PATH`. The
-//! OpenRouter and Baseten tests reuse the `openai` SDK since both speak
-//! the OpenAI wire format. In CI the gateway routes outbound provider
-//! calls through the caching MITM proxy via `NANOGATEWAY_E2E_PROXY`,
-//! which is already plumbed by `helpers::nanogateway_bin`.
+//! `MISTRAL_API_KEY` for the Mistral test, `TOGETHER_API_KEY` for the
+//! Together test, an AWS credential triple — `AWS_ACCESS_KEY_ID` /
+//! `AWS_SECRET_ACCESS_KEY` (+ optionally `AWS_SESSION_TOKEN` /
+//! `AWS_PROFILE`) — for the AWS Bedrock test; forwarded to the gateway
+//! so it can authenticate against the real provider) and Python 3 with
+//! the corresponding SDK package (`openai`, `anthropic`, `boto3`,
+//! `fireworks-ai`, `mistralai`, `together`) on `PATH`. The OpenRouter
+//! and Baseten tests reuse the `openai` SDK since both speak the OpenAI
+//! wire format. In CI the gateway routes outbound provider calls
+//! through the caching MITM proxy via `NANOGATEWAY_E2E_PROXY`, which is
+//! already plumbed by `helpers::nanogateway_bin`.
 
 use super::helpers::start_gateway;
 use nanogateway_otel::test_collector::OtlpTestCollector;
@@ -1622,6 +1623,118 @@ async fn test_otel_exact_match_openai_chat_langchain() {
         required_env_vars: &["OPENAI_API_KEY"],
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/openai/v1",
+        client_extra_env: &[],
+        extra_masked_attributes: &[],
+        expected,
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_otel_exact_match_mistral_chat() {
+    // The Mistral SDK appends `/v1/chat/completions` to its `server_url`,
+    // so we point it at `<gateway>/v1/proxy/mistral` — the builtin
+    // `mistral` provider routes `/v1/proxy/mistral/v1/chat/completions`
+    // to `api.mistral.ai/v1/chat/completions` with the resolved bearer
+    // token. The TOML key `mistral` maps to `gen_ai.provider.name =
+    // "mistral_ai"` per the OTel GenAI semconv (see `provider_name_for`
+    // in `nanogateway-otel`). Mistral's chat-completions response carries
+    // the OpenAI-shaped `prompt_tokens_details.cached_tokens` (always 0
+    // here), so `gen_ai.usage.cache_read.input_tokens` appears; it omits
+    // `completion_tokens_details.reasoning_tokens`, so the reasoning
+    // attribute is absent. The Mistral Python SDK always sets `stream`
+    // on the wire (even for non-streaming calls), so
+    // `gen_ai.request.stream = false` is captured too.
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.instance.id": "<REDACTED>",
+          "service.name": "nanogateway-otel-e2e",
+          "service.version": "0.0.0",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.31.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway-otel",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/mistral",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "nanogateway_otel::middleware",
+                "http.request.method": "POST",
+                "http.response.status_code": "200",
+                "http.route": "/v1/proxy/mistral",
+                "idle_ns": "<REDACTED>",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1",
+                "target": "nanogateway",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/mistral/v1/chat/completions",
+                "url.query": "",
+                "url.scheme": "http",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "nanogateway/src/upstream.rs",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "mistral_ai",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "mistral-small-latest",
+                    "gen_ai.request.stream": false,
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "mistral-small-latest",
+                    "gen_ai.usage.cache_read.input_tokens": 0,
+                    "gen_ai.usage.input_tokens": 24,
+                    "gen_ai.usage.output_tokens": 2,
+                    "http.request.method": "POST",
+                    "http.response.status_code": "200",
+                    "idle_ns": "<REDACTED>",
+                    "server.address": "api.mistral.ai",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
+        client_module: "mistral_chat_simple",
+        required_env_vars: &["MISTRAL_API_KEY"],
+        optional_env_vars: &[],
+        gateway_subpath: "/v1/proxy/mistral",
         client_extra_env: &[],
         extra_masked_attributes: &[],
         expected,

@@ -1,7 +1,7 @@
 # Dependency manifest for the Python scripts driven as subprocesses by the
 # `otel_exact_match` e2e tests in `tests/e2e/otel_exact_match.rs`. The tests
 # spawn `python3 <script>` against the gateway; the SDKs listed here are what
-# those scripts import (`openai`, `anthropic`, `boto3`, `fireworks`, `together`). The
+# those scripts import (`openai`, `anthropic`, `boto3`, `fireworks`, `mistralai`, `together`). The
 # Dockerfile in `crates/Dockerfile.tests` installs this project into a venv
 # so the test harness's interpreter resolves all SDKs.
 #
@@ -23,6 +23,7 @@ dependencies = [
     "anthropic>=0.40,<1",
     "boto3>=1.35,<2",
     "fireworks-ai>=1.2.0a0,<2",
+    "mistralai>=1.0,<2",
     "together>=1.3,<2",
     # 2.0+ is needed for `ThinkingConfig.thinking_budget` — the
     # `gcp_vertex_generate_simple.py` script sets `thinking_budget=0`

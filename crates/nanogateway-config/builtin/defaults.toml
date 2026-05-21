@@ -47,6 +47,14 @@ special_routes = [
     { type = "openai_v1_chat_completions", route = "/inference/v1/chat/completions" },
 ]
 
+[providers.mistral]
+hostname = "api.mistral.ai"
+credential = { type = "bearer", source = "env::MISTRAL_API_KEY" }
+special_routes = [
+    { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
+    { type = "openai_v1_embeddings", route = "/v1/embeddings" },
+]
+
 [providers.openai]
 hostname = "api.openai.com"
 credential = { type = "bearer", source = "env::OPENAI_API_KEY" }
