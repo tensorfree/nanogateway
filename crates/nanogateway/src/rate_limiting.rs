@@ -133,7 +133,7 @@ pub async fn pre_check(
         Err(e) => {
             let outcome = match &e {
                 RateLimitError::Exceeded(_) => "exceeded",
-                RateLimitError::BackendUnavailable(_) => "backend_error",
+                RateLimitError::BackendUnavailable(_) | RateLimitError::Align(_) => "backend_error",
             };
             counter!("nanogateway_rate_limit_decisions_total", "outcome" => outcome).increment(1);
             Err(e)
@@ -219,8 +219,8 @@ mod tests {
         post_consume(None, Some(ResponseTokenUsage { total_tokens: 42 })).await;
     }
 
-    #[test]
-    fn error_response_renders_429_with_retry_after_and_json_body() {
+    #[tokio::test]
+    async fn error_response_renders_429_with_retry_after_and_json_body() {
         let err = RateLimitError::Exceeded(Box::new(Exceeded {
             path: "rules.global.inference.requests_per_minute".to_string(),
             resource: Resource::Requests,
@@ -244,13 +244,33 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("42"),
         );
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body collect");
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(
+            parsed["error"]["message"],
+            "rate limit exceeded for `rules.global.inference.requests_per_minute`",
+        );
+        assert_eq!(parsed["error"]["limit"], 2);
+        assert_eq!(parsed["error"]["retry_after_seconds"], 42);
     }
 
-    #[test]
-    fn error_response_for_backend_unavailable_is_503_without_retry_after() {
-        let err = RateLimitError::BackendUnavailable("valkey unreachable".to_string());
+    #[tokio::test]
+    async fn error_response_for_backend_unavailable_is_503_without_retry_after() {
+        let err = RateLimitError::BackendUnavailable(BackendError::Unavailable(
+            "valkey unreachable".into(),
+        ));
         let resp = error_response(&err);
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(resp.headers().get("retry-after").is_none());
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body collect");
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(
+            parsed["error"]["message"],
+            "rate-limit backend unavailable: valkey unreachable",
+        );
     }
 }

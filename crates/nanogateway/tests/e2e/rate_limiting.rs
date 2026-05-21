@@ -125,10 +125,14 @@ async fn requests_per_minute_caps_burst_and_429s() {
         "Retry-After must be in (0, 60] for a minute window; got {retry_after}",
     );
     let body: Json = resp.json().await.expect("json body");
-    assert_eq!(body["error"], "rate_limit_exceeded");
-    assert_eq!(body["path"], "rules.global.inference.requests_per_minute");
-    assert_eq!(body["resource"], "requests_per_minute");
-    assert_eq!(body["limit"], 2);
+    let err = &body["error"];
+    assert_eq!(
+        err["message"],
+        "rate limit exceeded for `rules.global.inference.requests_per_minute`",
+    );
+    assert_eq!(err["path"], "rules.global.inference.requests_per_minute");
+    assert_eq!(err["resource"], "requests_per_minute");
+    assert_eq!(err["limit"], 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -181,9 +185,13 @@ async fn tokens_overdraw_then_next_request_429s() {
         "after token over-consumption, next request must be rejected",
     );
     let body: Json = resp.json().await.expect("json body");
-    assert_eq!(body["error"], "rate_limit_exceeded");
-    assert_eq!(body["path"], "rules.global.inference.tokens_per_minute");
-    assert_eq!(body["resource"], "tokens_per_minute");
+    let err = &body["error"];
+    assert_eq!(
+        err["message"],
+        "rate limit exceeded for `rules.global.inference.tokens_per_minute`",
+    );
+    assert_eq!(err["path"], "rules.global.inference.tokens_per_minute");
+    assert_eq!(err["resource"], "tokens_per_minute");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -230,7 +238,10 @@ async fn multi_rule_atomicity_no_partial_consume_on_exhaustion() {
         .expect("send");
     assert_eq!(resp.status(), 429);
     let body: Json = resp.json().await.expect("json body");
-    assert_eq!(body["path"], "rules.global.inference.requests_per_minute");
+    assert_eq!(
+        body["error"]["path"],
+        "rules.global.inference.requests_per_minute",
+    );
 
     // Inspect generous bucket directly via Valkey to verify it still has
     // 99 tokens (capacity 100 minus the 1 we successfully consumed on call
@@ -464,7 +475,10 @@ async fn rejected_atomic_batch_still_persists_refill_on_other_buckets() {
         .expect("send");
     assert_eq!(resp.status(), 429);
     let body: Json = resp.json().await.expect("json body");
-    assert_eq!(body["path"], "rules.global.inference.requests_per_minute");
+    assert_eq!(
+        body["error"]["path"],
+        "rules.global.inference.requests_per_minute",
+    );
 
     // Core assertion: relaxed's refill was persisted even though the batch
     // was rejected. Tolerant of one window drift in either direction; the

@@ -479,7 +479,9 @@ mod tests {
 
     #[test]
     fn rate_limit_from_conversion_is_wired() {
-        let rl = RateLimitError::BackendUnavailable("boom".into());
+        let rl = RateLimitError::BackendUnavailable(
+            nanogateway_rate_limiting::BackendError::Unavailable("boom".into()),
+        );
         let err: NanogatewayError = rl.into();
         assert_eq!(err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
     }

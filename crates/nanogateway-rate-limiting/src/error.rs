@@ -11,6 +11,11 @@ use nanogateway_config::{Interval, Resource};
 
 /// What went wrong with a `pre_check` call. Non-`Exceeded` variants
 /// translate to 503 (fail-closed) per the design decision in the plan.
+///
+/// Inner errors are stored as typed values (not stringified) so the
+/// "rate-limit backend unavailable: ..." prefix lives in exactly one
+/// `Display` impl. Round-tripping through `String` is what produced the
+/// double-prefixed messages in earlier revisions.
 #[derive(Debug, thiserror::Error)]
 pub enum RateLimitError {
     /// The request would put a bucket below zero. Carries enough context to
@@ -20,8 +25,14 @@ pub enum RateLimitError {
 
     /// The storage backend is unreachable or returned an error. Fail-closed
     /// (503) so a flaky backend can't be used to circumvent rate limits.
-    #[error("rate-limit backend unavailable: {0}")]
-    BackendUnavailable(String),
+    #[error(transparent)]
+    BackendUnavailable(#[from] BackendError),
+
+    /// Clock-alignment math failed. Unreachable for real clocks, but if the
+    /// clock source ever feeds in something out of range we'd rather fail
+    /// closed than silently allow.
+    #[error("rate-limit clock alignment error: {0}")]
+    Align(#[from] AlignError),
 }
 
 /// Details of an [`RateLimitError::Exceeded`]. Boxed because it carries
@@ -38,27 +49,12 @@ pub struct Exceeded {
     pub retry_after_secs: u64,
 }
 
-impl From<BackendError> for RateLimitError {
-    fn from(e: BackendError) -> Self {
-        RateLimitError::BackendUnavailable(e.to_string())
-    }
-}
-
-impl From<AlignError> for RateLimitError {
-    fn from(e: AlignError) -> Self {
-        // Calendar arithmetic is unreachable for real clocks, but if the
-        // clock source ever feeds in something out of range we'd rather
-        // fail closed than silently allow.
-        RateLimitError::BackendUnavailable(format!("align: {e}"))
-    }
-}
-
 /// HTTP-shaped view onto a [`RateLimitError`].
 impl RateLimitError {
     pub fn status_code(&self) -> u16 {
         match self {
             RateLimitError::Exceeded(_) => 429,
-            RateLimitError::BackendUnavailable(_) => 503,
+            RateLimitError::BackendUnavailable(_) | RateLimitError::Align(_) => 503,
         }
     }
 
@@ -67,25 +63,41 @@ impl RateLimitError {
     pub fn retry_after_secs(&self) -> Option<u64> {
         match self {
             RateLimitError::Exceeded(e) => Some(e.retry_after_secs),
-            RateLimitError::BackendUnavailable(_) => None,
+            RateLimitError::BackendUnavailable(_) | RateLimitError::Align(_) => None,
         }
     }
 
-    /// JSON body emitted to the client.
+    /// JSON body emitted to the client. Nested `{error: {message, ...}}`
+    /// shape so every error from the gateway parses the same way regardless
+    /// of source (rate-limit, upstream-failure envelope, self-generated).
+    /// Structured fields for `Exceeded` (path/resource/limit/remaining/
+    /// retry_after_seconds) live alongside `message` inside the `error`
+    /// object so clients can branch on them programmatically.
     pub fn body_json(&self) -> serde_json::Value {
         match self {
-            RateLimitError::Exceeded(e) => serde_json::json!({
-                "error": "rate_limit_exceeded",
-                "path": e.path,
-                "resource": format!("{}_per_{}", e.resource.as_str(), e.interval.as_str()),
-                "limit": e.limit,
-                "remaining": e.remaining,
-                "retry_after_seconds": e.retry_after_secs,
-            }),
-            RateLimitError::BackendUnavailable(msg) => serde_json::json!({
-                "error": "rate_limit_backend_unavailable",
-                "message": msg,
-            }),
+            RateLimitError::Exceeded(e) => {
+                let resource = format!("{}_per_{}", e.resource.as_str(), e.interval.as_str());
+                serde_json::json!({
+                    "error": {
+                        "message": format!("rate limit exceeded for `{}`", e.path),
+                        "path": e.path,
+                        "resource": resource,
+                        "limit": e.limit,
+                        "remaining": e.remaining,
+                        "retry_after_seconds": e.retry_after_secs,
+                    }
+                })
+            }
+            // Both fail-closed variants delegate to the inner Display so the
+            // user-facing message has the prefix exactly once. Anything that
+            // re-formats `self` here would double-prefix backend strings.
+            other @ (RateLimitError::BackendUnavailable(_) | RateLimitError::Align(_)) => {
+                serde_json::json!({
+                    "error": {
+                        "message": other.to_string(),
+                    }
+                })
+            }
         }
     }
 }
@@ -115,22 +127,41 @@ mod tests {
     #[test]
     fn exceeded_body_shape() {
         let body = exceeded().body_json();
-        assert_eq!(body["error"], "rate_limit_exceeded");
-        assert_eq!(body["path"], "rules.global.inference.requests_per_minute");
-        assert_eq!(body["resource"], "requests_per_minute");
-        assert_eq!(body["limit"], 100);
-        assert_eq!(body["remaining"], 0);
-        assert_eq!(body["retry_after_seconds"], 42);
+        let err = &body["error"];
+        assert_eq!(
+            err["message"],
+            "rate limit exceeded for `rules.global.inference.requests_per_minute`",
+        );
+        assert_eq!(err["path"], "rules.global.inference.requests_per_minute");
+        assert_eq!(err["resource"], "requests_per_minute");
+        assert_eq!(err["limit"], 100);
+        assert_eq!(err["remaining"], 0);
+        assert_eq!(err["retry_after_seconds"], 42);
     }
 
     #[test]
     fn backend_unavailable_status_no_retry_after() {
-        let err = RateLimitError::BackendUnavailable("boom".into());
+        let err = RateLimitError::BackendUnavailable(BackendError::Unavailable("boom".into()));
         assert_eq!(err.status_code(), 503);
         assert_eq!(err.retry_after_secs(), None);
         let body = err.body_json();
-        assert_eq!(body["error"], "rate_limit_backend_unavailable");
-        assert_eq!(body["message"], "boom");
+        assert_eq!(
+            body["error"]["message"],
+            "rate-limit backend unavailable: boom",
+        );
+    }
+
+    #[test]
+    fn backend_unavailable_message_is_not_double_prefixed() {
+        // Regression: storing the typed BackendError (not its stringified
+        // form) means body_json delegates to the inner Display, which
+        // prefixes "rate-limit backend unavailable: " exactly once.
+        let err = RateLimitError::BackendUnavailable(BackendError::Unavailable("boom".into()));
+        let msg = err.body_json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(msg.matches("rate-limit backend unavailable").count(), 1);
     }
 
     #[test]
@@ -151,6 +182,6 @@ mod tests {
             remaining: 0,
             retry_after_secs: 1,
         }));
-        assert_eq!(err.body_json()["resource"], "tokens_per_hour");
+        assert_eq!(err.body_json()["error"]["resource"], "tokens_per_hour");
     }
 }
