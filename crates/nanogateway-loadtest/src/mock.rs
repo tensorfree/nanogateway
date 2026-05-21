@@ -1,18 +1,19 @@
-//! In-process OpenAI-shaped mock upstream.
+//! In-process OpenAI-shaped mock upstream over HTTPS.
 //!
-//! Two response modes, branched on the `stream` field of the inbound JSON body:
+//! Serves TLS with the supplied self-signed cert (see [`crate::tls`]) and
+//! ALPN advertises `h2` so the gateway's `reqwest::Client` negotiates
+//! HTTP/2. This matches production transport, which is what the bench needs
+//! to make the gateway's 1024×100 client waterfall behave as designed.
+//!
+//! Two response modes, branched on the request's `stream` field:
 //!
 //! - **Unary** (`stream: false` or absent) — fixed JSON `chat.completion`
 //!   payload, content-type `application/json`.
 //! - **SSE** (`stream: true`) — `text/event-stream` body with N
-//!   `chat.completion.chunk` events followed by `data: [DONE]`. This is the
-//!   default mode for real OpenAI / Anthropic LLM calls in production.
+//!   `chat.completion.chunk` events followed by `data: [DONE]`.
 //!
-//! Both modes set `x-mock-elapsed-us` on the response headers (the handler's
-//! own measured wall time) so the load tester can derive
-//! `overhead = total_e2e − mock_elapsed_us` per request.
-//!
-//! Optional per-request sleep simulates upstream LLM latency.
+//! Both modes set `x-mock-elapsed-us` on the response so the hammer can
+//! derive `overhead = total_e2e − mock_elapsed_us` per request.
 
 use axum::Router;
 use axum::body::Body;
@@ -20,21 +21,18 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
+use axum_server::tls_rustls::RustlsConfig;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
 const UNARY_BODY: &str = r#"{"id":"mock","object":"chat.completion","model":"mock","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#;
 
-/// Number of `chat.completion.chunk` SSE events emitted per streaming
-/// response (excluding the terminal `data: [DONE]`).
 const SSE_CHUNK_COUNT: usize = 8;
 
-/// One SSE chunk body. Kept short so the stream is dominated by gateway
-/// overhead per chunk rather than payload throughput.
 const SSE_CHUNK: &str = r#"data: {"id":"mock","object":"chat.completion.chunk","model":"mock","choices":[{"index":0,"delta":{"content":"x"}}]}
 
 "#;
@@ -47,26 +45,35 @@ data: [DONE]
 
 #[derive(Debug, Clone)]
 pub struct MockConfig {
+    /// Address to bind. `127.0.0.1:0` picks a random free port.
     pub bind_addr: SocketAddr,
     /// Optional per-request sleep (simulates upstream latency).
     pub sleep: Option<Duration>,
+    /// TLS cert PEM bytes.
+    pub cert_pem: Vec<u8>,
+    /// TLS private key PEM bytes.
+    pub key_pem: Vec<u8>,
 }
 
-impl Default for MockConfig {
-    fn default() -> Self {
+impl MockConfig {
+    pub fn new(cert_pem: Vec<u8>, key_pem: Vec<u8>) -> Self {
         Self {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             sleep: None,
+            cert_pem,
+            key_pem,
         }
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("rustls install default provider: provider already installed")]
+    RustlsProvider,
+    #[error("rustls config from PEM failed: {0}")]
+    Rustls(std::io::Error),
     #[error("bind {0} failed: {1}")]
     Bind(SocketAddr, std::io::Error),
-    #[error("local_addr failed: {0}")]
-    LocalAddr(std::io::Error),
 }
 
 pub struct MockHandle {
@@ -81,7 +88,7 @@ impl MockHandle {
     }
 
     pub fn url(&self) -> String {
-        format!("http://{addr}", addr = self.addr)
+        format!("https://{addr}", addr = self.addr)
     }
 
     pub async fn shutdown(mut self) {
@@ -110,7 +117,6 @@ struct MockState {
     sleep_dur: Option<Duration>,
 }
 
-/// Returns `true` if the inbound body's `stream` field is `true`.
 fn request_is_streaming(bytes: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(bytes)
         .ok()
@@ -148,25 +154,54 @@ async fn handler(State(state): State<MockState>, body: axum::body::Bytes) -> Res
     }
 }
 
-/// Spawn the mock on the configured address. Use `127.0.0.1:0` for an
-/// OS-assigned port; the actual port is available via [`MockHandle::addr`].
+/// Ensure rustls' `ring` crypto provider is installed exactly once for the
+/// whole process. `axum_server::bind_rustls` needs a default provider set.
+fn ensure_rustls_provider() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+/// Spawn the HTTPS mock with the supplied self-signed cert. Returns a handle
+/// exposing the bound `https://127.0.0.1:PORT` URL.
 pub async fn spawn(config: MockConfig) -> Result<MockHandle, Error> {
+    ensure_rustls_provider();
+
     let state = MockState {
         sleep_dur: config.sleep,
     };
     let app = Router::new().fallback(any(handler)).with_state(state);
 
-    let listener = TcpListener::bind(config.bind_addr)
+    let tls = RustlsConfig::from_pem(config.cert_pem, config.key_pem)
         .await
+        .map_err(Error::Rustls)?;
+
+    // Bind eagerly to discover the OS-assigned port before spawning the
+    // server task — callers need the address synchronously.
+    let std_listener = std::net::TcpListener::bind(config.bind_addr)
         .map_err(|e| Error::Bind(config.bind_addr, e))?;
-    let addr = listener.local_addr().map_err(Error::LocalAddr)?;
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|e| Error::Bind(config.bind_addr, e))?;
+    let addr = std_listener
+        .local_addr()
+        .map_err(|e| Error::Bind(config.bind_addr, e))?;
 
     let (tx, rx) = oneshot::channel::<()>();
+    let handle_tls = Arc::new(tls);
     let handle = tokio::spawn(async move {
-        let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let handle = axum_server::Handle::new();
+        let shutdown_handle = handle.clone();
+        tokio::spawn(async move {
             let _ = rx.await;
+            shutdown_handle.graceful_shutdown(Some(Duration::from_secs(5)));
         });
-        let _ = server.await;
+        let _ = axum_server::from_tcp_rustls(std_listener, (*handle_tls).clone())
+            .handle(handle)
+            .serve(app.into_make_service())
+            .await;
     });
 
     Ok(MockHandle {
@@ -176,7 +211,4 @@ pub async fn spawn(config: MockConfig) -> Result<MockHandle, Error> {
     })
 }
 
-/// Header name on the mock's response carrying the handler-side elapsed
-/// microseconds as an unsigned integer. The load tester subtracts this from
-/// total end-to-end latency to derive gateway-only overhead.
 pub const MOCK_ELAPSED_HEADER: &str = "x-mock-elapsed-us";

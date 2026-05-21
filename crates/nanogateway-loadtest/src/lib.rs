@@ -20,3 +20,4 @@ pub mod gateway;
 pub mod hammer;
 pub mod mock;
 pub mod profiles;
+pub mod tls;

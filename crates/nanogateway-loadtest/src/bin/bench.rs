@@ -17,7 +17,7 @@
     reason = "human-readable per-profile detail goes to stderr"
 )]
 
-use nanogateway_loadtest::{gateway, hammer, mock, profiles};
+use nanogateway_loadtest::{gateway, hammer, mock, profiles, tls};
 use reqwest::Client;
 use std::error::Error;
 
@@ -32,6 +32,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         // Keep-alive ensures HTTP/1.1 connections are reused.
         .pool_idle_timeout(Some(std::time::Duration::from_secs(90)))
         .build()?;
+
+    // Generate one self-signed cert for the whole run; both the TLS mock
+    // and the gateway-side reqwest trust store use it.
+    let tls_material = tls::generate()?;
+    eprintln!("[bench] generated self-signed cert for 127.0.0.1");
 
     eprintln!("[bench] {} profiles to run", profiles::ALL.len());
     let mut failures: Vec<String> = Vec::new();
@@ -50,13 +55,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             d = profile.duration,
         );
 
-        let mock_h = mock::spawn(mock::MockConfig {
-            sleep: profile.mock_sleep,
-            ..mock::MockConfig::default()
-        })
-        .await?;
+        let mut mock_config =
+            mock::MockConfig::new(tls_material.cert_pem.clone(), tls_material.key_pem.clone());
+        mock_config.sleep = profile.mock_sleep;
+        let mock_h = mock::spawn(mock_config).await?;
 
-        let gateway_h = gateway::spawn(mock_h.addr()).await?;
+        let gateway_h = gateway::spawn(mock_h.addr(), tls_material.reqwest_cert.clone()).await?;
         let target = format!(
             "{base}/v1/proxy/mock/v1/chat/completions",
             base = gateway_h.url()

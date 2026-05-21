@@ -9,7 +9,7 @@
 )]
 #![expect(clippy::unwrap_used, reason = "example; fail-fast on init is fine")]
 
-use nanogateway_loadtest::{gateway, hammer, mock, profiles};
+use nanogateway_loadtest::{gateway, hammer, mock, profiles, tls};
 use reqwest::Client;
 use std::time::Duration;
 
@@ -22,13 +22,15 @@ async fn main() {
         .build()
         .unwrap();
 
-    let mock_h = mock::spawn(mock::MockConfig {
-        sleep: profile.mock_sleep,
-        ..mock::MockConfig::default()
-    })
-    .await
-    .unwrap();
-    let gateway_h = gateway::spawn(mock_h.addr()).await.unwrap();
+    let tls_material = tls::generate().unwrap();
+
+    let mut mock_config =
+        mock::MockConfig::new(tls_material.cert_pem.clone(), tls_material.key_pem.clone());
+    mock_config.sleep = profile.mock_sleep;
+    let mock_h = mock::spawn(mock_config).await.unwrap();
+    let gateway_h = gateway::spawn(mock_h.addr(), tls_material.reqwest_cert.clone())
+        .await
+        .unwrap();
 
     println!("profile : {n}", n = profile.name);
     println!("          {d}", d = profile.description);

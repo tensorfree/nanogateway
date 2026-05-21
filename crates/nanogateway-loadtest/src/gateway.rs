@@ -1,14 +1,16 @@
 //! Spawn the real `nanogateway` in-process pointed at the in-process mock.
 //!
-//! The bench needs the actual gateway code in the request path (otherwise
-//! we're benchmarking the mock + hammer ceiling, not the gateway). We build
-//! the same router shape `main.rs` ships, configured via a tempfile TOML
-//! whose `[providers.mock]` points at the address [`crate::mock::spawn`]
-//! returned.
+//! The provider TOML configures `use_tls = true` so the gateway's outbound
+//! reqwest client connects via HTTPS — TLS handshake → ALPN negotiates h2 →
+//! HTTP/2 multiplexes ~100 streams per TCP connection. That's the production
+//! transport shape, and what the 1024×100 `TensorzeroHttpClient` waterfall
+//! is sized for.
 //!
-//! Mirrors the pattern in `tests/e2e/in_process_otel.rs` — same building
-//! blocks (`Config::from_file`, `proxy::AppState::new`, the proxy router),
-//! without the OTel + leak-detection bits that test exercises.
+//! Because the mock serves a self-signed cert, the default `TensorzeroHttpClient`
+//! (which builds reqwest with the system trust store) won't trust it. We
+//! construct the gateway's `AppState` normally and then **replace its
+//! `http_client` field** with one built via
+//! `TensorzeroHttpClient::new_with_extra_root_certs`, passing the mock's cert.
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
@@ -17,10 +19,12 @@ use axum::routing::any;
 use nanogateway::proxy;
 use nanogateway_config::Config;
 use nanogateway_otel::{HttpTraceState, http_trace_middleware};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use tensorzero_http::{DEFAULT_HTTP_CLIENT_TIMEOUT, TensorzeroHttpClient};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -37,6 +41,8 @@ pub enum Error {
     Config(String),
     #[error("AppState::new failed: {0:?}")]
     AppState(Vec<String>),
+    #[error("http client build failed: {0}")]
+    HttpClient(String),
     #[error("bind {0} failed: {1}")]
     Bind(SocketAddr, std::io::Error),
     #[error("local_addr failed: {0}")]
@@ -79,19 +85,18 @@ impl Drop for GatewayHandle {
     }
 }
 
-/// Spawn the gateway pointed at the mock at `mock_addr`. The gateway listens
-/// on `127.0.0.1:0` (OS-assigned); the returned handle exposes the bound URL.
-///
-/// The provider is configured with the OpenAI `/v1/chat/completions` route
-/// so the hammer can hit `/v1/proxy/mock/v1/chat/completions` and have the
-/// gateway parse the inbound, forward to the mock, parse the response, and
-/// surface either a unary JSON or an SSE stream depending on the request body.
-pub async fn spawn(mock_addr: SocketAddr) -> Result<GatewayHandle, Error> {
+/// Spawn the gateway pointed at the TLS mock at `mock_addr`. The supplied
+/// `reqwest_cert` is added to the gateway's outbound HTTP client's trust
+/// store so it can talk to the mock's self-signed cert over h2-via-ALPN.
+pub async fn spawn(
+    mock_addr: SocketAddr,
+    reqwest_cert: reqwest::Certificate,
+) -> Result<GatewayHandle, Error> {
     let config_toml = format!(
         r#"
         [providers.mock]
         hostname = "127.0.0.1:{port}"
-        use_tls = false
+        use_tls = true
         otel_provider_name = "openai"
         special_routes = [
             {{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }},
@@ -107,12 +112,23 @@ pub async fn spawn(mock_addr: SocketAddr) -> Result<GatewayHandle, Error> {
 
     let loaded = Config::from_file(config_file.path()).map_err(|e| Error::Config(e.to_string()))?;
     let user_specified: HashSet<String> = loaded.user_specified_providers;
-    let state = Arc::new(
-        proxy::AppState::new(loaded.config, &user_specified, None)
-            .await
-            .map_err(|errs| Error::AppState(errs.iter().map(|e| e.to_string()).collect()))?,
-    );
+    let mut app_state = proxy::AppState::new(loaded.config, &user_specified, None)
+        .await
+        .map_err(|errs| Error::AppState(errs.iter().map(|e| e.to_string()).collect()))?;
 
+    // Override the default http_client with one that trusts the mock's
+    // self-signed cert. Production-faithful transport (TLS + ALPN h2)
+    // requires the client to trust the upstream cert; for a self-signed
+    // bench mock that means injecting it explicitly.
+    app_state.http_client = TensorzeroHttpClient::new_with_extra_root_certs(
+        DEFAULT_HTTP_CLIENT_TIMEOUT,
+        None,
+        Cow::Borrowed("NANOGATEWAY_E2E_PROXY"),
+        vec![reqwest_cert],
+    )
+    .map_err(|e| Error::HttpClient(e.to_string()))?;
+
+    let state = Arc::new(app_state);
     let trace_state: HttpTraceState = Arc::new(TaskTracker::new());
 
     let app: Router = Router::new()

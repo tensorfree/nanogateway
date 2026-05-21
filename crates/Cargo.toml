@@ -94,6 +94,15 @@ moka = { version = "0.12.15", features = ["sync"] }
 subtle = "2"
 sha2 = "0.11"
 
+# Local patch while the upstream PR is in draft. Points the git deps below
+# at the local clone so we can iterate against the new
+# `new_with_extra_root_certs` constructor before it lands.
+# Remove this block and bump the `rev = "..."` once the upstream PR merges.
+[patch."https://github.com/tensorzero/tensorzero"]
+tensorzero-auth = { path = "/Users/antoine/Development/tensorzero/crates/tensorzero-auth" }
+tensorzero-http = { path = "/Users/antoine/Development/tensorzero/crates/tensorzero-http" }
+tensorzero-overhead = { path = "/Users/antoine/Development/tensorzero/crates/tensorzero-overhead" }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

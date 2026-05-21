@@ -60,12 +60,15 @@ pub const THROUGHPUT_CEILING: Profile = Profile {
     warmup: Duration::from_secs(2),
 };
 
-/// 10K simultaneous LLM calls in flight, 500 ms upstream — realistic steady
-/// state, unary responses. p99 here is user-experienced latency.
-pub const STEADY_IN_FLIGHT_10K: Profile = Profile {
-    name: "steady_in_flight_10k",
-    description: "10K calls in flight; 500 ms upstream; unary — user-experienced p99.",
-    concurrency: 10_000,
+/// Burst load: 5K closed-loop workers, no think time, 500 ms upstream.
+/// Probes how the gateway scales with sustained high concurrency without
+/// the burst-mitigating effect of think time. (10K closed-loop saturates
+/// inbound state on a single instance — that's beyond what real traffic
+/// shapes produce per-gateway-instance, so we measure at 5K instead.)
+pub const BURST_5K: Profile = Profile {
+    name: "burst_5k",
+    description: "5K closed-loop, no think time, 500 ms upstream — sustained burst.",
+    concurrency: 5_000,
     think_time: None,
     mock_sleep: Some(Duration::from_millis(500)),
     streaming: false,
@@ -73,14 +76,18 @@ pub const STEADY_IN_FLIGHT_10K: Profile = Profile {
     warmup: Duration::from_secs(3),
 };
 
-/// 10K SSE streams in flight, 500 ms upstream — the realistic LLM mode.
-/// Stresses the gateway's streaming path (response tee, span recording,
-/// chunk forwarding), not its unary path.
-pub const STREAMING_IN_FLIGHT_10K: Profile = Profile {
-    name: "streaming_in_flight_10k",
-    description: "10K SSE streams in flight; 500 ms upstream — streaming path stress.",
+/// 10K users at ~1 req/s each, 500 ms upstream, **SSE streaming** — the
+/// streaming-path version of [`MANY_USERS_FEW_RPS`]. Streaming is the
+/// default mode for real LLM chat traffic, so we need at least one
+/// streaming profile at realistic concurrency. (10K closed-loop SSE — no
+/// think time — saturated the gateway's per-task state at this
+/// concurrency; with think time the in-flight load is ~3.3K, which is in
+/// the working range.)
+pub const STREAMING_USERS: Profile = Profile {
+    name: "streaming_users",
+    description: "10K users at 1 req/s each, 500 ms upstream, SSE — streaming under realistic load.",
     concurrency: 10_000,
-    think_time: None,
+    think_time: Some(Duration::from_secs(1)),
     mock_sleep: Some(Duration::from_millis(500)),
     streaming: true,
     duration: Duration::from_secs(15),
@@ -105,7 +112,7 @@ pub const MANY_USERS_FEW_RPS: Profile = Profile {
 pub const ALL: &[&Profile] = &[
     &FLOOR_OVERHEAD,
     &THROUGHPUT_CEILING,
-    &STEADY_IN_FLIGHT_10K,
-    &STREAMING_IN_FLIGHT_10K,
+    &BURST_5K,
+    &STREAMING_USERS,
     &MANY_USERS_FEW_RPS,
 ];

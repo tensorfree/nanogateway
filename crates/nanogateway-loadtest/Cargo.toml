@@ -15,13 +15,18 @@ path = "src/bin/bench.rs"
 
 [dependencies]
 axum = { workspace = true }
+axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
+chrono = { workspace = true }
 hdrhistogram = "7"
 nanogateway = { path = "../nanogateway" }
 nanogateway-config = { path = "../nanogateway-config" }
 nanogateway-otel = { path = "../nanogateway-otel" }
+rcgen = "0.13"
 reqwest = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+tensorzero-http = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
