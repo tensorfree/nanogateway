@@ -29,3 +29,4 @@ node_modules/
 *.egg-info/
 scratch/
 **/__pycache__/*
+**/node_modules/*

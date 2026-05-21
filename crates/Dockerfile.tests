@@ -33,6 +33,28 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/e2e-venv
 RUN uv sync --frozen --no-cache --project /opt/e2e-python
 ENV PATH=$UV_PROJECT_ENVIRONMENT/bin:$PATH
 
+# Node.js + the TypeScript provider SDKs (`@langchain/openai`, …) are
+# required by the otel-exact-match e2e tests that spawn
+# `npx tsx _harness/runner.ts <module>` against the gateway. Same pattern
+# as the Python venv above: pull the Node binary out of the official
+# image (matches the `uv` COPY pattern earlier) instead of dragging in
+# NodeSource's apt repo, then `npm ci` the e2e TypeScript project's
+# pinned lockfile into a dedicated install dir so the layer only busts
+# on `package.json` / `package-lock.json` changes.
+#
+# npm and npx in the official Node image are symlinks into
+# `/usr/local/lib/node_modules/npm/bin/`; `COPY` materializes them as
+# regular files, so we recreate them as symlinks after copying the lib
+# tree across. `--ignore-scripts` and `--no-audit`/`--no-fund` keep the
+# install hermetic — no postinstall network calls, no audit roundtrip.
+COPY --from=node:22-bookworm-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:22-bookworm-slim /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+COPY nanogateway/tests/e2e/typescript/package.json nanogateway/tests/e2e/typescript/package-lock.json nanogateway/tests/e2e/typescript/.npmrc /opt/e2e-typescript/
+RUN cd /opt/e2e-typescript \
+    && npm ci --no-audit --no-fund --ignore-scripts
+
 FROM base AS builder
 
 WORKDIR /app
@@ -47,6 +69,15 @@ WORKDIR /app
 
 COPY . ./
 RUN rm -rf target
+
+# Make the e2e TypeScript project's `node_modules` resolvable from the
+# runner's cwd. Node's module resolution walks upward from cwd looking
+# for `node_modules`, so we point a symlink at the install dir populated
+# in the base stage. `rm -rf` first because a developer's local checkout
+# may have its own `node_modules/` (gitignored, but `COPY . ./` still
+# pulls it in if present) — it'd block the symlink otherwise.
+RUN rm -rf nanogateway/tests/e2e/typescript/node_modules \
+    && ln -s /opt/e2e-typescript/node_modules nanogateway/tests/e2e/typescript/node_modules
 
 COPY --from=builder /app/tests.tar.zst /app/tests.tar.zst
 

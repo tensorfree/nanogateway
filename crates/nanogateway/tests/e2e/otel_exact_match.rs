@@ -289,25 +289,79 @@ fn build_tree(captured: &[ResourceSpans], extra_masks: &[&str]) -> Value {
     json!({ "resource_spans": buckets })
 }
 
-/// Directory holding the bundled Python scripts. Resolved at compile
-/// time from the manifest dir so the path is independent of the
-/// caller's CWD (which `cargo nextest` doesn't pin).
-fn python_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("e2e")
-        .join("python")
+/// Which language harness owns the client module — used to pick the
+/// runner subprocess (`python3 -m _harness.runner` vs. `npx tsx
+/// _harness/runner.ts`) and the cwd (`tests/e2e/python/` vs.
+/// `tests/e2e/typescript/`). Both runners satisfy the same protocol:
+/// `runner <client_module>` with `NANOGATEWAY_BASE_URL` set, exit code
+/// 0 on success.
+#[derive(Clone, Copy)]
+enum Harness {
+    Python,
+    TypeScript,
 }
 
-/// Inputs to [`run_otel_python_exact_match`]. Bundles the provider-
-/// specific pieces — which env vars to forward and which subpath of
-/// the gateway to hand to the SDK — so the shared harness stays
-/// generic across providers.
+impl Harness {
+    /// Directory holding the bundled scripts for this harness language.
+    /// Resolved at compile time from the manifest dir so the path is
+    /// independent of the caller's CWD (which `cargo nextest` doesn't pin).
+    fn cwd(self) -> PathBuf {
+        let e2e = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("e2e");
+        match self {
+            Harness::Python => e2e.join("python"),
+            Harness::TypeScript => e2e.join("typescript"),
+        }
+    }
+
+    /// Build the runner command for this harness pointed at `client_module`.
+    /// `current_dir` and `NANOGATEWAY_BASE_URL` are layered on by the caller.
+    fn runner_command(self, client_module: &str) -> Command {
+        match self {
+            Harness::Python => {
+                let mut cmd = Command::new("python3");
+                cmd.arg("-m").arg("_harness.runner").arg(client_module);
+                cmd
+            }
+            // `--no-install` makes a missing `tsx` (or its devDep) fail
+            // fast with a clear error instead of triggering an online
+            // install during the test. The Dockerfile preinstalls
+            // `node_modules/` against the lockfile; local devs run
+            // `npm install` once in `tests/e2e/typescript/`.
+            Harness::TypeScript => {
+                let mut cmd = Command::new("npx");
+                cmd.arg("--no-install")
+                    .arg("tsx")
+                    .arg("_harness/runner.ts")
+                    .arg(client_module);
+                cmd
+            }
+        }
+    }
+
+    /// Human-readable name used in failure messages so a panicked test
+    /// dump labels its captured streams as "python" or "typescript"
+    /// rather than the generic "client".
+    fn label(self) -> &'static str {
+        match self {
+            Harness::Python => "python",
+            Harness::TypeScript => "typescript",
+        }
+    }
+}
+
+/// Inputs to [`run_otel_exact_match`]. Bundles the provider-specific
+/// pieces — which env vars to forward and which subpath of the gateway
+/// to hand to the SDK — so the shared harness stays generic across
+/// providers.
 struct ExactMatchCase<'a> {
-    /// Python module name passed to the `_harness.runner` entrypoint
-    /// (e.g. `"openai_chat_simple"`). The module lives under
-    /// `tests/e2e/python/` and exposes a `Client` class implementing
-    /// the `GatewayClientTest` Protocol.
+    /// Which language harness drives this case (see [`Harness`]).
+    harness: Harness,
+    /// Module name passed to the runner entrypoint (e.g.
+    /// `"openai_chat_simple"` for Python, `"openai_chat_langchain"` for
+    /// TypeScript). The module lives under the harness's cwd and exposes
+    /// a `Client` class implementing the `GatewayClientTest` protocol.
     client_module: &'a str,
     /// Env vars whose values are forwarded into the gateway subprocess
     /// and whose absence panics the test up front. Use for per-provider
@@ -325,11 +379,12 @@ struct ExactMatchCase<'a> {
     /// (e.g. `/v1/proxy/openai/v1` for OpenAI, `/v1/proxy/anthropic` for
     /// Anthropic — the Anthropic SDK adds the `/v1/messages` suffix itself).
     gateway_subpath: &'a str,
-    /// Extra env vars passed to the Python child *only* (not forwarded
-    /// to the gateway). Use this for test-side knobs the script needs
-    /// to parameterize one shared script across multiple cases (e.g.
-    /// region + model id for the GCP Vertex global vs. regional tests).
-    python_only_env: &'a [(&'a str, &'a str)],
+    /// Extra env vars passed to the client subprocess only (not
+    /// forwarded to the gateway). Use this for test-side knobs the
+    /// script needs to parameterize one shared client across multiple
+    /// cases (e.g. region + model id for the GCP Vertex global vs.
+    /// regional tests).
+    client_extra_env: &'a [(&'a str, &'a str)],
     /// Additional attribute keys to redact when canonicalizing the
     /// captured span tree. Use for provider-specific fields whose values
     /// vary across live calls in a way the CI MITM cache can't pin —
@@ -342,10 +397,10 @@ struct ExactMatchCase<'a> {
 
 /// End-to-end harness: bring up the collector + the gateway (pointed at
 /// the real upstream API via the builtin provider defaults), run the
-/// supplied Python script against the gateway, send SIGTERM so the OTLP
+/// supplied client script against the gateway, send SIGTERM so the OTLP
 /// exporter flushes, then assert the canonicalized span tree equals
 /// `expected`.
-async fn run_otel_python_exact_match(case: ExactMatchCase<'_>) {
+async fn run_otel_exact_match(case: ExactMatchCase<'_>) {
     // The gateway forwards to the upstream using the credential resolved
     // from the provider's env vars (see
     // `nanogateway-config/builtin/defaults.toml`). We forward whatever
@@ -377,57 +432,56 @@ async fn run_otel_python_exact_match(case: ExactMatchCase<'_>) {
 
     let base_url = gw.url(case.gateway_subpath);
     let client_module = case.client_module.to_owned();
-    let python_cwd = python_dir();
-    let python_only_env: Vec<(String, String)> = case
-        .python_only_env
+    let harness = case.harness;
+    let cwd = harness.cwd();
+    let client_extra_env: Vec<(String, String)> = case
+        .client_extra_env
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
         .collect();
     // Also forward whatever values the harness already forwarded to the
-    // gateway — the Python SDKs sometimes need the same creds (e.g.
+    // gateway — the client SDKs sometimes need the same creds (e.g.
     // `google-genai` reads `GOOGLE_APPLICATION_CREDENTIALS` to resolve
     // ADC for client-side bearer tokens, separately from the gateway's
     // own ADC resolution). Forwarding once on each side keeps the env
     // surface symmetric.
-    let forwarded_for_python = forwarded.clone();
-    let py_output = tokio::task::spawn_blocking(move || {
+    let forwarded_for_client = forwarded.clone();
+    let client_output = tokio::task::spawn_blocking(move || {
         // Invoke the shared runner entrypoint with the named client
-        // module. `current_dir` makes both `_harness` and the client
-        // module importable as top-level packages without any sys.path
-        // manipulation. The runner reads NANOGATEWAY_BASE_URL; other
-        // env-var inputs (model, prompt, auth mode, stream flag) fall
-        // back to per-Client defaults so this helper stays uniform
+        // module. `current_dir` lets the runner resolve sibling modules
+        // and (for TypeScript) a local `node_modules/` without any
+        // sys.path / NODE_PATH munging. The runner reads
+        // `NANOGATEWAY_BASE_URL`; other env-var inputs (model, prompt)
+        // fall back to per-Client defaults so this helper stays uniform
         // across providers.
-        let mut cmd = Command::new("python3");
-        cmd.arg("-m")
-            .arg("_harness.runner")
-            .arg(&client_module)
-            .current_dir(&python_cwd)
-            .env("NANOGATEWAY_BASE_URL", &base_url);
-        for (key, value) in &forwarded_for_python {
+        let mut cmd = harness.runner_command(&client_module);
+        cmd.current_dir(&cwd).env("NANOGATEWAY_BASE_URL", &base_url);
+        for (key, value) in &forwarded_for_client {
             cmd.env(key, value);
         }
-        for (key, value) in &python_only_env {
+        for (key, value) in &client_extra_env {
             cmd.env(key, value);
         }
-        cmd.output().expect("spawn python3")
+        cmd.output()
+            .unwrap_or_else(|err| panic!("spawn {} runner failed: {err}", harness.label()))
     })
     .await
-    .expect("python task panicked");
-    if !py_output.status.success() {
+    .expect("client task panicked");
+    if !client_output.status.success() {
         // Dump the gateway subprocess's captured logs so panics show the
         // server-side context (e.g. why a route 404'd) instead of just the
         // SDK's terse status code.
         let (gw_stdout, gw_stderr) = gw.captured_output();
+        let label = harness.label();
         panic!(
-            "python script failed (status {:?})\n\
-             --- python stdout ---\n{}\n\
-             --- python stderr ---\n{}\n\
+            "{label} script failed (status {:?})\n\
+             --- {label} stdout ---\n{}\n\
+             --- {label} stderr ---\n{}\n\
              --- gateway stdout ---\n{}\n\
              --- gateway stderr ---\n{}",
-            py_output.status,
-            String::from_utf8_lossy(&py_output.stdout),
-            String::from_utf8_lossy(&py_output.stderr),
+            client_output.status,
+            String::from_utf8_lossy(&client_output.stdout),
+            String::from_utf8_lossy(&client_output.stderr),
             gw_stdout.join("\n"),
             gw_stderr.join("\n"),
         );
@@ -546,12 +600,13 @@ async fn test_otel_exact_match_openai_chat() {
     }
   ]
 }"#;
-    run_otel_python_exact_match(ExactMatchCase {
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
         client_module: "openai_chat_simple",
         required_env_vars: &["OPENAI_API_KEY"],
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/openai/v1",
-        python_only_env: &[],
+        client_extra_env: &[],
         extra_masked_attributes: &[],
         expected,
     })
@@ -647,12 +702,13 @@ async fn test_otel_exact_match_anthropic_messages() {
     }
   ]
 }"#;
-    run_otel_python_exact_match(ExactMatchCase {
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
         client_module: "anthropic_messages_simple",
         required_env_vars: &["ANTHROPIC_API_KEY"],
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/anthropic",
-        python_only_env: &[],
+        client_extra_env: &[],
         extra_masked_attributes: &[],
         expected,
     })
@@ -761,7 +817,8 @@ async fn test_otel_exact_match_aws_bedrock_converse() {
     }
   ]
 }"#;
-    run_otel_python_exact_match(ExactMatchCase {
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
         client_module: "aws_bedrock_converse_simple",
         // AWS creds resolve through several sources (env vars, profile,
         // IMDS) — `required_env_vars` would panic if the caller is using
@@ -781,7 +838,7 @@ async fn test_otel_exact_match_aws_bedrock_converse() {
             "HOME",
         ],
         gateway_subpath: "/v1/proxy/aws_bedrock",
-        python_only_env: &[],
+        client_extra_env: &[],
         extra_masked_attributes: &[],
         expected,
     })
@@ -887,12 +944,13 @@ async fn test_otel_exact_match_fireworks_chat() {
     }
   ]
 }"#;
-    run_otel_python_exact_match(ExactMatchCase {
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
         client_module: "fireworks_chat_simple",
         required_env_vars: &["FIREWORKS_API_KEY"],
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/fireworks/inference",
-        python_only_env: &[],
+        client_extra_env: &[],
         // Fireworks' automatic prompt-prefix cache warms across runs, so
         // `gen_ai.usage.cache_read.input_tokens` is non-deterministic on
         // direct live calls (cold-cache reads 0; a follow-up within the
@@ -1039,7 +1097,8 @@ async fn run_gcp_vertex_exact_match(
         input_tokens,
         output_tokens,
     );
-    run_otel_python_exact_match(ExactMatchCase {
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
         client_module: "gcp_vertex_generate_simple",
         // Project id is *not* threaded through env vars: `google-genai`
         // discovers it from ADC's quota project on the Python side, and
@@ -1063,7 +1122,7 @@ async fn run_gcp_vertex_exact_match(
         // it through here rather than via `Client.DEFAULT_MODEL` —
         // global and regional cases target different models. The region
         // is provider-specific and read directly by the Python client.
-        python_only_env: &[("NANOGATEWAY_MODEL", model), ("GCP_VERTEX_REGION", region)],
+        client_extra_env: &[("NANOGATEWAY_MODEL", model), ("GCP_VERTEX_REGION", region)],
         extra_masked_attributes: &[],
         expected: &expected,
     })
@@ -1216,12 +1275,13 @@ async fn test_otel_exact_match_together_chat() {
     }
   ]
 }"#;
-    run_otel_python_exact_match(ExactMatchCase {
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
         client_module: "together_chat_simple",
         required_env_vars: &["TOGETHER_API_KEY"],
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/together/v1",
-        python_only_env: &[],
+        client_extra_env: &[],
         extra_masked_attributes: &[],
         expected,
     })
@@ -1325,14 +1385,15 @@ async fn test_otel_exact_match_baseten_chat() {
     }
   ]
 }"#;
-    run_otel_python_exact_match(ExactMatchCase {
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
         client_module: "baseten_chat_simple",
         required_env_vars: &["BASETEN_API_KEY"],
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/baseten/v1",
         extra_masked_attributes: &[],
         expected,
-        python_only_env: &[],
+        client_extra_env: &[],
     })
     .await;
 }
@@ -1446,12 +1507,122 @@ async fn test_otel_exact_match_openrouter_chat() {
     }
   ]
 }"#;
-    run_otel_python_exact_match(ExactMatchCase {
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
         client_module: "openrouter_chat_simple",
         required_env_vars: &["OPENROUTER_API_KEY"],
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/openrouter/api/v1",
-        python_only_env: &[],
+        client_extra_env: &[],
+        extra_masked_attributes: &[],
+        expected,
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_otel_exact_match_openai_chat_langchain() {
+    // Same gateway path as `test_otel_exact_match_openai_chat`, but the
+    // SDK is `@langchain/openai`'s `ChatOpenAI` (driven from
+    // `tests/e2e/typescript/openai_chat_langchain.ts`) rather than the
+    // Python `openai` package. LangChain wraps OpenAI's official Node
+    // SDK under the hood, so the on-the-wire request is the same
+    // `POST /chat/completions` JSON body — with the same prompt at
+    // `temperature=0` and `max_tokens=64`, the gateway's captured
+    // spans should match the Python OpenAI test byte-for-byte aside
+    // from the redacted `gen_ai.response.id`.
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.instance.id": "<REDACTED>",
+          "service.name": "nanogateway-otel-e2e",
+          "service.version": "0.0.0",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.31.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway-otel",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/openai",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "nanogateway_otel::middleware",
+                "http.request.method": "POST",
+                "http.response.status_code": "200",
+                "http.route": "/v1/proxy/openai",
+                "idle_ns": "<REDACTED>",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1",
+                "target": "nanogateway",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/openai/v1/chat/completions",
+                "url.query": "",
+                "url.scheme": "http",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "nanogateway/src/upstream.rs",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello from the exact-match test.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello! How can I assist you today?\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "openai",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "gpt-4o-mini",
+                    "gen_ai.request.stream": false,
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "gpt-4o-mini-2024-07-18",
+                    "gen_ai.usage.cache_read.input_tokens": 0,
+                    "gen_ai.usage.input_tokens": 14,
+                    "gen_ai.usage.output_tokens": 9,
+                    "gen_ai.usage.reasoning.output_tokens": 0,
+                    "http.request.method": "POST",
+                    "http.response.status_code": "200",
+                    "idle_ns": "<REDACTED>",
+                    "server.address": "api.openai.com",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::TypeScript,
+        client_module: "openai_chat_langchain",
+        required_env_vars: &["OPENAI_API_KEY"],
+        optional_env_vars: &[],
+        gateway_subpath: "/v1/proxy/openai/v1",
+        client_extra_env: &[],
         extra_masked_attributes: &[],
         expected,
     })
