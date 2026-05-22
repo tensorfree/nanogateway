@@ -47,7 +47,7 @@ use nanogateway_cache::CacheEntry;
 use nanogateway_config::{ProviderConfig, ResolvedCredentialKind, is_route_allowed};
 use nanogateway_otel::{
     CapturedBody, Fallible, ParseSide, ResponseParser, UNKNOWN_OPERATION, finish_parse_errors,
-    has_request_parser, inject_traceparent, inner_span_name, is_content_suppressed,
+    has_request_parser, inject_traceparent, inner_span_name, is_content_suppressed_in,
     operation_name_for, parse_request_for, parse_server_address, parse_server_port,
     provider_name_for, report_fallible, report_fallible_redact_blobs, response_parser_for,
     streaming_response_parser_for, tee_stream, unmapped_span_name,
@@ -160,6 +160,13 @@ pub struct UpstreamAttempt {
     /// Rate-limit ticket acquired in phase 1's pre-check. Threaded
     /// through to the post-flight `post_consume` task in phase 2.
     rate_limit_ticket: Option<rate_limiting::TicketHandle>,
+    /// §10.1 capture-content opt-out: snapshot of
+    /// `is_content_suppressed_in(&parts.extensions)` taken in phase 1.
+    /// Threaded through phase 2 so the spawned response-parse task — which
+    /// runs after the request handler has returned and no longer has
+    /// access to `parts` — can gate `gen_ai.output.messages` on the same
+    /// flag the request side used for `gen_ai.input.messages`.
+    suppress_content: bool,
     /// Cache state acquired in phase 1. `Eligible` when the lookup decided
     /// the response is cacheable and the request missed (so phase 2 should
     /// populate the cache on a clean 2XX); `NotCacheable` when caching was
@@ -436,14 +443,20 @@ pub async fn send_attempt(
     // Run when a parser exists for the matched route AND the body parsed
     // upstream into a `Value`. Recorded onto the span before the cache
     // lookup so cache hits and misses emit the same request-side
-    // attributes (`gen_ai.request.model`, sampling params, etc.).
+    // attributes (`gen_ai.request.model`, sampling params, etc.). Sampling
+    // parameters and `gen_ai.request.model` (body-extracted) always land
+    // on the span; content fields (`gen_ai.input.messages`,
+    // `gen_ai.system_instructions`, `gen_ai.tool.definitions`) gate on
+    // the §10.1 capture-content opt-out marker the middleware may have
+    // attached to `parts.extensions`.
+    let suppress_content = is_content_suppressed_in(&parts.extensions);
     if let Some(idx) = matched_special_route_index
         && let Some(parsed) = parsed_body.as_ref()
     {
         let route = &provider.special_routes[idx];
         if has_request_parser(route) {
             let loose = parse_request_for(route, parts, parsed);
-            record_request_parts(&inner_span, &loose);
+            record_request_parts(&inner_span, &loose, suppress_content);
         }
     }
 
@@ -647,6 +660,7 @@ pub async fn send_attempt(
         provider_name: provider_name.to_owned(),
         matched_special_route_index,
         rate_limit_ticket,
+        suppress_content,
         cache_state,
     })))
 }
@@ -672,6 +686,7 @@ pub async fn commit_attempt(
         provider_name,
         matched_special_route_index,
         rate_limit_ticket,
+        suppress_content,
         cache_state,
     } = attempt;
 
@@ -768,7 +783,12 @@ pub async fn commit_attempt(
                         };
                         cache::store(cache_runtime.clone(), key, entry).await;
                     }
-                    let usage = record_captured_response(&parse_span, captured, response_parser);
+                    let usage = record_captured_response(
+                        &parse_span,
+                        captured,
+                        response_parser,
+                        suppress_content,
+                    );
                     rate_limiting::post_consume(rate_limit_ticket, usage).await;
                 }
                 // Sender dropped without firing is unreachable —
@@ -850,6 +870,10 @@ pub async fn drain_attempt_into_entry(
         provider_name,
         matched_special_route_index: _,
         rate_limit_ticket,
+        // Drain path doesn't parse the response body, so the opt-out flag
+        // never reaches a content recorder. Discard it explicitly so the
+        // destructure stays exhaustive.
+        suppress_content: _,
         // Non-2xx upstream responses don't get cached, so we can drop
         // the cache state here — even if it was `Eligible`, the
         // commit-time gate would have refused the write.
@@ -942,12 +966,14 @@ fn response_headers_for_envelope(headers: &HeaderMap) -> Vec<(String, String)> {
 
 /// Drain the tee's captured body onto the inner CLIENT span. Records the
 /// disconnect / over-cap markers regardless of parsing outcome; runs the
-/// supplied parser when present; gates content writes on the §10.1
-/// capture-content opt-out marker.
+/// supplied parser when present; gates content writes on `suppress_content`
+/// (the §10.1 capture-content opt-out flag, snapshotted from the request
+/// extensions in phase 1 and threaded through `UpstreamAttempt`).
 fn record_captured_response(
     span: &tracing::Span,
     captured: CapturedBody,
     parser: Option<ResponseParser>,
+    suppress_content: bool,
 ) -> Option<ResponseTokenUsage> {
     // Record both lifecycle markers up front: over-cap and client-
     // disconnect aren't mutually exclusive (the tee can hit cap *and* be
@@ -984,7 +1010,7 @@ fn record_captured_response(
     }
 
     let loose = parser(bytes);
-    record_response_parts(span, &loose);
+    record_response_parts(span, &loose, suppress_content);
     let usage = loose.value.usage();
     let input = token_count(usage.input.as_ref())?;
     let output = token_count(usage.output.as_ref())?;
@@ -1010,10 +1036,12 @@ fn token_count(field: Option<&Fallible<i64>>) -> Option<Option<u64>> {
 }
 
 /// Drain a parsed `Loose<ResponseParts>` onto the inner CLIENT span. Non-
-/// content fields land unconditionally; content fields gate on §10.1.
+/// content fields land unconditionally; content fields gate on
+/// `suppress_content` (§10.1).
 fn record_response_parts(
     span: &tracing::Span,
     loose: &nanogateway_otel::Loose<nanogateway_otel::ResponseParts>,
+    suppress_content: bool,
 ) {
     // `gen_ai.response.model` and `gen_ai.usage.input_tokens` are present on
     // every variant — pull them through the common accessors so we don't
@@ -1050,9 +1078,9 @@ fn record_response_parts(
                 &parts.usage.reasoning,
             );
 
-            // Content field — gated on the §10.1 opt-out marker. Blob
+            // Content field — gated on the §10.1 opt-out flag. Blob
             // payloads are redacted (see request-side comment).
-            if !is_content_suppressed() {
+            if !suppress_content {
                 report_fallible_redact_blobs(span, "gen_ai.output.messages", &parts.messages);
             }
 
@@ -1090,15 +1118,16 @@ fn record_response_parts(
 /// Drain a parsed `Loose<RequestParts>` onto the inner CLIENT span:
 /// sampling/model/format fields land unconditionally; content fields
 /// (`gen_ai.input.messages`, `gen_ai.system_instructions`,
-/// `gen_ai.tool.definitions`) are gated on the §10.1 capture-content
-/// opt-out marker. Parse failures get summarized in
-/// `nanogateway.otel.request_parse_status` /
+/// `gen_ai.tool.definitions`) are gated on `suppress_content` (§10.1
+/// capture-content opt-out, sourced from the request's extensions). Parse
+/// failures get summarized in `nanogateway.otel.request_parse_status` /
 /// `nanogateway.otel.request_parse_error_kind`, and a structured payload
 /// with lazily-attached field names lands in
 /// `nanogateway.otel.request_parse_errors`.
 fn record_request_parts(
     span: &tracing::Span,
     loose: &nanogateway_otel::Loose<nanogateway_otel::RequestParts>,
+    suppress_content: bool,
 ) {
     // `gen_ai.request.model` is present on every variant — record it through
     // the common accessor so we don't have to repeat the call inside each arm.
@@ -1142,12 +1171,12 @@ fn record_request_parts(
             report_fallible(span, "gen_ai.request.choice.count", &parts.choice_count);
             report_fallible(span, "gen_ai.output.type", &parts.output_type);
 
-            // Content fields — gated on the §10.1 opt-out marker.
+            // Content fields — gated on the §10.1 opt-out flag.
             // Blob payloads (base64 image / audio / video) are stripped
             // from `gen_ai.input.messages` / `gen_ai.system_instructions`
             // before recording so multimodal inputs don't bloat (or leak
             // raw bytes into) the OTel export. See `redact_blob_content`.
-            if !is_content_suppressed() {
+            if !suppress_content {
                 report_fallible_redact_blobs(span, "gen_ai.input.messages", &parts.messages);
                 report_fallible_redact_blobs(
                     span,

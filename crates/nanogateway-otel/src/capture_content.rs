@@ -13,19 +13,21 @@
 //!
 //! Implementation: the [`http_trace_middleware`](crate::http_trace_middleware)
 //! checks the header. If present and `false`, it attaches a
-//! [`CaptureContentOptOut`] marker to the OpenTelemetry `Context` of the
-//! request span. Descendants inherit the marker via OTel Context propagation;
-//! the parse-and-record background task arriving in PR 8 calls
-//! [`is_content_suppressed`] before serializing `gen_ai.input.messages` /
+//! [`CaptureContentOptOut`] marker to the request's [`http::Extensions`].
+//! Downstream code (`send_attempt`, the response parse-and-record task)
+//! pulls the marker out of `parts.extensions` and reads it via
+//! [`is_content_suppressed_in`] before serializing `gen_ai.input.messages` /
 //! `gen_ai.output.messages` / `gen_ai.system_instructions` /
-//! `gen_ai.tool.definitions`.
+//! `gen_ai.tool.definitions`. Request extensions stay attached to the
+//! request as it flows through axum, so they're available wherever the
+//! request `Parts` are in scope — no `Context::current()` magic, no
+//! tracing-instrument coupling, and no surprise leak across unrelated
+//! spans that happen to share a context.
 //!
 //! When suppressed, the request still emits a span — non-content attributes
 //! (model, usage, finish_reasons, ids) are recorded — and the span carries
 //! `nanogateway.otel.content_suppressed = true` so operators can grep for
 //! opted-out requests in the trace backend.
-
-use opentelemetry::Context;
 
 /// Inbound-header prefix reserved across the design for nanogateway-driven
 /// OTel controls. v1 uses only [`CAPTURE_CONTENT_HEADER`].
@@ -36,9 +38,9 @@ pub const INBOUND_HEADER_PREFIX: &str = "nanogateway-otel-";
 /// (case-insensitive).
 pub const CAPTURE_CONTENT_HEADER: &str = "nanogateway-otel-capture-content";
 
-/// Marker stored in the OpenTelemetry `Context` when a caller opted out of
-/// content capture. Presence of the marker is the signal; the type is a
-/// unit struct because the override is one-way (no opt-IN).
+/// Marker stored in the request's [`http::Extensions`] when a caller opted
+/// out of content capture. Presence of the marker is the signal; the type
+/// is a unit struct because the override is one-way (no opt-IN).
 #[derive(Debug, Clone, Copy)]
 pub struct CaptureContentOptOut;
 
@@ -56,26 +58,19 @@ pub fn header_opts_out(headers: &http::HeaderMap) -> bool {
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("false"))
 }
 
-/// Attach the [`CaptureContentOptOut`] marker to a parent `Context`.
-/// Returns the new `Context` (Contexts are immutable; `with_value` clones).
-pub fn with_opt_out(parent: Context) -> Context {
-    parent.with_value(CaptureContentOptOut)
+/// Attach the [`CaptureContentOptOut`] marker to a request's extensions.
+/// Idempotent — inserting the same unit-struct type twice leaves a single
+/// marker in place.
+pub fn attach_opt_out(extensions: &mut http::Extensions) {
+    extensions.insert(CaptureContentOptOut);
 }
 
-/// Returns `true` when the marker is present in the current OTel `Context`,
-/// either set on the active span or propagated from an ancestor.
-///
-/// This is the function that PR 8's parse-and-record task will call before
-/// serializing content attributes.
-pub fn is_content_suppressed() -> bool {
-    Context::current().get::<CaptureContentOptOut>().is_some()
-}
-
-/// Same as [`is_content_suppressed`] but operates on a specific `Context`
-/// rather than the current one. Useful for tests and for callers that have
-/// the request context in hand.
-pub fn is_content_suppressed_in(cx: &Context) -> bool {
-    cx.get::<CaptureContentOptOut>().is_some()
+/// Returns `true` when the marker is present in the supplied request
+/// extensions. Callers thread `&Parts.extensions` (or
+/// `&Request.extensions()`) into here from wherever the request is in
+/// scope.
+pub fn is_content_suppressed_in(extensions: &http::Extensions) -> bool {
+    extensions.get::<CaptureContentOptOut>().is_some()
 }
 
 // =============================================================================
@@ -146,14 +141,23 @@ mod tests {
     }
 
     #[test]
-    fn marker_round_trips_through_context() {
-        let cx = with_opt_out(Context::new());
-        assert!(is_content_suppressed_in(&cx));
+    fn marker_round_trips_through_extensions() {
+        let mut ext = http::Extensions::new();
+        attach_opt_out(&mut ext);
+        assert!(is_content_suppressed_in(&ext));
     }
 
     #[test]
-    fn empty_context_is_not_suppressed() {
-        let cx = Context::new();
-        assert!(!is_content_suppressed_in(&cx));
+    fn empty_extensions_not_suppressed() {
+        let ext = http::Extensions::new();
+        assert!(!is_content_suppressed_in(&ext));
+    }
+
+    #[test]
+    fn attach_is_idempotent() {
+        let mut ext = http::Extensions::new();
+        attach_opt_out(&mut ext);
+        attach_opt_out(&mut ext);
+        assert!(is_content_suppressed_in(&ext));
     }
 }

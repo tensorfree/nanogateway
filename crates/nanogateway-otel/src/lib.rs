@@ -34,7 +34,7 @@ pub mod test_collector;
 pub mod tracing_bug;
 
 pub use capture_content::{
-    CAPTURE_CONTENT_HEADER, CaptureContentOptOut, INBOUND_HEADER_PREFIX, is_content_suppressed,
+    CAPTURE_CONTENT_HEADER, CaptureContentOptOut, INBOUND_HEADER_PREFIX, attach_opt_out,
     is_content_suppressed_in,
 };
 pub use extractor::{

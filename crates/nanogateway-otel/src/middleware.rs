@@ -22,10 +22,11 @@
 //!    propagation.
 //! 5. Honors `nanogateway-otel-capture-content: false` (§10.1). When the
 //!    header is present and `false` (case-insensitive), attaches a
-//!    [`crate::capture_content::CaptureContentOptOut`] marker to the OTel
-//!    `Context` so descendants inherit it via Context propagation, and
-//!    records `nanogateway.otel.content_suppressed = true` on the SERVER
-//!    span. Parsers (PR 7+) consult the marker before serializing
+//!    [`crate::capture_content::CaptureContentOptOut`] marker to the
+//!    request's [`http::Extensions`] so downstream code can read it back
+//!    from `parts.extensions`, and records
+//!    `nanogateway.otel.content_suppressed = true` on the SERVER span.
+//!    Parsers (PR 7+) consult the marker before serializing
 //!    `gen_ai.{input,output}.messages` etc. All `nanogateway-otel-*` headers
 //!    are stripped from the request before it reaches the proxy handler so
 //!    these gateway-internal controls never leak to upstream providers.
@@ -36,7 +37,7 @@
 //! Outbound `traceparent` injection onto the upstream `reqwest` request is
 //! the inner CLIENT span's job (PR 5).
 
-use crate::capture_content::{INBOUND_HEADER_PREFIX, header_opts_out, with_opt_out};
+use crate::capture_content::{INBOUND_HEADER_PREFIX, attach_opt_out, header_opts_out};
 use crate::subscriber::InFlightOtelOnlySpan;
 use axum::extract::{Request, State};
 use axum::middleware::Next;
@@ -85,8 +86,13 @@ pub async fn http_trace_middleware(
 
     // §10.1 per-request opt-out: `nanogateway-otel-capture-content: false`
     // suppresses content recording for this request only. One-way — there is
-    // no per-request opt-IN.
+    // no per-request opt-IN. The marker rides on the request's extensions
+    // so downstream code can read it from `parts.extensions` wherever the
+    // request is in scope; no OTel Context plumbing required.
     let suppress_content = header_opts_out(request.headers());
+    if suppress_content {
+        attach_opt_out(request.extensions_mut());
+    }
 
     // Strip the gateway-internal `nanogateway-otel-*` control headers before
     // the request reaches the proxy handler — they are protocol between the
@@ -128,15 +134,12 @@ pub async fn http_trace_middleware(
 
     // Combine the extracted parent context with our InFlightOtelOnlySpan
     // (TaskTracker token) so descendant spans — including any background
-    // task spawned during request handling — inherit the token. When the
-    // caller opted out, also attach `CaptureContentOptOut`; the parse-and-
-    // record task in PR 8 will read it via `is_content_suppressed` before
-    // serializing content attributes.
+    // task spawned during request handling — inherit the token. The
+    // capture-content opt-out is *not* attached to the Context: it rides on
+    // the request's extensions instead, so downstream code reads it from
+    // `parts.extensions` rather than `Context::current()`.
     let token = InFlightOtelOnlySpan(tracker.token());
-    let mut parent = extracted.with_value(token);
-    if suppress_content {
-        parent = with_opt_out(parent);
-    }
+    let parent = extracted.with_value(token);
     // `set_parent` returns a Result on this `tracing` version (presumably
     // future-proofing for fallible parent assignment); ignore — there is no
     // recovery path if it fails, and the span just becomes a root.
