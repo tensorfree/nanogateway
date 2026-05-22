@@ -143,7 +143,14 @@ fn resolve_host_port(id: &str) -> u16 {
         .unwrap_or_else(|| panic!("unparsable `docker port` output: {stdout:?}"))
 }
 
+// `#[ignore]` keeps these out of the default e2e test binary: the rest of
+// the suite runs under `cargo nextest run` (see `Dockerfile.tests`) with no
+// `NANOGATEWAY_DOCKER_IMAGE` in scope, and unconditional inclusion would
+// panic those runs. The dedicated `gateway-image-tests` CI job invokes
+// `cargo test ... -- --ignored docker_image::` to opt in.
+
 #[tokio::test]
+#[ignore = "post-build: requires NANOGATEWAY_DOCKER_IMAGE pointing at a built gateway image"]
 async fn health_endpoint_responds_inside_docker() {
     // `GatewayContainer::start` already polls `/health` and panics on
     // failure; this test is a named gate over the basic boot path
@@ -153,6 +160,7 @@ async fn health_endpoint_responds_inside_docker() {
 }
 
 #[tokio::test]
+#[ignore = "post-build: requires NANOGATEWAY_DOCKER_IMAGE pointing at a built gateway image"]
 async fn proxies_openai_chat_completions_inside_docker() {
     let image = docker_image();
     let api_key = std::env::var("OPENAI_API_KEY").expect("`OPENAI_API_KEY` must be set");

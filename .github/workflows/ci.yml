@@ -101,8 +101,10 @@ jobs:
   gateway-image-tests:
     name: Gateway image e2e tests
     needs: build-gateway-container
-    # Match the `test` job: dependabot PRs don't get secrets.
-    if: ${{ !(github.event_name == 'pull_request' && github.actor == 'dependabot[bot]') }}
+    # Match the `test` job: dependabot PRs don't get secrets. Reads the PR
+    # author from the immutable event payload rather than `github.actor`,
+    # which can be spoofable in some trigger contexts (flagged by zizmor).
+    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]') }}
     runs-on: namespace-profile-tensorzero-1x2
     timeout-minutes: 20
     permissions:
@@ -133,7 +135,7 @@ jobs:
           NANOGATEWAY_DOCKER_IMAGE: nscr.io/igvf4asmf8kri/nanogateway-dev:sha-${{ github.sha }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
         run: |
-          cargo test --test e2e --features e2e_tests -- docker_image::
+          cargo test --test e2e --features e2e_tests -- --ignored docker_image::
 
   check-all-jobs-passed:
     name: Check all jobs passed
