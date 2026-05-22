@@ -17,6 +17,17 @@ RUN cargo build --bin nanogateway --profile ${PROFILE}
 # Cargo puts `dev` builds in `target/debug`; all other profiles go in `target/${PROFILE}`.
 RUN if [ "${PROFILE}" = "dev" ]; then cp -r /src/target/debug /out; else cp -r /src/target/${PROFILE} /out; fi
 
+# Runtime stage MUST stay distroless: no shell on PATH, no package manager.
+# CI enforces this by asserting that `/bin/sh` cannot be invoked
+# (see .github/workflows/build-gateway-container.yml). Note: the busybox
+# binary copied below contains an `sh` applet, but it is only reachable as
+# `/bin/busybox sh` — not as `/bin/sh` — so it does not expose an implicit
+# shell on PATH. When changing the base image, confirm the replacement is
+# distroless and re-run the CI check.
+#
+# Image-size budget: dev builds land around ~250 MiB; release builds around
+# ~120 MiB. Treat a >20% jump from the size printed in CI as a regression
+# and investigate before merging.
 FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
 WORKDIR /app
 COPY --from=builder /out/nanogateway /usr/local/bin/nanogateway
