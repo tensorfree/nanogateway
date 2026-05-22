@@ -43,6 +43,7 @@ use futures_util::StreamExt;
 use http::header::{CONTENT_TYPE, HeaderName};
 use http::request::Parts;
 use nanogateway_aws::sign_request;
+use nanogateway_cache::CacheEntry;
 use nanogateway_config::{ProviderConfig, ResolvedCredentialKind, is_route_allowed};
 use nanogateway_otel::{
     CapturedBody, Fallible, ParseSide, ResponseParser, UNKNOWN_OPERATION, finish_parse_errors,
@@ -57,6 +58,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{Instrument, field};
 
+use crate::cache::{self, CacheDecision};
 use crate::error::{NanogatewayError, RequestEntry};
 use crate::proxy::{AppState, ProviderCredential};
 use crate::rate_limiting;
@@ -158,6 +160,11 @@ pub struct UpstreamAttempt {
     /// Rate-limit ticket acquired in phase 1's pre-check. Threaded
     /// through to the post-flight `post_consume` task in phase 2.
     rate_limit_ticket: Option<rate_limiting::TicketHandle>,
+    /// Cache state acquired in phase 1. `Eligible` when the lookup decided
+    /// the response is cacheable and the request missed (so phase 2 should
+    /// populate the cache on a clean 2XX); `NotCacheable` when caching was
+    /// skipped, bypassed, or the lookup hit an error.
+    cache_state: AttemptCacheState,
 }
 
 impl UpstreamAttempt {
@@ -165,6 +172,37 @@ impl UpstreamAttempt {
     pub fn status(&self) -> StatusCode {
         self.status
     }
+}
+
+/// Cache state threaded from phase 1 into phase 2 of an upstream attempt.
+/// Drives whether phase 2 populates the cache from the captured response
+/// body:
+/// - `Eligible`: route is in the cache allowlist and the request missed
+///   the cache. Phase 2 writes the response body to Valkey if it's a
+///   clean 2XX.
+/// - `NotCacheable`: caching is off globally, the client opted out with
+///   `nanogateway-disable-caching: 1`, the route isn't in the allowlist,
+///   or the lookup errored. Phase 2 skips the write.
+#[derive(Debug, Clone)]
+pub enum AttemptCacheState {
+    Eligible { key: String },
+    NotCacheable,
+}
+
+/// Outcome of phase 1 ([`send_attempt`]).
+///
+/// A cache hit produces a fully-formed [`Response`](axum::response::Response)
+/// inside [`SendOutcome::Cached`]; callers forward it directly without going
+/// through `commit_attempt`. A miss / skip produces [`SendOutcome::Live`]
+/// holding the live upstream response so phase 2 can stream it through.
+///
+/// `Live` is boxed to keep the enum compact: `UpstreamAttempt` carries the
+/// upstream stream wrapper, an OTel span, and a cloned `HeaderMap`, while
+/// the cached variant is a thin `axum::Response`. Without the box,
+/// `clippy::large_enum_variant` trips on the size disparity.
+pub enum SendOutcome {
+    Live(Box<UpstreamAttempt>),
+    Cached(axum::response::Response),
 }
 
 /// Failure modes of phase 1 ([`send_attempt`]).
@@ -211,7 +249,7 @@ pub async fn send_once(
     parts: &Parts,
 ) -> Result<axum::response::Response, NanogatewayError> {
     let provider_name = attempt.provider_name.to_owned();
-    let upstream = send_attempt(state, provider, credential, attempt, parts)
+    let outcome = send_attempt(state, provider, credential, attempt, parts)
         .await
         .map_err(|e| match e {
             SendError::Network(msg) => NanogatewayError::UpstreamEnvelope {
@@ -221,7 +259,10 @@ pub async fn send_once(
             },
             SendError::Internal(err) => err,
         })?;
-    commit_attempt(state, upstream).await
+    match outcome {
+        SendOutcome::Cached(response) => Ok(response),
+        SendOutcome::Live(upstream) => commit_attempt(state, *upstream).await,
+    }
 }
 
 /// Build a [`RequestEntry`] for an attempt that never received an upstream
@@ -250,7 +291,7 @@ pub async fn send_attempt(
     credential: Option<&ProviderCredential>,
     attempt: ResolvedAttempt<'_>,
     parts: &Parts,
-) -> Result<UpstreamAttempt, SendError> {
+) -> Result<SendOutcome, SendError> {
     let ResolvedAttempt {
         provider_name,
         matched_special_route_index,
@@ -271,9 +312,11 @@ pub async fn send_attempt(
     // inherits this gate for free. Do NOT move this back into the per-surface
     // handlers — that's how the gateway-surface bypass slipped in.
     //
-    // The gate runs *before* the rate-limit pre-check below so a request
-    // that's policy-denied doesn't debit any `requests_per_X` bucket — there
-    // is no refund path on the `Ticket` once `pre_check` consumes it, so the
+    // The gate runs *before* the cache lookup AND the rate-limit pre-check
+    // below so a request that's policy-denied doesn't serve a cached
+    // response (the operator may have flipped a denylist since the entry
+    // was written) or debit any `requests_per_X` bucket — there is no
+    // refund path on the `Ticket` once `pre_check` consumes it, so the
     // ordering here is load-bearing.
     if !is_route_allowed(
         &parts.method,
@@ -286,6 +329,175 @@ pub async fn send_attempt(
             route: path_for_route_check,
         }));
     }
+
+    let method = &parts.method;
+    let headers = &parts.headers;
+
+    let scheme = if provider.use_tls { "https" } else { "http" };
+    let upstream_url = format!("{scheme}://{hostname}{downstream_path}");
+
+    // Build upstream headers: start with downstream headers (filtered), then override
+    // with credential headers. Using a HeaderMap ensures insert() replaces, not appends.
+    //
+    // We intentionally do NOT insert a `host` header — `filter_proxy_headers` strips it,
+    // and reqwest derives `Host` (HTTP/1.1) or `:authority` (HTTP/2) from the request URL.
+    // Setting `host` explicitly conflicts with `:authority` over HTTP/2 and some upstreams
+    // (notably Google's) respond with PROTOCOL_ERROR.
+    let mut upstream_headers = filter_proxy_headers(
+        headers,
+        strip_auth_headers_for(state.config.auth.required, credential),
+    );
+
+    // ---- Inner CLIENT span (§8.2) -----------------------------------------
+    // Built before credential injection — and before the cache lookup —
+    // so a cache hit can record `nanogateway.cache.hit = true` on the
+    // same span shape that misses use. The upstream `.send()` future
+    // below is `.instrument(...)`-wrapped against this span, completing
+    // the inbound→outbound trace chain on the miss path; on the hit
+    // path no instrumented future runs but the span is still emitted.
+    let gen_ai_provider_name =
+        provider_name_for(provider_name, provider.otel_provider_name.as_deref());
+    let (operation_name, url_extracted_model) = match matched_special_route_index {
+        Some(idx) => {
+            let route = &provider.special_routes[idx];
+            let model = route.check_model_in_url(&path_for_route_check);
+            (operation_name_for(route), model)
+        }
+        None => (UNKNOWN_OPERATION, None),
+    };
+    let span_name = if matched_special_route_index.is_some() {
+        inner_span_name(operation_name, url_extracted_model)
+    } else {
+        unmapped_span_name(method.as_str(), provider_name)
+    };
+    // `server.address` strips an optional port from the (potentially
+    // AWS-rewritten) hostname; `server.port` derives from the URL or the
+    // scheme default. Both helpers honor bracketed IPv6 literals so a
+    // `[::1]:8080` upstream records `server.address = "::1"` /
+    // `server.port = 8080` rather than corrupted values.
+    let server_address = parse_server_address(&hostname);
+    let server_port = port_for(scheme, &hostname);
+
+    let inner_span = tracing::info_span!(
+        target: "nanogateway",
+        "inference",
+        otel.kind = "client",
+        otel.name = %span_name,
+        otel.status_code = field::Empty,
+        gen_ai.provider.name = %gen_ai_provider_name,
+        gen_ai.operation.name = %operation_name,
+        gen_ai.conversation.id = field::Empty,
+        gen_ai.request.model = field::Empty,
+        gen_ai.request.stream = field::Empty,
+        gen_ai.request.seed = field::Empty,
+        gen_ai.request.temperature = field::Empty,
+        gen_ai.request.top_p = field::Empty,
+        gen_ai.request.top_k = field::Empty,
+        gen_ai.request.max_tokens = field::Empty,
+        gen_ai.request.frequency_penalty = field::Empty,
+        gen_ai.request.presence_penalty = field::Empty,
+        gen_ai.request.stop_sequences = field::Empty,
+        gen_ai.request.encoding_formats = field::Empty,
+        gen_ai.request.choice.count = field::Empty,
+        gen_ai.output.type = field::Empty,
+        gen_ai.input.messages = field::Empty,
+        gen_ai.system_instructions = field::Empty,
+        gen_ai.tool.definitions = field::Empty,
+        gen_ai.output.messages = field::Empty,
+        gen_ai.response.id = field::Empty,
+        gen_ai.response.model = field::Empty,
+        gen_ai.response.finish_reasons = field::Empty,
+        gen_ai.usage.input_tokens = field::Empty,
+        gen_ai.usage.output_tokens = field::Empty,
+        gen_ai.usage.cache_creation.input_tokens = field::Empty,
+        gen_ai.usage.cache_read.input_tokens = field::Empty,
+        gen_ai.usage.reasoning.output_tokens = field::Empty,
+        nanogateway.otel.request_parse_status = field::Empty,
+        nanogateway.otel.request_parse_error_kind = field::Empty,
+        nanogateway.otel.request_parse_errors = field::Empty,
+        nanogateway.otel.response_parse_status = field::Empty,
+        nanogateway.otel.response_parse_error_kind = field::Empty,
+        nanogateway.otel.response_parse_errors = field::Empty,
+        nanogateway.otel.body_dropped = field::Empty,
+        nanogateway.otel.client_disconnected = field::Empty,
+        nanogateway.otel.response_stream_error = field::Empty,
+        nanogateway.cache.hit = field::Empty,
+        server.address = %server_address,
+        server.port = server_port,
+        http.request.method = %method,
+        http.response.status_code = field::Empty,
+        error.type = field::Empty,
+    );
+    if let Some(model) = url_extracted_model {
+        inner_span.record("gen_ai.request.model", model);
+    }
+
+    // ---- Request-body parsing (§6, §13) -----------------------------------
+    // Run when a parser exists for the matched route AND the body parsed
+    // upstream into a `Value`. Recorded onto the span before the cache
+    // lookup so cache hits and misses emit the same request-side
+    // attributes (`gen_ai.request.model`, sampling params, etc.).
+    if let Some(idx) = matched_special_route_index
+        && let Some(parsed) = parsed_body.as_ref()
+    {
+        let route = &provider.special_routes[idx];
+        if has_request_parser(route) {
+            let loose = parse_request_for(route, parts, parsed);
+            record_request_parts(&inner_span, &loose);
+        }
+    }
+
+    // ---- Cache lookup (pre-rate-limit, pre-credential-injection) ---------
+    // The cache key hashes the *filtered* outbound headers + URL + body.
+    // We compute it before credential injection so cache hits avoid the
+    // AWS signing roundtrip entirely and so the gateway-injected bearer
+    // (provider-constant for a given credential) doesn't enter the key.
+    // In the default configuration this matters for `authorization`:
+    // `filter_proxy_headers` has already stripped the inbound copy via
+    // `strip_auth_headers_for`, and the gateway credential lands *after*
+    // this point, so `authorization` is absent at key-build time and the
+    // key is naturally caller-agnostic. In BYO-key mode the inbound
+    // `authorization` (and `x-api-key` / `x-goog-api-key` / `api-key`)
+    // passes through, enters the key, and keeps tenants from sharing
+    // cache entries. SigV4-specific headers (`x-amz-date` and friends)
+    // are on the cache-key denylist so the key stays stable across the
+    // timestamps a signer would otherwise inject.
+    let cache_kind = matched_special_route_index.map(|idx| provider.special_routes[idx].kind());
+    // `build_key` runs only after `lookup`'s cheap eligibility checks pass.
+    // In the default cache-off deployment this avoids hashing the request
+    // body and sorting headers on every request — work that would otherwise
+    // be wasted when the decision is `Skip`.
+    let cache_decision = cache::lookup(state.cache.as_ref(), cache_kind, &parts.headers, || {
+        cache::build_key(method, &upstream_url, &upstream_headers, &body)
+    })
+    .await;
+
+    // Cache hit: short-circuit *before* rate-limit pre-check and *before*
+    // any credential / signing work. A hit doesn't burn upstream tokens, so
+    // it can't debit `requests_per_X` or `tokens_per_X` buckets.
+    if let CacheDecision::Hit(entry) = cache_decision {
+        inner_span.record("nanogateway.cache.hit", true);
+        inner_span.record("http.response.status_code", entry.status);
+        return Ok(SendOutcome::Cached(cache::response_from_hit(entry)));
+    }
+
+    let cache_state = match cache_decision {
+        CacheDecision::Miss {
+            key,
+            should_store: true,
+        } => AttemptCacheState::Eligible { key },
+        CacheDecision::Miss {
+            should_store: false,
+            ..
+        }
+        | CacheDecision::Error
+        | CacheDecision::Skip => AttemptCacheState::NotCacheable,
+        // `Hit` is handled by the `if let` above; the matcher is
+        // exhaustive so a new `CacheDecision` variant would force a
+        // compile error here. Falling back to `NotCacheable` keeps the
+        // workspace's `panic`/`unreachable` lints happy.
+        CacheDecision::Hit(_) => AttemptCacheState::NotCacheable,
+    };
 
     // Rate-limit pre-check — atomic consume across every matching
     // `requests_per_X` bucket plus a balance check on every matching
@@ -307,24 +519,6 @@ pub async fn send_attempt(
     )
     .await
     .map_err(NanogatewayError::from)?;
-
-    let method = &parts.method;
-    let headers = &parts.headers;
-
-    let scheme = if provider.use_tls { "https" } else { "http" };
-    let upstream_url = format!("{scheme}://{hostname}{downstream_path}");
-
-    // Build upstream headers: start with downstream headers (filtered), then override
-    // with credential headers. Using a HeaderMap ensures insert() replaces, not appends.
-    //
-    // We intentionally do NOT insert a `host` header — `filter_proxy_headers` strips it,
-    // and reqwest derives `Host` (HTTP/1.1) or `:authority` (HTTP/2) from the request URL.
-    // Setting `host` explicitly conflicts with `:authority` over HTTP/2 and some upstreams
-    // (notably Google's) respond with PROTOCOL_ERROR.
-    let mut upstream_headers = filter_proxy_headers(
-        headers,
-        strip_auth_headers_for(state.config.auth.required, credential),
-    );
 
     // Inject credential (insert overrides any matching downstream header).
     match credential {
@@ -413,104 +607,6 @@ pub async fn send_attempt(
         None => {}
     }
 
-    // ---- Inner CLIENT span (§8.2) -----------------------------------------
-    // Built after credentials are resolved so config errors don't leak into
-    // the inference-span timeline. Wraps the upstream `.send()` future via
-    // `.instrument(...)` so the OTel context the propagator injects is this
-    // span's, completing the inbound→outbound trace chain (§9).
-    let gen_ai_provider_name =
-        provider_name_for(provider_name, provider.otel_provider_name.as_deref());
-    let (operation_name, url_extracted_model) = match matched_special_route_index {
-        Some(idx) => {
-            let route = &provider.special_routes[idx];
-            let model = route.check_model_in_url(&path_for_route_check);
-            (operation_name_for(route), model)
-        }
-        None => (UNKNOWN_OPERATION, None),
-    };
-    let span_name = if matched_special_route_index.is_some() {
-        inner_span_name(operation_name, url_extracted_model)
-    } else {
-        unmapped_span_name(method.as_str(), provider_name)
-    };
-    // `server.address` strips an optional port from the (potentially
-    // AWS-rewritten) hostname; `server.port` derives from the URL or the
-    // scheme default. Both helpers honor bracketed IPv6 literals so a
-    // `[::1]:8080` upstream records `server.address = "::1"` /
-    // `server.port = 8080` rather than corrupted values.
-    let server_address = parse_server_address(&hostname);
-    let server_port = port_for(scheme, &hostname);
-
-    let inner_span = tracing::info_span!(
-        target: "nanogateway",
-        "inference",
-        otel.kind = "client",
-        otel.name = %span_name,
-        otel.status_code = field::Empty,
-        gen_ai.provider.name = %gen_ai_provider_name,
-        gen_ai.operation.name = %operation_name,
-        gen_ai.conversation.id = field::Empty,
-        gen_ai.request.model = field::Empty,
-        gen_ai.request.stream = field::Empty,
-        gen_ai.request.seed = field::Empty,
-        gen_ai.request.temperature = field::Empty,
-        gen_ai.request.top_p = field::Empty,
-        gen_ai.request.top_k = field::Empty,
-        gen_ai.request.max_tokens = field::Empty,
-        gen_ai.request.frequency_penalty = field::Empty,
-        gen_ai.request.presence_penalty = field::Empty,
-        gen_ai.request.stop_sequences = field::Empty,
-        gen_ai.request.encoding_formats = field::Empty,
-        gen_ai.request.choice.count = field::Empty,
-        gen_ai.output.type = field::Empty,
-        gen_ai.input.messages = field::Empty,
-        gen_ai.system_instructions = field::Empty,
-        gen_ai.tool.definitions = field::Empty,
-        gen_ai.output.messages = field::Empty,
-        gen_ai.response.id = field::Empty,
-        gen_ai.response.model = field::Empty,
-        gen_ai.response.finish_reasons = field::Empty,
-        gen_ai.usage.input_tokens = field::Empty,
-        gen_ai.usage.output_tokens = field::Empty,
-        gen_ai.usage.cache_creation.input_tokens = field::Empty,
-        gen_ai.usage.cache_read.input_tokens = field::Empty,
-        gen_ai.usage.reasoning.output_tokens = field::Empty,
-        nanogateway.otel.request_parse_status = field::Empty,
-        nanogateway.otel.request_parse_error_kind = field::Empty,
-        nanogateway.otel.request_parse_errors = field::Empty,
-        nanogateway.otel.response_parse_status = field::Empty,
-        nanogateway.otel.response_parse_error_kind = field::Empty,
-        nanogateway.otel.response_parse_errors = field::Empty,
-        nanogateway.otel.body_dropped = field::Empty,
-        nanogateway.otel.client_disconnected = field::Empty,
-        nanogateway.otel.response_stream_error = field::Empty,
-        server.address = %server_address,
-        server.port = server_port,
-        http.request.method = %method,
-        http.response.status_code = field::Empty,
-        error.type = field::Empty,
-    );
-    if let Some(model) = url_extracted_model {
-        inner_span.record("gen_ai.request.model", model);
-    }
-
-    // ---- Request-body parsing (§6, §13) -----------------------------------
-    // Run when a parser exists for the matched route AND the body parsed
-    // upstream into a `Value`. Sampling parameters and
-    // `gen_ai.request.model` (body-extracted) always land on the span;
-    // content fields (`gen_ai.input.messages`, `gen_ai.system_instructions`,
-    // `gen_ai.tool.definitions`) gate on the §10.1 capture-content opt-out
-    // marker the middleware may have attached.
-    if let Some(idx) = matched_special_route_index
-        && let Some(parsed) = parsed_body.as_ref()
-    {
-        let route = &provider.special_routes[idx];
-        if has_request_parser(route) {
-            let loose = parse_request_for(route, parts, parsed);
-            record_request_parts(&inner_span, &loose);
-        }
-    }
-
     // Inject this span's OTel context as the outbound `traceparent`. When
     // OTel is disabled the propagator is unregistered and this is a no-op
     // (§9). When enabled, the upstream provider — if also OTel-instrumented —
@@ -543,7 +639,7 @@ pub async fn send_attempt(
     }
     let resp_headers = upstream_resp.headers().clone();
 
-    Ok(UpstreamAttempt {
+    Ok(SendOutcome::Live(Box::new(UpstreamAttempt {
         status,
         upstream_resp,
         inner_span,
@@ -551,7 +647,8 @@ pub async fn send_attempt(
         provider_name: provider_name.to_owned(),
         matched_special_route_index,
         rate_limit_ticket,
-    })
+        cache_state,
+    })))
 }
 
 /// Phase 2 — given an [`UpstreamAttempt`], set up the response-body tee +
@@ -575,6 +672,7 @@ pub async fn commit_attempt(
         provider_name,
         matched_special_route_index,
         rate_limit_ticket,
+        cache_state,
     } = attempt;
 
     let Some(provider) = state.config.providers.get(provider_name.as_str()) else {
@@ -624,45 +722,76 @@ pub async fn commit_attempt(
         }
     });
 
-    let response_body = match response_parser {
-        Some(parser) => {
-            let (forwarded, captured_rx) = tee_stream(resp_body, RESPONSE_BODY_CAP_BYTES);
-            // Spawn the parse-and-record task. Holds a clone of
-            // `inner_span` so it can record on the span after the request
-            // handler has returned; `Instrument` propagates the OTel
-            // Context (and therefore the `InFlightOtelOnlySpan` token
-            // from §11.3) so graceful shutdown waits for this task to
-            // drain before flushing the exporter.
-            let parse_span = inner_span.clone();
-            tokio::spawn(
-                async move {
-                    if let Ok(captured) = captured_rx.await {
-                        let usage = record_captured_response(&parse_span, captured, Some(parser));
-                        rate_limiting::post_consume(rate_limit_ticket, usage).await;
+    // Tee the response body whenever EITHER the OTel parser will consume it
+    // OR the inference cache wants to capture it for later replay. The
+    // existing `record_captured_response` path stays unchanged; the spawned
+    // task additionally `store`s the captured bytes into the cache when the
+    // response is 2XX-clean and the request entered `commit_attempt` with
+    // `cache_state = Eligible`.
+    let cache_key_for_store = match &cache_state {
+        AttemptCacheState::Eligible { key } => Some(key.clone()),
+        AttemptCacheState::NotCacheable => None,
+    };
+    let cache_runtime = state.cache.clone();
+    let cached_resp_headers = resp_headers.clone();
+    let needs_tee = response_parser.is_some() || cache_key_for_store.is_some();
+
+    let response_body = if needs_tee {
+        let (forwarded, captured_rx) = tee_stream(resp_body, RESPONSE_BODY_CAP_BYTES);
+        // Spawn the parse-and-record task. Holds a clone of
+        // `inner_span` so it can record on the span after the request
+        // handler has returned; `Instrument` propagates the OTel
+        // Context (and therefore the `InFlightOtelOnlySpan` token
+        // from §11.3) so graceful shutdown waits for this task to
+        // drain before flushing the exporter.
+        let parse_span = inner_span.clone();
+        tokio::spawn(
+            async move {
+                if let Ok(captured) = captured_rx.await {
+                    // Cache write happens *before* `record_captured_response`
+                    // moves `captured`. The cacheability gate is the same as
+                    // for the OTel parse: a 2xx that finished cleanly with
+                    // a buffered body under the cap. Streaming SSE works
+                    // here too — `tee_stream` accumulates every chunk and
+                    // we replay the same bytes on a hit, which the client
+                    // can re-stream verbatim.
+                    if let Some(key) = cache_key_for_store
+                        && status.is_success()
+                        && !captured.was_dropped()
+                        && !captured.client_disconnected()
+                        && captured.upstream_error().is_none()
+                    {
+                        let entry = CacheEntry {
+                            status: status.as_u16(),
+                            headers: cache_entry_headers(&cached_resp_headers),
+                            body: captured.bytes().to_vec(),
+                        };
+                        cache::store(cache_runtime.clone(), key, entry).await;
                     }
-                    // Sender dropped without firing is unreachable —
-                    // TeeStream::Drop fires unconditionally. If it
-                    // happens, leave the span as-is.
+                    let usage = record_captured_response(&parse_span, captured, response_parser);
+                    rate_limiting::post_consume(rate_limit_ticket, usage).await;
                 }
-                .instrument(inner_span.clone()),
-            );
-            Body::from_stream(forwarded)
-        }
-        None => {
-            // No response parser → we can't extract token usage. Surface
-            // any tokens_per_X reservation via `post_consume`'s skipped-no-
-            // usage metric + warn (a no-op when the ticket has no token
-            // borrows, so requests-only rules stay silent). Without this
-            // the ticket falls out of scope and the bucket is never
-            // debited.
-            tokio::spawn(
-                async move {
-                    rate_limiting::post_consume(rate_limit_ticket, None).await;
-                }
-                .instrument(inner_span.clone()),
-            );
-            Body::from_stream(resp_body)
-        }
+                // Sender dropped without firing is unreachable —
+                // TeeStream::Drop fires unconditionally. If it
+                // happens, leave the span as-is.
+            }
+            .instrument(inner_span.clone()),
+        );
+        Body::from_stream(forwarded)
+    } else {
+        // No response parser AND not cacheable → we can't extract token
+        // usage and we won't populate the cache. Surface any
+        // tokens_per_X reservation via `post_consume`'s skipped-no-usage
+        // metric + warn (a no-op when the ticket has no token borrows,
+        // so requests-only rules stay silent). Without this the ticket
+        // falls out of scope and the bucket is never debited.
+        tokio::spawn(
+            async move {
+                rate_limiting::post_consume(rate_limit_ticket, None).await;
+            }
+            .instrument(inner_span.clone()),
+        );
+        Body::from_stream(resp_body)
     };
 
     let filtered_resp_headers = filter_proxy_headers(&resp_headers, &[]);
@@ -673,6 +802,20 @@ pub async fn commit_attempt(
     response
         .body(response_body)
         .map_err(|_| NanogatewayError::ResponseBuildFailed)
+}
+
+/// Filter and serialize the upstream response headers into the
+/// `Vec<(String, Vec<u8>)>` shape that [`CacheEntry`] uses. Strips
+/// hop-by-hop headers and any header whose value would not round-trip
+/// through the cache safely (multi-byte / non-UTF8 values are preserved
+/// as bytes).
+fn cache_entry_headers(headers: &HeaderMap) -> Vec<(String, Vec<u8>)> {
+    let filtered = filter_proxy_headers(headers, &[]);
+    let mut out = Vec::with_capacity(filtered.len());
+    for (name, value) in &filtered {
+        out.push((name.as_str().to_owned(), value.as_bytes().to_vec()));
+    }
+    out
 }
 
 /// Derive `server.port` for the inner CLIENT span: the explicit port if the
@@ -707,6 +850,10 @@ pub async fn drain_attempt_into_entry(
         provider_name,
         matched_special_route_index: _,
         rate_limit_ticket,
+        // Non-2xx upstream responses don't get cached, so we can drop
+        // the cache state here — even if it was `Eligible`, the
+        // commit-time gate would have refused the write.
+        cache_state: _,
     } = attempt;
 
     let response_headers = response_headers_for_envelope(&resp_headers);
@@ -1102,6 +1249,11 @@ const PROXY_SKIP_HEADERS: &[&str] = &[
     "trailer",
     "transfer-encoding",
     "upgrade",
+    // Inbound-only gateway control header (see `crate::cache::DISABLE_HEADER`).
+    // Stripped here so a bypass request never advertises the gateway's
+    // control-plane intent to the provider; some upstreams reject unknown
+    // headers.
+    "nanogateway-disable-caching",
 ];
 
 /// Auth-bearing headers used by mainstream LLM providers. By default these are
@@ -1240,6 +1392,18 @@ mod tests {
         let filtered = filter_proxy_headers(&headers, &[]);
         assert_eq!(filtered.get("authorization").unwrap(), "Bearer client-key");
         assert_eq!(filtered.get("x-api-key").unwrap(), "client-anthropic-key");
+        assert_eq!(filtered.get("content-type").unwrap(), "application/json");
+    }
+
+    #[test]
+    fn test_filter_proxy_headers_strips_cache_bypass_header() {
+        let headers = header_map(&[
+            ("nanogateway-disable-caching", "1"),
+            ("content-type", "application/json"),
+        ]);
+        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
+        // Inbound-only control header must not leak to the upstream provider.
+        assert!(filtered.get("nanogateway-disable-caching").is_none());
         assert_eq!(filtered.get("content-type").unwrap(), "application/json");
     }
 

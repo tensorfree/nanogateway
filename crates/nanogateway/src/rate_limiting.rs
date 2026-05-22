@@ -22,80 +22,51 @@ use axum::body::Body;
 use http::StatusCode;
 use http::header::CONTENT_TYPE;
 use metrics::counter;
-use nanogateway_config::env::valkey::{COMMAND_TIMEOUT_MS, POOL_SIZE, URL};
-use nanogateway_config::{EnvKey, EnvSource, RateLimitingConfig};
-use nanogateway_rate_limiting::backend::BackendError;
-use nanogateway_rate_limiting::backend::valkey::{ValkeyBackend, ValkeyConnectOptions};
+use nanogateway_config::RateLimitingConfig;
+use nanogateway_rate_limiting::backend::valkey::ValkeyBackend;
 use nanogateway_rate_limiting::{
     Authenticated, RateLimitError, RateLimitManager, RequestContext, ResponseTokenUsage, Ticket,
 };
 use thiserror::Error;
 
-const DEFAULT_POOL_SIZE: u32 = 10;
-const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 250;
+use crate::valkey::SharedValkey;
 
 /// Live manager handle, shared with [`crate::proxy::AppState`].
 pub type RateLimitRuntime = Arc<RateLimitManager<ValkeyBackend>>;
 
 #[derive(Debug, Error)]
 pub enum RateLimitInitError {
-    #[error("`[rate_limiting] enabled = true` but environment variable `{0}` is not set")]
-    MissingEnvVar(EnvKey),
-    #[error("invalid `{name}` value: {source}")]
-    InvalidEnvVar {
-        name: EnvKey,
-        #[source]
-        source: std::num::ParseIntError,
-    },
-    #[error("valkey backend init failed: {0}")]
-    Connect(#[source] BackendError),
+    /// Rate limiting was enabled in TOML but the gateway's shared Valkey
+    /// connection wasn't initialized. In practice this should never fire —
+    /// `crate::valkey::connect_shared` opens the connection whenever any
+    /// Valkey-backed subsystem is enabled — but we surface it explicitly
+    /// rather than panicking if the call ordering ever drifts.
+    #[error(
+        "`[rate_limiting] enabled = true` but no shared Valkey connection was provided; \
+         this is a startup-ordering bug (call `valkey::connect_shared` first)"
+    )]
+    NoSharedConnection,
 }
 
-/// Connect to Valkey and build the rate-limit manager. Returns `Ok(None)`
-/// when rate limiting is disabled so the proxy hot path can skip both the
-/// pre- and post-consume hooks entirely.
-pub async fn init(
+/// Build the rate-limit manager over the shared Valkey connection. Returns
+/// `Ok(None)` when rate limiting is disabled so the proxy hot path can skip
+/// both the pre- and post-consume hooks entirely.
+///
+/// The shared `MultiplexedConnection` is cheap to clone and pipelines
+/// through a single underlying socket — the same connection backs the
+/// inference cache crate, so this subsystem and that one batch their
+/// commands over one TCP stream.
+pub fn init(
     config: &RateLimitingConfig,
-    env: &impl EnvSource,
+    shared: Option<&SharedValkey>,
 ) -> Result<Option<RateLimitRuntime>, RateLimitInitError> {
     if !config.enabled {
         return Ok(None);
     }
-    let opts = read_env(env)?;
-    let backend = ValkeyBackend::connect(&opts)
-        .await
-        .map_err(RateLimitInitError::Connect)?;
+    let shared = shared.ok_or(RateLimitInitError::NoSharedConnection)?;
+    let backend = ValkeyBackend::from_shared(shared.conn.clone(), shared.command_timeout_ms);
     let manager = RateLimitManager::new(backend, config);
     Ok(Some(Arc::new(manager)))
-}
-
-fn read_env(env: &impl EnvSource) -> Result<ValkeyConnectOptions, RateLimitInitError> {
-    let url = env.get(URL).ok_or(RateLimitInitError::MissingEnvVar(URL))?;
-    let pool_size = match env.get(POOL_SIZE) {
-        Some(s) if !s.is_empty() => {
-            s.parse()
-                .map_err(|source| RateLimitInitError::InvalidEnvVar {
-                    name: POOL_SIZE,
-                    source,
-                })?
-        }
-        _ => DEFAULT_POOL_SIZE,
-    };
-    let command_timeout_ms = match env.get(COMMAND_TIMEOUT_MS) {
-        Some(s) if !s.is_empty() => {
-            s.parse()
-                .map_err(|source| RateLimitInitError::InvalidEnvVar {
-                    name: COMMAND_TIMEOUT_MS,
-                    source,
-                })?
-        }
-        _ => DEFAULT_COMMAND_TIMEOUT_MS,
-    };
-    Ok(ValkeyConnectOptions {
-        url,
-        pool_size,
-        command_timeout_ms,
-    })
 }
 
 /// Handle returned by [`pre_check`] when the request is allowed: the
@@ -207,6 +178,7 @@ pub fn error_response(err: &RateLimitError) -> axum::response::Response {
 mod tests {
     use super::*;
     use nanogateway_config::{Interval, Resource};
+    use nanogateway_rate_limiting::backend::BackendError;
     use nanogateway_rate_limiting::{Exceeded, RateLimitError};
 
     // Arm (a): rate limiting disabled (handle = None) — post_consume must be

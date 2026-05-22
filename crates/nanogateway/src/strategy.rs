@@ -41,8 +41,8 @@ use tensorzero_auth::middleware::RequestApiKeyExtension;
 use crate::error::{NanogatewayError, RequestEntry};
 use crate::proxy::{AppState, ProviderCredential, UNAUTHENTICATED_WORKSPACE};
 use crate::upstream::{
-    ResolvedAttempt, SendError, commit_attempt, drain_attempt_into_entry, network_request_entry,
-    send_attempt,
+    ResolvedAttempt, SendError, SendOutcome, commit_attempt, drain_attempt_into_entry,
+    network_request_entry, send_attempt,
 };
 
 /// Inbound request context handed to the strategy executor. Bundles the
@@ -475,7 +475,16 @@ async fn dispatch_resolved_inner(
     // typed `NanogatewayError` via `IntoResponse` and commit — those are
     // pre-send errors, not upstream failures.
     let upstream = match send_attempt(state, provider, credential, attempt, parts).await {
-        Ok(u) => u,
+        Ok(SendOutcome::Live(u)) => u,
+        // A cache hit is a successful "attempt" from the strategy
+        // executor's perspective: the cached response was served, so the
+        // fallback chain should not advance to the next leg. We commit
+        // the cached response directly without going through
+        // `commit_attempt` (no upstream body to tee, no rate-limit
+        // post-flight to settle).
+        Ok(SendOutcome::Cached(response)) => {
+            return Ok(AttemptOutcome::Committed(response));
+        }
         Err(SendError::Network(msg)) => {
             return Ok(AttemptOutcome::Wrapped(network_request_entry(
                 provider_name,
@@ -491,12 +500,12 @@ async fn dispatch_resolved_inner(
     // responses still flow through phase 2 below for the normal
     // stream-back path.
     if !upstream.status.is_success() {
-        let entry = drain_attempt_into_entry(state, upstream).await;
+        let entry = drain_attempt_into_entry(state, *upstream).await;
         return Ok(AttemptOutcome::Wrapped(entry));
     }
 
     // Phase 2: commit the response (tee + spawn parse/rate-limit task).
-    Ok(match commit_attempt(state, upstream).await {
+    Ok(match commit_attempt(state, *upstream).await {
         Ok(resp) => AttemptOutcome::Committed(resp),
         Err(err) => AttemptOutcome::Committed(err.into_response()),
     })

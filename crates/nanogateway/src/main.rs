@@ -9,7 +9,7 @@ mod router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware::from_fn_with_state;
 use clap::Parser;
-use nanogateway::{proxy, rate_limiting};
+use nanogateway::{cache, proxy, rate_limiting, valkey};
 use nanogateway_config::StdEnvSource;
 use nanogateway_otel::{
     HttpTraceState, Identity, LogFormat, ObservabilityHandle, http_trace_middleware,
@@ -108,14 +108,36 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
 
     let auth_required = config.auth.required;
 
-    // When `[rate_limiting] enabled = true`, connect to Redis and build a
-    // [`RateLimitManager`] keyed off the configured rules. Disabled by
-    // default; if Redis is unreachable at startup we fail fast — same
-    // posture as the auth Postgres pool.
-    let rate_limit = match rate_limiting::init(&config.rate_limiting, &env).await {
+    // Open one shared Valkey connection at startup. Both rate-limiting and
+    // the inference cache pipeline through this single multiplexed
+    // connection; `connect_shared` returns `None` (and reads no env vars)
+    // when both subsystems are disabled. Initial connect failure is a hard
+    // startup error — same fail-closed posture as the auth Postgres pool.
+    let shared_valkey =
+        match valkey::connect_shared(&config.rate_limiting, &config.cache, &env).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!("failed to initialize shared Valkey connection: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+    // When `[rate_limiting] enabled = true`, build a [`RateLimitManager`]
+    // over the shared Valkey connection.
+    let rate_limit = match rate_limiting::init(&config.rate_limiting, shared_valkey.as_ref()) {
         Ok(rl) => rl,
         Err(e) => {
             tracing::error!("failed to initialize rate limiting: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // When `[cache] enabled = true`, build the cache runtime over the same
+    // shared Valkey connection.
+    let cache_runtime = match cache::init(&config.cache, shared_valkey.as_ref()) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("failed to initialize inference cache: {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -127,15 +149,18 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
     let ready_pg_pool = auth_runtime.as_ref().map(|rt| rt.pool.clone());
     let ready_rate_limit = rate_limit.clone();
 
-    let state = match proxy::AppState::new(config, &user_specified_providers, rate_limit).await {
-        Ok(s) => Arc::new(s),
-        Err(errors) => {
-            for e in &errors {
-                tracing::error!("{e}");
+    let state =
+        match proxy::AppState::new(config, &user_specified_providers, rate_limit, cache_runtime)
+            .await
+        {
+            Ok(s) => Arc::new(s),
+            Err(errors) => {
+                for e in &errors {
+                    tracing::error!("{e}");
+                }
+                return ExitCode::FAILURE;
             }
-            return ExitCode::FAILURE;
-        }
-    };
+        };
 
     // The trace-context middleware wraps every request: extracts incoming
     // W3C `traceparent`, opens the SERVER span, attaches a TaskTracker token

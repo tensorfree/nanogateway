@@ -2,6 +2,7 @@
 members = [
     "nanogateway",
     "nanogateway-aws",
+    "nanogateway-cache",
     "nanogateway-config",
     "nanogateway-gcp",
     "nanogateway-genai-types",
@@ -81,6 +82,7 @@ uuid = { version = "1", features = ["v7"] }
 toml = { version = "1", features = ["preserve_order"] }
 
 redis = { version = "1.2", default-features = false, features = ["tokio-comp", "script", "aio"] }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
 sqlx = { version = "0.9.0-alpha.1", default-features = false, features = [
     "runtime-tokio",
     "tls-rustls",

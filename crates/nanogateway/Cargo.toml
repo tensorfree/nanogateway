@@ -19,6 +19,7 @@ metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 moka = { workspace = true }
 nanogateway-aws = { path = "../nanogateway-aws" }
+nanogateway-cache = { path = "../nanogateway-cache" }
 nanogateway-config = { path = "../nanogateway-config" }
 nanogateway-gcp = { path = "../nanogateway-gcp" }
 nanogateway-otel = { path = "../nanogateway-otel" }
@@ -40,6 +41,8 @@ tracing = { workspace = true }
 # We explicitly depend on 'reqwest' to make sure that we get all of the decompression features.
 # (e.g. 'gzip') that we enable in our workspace 'Cargo.toml'
 reqwest = { workspace = true }
+# Shared multiplexed Valkey connection (rate-limiting + inference cache).
+redis = { workspace = true }
 
 [dev-dependencies]
 # AWS SDK for Bedrock — used by the aws_bedrock e2e tests to send SigV4-signed

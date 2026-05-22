@@ -1,4 +1,5 @@
 mod auth;
+mod cache;
 mod credential;
 mod deep_merge;
 pub mod env;
@@ -11,6 +12,7 @@ mod routing;
 mod user_identifier;
 
 pub use auth::{AuthCacheConfig, AuthConfig};
+pub use cache::{CacheBackendKind, CacheConfig};
 pub use credential::{
     AwsCred, BearerCred, Credential, CredentialError, CredentialKind, CredentialSource,
     GcpCredential, HeaderCred, LiteralOrCredentialSource, NoneCred, ResolvedCredentialKind,
@@ -63,6 +65,13 @@ pub struct Config {
     /// at startup.
     #[serde(default)]
     pub rate_limiting: RateLimitingConfig,
+
+    /// `[cache]` section — inference response cache. Off by default;
+    /// turning it on requires `NANOGATEWAY_VALKEY_URL` to be set at
+    /// startup (the cache shares the rate-limiter's Valkey connection
+    /// for MVP).
+    #[serde(default)]
+    pub cache: CacheConfig,
 
     /// `[gateway]` section — gateway-wide knobs, currently the two timeouts
     /// applied to outbound provider HTTP requests.

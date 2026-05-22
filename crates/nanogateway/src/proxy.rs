@@ -10,6 +10,7 @@ use nanogateway_config::{
 use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_rate_limiting::{RateLimitManager, backend::valkey::ValkeyBackend};
 
+use crate::cache::CacheRuntime;
 use crate::error::NanogatewayError;
 use crate::upstream::{ResolvedAttempt, send_once};
 use tensorzero_auth::middleware::RequestApiKeyExtension;
@@ -32,6 +33,10 @@ pub struct AppState {
     /// Rate-limit manager wired up at startup when `[rate_limiting] enabled = true`.
     /// `None` when rate limiting is disabled (the common dev/test path).
     pub rate_limit: Option<Arc<RateLimitManager<ValkeyBackend>>>,
+    /// Inference cache runtime wired up at startup when `[cache] enabled = true`.
+    /// `None` when caching is disabled — in that case every cache hook on
+    /// the request path short-circuits without touching Valkey.
+    pub cache: Option<CacheRuntime>,
 }
 
 /// A credential that has been resolved at startup: either a simple header-based
@@ -173,6 +178,7 @@ impl AppState {
         mut config: Config,
         user_specified_providers: &HashSet<String>,
         rate_limit: Option<Arc<RateLimitManager<ValkeyBackend>>>,
+        cache: Option<CacheRuntime>,
     ) -> Result<Self, Vec<CredentialError>> {
         let mut errors = Vec::new();
         let mut resolved_credentials = HashMap::new();
@@ -213,6 +219,7 @@ impl AppState {
             resolved_credentials,
             http_client,
             rate_limit,
+            cache,
         })
     }
 }

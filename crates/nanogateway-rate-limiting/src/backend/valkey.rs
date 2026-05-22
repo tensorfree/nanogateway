@@ -85,12 +85,22 @@ impl ValkeyBackend {
             .get_multiplexed_async_connection()
             .await
             .map_err(|e| BackendError::Unavailable(format!("valkey connect failed: {e}")))?;
-        Ok(Self {
+        Ok(Self::from_shared(conn, opts.command_timeout_ms))
+    }
+
+    /// Build a backend over a pre-existing multiplexed connection. The
+    /// gateway binary opens one shared Valkey connection at startup
+    /// (`nanogateway::valkey::connect_shared`) and uses this constructor to
+    /// hand a clone to the rate-limiter; the inference cache crate has the
+    /// matching `ValkeyCacheBackend::from_shared` so both subsystems
+    /// pipeline through the same socket.
+    pub fn from_shared(conn: MultiplexedConnection, command_timeout_ms: u64) -> Self {
+        Self {
             conn,
             script: redis::Script::new(CONSUME_SCRIPT),
-            command_timeout: Duration::from_millis(opts.command_timeout_ms),
+            command_timeout: Duration::from_millis(command_timeout_ms),
             stale_clock_logged: AtomicBool::new(false),
-        })
+        }
     }
 
     /// Issue a `PING` against the backend, honoring the same command
