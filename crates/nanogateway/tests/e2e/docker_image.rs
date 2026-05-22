@@ -34,7 +34,7 @@ fn docker_image() -> String {
     let img = std::env::var("NANOGATEWAY_DOCKER_IMAGE").unwrap_or_default();
     assert!(
         !img.is_empty(),
-        "NANOGATEWAY_DOCKER_IMAGE must be set for post-build container e2e tests"
+        "`NANOGATEWAY_DOCKER_IMAGE` must be set for post-build container e2e tests"
     );
     img
 }
