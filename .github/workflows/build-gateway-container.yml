@@ -34,8 +34,32 @@ jobs:
         env:
           GITHUB_SHA: ${{ github.sha }}
         run: |
-          docker buildx build --build-arg PROFILE=dev -f crates/Dockerfile.gateway crates/ \
+          docker buildx build --load --build-arg PROFILE=dev -f crates/Dockerfile.gateway crates/ \
             -t "nscr.io/igvf4asmf8kri/nanogateway-dev:sha-${GITHUB_SHA}"
+
+      # Distroless guard: the runtime stage must not contain a shell. If this
+      # step ever succeeds, the base image has regressed away from distroless.
+      - name: Assert image is distroless (no shell)
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          image="nscr.io/igvf4asmf8kri/nanogateway-dev:sha-${GITHUB_SHA}"
+          if docker run --rm --entrypoint /bin/sh "$image" -c 'exit 0' 2>/dev/null; then
+            echo "::error::Image $image contains /bin/sh; it is no longer distroless."
+            exit 1
+          fi
+          echo "OK: /bin/sh is absent from $image."
+
+      # Print image size for visibility into regressions against the documented
+      # budget in crates/Dockerfile.gateway. Does not fail the build.
+      - name: Report image size
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          image="nscr.io/igvf4asmf8kri/nanogateway-dev:sha-${GITHUB_SHA}"
+          size_bytes=$(docker image inspect "$image" --format '{{.Size}}')
+          size_mb=$(( size_bytes / 1024 / 1024 ))
+          echo "Image size: ${size_mb} MiB (${size_bytes} bytes)"
 
       - name: Login to Namespace registry
         run: nsc docker login
