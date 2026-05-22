@@ -29,6 +29,14 @@ use crate::helpers::{GatewayProcess, http_client, start_gateway, write_config};
 
 const BEDROCK_MODEL: &str = "global.anthropic.claude-haiku-4-5-20251001-v1:0";
 
+/// Bedrock-served OpenAI gpt-oss model id. Bedrock added the gpt-oss
+/// family in us-west-2 in mid-2025; the 20b variant is the smaller +
+/// cheaper option for CI. Uses a region-scoped id rather than a
+/// `global.*` cross-region inference profile because OpenAI models on
+/// Bedrock don't (yet) ship with one.
+const BEDROCK_OPENAI_MODEL: &str = "openai.gpt-oss-20b-1:0";
+const BEDROCK_OPENAI_REGION: &str = "us-west-2";
+
 /// Env vars forwarded to the gateway subprocess. The gateway uses these to
 /// build its real SigV4 credentials for the upstream Bedrock call. The SDK
 /// client inside these tests does NOT read them — it uses fake creds set
@@ -61,11 +69,20 @@ fn start_bedrock_gateway() -> GatewayProcess {
 /// creds; the gateway parses the region out of the signature and re-signs
 /// upstream with its real credentials.
 fn fake_creds_client(gw: &GatewayProcess) -> Client {
+    fake_creds_client_with_region(gw, "us-east-1")
+}
+
+/// Same as [`fake_creds_client`] but lets the caller pin the SigV4
+/// region. Models that aren't broadly available (e.g. the OpenAI
+/// gpt-oss family, which launched in `us-west-2`) need the SDK to sign
+/// for a specific region so the gateway's re-signed upstream request
+/// reaches a region where the model exists.
+fn fake_creds_client_with_region(gw: &GatewayProcess, region: &str) -> Client {
     let creds = Credentials::new("FakeKey", "FakeSecret", None, None, "test-fake");
     let config = aws_sdk_bedrockruntime::Config::builder()
         .behavior_version(BehaviorVersion::latest())
         .endpoint_url(gw.url("/v1/proxy/aws_bedrock"))
-        .region(Region::new("us-east-1"))
+        .region(Region::new(region.to_owned()))
         .credentials_provider(creds)
         .build();
     Client::from_conf(config)
@@ -91,6 +108,44 @@ async fn test_aws_bedrock_sdk_converse_returns_tokyo() {
     let resp = client
         .converse()
         .model_id(BEDROCK_MODEL)
+        .messages(tokyo_user_message())
+        .send()
+        .await
+        .expect("converse should succeed");
+
+    let text = resp
+        .output()
+        .and_then(|o| o.as_message().ok())
+        .map(|m| {
+            m.content()
+                .iter()
+                .filter_map(|b| b.as_text().ok())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    assert!(
+        text.to_ascii_lowercase().contains("tokyo"),
+        "response did not mention Tokyo: {text:?}"
+    );
+}
+
+// --- Converse against an OpenAI-family model on Bedrock ---
+
+/// Drives `Converse` against an OpenAI gpt-oss model on Bedrock. The
+/// existing tests above all use Anthropic Claude; this guards the
+/// other side of Bedrock's catalog — same wire format (`Converse`),
+/// different model family, different region. Blocks #292 (R1
+/// fallback) which routes OpenAI → Azure OpenAI → Bedrock OpenAI.
+#[tokio::test]
+async fn test_aws_bedrock_sdk_converse_openai_model_returns_tokyo() {
+    let gw = start_bedrock_gateway();
+    let client = fake_creds_client_with_region(&gw, BEDROCK_OPENAI_REGION);
+
+    let resp = client
+        .converse()
+        .model_id(BEDROCK_OPENAI_MODEL)
         .messages(tokyo_user_message())
         .send()
         .await
