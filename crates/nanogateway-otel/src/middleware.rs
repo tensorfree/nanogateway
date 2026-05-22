@@ -24,12 +24,13 @@
 //!    header is present and `false` (case-insensitive), attaches a
 //!    [`crate::capture_content::CaptureContentOptOut`] marker to the
 //!    request's [`http::Extensions`] so downstream code can read it back
-//!    from `parts.extensions`, and records
-//!    `nanogateway.otel.content_suppressed = true` on the SERVER span.
-//!    Parsers (PR 7+) consult the marker before serializing
-//!    `gen_ai.{input,output}.messages` etc. All `nanogateway-otel-*` headers
-//!    are stripped from the request before it reaches the proxy handler so
-//!    these gateway-internal controls never leak to upstream providers.
+//!    from `parts.extensions`. Parsers (PR 7+) consult the marker before
+//!    serializing `gen_ai.{input,output}.messages` etc. and the upstream
+//!    attempt records `nanogateway.otel.content_suppressed = true` on the
+//!    inner CLIENT span — co-located with the content fields it gates.
+//!    All `nanogateway-otel-*` headers are stripped from the request before
+//!    it reaches the proxy handler so these gateway-internal controls never
+//!    leak to upstream providers.
 //! 6. After `next.run`, records `http.response.status_code` and maps a 5xx
 //!    response to `otel.status_code = "ERROR"` (§8.3). 4xx is left at
 //!    `Status::Unset` per spec — caller-driven errors aren't gateway errors.
@@ -115,7 +116,6 @@ pub async fn http_trace_middleware(
         server.address = field::Empty,
         user_agent.original = field::Empty,
         error.type = field::Empty,
-        nanogateway.otel.content_suppressed = field::Empty,
     );
 
     if let Some(host) = host.as_deref() {
@@ -127,9 +127,6 @@ pub async fn http_trace_middleware(
     }
     if let Some(ua) = user_agent.as_deref() {
         span.record("user_agent.original", ua);
-    }
-    if suppress_content {
-        span.record("nanogateway.otel.content_suppressed", true);
     }
 
     // Combine the extracted parent context with our InFlightOtelOnlySpan

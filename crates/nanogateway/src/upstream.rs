@@ -428,6 +428,7 @@ pub async fn send_attempt(
         nanogateway.otel.body_dropped = field::Empty,
         nanogateway.otel.client_disconnected = field::Empty,
         nanogateway.otel.response_stream_error = field::Empty,
+        nanogateway.otel.content_suppressed = field::Empty,
         nanogateway.cache.hit = field::Empty,
         server.address = %server_address,
         server.port = server_port,
@@ -450,6 +451,9 @@ pub async fn send_attempt(
     // the §10.1 capture-content opt-out marker the middleware may have
     // attached to `parts.extensions`.
     let suppress_content = is_content_suppressed_in(&parts.extensions);
+    if suppress_content {
+        inner_span.record("nanogateway.otel.content_suppressed", true);
+    }
     if let Some(idx) = matched_special_route_index
         && let Some(parsed) = parsed_body.as_ref()
     {
