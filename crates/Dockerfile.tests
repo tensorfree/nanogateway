@@ -55,6 +55,19 @@ COPY nanogateway/tests/e2e/typescript/package.json nanogateway/tests/e2e/typescr
 RUN cd /opt/e2e-typescript \
     && npm ci --no-audit --no-fund --ignore-scripts
 
+# Claude Code CLI — required by `e2e/claude_code.rs`, which spawns
+# `claude -p` against the gateway with `ANTHROPIC_BASE_URL` overridden to
+# the test gateway. Installed globally so `claude` resolves on `PATH` from
+# any cwd. Not version-pinned (yet) — pin to a specific tag here if the
+# CLI's flags or `-p`-mode output ever change in a way that breaks the
+# test.
+#
+# `--ignore-scripts` is *not* passed here (unlike the e2e TypeScript
+# install above): the package's `postinstall` runs `node install.cjs`,
+# which downloads the platform-specific native CLI binary. Skipping it
+# leaves a stub on PATH that fails to exec with `Exec format error`.
+RUN npm install -g --no-audit --no-fund @anthropic-ai/claude-code
+
 FROM base AS builder
 
 WORKDIR /app

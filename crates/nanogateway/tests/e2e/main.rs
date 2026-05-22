@@ -3,6 +3,7 @@
 
 mod auth;
 mod cache;
+mod claude_code;
 mod credentials;
 mod helpers;
 mod in_process_otel;
