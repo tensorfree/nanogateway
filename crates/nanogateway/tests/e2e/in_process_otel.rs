@@ -186,7 +186,7 @@ async fn test_in_process_no_span_leak_after_clean_shutdown() {
         request_body_cap_bytes: 4 * 1024 * 1024,
         response_body_cap_bytes: 4 * 1024 * 1024,
     };
-    handle.enable_otel(resolved).expect("enable otel");
+    handle.enable_otel(&resolved).expect("enable otel");
 
     // ---- Build gateway state from a TOML config ---------------------------
     // Going through the public `Config::from_file` path keeps this honest —
@@ -211,7 +211,7 @@ async fn test_in_process_no_span_leak_after_clean_shutdown() {
     let loaded = Config::from_file(config_file.path()).expect("parse config");
     let user_specified: HashSet<String> = loaded.user_specified_providers;
     let state = Arc::new(
-        proxy::AppState::new(loaded.config, &user_specified, None, None)
+        proxy::AppState::new(loaded.config, &user_specified, None, None, resolved)
             .await
             .expect("AppState::new"),
     );

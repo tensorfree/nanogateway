@@ -132,7 +132,10 @@ impl ObservabilityHandle {
 
     /// Consume the delayed-enable callback. Idempotent only in the sense that
     /// a second call returns an error rather than re-enabling.
-    pub fn enable_otel(&mut self, cfg: ResolvedOtlpTracesConfig) -> Result<(), ObservabilityError> {
+    pub fn enable_otel(
+        &mut self,
+        cfg: &ResolvedOtlpTracesConfig,
+    ) -> Result<(), ObservabilityError> {
         let cb = self
             .delayed_enable
             .take()
@@ -196,7 +199,7 @@ impl DelayedOtelEnable {
     /// built.
     fn enable(
         self,
-        cfg: ResolvedOtlpTracesConfig,
+        cfg: &ResolvedOtlpTracesConfig,
     ) -> Result<Option<Arc<SdkTracerProvider>>, ObservabilityError> {
         if !cfg.enabled {
             // Caller resolved the config but explicitly disabled telemetry —
@@ -211,7 +214,7 @@ impl DelayedOtelEnable {
         // headers. This is the only place these connection settings take
         // effect — the placeholder provider installed at startup has no
         // exporter and discards anything that reaches it.
-        let exporter = build_otlp_exporter(&cfg)?;
+        let exporter = build_otlp_exporter(cfg)?;
 
         // Build the resource with the resolved `service_name` so
         // `service.name` reflects TOML / `OTEL_SERVICE_NAME` instead of the

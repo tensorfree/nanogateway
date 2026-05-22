@@ -69,10 +69,11 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
         None => (nanogateway_config::Config::default(), HashSet::new()),
     };
 
-    // Resolve `[observability]` (TOML > env > default) and hand it to
-    // `enable_otel`. That call is what builds the OTLP exporter from the
-    // resolved endpoint/protocol/headers, swaps the real tracer into the
-    // subscriber's slot, and flips the emission gate.
+    // Resolve `[observability]` (TOML > env > default) and hand a borrow to
+    // `enable_otel` to build the OTLP exporter. The resolved config is then
+    // moved into `AppState::new` so the request path can read the runtime
+    // body-capture knobs (`capture_content`, `request_body_cap_bytes`,
+    // `response_body_cap_bytes`) off it later.
     let observability = match config.observability.resolve() {
         Ok(t) => t,
         Err(e) => {
@@ -80,7 +81,7 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Err(e) = handle.enable_otel(observability) {
+    if let Err(e) = handle.enable_otel(&observability) {
         tracing::error!("failed to enable OTel: {e}");
         return ExitCode::FAILURE;
     }
@@ -149,18 +150,23 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
     let ready_pg_pool = auth_runtime.as_ref().map(|rt| rt.pool.clone());
     let ready_rate_limit = rate_limit.clone();
 
-    let state =
-        match proxy::AppState::new(config, &user_specified_providers, rate_limit, cache_runtime)
-            .await
-        {
-            Ok(s) => Arc::new(s),
-            Err(errors) => {
-                for e in &errors {
-                    tracing::error!("{e}");
-                }
-                return ExitCode::FAILURE;
+    let state = match proxy::AppState::new(
+        config,
+        &user_specified_providers,
+        rate_limit,
+        cache_runtime,
+        observability,
+    )
+    .await
+    {
+        Ok(s) => Arc::new(s),
+        Err(errors) => {
+            for e in &errors {
+                tracing::error!("{e}");
             }
-        };
+            return ExitCode::FAILURE;
+        }
+    };
 
     // The trace-context middleware wraps every request: extracts incoming
     // W3C `traceparent`, opens the SERVER span, attaches a TaskTracker token

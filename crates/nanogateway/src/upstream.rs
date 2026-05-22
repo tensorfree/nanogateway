@@ -63,10 +63,17 @@ use crate::error::{NanogatewayError, RequestEntry};
 use crate::proxy::{AppState, ProviderCredential};
 use crate::rate_limiting;
 
-/// Hard-coded for v1; the resolved `[telemetry].response_body_cap_bytes`
-/// value will plumb through `AppState` in a follow-up. Matches §10's
-/// default of 4 MiB.
-const RESPONSE_BODY_CAP_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum bytes the response-body tee buffers before it stops accumulating.
+/// Gates both the inference-cache write path
+/// (`captured.was_dropped()` skips the cache store) and the OTel parse path
+/// — anything larger than this is just not recoverable downstream regardless
+/// of how the operator's
+/// `[observability.otlp.traces].response_body_cap_bytes` is set. The OTel
+/// knob is applied inside [`record_captured_response`] on top of this and
+/// can only tighten the bound, never relax it (a 32 MiB OTel cap won't
+/// expand the tee buffer past 4 MiB; a 64-byte one will skip the OTel parse
+/// for bodies > 64 B even though the cache may still accept them).
+const RESPONSE_CAPTURE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum bytes captured from an upstream response body when wrapping it
 /// into a [`RequestEntry`] for the gateway error envelope. Most LLM error
@@ -426,6 +433,7 @@ pub async fn send_attempt(
         nanogateway.otel.response_parse_error_kind = field::Empty,
         nanogateway.otel.response_parse_errors = field::Empty,
         nanogateway.otel.body_dropped = field::Empty,
+        nanogateway.otel.request_body_dropped = field::Empty,
         nanogateway.otel.client_disconnected = field::Empty,
         nanogateway.otel.response_stream_error = field::Empty,
         nanogateway.otel.content_suppressed = field::Empty,
@@ -448,13 +456,30 @@ pub async fn send_attempt(
     // parameters and `gen_ai.request.model` (body-extracted) always land
     // on the span; content fields (`gen_ai.input.messages`,
     // `gen_ai.system_instructions`, `gen_ai.tool.definitions`) gate on
-    // the §10.1 capture-content opt-out marker the middleware may have
-    // attached to `parts.extensions`.
-    let suppress_content = is_content_suppressed_in(&parts.extensions);
+    // `suppress_content`, which folds together
+    // `[observability.otlp.traces].capture_content = false` (global opt-out)
+    // and the §10.1 per-request `nanogateway-otel-capture-content: false`
+    // marker the middleware may have attached to `parts.extensions`. The
+    // global is one-way (it can only suppress, never re-enable), so OR
+    // here matches the spec.
+    let suppress_content =
+        !state.observability.capture_content || is_content_suppressed_in(&parts.extensions);
     if suppress_content {
         inner_span.record("nanogateway.otel.content_suppressed", true);
     }
-    if let Some(idx) = matched_special_route_index
+    // Skip request-side parsing entirely when the body exceeds the configured
+    // cap — bigger than the cap means the operator told us not to spend CPU
+    // (and span attribute budget) parsing it. Set
+    // `nanogateway.otel.request_body_dropped` so trace consumers can
+    // distinguish "no parser for this route" from "body was too big to
+    // record". Body forwarding to the upstream is unaffected; the
+    // `DefaultBodyLimit` layer is what bounds inbound size.
+    let request_body_over_cap = body.len() > state.observability.request_body_cap_bytes;
+    if request_body_over_cap {
+        inner_span.record("nanogateway.otel.request_body_dropped", true);
+    }
+    if !request_body_over_cap
+        && let Some(idx) = matched_special_route_index
         && let Some(parsed) = parsed_body.as_ref()
     {
         let route = &provider.special_routes[idx];
@@ -700,9 +725,8 @@ pub async fn commit_attempt(
 
     // ---- Response-body tee (§7) -------------------------------------------
     // Wrap the upstream stream so each chunk forwards to the client AND
-    // accumulates into a buffer (capped per `[telemetry].response_body_cap_bytes`,
-    // default 4 MiB; for v1 we use a hard-coded constant — the resolved
-    // value will plumb through in a follow-up).
+    // accumulates into a buffer (capped per
+    // `[observability.otlp.traces].response_body_cap_bytes`, default 4 MiB).
     //
     // Skip the tee entirely when there is no parser to consume the
     // captured body — copying every chunk and spawning a task only to
@@ -756,7 +780,11 @@ pub async fn commit_attempt(
     let needs_tee = response_parser.is_some() || cache_key_for_store.is_some();
 
     let response_body = if needs_tee {
-        let (forwarded, captured_rx) = tee_stream(resp_body, RESPONSE_BODY_CAP_BYTES);
+        let (forwarded, captured_rx) = tee_stream(resp_body, RESPONSE_CAPTURE_BUFFER_BYTES);
+        // Snapshot the OTel response cap before the spawn captures
+        // everything else by move — the spawned task can't reach back
+        // through `state` once `commit_attempt` returns.
+        let otel_response_body_cap_bytes = state.observability.response_body_cap_bytes;
         // Spawn the parse-and-record task. Holds a clone of
         // `inner_span` so it can record on the span after the request
         // handler has returned; `Instrument` propagates the OTel
@@ -768,11 +796,13 @@ pub async fn commit_attempt(
             async move {
                 if let Ok(captured) = captured_rx.await {
                     // Cache write happens *before* `record_captured_response`
-                    // moves `captured`. The cacheability gate is the same as
-                    // for the OTel parse: a 2xx that finished cleanly with
-                    // a buffered body under the cap. Streaming SSE works
-                    // here too — `tee_stream` accumulates every chunk and
-                    // we replay the same bytes on a hit, which the client
+                    // moves `captured`. The cache gates on the tee
+                    // buffer cap only — the operator-configurable OTel
+                    // cap is a telemetry knob, not a cacheability one,
+                    // so a 64-byte OTel cap doesn't disable the cache
+                    // for a 1 KiB response. Streaming SSE works here too
+                    // — `tee_stream` accumulates every chunk and we
+                    // replay the same bytes on a hit, which the client
                     // can re-stream verbatim.
                     if let Some(key) = cache_key_for_store
                         && status.is_success()
@@ -792,6 +822,7 @@ pub async fn commit_attempt(
                         captured,
                         response_parser,
                         suppress_content,
+                        otel_response_body_cap_bytes,
                     );
                     rate_limiting::post_consume(rate_limit_ticket, usage).await;
                 }
@@ -973,17 +1004,32 @@ fn response_headers_for_envelope(headers: &HeaderMap) -> Vec<(String, String)> {
 /// supplied parser when present; gates content writes on `suppress_content`
 /// (the §10.1 capture-content opt-out flag, snapshotted from the request
 /// extensions in phase 1 and threaded through `UpstreamAttempt`).
+///
+/// `otel_response_body_cap_bytes` is the OTel-side cap from
+/// `[observability.otlp.traces].response_body_cap_bytes`; a captured body
+/// longer than this is treated equivalently to the tee buffer overflowing
+/// — `nanogateway.otel.body_dropped` lands on the span and the parse is
+/// skipped. The tee buffer's own cap
+/// ([`RESPONSE_CAPTURE_BUFFER_BYTES`]) is the hard ceiling that always
+/// dominates this one.
 fn record_captured_response(
     span: &tracing::Span,
     captured: CapturedBody,
     parser: Option<ResponseParser>,
     suppress_content: bool,
+    otel_response_body_cap_bytes: usize,
 ) -> Option<ResponseTokenUsage> {
+    // The OTel cap is an upper bound on what we'll *parse* — the tee may
+    // have happily buffered the whole response for the cache to use, but
+    // if it's over the operator's OTel budget we drop the parse and tag
+    // the span the same way as a true tee overflow.
+    let otel_body_dropped =
+        captured.was_dropped() || captured.bytes().len() > otel_response_body_cap_bytes;
     // Record both lifecycle markers up front: over-cap and client-
     // disconnect aren't mutually exclusive (the tee can hit cap *and* be
     // dropped before end-of-stream), so the disconnect signal must
     // survive even when we skip the parse path due to body_dropped.
-    if captured.was_dropped() {
+    if otel_body_dropped {
         span.record("nanogateway.otel.body_dropped", true);
     }
     if captured.client_disconnected() {
@@ -1002,8 +1048,9 @@ fn record_captured_response(
         span.record("nanogateway.otel.response_stream_error", err);
     }
 
-    if captured.was_dropped() {
-        // Don't attempt to parse — buffer is empty by design.
+    if otel_body_dropped {
+        // Don't attempt to parse — buffer is empty (tee cap) or over
+        // the OTel cap (we deliberately skipped accumulating).
         return None;
     }
 

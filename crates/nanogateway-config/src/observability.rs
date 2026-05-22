@@ -57,8 +57,8 @@ use std::collections::HashMap;
 const DEFAULT_SERVICE_NAME: &str = "nanogateway";
 const DEFAULT_PROTOCOL: OtlpProtocol = OtlpProtocol::Grpc;
 const DEFAULT_CAPTURE_CONTENT: bool = true;
-const DEFAULT_REQUEST_BODY_CAP_BYTES: u64 = 1_048_576; // 1 MiB
-const DEFAULT_RESPONSE_BODY_CAP_BYTES: u64 = 4_194_304; // 4 MiB
+const DEFAULT_REQUEST_BODY_CAP_BYTES: usize = 1_048_576; // 1 MiB
+const DEFAULT_RESPONSE_BODY_CAP_BYTES: usize = 4_194_304; // 4 MiB
 
 // =============================================================================
 // Config (TOML shape)
@@ -102,17 +102,21 @@ pub struct OtlpTracesConfig {
     #[serde(default)]
     pub capture_content: Option<bool>,
 
-    /// Cap on bytes buffered for parsing the request body. Above this, content
-    /// attributes are dropped entirely and `nanogateway.otel.request_body_dropped`
-    /// is set on the span.
+    /// Cap on the request body size that the OTel request-parse pass will
+    /// touch. Above this, the entire request-side parse is skipped (no
+    /// `gen_ai.request.*`, no `gen_ai.input.messages`, etc.) and
+    /// `nanogateway.otel.request_body_dropped` is set on the span. The body
+    /// is still forwarded to the upstream verbatim — the cap only bounds
+    /// telemetry work, not request size (use `DefaultBodyLimit` for that).
     #[serde(default)]
-    pub request_body_cap_bytes: Option<u64>,
+    pub request_body_cap_bytes: Option<usize>,
 
-    /// Cap on bytes buffered for parsing the response body. Above this,
-    /// content attributes are dropped entirely and `nanogateway.otel.body_dropped`
-    /// is set on the span.
+    /// Cap on the response bytes buffered for OTel parsing. The response
+    /// stream is teed to the client unmodified; the capture-buffer side
+    /// stops accumulating once this cap is reached, the parse pass is
+    /// skipped, and `nanogateway.otel.body_dropped` is set on the span.
     #[serde(default)]
-    pub response_body_cap_bytes: Option<u64>,
+    pub response_body_cap_bytes: Option<usize>,
 }
 
 /// OTLP transport protocol.
@@ -177,9 +181,9 @@ pub struct ResolvedOtlpTracesConfig {
 
     pub capture_content: bool,
 
-    pub request_body_cap_bytes: u64,
+    pub request_body_cap_bytes: usize,
 
-    pub response_body_cap_bytes: u64,
+    pub response_body_cap_bytes: usize,
 }
 
 // =============================================================================

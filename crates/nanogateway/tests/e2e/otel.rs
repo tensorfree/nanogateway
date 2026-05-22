@@ -86,6 +86,19 @@ fn int_attr(kvs: &[KeyValue], key: &str) -> Option<i64> {
         })
 }
 
+/// Same as [`string_attr`] but for bool attributes
+/// (`nanogateway.otel.body_dropped`, etc.).
+fn bool_attr(kvs: &[KeyValue], key: &str) -> Option<bool> {
+    kvs.iter()
+        .find(|kv| kv.key == key)
+        .and_then(|kv| kv.value.as_ref())
+        .and_then(|AnyValue { value }| value.as_ref())
+        .and_then(|v| match v {
+            AnyValueInner::BoolValue(b) => Some(*b),
+            _ => None,
+        })
+}
+
 /// Span-kind enum from the OTLP proto: 0 unspecified, 1 internal,
 /// 2 server, 3 client, 4 producer, 5 consumer. We assert on `Client (3)`
 /// for the inner inference span and `Server (2)` for the trace-context
@@ -373,6 +386,224 @@ async fn test_otel_openai_chat_inference_emits_gen_ai_attributes() {
             .map(|s| s.contains("stop"))
             .unwrap_or(false),
         "finish_reasons missing 'stop': {client:#?}",
+    );
+}
+
+#[tokio::test]
+async fn test_otel_response_body_truncated_when_over_custom_cap() {
+    // A user-configured `response_body_cap_bytes` below the size of the
+    // upstream response should:
+    //   - leave forwarding to the client untouched (the body the client
+    //     receives is verbatim, no truncation),
+    //   - stop `tee_stream` from accumulating past the cap,
+    //   - skip the response-parse pass on the OTel side,
+    //   - and land `nanogateway.otel.body_dropped = true` on the inner
+    //     CLIENT span so trace consumers can distinguish "parser didn't
+    //     run because body too large" from "parser ran and yielded no
+    //     content".
+    //
+    // The canned chat-completions response is ~300 bytes once serialized,
+    // so a 64-byte cap is guaranteed to trip the marker.
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "openai"
+        special_routes = [{{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }}]
+
+        [observability.otlp.traces]
+        response_body_cap_bytes = 64
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "gpt-4o-cap-test",
+            "messages": [{"role": "user", "content": "Hi."}],
+            "max_tokens": 8,
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    // The forward side is unaffected by the cap; the client must still
+    // see the full upstream JSON. Assert this so a future regression
+    // that truncates the forward stream surfaces here rather than as a
+    // silent client-side parse failure downstream.
+    let body = resp.bytes().await.expect("read body");
+    assert!(
+        body.len() > 64,
+        "client-visible body ({} bytes) must exceed the cap (64) for the \
+         truncation assertion below to be meaningful",
+        body.len(),
+    );
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    // --- The assertion target: response capture stopped past the cap. ---
+    assert_eq!(
+        bool_attr(&client.attributes, "nanogateway.otel.body_dropped"),
+        Some(true),
+        "expected `nanogateway.otel.body_dropped = true` on truncated \
+         response span; got: {client:#?}",
+    );
+
+    // --- The request-side parse still runs (request body is tiny), so
+    // request attributes land normally. Without this, the test couldn't
+    // distinguish "telemetry disabled" from "response-body drop fired".
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.request.model"),
+        Some("gpt-4o-cap-test"),
+        "request-side attrs should still land even when response is dropped",
+    );
+
+    // --- With the response parse skipped, none of the response-derived
+    // fields should land. Spot-check the keys the happy-path test above
+    // asserts ON, so a regression that runs the parser anyway (or
+    // partially) surfaces here.
+    for absent in [
+        "gen_ai.output.messages",
+        "gen_ai.response.id",
+        "gen_ai.response.model",
+        "gen_ai.response.finish_reasons",
+    ] {
+        assert!(
+            string_attr(&client.attributes, absent).is_none(),
+            "attribute `{absent}` should be absent when body_dropped; \
+             span: {client:#?}",
+        );
+    }
+    assert!(
+        int_attr(&client.attributes, "gen_ai.usage.input_tokens").is_none(),
+        "usage attrs should be absent when body_dropped; span: {client:#?}",
+    );
+}
+
+#[tokio::test]
+async fn test_otel_request_body_truncated_when_over_custom_cap() {
+    // The request-side dual of the response-body-cap test above. With a
+    // `request_body_cap_bytes` below the inbound body size, the gateway
+    // must:
+    //   - forward the body to the upstream verbatim (the cap only governs
+    //     the OTel parse pass, not request size — `DefaultBodyLimit` is
+    //     what bounds inbound bytes),
+    //   - skip the request-side parse entirely (no `gen_ai.request.*`,
+    //     no `gen_ai.input.messages`),
+    //   - record `nanogateway.otel.request_body_dropped = true` on the
+    //     CLIENT span,
+    //   - and still run the response-side parse normally so trace
+    //     consumers can distinguish "request too big for telemetry" from
+    //     "the whole call failed".
+    //
+    // The chat-completions request below serializes to ~95 bytes, so a
+    // 64-byte cap is guaranteed to trip the marker.
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "openai"
+        special_routes = [{{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }}]
+
+        [observability.otlp.traces]
+        request_body_cap_bytes = 64
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let req_body = serde_json::json!({
+        "model": "gpt-4o-req-cap",
+        "messages": [{"role": "user", "content": "Hello there."}],
+        "max_tokens": 8,
+    });
+    // Pre-flight: confirm the wire size really does exceed the cap. If a
+    // future serde tweak makes the body smaller, the assertion below
+    // would silently turn into a no-op — fail loudly here instead.
+    let serialized = serde_json::to_vec(&req_body).expect("serialize");
+    assert!(
+        serialized.len() > 64,
+        "request body ({} bytes) must exceed the cap (64)",
+        serialized.len(),
+    );
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
+        .json(&req_body)
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+    let _body = resp.bytes().await.expect("read body");
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    // --- The assertion target: request parse skipped past the cap. ---
+    assert_eq!(
+        bool_attr(&client.attributes, "nanogateway.otel.request_body_dropped"),
+        Some(true),
+        "expected `nanogateway.otel.request_body_dropped = true` on \
+         oversized-request span; got: {client:#?}",
+    );
+
+    // --- With the request parse skipped, none of the request-derived
+    // fields should land. (Note: `gen_ai.request.model` would also land
+    // via URL extraction on routes that embed the model in the path, but
+    // OpenAI chat completions doesn't — so it's absent here.)
+    for absent in ["gen_ai.request.model", "gen_ai.input.messages"] {
+        assert!(
+            string_attr(&client.attributes, absent).is_none(),
+            "attribute `{absent}` should be absent when \
+             `request_body_dropped`; span: {client:#?}",
+        );
+    }
+    assert!(
+        int_attr(&client.attributes, "gen_ai.request.max_tokens").is_none(),
+        "request sampling-param attrs should be absent when \
+         `request_body_dropped`; span: {client:#?}",
+    );
+
+    // --- The body still reached the upstream verbatim. The canned mock
+    // echoes back `{requested_model}-2024` as the response model, so a
+    // present `gen_ai.response.model` with that suffix proves forwarding
+    // wasn't truncated. The response-side parse path also still runs.
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.response.model"),
+        Some("gpt-4o-req-cap-2024"),
+        "upstream must have seen the full request body and replied with \
+         the model echo; span: {client:#?}",
+    );
+    assert_eq!(
+        int_attr(&client.attributes, "gen_ai.usage.input_tokens"),
+        Some(11),
+        "response-side usage attrs should still land; span: {client:#?}",
+    );
+    let output_msgs = string_attr(&client.attributes, "gen_ai.output.messages")
+        .unwrap_or_else(|| panic!("no gen_ai.output.messages: {client:#?}"));
+    assert!(
+        output_msgs.contains("Hi from the canned mock."),
+        "response-side content should still land: {output_msgs}",
     );
 }
 

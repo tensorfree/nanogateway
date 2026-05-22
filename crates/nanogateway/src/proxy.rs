@@ -5,7 +5,7 @@ use metrics::counter;
 use nanogateway_aws::{ResolvedAwsCredential, region_from_sigv4_auth_header};
 use nanogateway_config::{
     Config, Credential, CredentialError, CredentialKind, EnvSource, GatewayConfig, ProviderConfig,
-    ResolvedCredentialKind, StdEnvSource, UserIdentifier, is_allowed,
+    ResolvedCredentialKind, ResolvedOtlpTracesConfig, StdEnvSource, UserIdentifier, is_allowed,
 };
 use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_rate_limiting::{RateLimitManager, backend::valkey::ValkeyBackend};
@@ -37,6 +37,14 @@ pub struct AppState {
     /// `None` when caching is disabled — in that case every cache hook on
     /// the request path short-circuits without touching Valkey.
     pub cache: Option<CacheRuntime>,
+    /// Resolved `[observability.otlp.traces]` config. The exporter-shape
+    /// fields (endpoint, protocol, headers, …) were already consumed by
+    /// `ObservabilityHandle::enable_otel` at startup; this copy is kept
+    /// around so the upstream-attempt path can read the runtime body-capture
+    /// knobs (`capture_content`, `request_body_cap_bytes`,
+    /// `response_body_cap_bytes`) when deciding whether to record content
+    /// attributes and how many bytes to buffer for OTel parsing.
+    pub observability: ResolvedOtlpTracesConfig,
 }
 
 /// A credential that has been resolved at startup: either a simple header-based
@@ -179,6 +187,7 @@ impl AppState {
         user_specified_providers: &HashSet<String>,
         rate_limit: Option<Arc<RateLimitManager<ValkeyBackend>>>,
         cache: Option<CacheRuntime>,
+        observability: ResolvedOtlpTracesConfig,
     ) -> Result<Self, Vec<CredentialError>> {
         let mut errors = Vec::new();
         let mut resolved_credentials = HashMap::new();
@@ -220,6 +229,7 @@ impl AppState {
             http_client,
             rate_limit,
             cache,
+            observability,
         })
     }
 }
