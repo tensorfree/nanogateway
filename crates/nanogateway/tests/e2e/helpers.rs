@@ -910,6 +910,8 @@ pub struct AuthGateway {
     proxy_port: u16,
     admin_port: u16,
     admin_api_key: String,
+    captured_stdout: Arc<Mutex<Vec<String>>>,
+    captured_stderr: Arc<Mutex<Vec<String>>>,
 }
 
 impl AuthGateway {
@@ -923,6 +925,17 @@ impl AuthGateway {
 
     pub fn admin_api_key(&self) -> &str {
         &self.admin_api_key
+    }
+
+    /// Snapshot of the gateway subprocess's captured stdout/stderr lines
+    /// so far. Mirrors [`GatewayProcess::captured_output`] — the
+    /// background drainer threads append into the shared buffers, and
+    /// callers (typically test failure paths) use this to dump
+    /// diagnostic output that would otherwise be silently discarded.
+    pub fn captured_output(&self) -> (Vec<String>, Vec<String>) {
+        let stdout = self.captured_stdout.lock().unwrap().clone();
+        let stderr = self.captured_stderr.lock().unwrap().clone();
+        (stdout, stderr)
     }
 }
 
@@ -980,6 +993,22 @@ pub fn start_auth_gateway(
     postgres_url: &str,
     admin_api_key: &str,
 ) -> AuthGateway {
+    start_auth_gateway_with_env(config_toml, postgres_url, admin_api_key, &[])
+}
+
+/// Same as [`start_auth_gateway`] but forwards additional env vars onto
+/// the gateway subprocess. Used by the SDK matrix harness so the
+/// gateway-auth cell can drive *real* upstreams — the test still
+/// provisions a gateway-issued bearer via `POST /v1/api_keys`, but the
+/// gateway also needs the provider's own credential env (e.g.
+/// `OPENAI_API_KEY`, `GOOGLE_APPLICATION_CREDENTIALS`, the AWS triple)
+/// to authenticate on the upstream hop.
+pub fn start_auth_gateway_with_env(
+    config_toml: &str,
+    postgres_url: &str,
+    admin_api_key: &str,
+    extra_env: &[(&str, &str)],
+) -> AuthGateway {
     let config_file = write_config(config_toml);
 
     let mut cmd = nanogateway_bin();
@@ -994,6 +1023,9 @@ pub fn start_auth_gateway(
     cmd.env("NANOGATEWAY_POSTGRES_URL", postgres_url);
     cmd.env("NANOGATEWAY_ADMIN_API_KEY", admin_api_key);
     cmd.env("RUST_LOG", "info");
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
@@ -1001,30 +1033,37 @@ pub fn start_auth_gateway(
     let stdout = child.stdout.take().expect("stdout");
     let stderr = child.stderr.take().expect("stderr");
 
-    // Drain stderr in a background thread so the gateway doesn't block on
-    // log writes once stderr's pipe buffer fills up.
-    std::thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        for _ in reader.lines() {}
-    });
+    let captured_stdout: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_stderr: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
-    let reader = BufReader::new(stdout);
-    let mut proxy_port = None;
-    let mut admin_port = None;
-    let (line_tx, line_rx) = mpsc::channel::<String>();
+    // Drain stderr into the shared buffer in a background thread so the
+    // gateway doesn't block on log writes once stderr's pipe buffer
+    // fills up. The buffer is what test failure paths dump.
+    let stderr_buf = Arc::clone(&captured_stderr);
     std::thread::spawn(move || {
-        for line in reader.lines() {
-            match line {
-                Ok(l) => {
-                    if line_tx.send(l).is_err() {
-                        return;
-                    }
-                }
-                Err(_) => return,
-            }
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            stderr_buf.lock().unwrap().push(line);
         }
     });
 
+    // stdout is forked: a channel feeds the port-discovery loop below,
+    // and the same lines are appended to the shared buffer for
+    // post-mortem dumps. The drainer keeps running after the discovery
+    // loop returns so stdout doesn't block when the pipe buffer fills.
+    let reader = BufReader::new(stdout);
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    let stdout_buf = Arc::clone(&captured_stdout);
+    std::thread::spawn(move || {
+        for line in reader.lines().map_while(Result::ok) {
+            stdout_buf.lock().unwrap().push(line.clone());
+            // Receiver may be dropped once port discovery finishes —
+            // that's expected; keep draining the pipe regardless.
+            let _ = line_tx.send(line);
+        }
+    });
+
+    let mut proxy_port = None;
+    let mut admin_port = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < deadline && (proxy_port.is_none() || admin_port.is_none()) {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1048,6 +1087,8 @@ pub fn start_auth_gateway(
         proxy_port,
         admin_port,
         admin_api_key: admin_api_key.to_owned(),
+        captured_stdout,
+        captured_stderr,
     }
 }
 

@@ -17,4 +17,5 @@ mod rate_limiting;
 mod regions;
 mod routes;
 mod routing;
+mod sdk_matrix;
 mod upstream_errors;
