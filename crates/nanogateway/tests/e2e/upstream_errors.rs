@@ -18,7 +18,8 @@
 use std::io::Write;
 
 use super::helpers::{
-    http_client, start_gateway, start_mock_upstream, start_status_mock_upstream, unreachable_port,
+    http_client, start_gateway, start_mock_upstream, start_slow_mock_upstream,
+    start_status_mock_upstream, unreachable_port,
 };
 
 /// Direct dispatch (`mock::gpt-5-mini`) against an upstream that returns
@@ -664,4 +665,93 @@ async fn test_single_request_retries_exhaust_then_wraps_upstream_503() {
         2,
         "retries = 1 must run exactly 2 upstream calls (1 initial + 1 retry)",
     );
+}
+
+/// Routing entry with `timeout_ms` shorter than the slowest target's wall
+/// clock. The walker pushes each completed leg's `RequestEntry` into the
+/// shared partial buffer as it goes; when the outer `tokio::time::timeout`
+/// fires, `execute_routing_entry` drains the buffer into a 504 envelope.
+///
+/// Setup: fallback of `[fast → slow]`. The fast target returns 503
+/// immediately (so the walker advances), the slow target sleeps past
+/// `timeout_ms`, the deadline fires. Expected envelope has the fast leg's
+/// entry; the in-flight slow leg is dropped without a push.
+#[tokio::test]
+async fn test_routing_entry_timeout_returns_504_envelope_with_partial_requests() {
+    let (fast_port, _) =
+        start_status_mock_upstream(503, vec![], serde_json::json!({"error": "fast failure"}));
+    // 2s sleep, well past the entry's 200 ms ceiling.
+    let slow_port = start_slow_mock_upstream(2_000);
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.fast]
+            hostname = "127.0.0.1:{fast_port}"
+            use_tls = false
+            special_routes = [
+                {{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }},
+            ]
+
+            [providers.slow]
+            hostname = "127.0.0.1:{slow_port}"
+            use_tls = false
+            special_routes = [
+                {{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }},
+            ]
+
+            [routing.fb]
+            special_route = "openai_v1_chat_completions"
+            timeout_ms = 200
+            strategy = {{ type = "fallback", targets = [
+                {{ type = "request", provider = "fast", model = "m1" }},
+                {{ type = "request", provider = "slow", model = "m2" }},
+            ] }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = http_client()
+        .post(gw.url("/v1/gateway/openai/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"model": "fb", "messages": []}"#)
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(
+        resp.status(),
+        504,
+        "routing-entry timeout must surface as 504",
+    );
+    assert_eq!(
+        resp.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json"),
+    );
+    let body: serde_json::Value = resp.json().await.expect("504 envelope body must be JSON");
+    let message = body["error"]["message"]
+        .as_str()
+        .expect("error.message string");
+    assert!(
+        message.contains("timed out") && message.contains("200 ms"),
+        "504 message should call out the timeout and the configured budget; got `{message}`",
+    );
+    let requests = body["error"]["requests"]
+        .as_array()
+        .expect("error.requests array");
+    assert_eq!(
+        requests.len(),
+        1,
+        "the fast leg completed before the deadline and must appear in `requests[]`; \
+         the in-flight slow leg gets dropped without a push (best-effort partial collection)",
+    );
+    assert_eq!(requests[0]["provider"], "fast");
+    assert_eq!(requests[0]["status_code"], 503);
 }

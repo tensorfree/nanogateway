@@ -126,16 +126,26 @@ pub async fn execute_routing_entry(
     // so this is a stricter ceiling than reqwest's client-level timeout, not
     // a duplicate of it. Dropping the walker cancels in-flight upstream
     // requests via reqwest's future-drop semantics; rate-limit `Ticket`s on
-    // `send_once`'s stack drop without a post-flight debit, same as any
+    // `send_attempt`'s stack drop without a post-flight debit, same as any
     // other inner abort.
-    let walk = execute_strategy(&state, &entry.strategy, entry_kind, inbound);
+    //
+    // Shared `entries` buffer threaded through the walker: every leaf
+    // pushes its `RequestEntry` here as it completes. Used by both
+    // terminal paths — the normal 503 envelope when every target fails,
+    // and the 504 timeout envelope when `tokio::time::timeout` drops the
+    // walker mid-attempt. The in-flight attempt at timeout is canceled
+    // without a push (best-effort contract). Strategy execution is
+    // sequential, so a plain `&mut Vec` is sufficient — no `Mutex`.
+    let mut entries: Vec<RequestEntry> = Vec::new();
+    let walk = execute_strategy(&state, &entry.strategy, entry_kind, inbound, &mut entries);
     let outcome = match entry.timeout_ms {
         Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), walk).await {
             Ok(o) => o,
             Err(_) => {
-                return Err(NanogatewayError::RoutingEntryTimeout {
-                    entry: entry_name.to_owned(),
-                    timeout_ms: ms,
+                return Err(NanogatewayError::UpstreamEnvelope {
+                    status: StatusCode::GATEWAY_TIMEOUT,
+                    message: format!("routing entry `{entry_name}` timed out after {ms} ms",),
+                    requests: entries,
                 });
             }
         },
@@ -143,7 +153,7 @@ pub async fn execute_routing_entry(
     };
     match outcome {
         WalkOutcome::Committed(r) => Ok(r),
-        WalkOutcome::AllWrapped(entries) => Err(NanogatewayError::UpstreamEnvelope {
+        WalkOutcome::AllWrapped => Err(NanogatewayError::UpstreamEnvelope {
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: "all routing-entry targets failed".to_owned(),
             requests: entries,
@@ -152,19 +162,22 @@ pub async fn execute_routing_entry(
 }
 
 /// Walker result: either a committed response (a 2xx upstream stream or a
-/// pre-send error response already rendered via `IntoResponse`) or a flat
-/// list of every upstream-failure entry the walker accumulated. Callers
-/// (currently [`execute_routing_entry`]) lift `AllWrapped` into the 503
+/// pre-send error response already rendered via `IntoResponse`) or a
+/// signal that every target failed — accumulated `RequestEntry`s live in
+/// the shared `entries` buffer threaded through the walker, which
+/// [`execute_routing_entry`] lifts into the 503
 /// [`crate::error::NanogatewayError::UpstreamEnvelope`].
 enum WalkOutcome {
     Committed(axum::response::Response),
-    AllWrapped(Vec<RequestEntry>),
+    AllWrapped,
 }
 
 /// Recursive strategy walker. `Strategy::Request` runs one attempt (with
-/// retries); `Strategy::Fallback` tries each target in order, accumulating
-/// every failed attempt's [`RequestEntry`] across siblings and short-
-/// circuiting on the first committed response.
+/// retries); `Strategy::Fallback` tries each target in order, short-
+/// circuiting on the first committed response. Every failed attempt's
+/// [`RequestEntry`] is pushed into the shared `entries` buffer as it
+/// happens; the same buffer is what [`execute_routing_entry`] surfaces in
+/// the envelope on both the normal failure and timeout paths.
 ///
 /// Returns a boxed future so the recursive `Fallback` case type-checks
 /// without infinite size.
@@ -173,19 +186,21 @@ fn execute_strategy<'a>(
     strategy: &'a Strategy,
     entry_kind: SpecialRouteKind,
     inbound: &'a InboundContext,
+    entries: &'a mut Vec<RequestEntry>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WalkOutcome> + Send + 'a>> {
     Box::pin(async move {
         match strategy {
-            Strategy::Request(req) => execute_request_leaf(state, entry_kind, req, inbound).await,
+            Strategy::Request(req) => {
+                execute_request_leaf(state, entry_kind, req, inbound, entries).await
+            }
             Strategy::Fallback(fb) => {
-                let mut entries: Vec<RequestEntry> = Vec::new();
                 for child in &fb.targets {
-                    match execute_strategy(state, child, entry_kind, inbound).await {
+                    match execute_strategy(state, child, entry_kind, inbound, entries).await {
                         WalkOutcome::Committed(resp) => return WalkOutcome::Committed(resp),
-                        WalkOutcome::AllWrapped(child_entries) => entries.extend(child_entries),
+                        WalkOutcome::AllWrapped => {}
                     }
                 }
-                WalkOutcome::AllWrapped(entries)
+                WalkOutcome::AllWrapped
             }
         }
     })
@@ -201,6 +216,7 @@ async fn execute_request_leaf(
     entry_kind: SpecialRouteKind,
     req: &nanogateway_config::RequestStrategy,
     inbound: &InboundContext,
+    entries: &mut Vec<RequestEntry>,
 ) -> WalkOutcome {
     let Some(provider) = state.config.providers.get(req.provider.as_str()) else {
         return WalkOutcome::Committed(NanogatewayError::ResponseBuildFailed.into_response());
@@ -234,7 +250,7 @@ async fn execute_request_leaf(
     // outer-level clone per attempt.
     let total_attempts = req.retries.saturating_add(1);
     let mut backoff = build_retry_backoff(req.retries, req.max_delay_s);
-    let mut entries: Vec<RequestEntry> = Vec::with_capacity(total_attempts);
+    entries.reserve(total_attempts);
     loop {
         match dispatch_resolved(
             state,
@@ -255,7 +271,7 @@ async fn execute_request_leaf(
             }
         }
     }
-    WalkOutcome::AllWrapped(entries)
+    WalkOutcome::AllWrapped
 }
 
 /// Shared post-resolution dispatch: runs the pre-send pipeline (allowlists,

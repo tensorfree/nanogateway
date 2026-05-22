@@ -746,6 +746,61 @@ pub fn start_status_mock_upstream(
     panic!("status mock did not start");
 }
 
+/// Start a mock upstream that accepts a TCP connection, drains the HTTP
+/// request head, and then sleeps `delay_ms` before replying with a
+/// minimal `200 OK` JSON body. Used to drive the routing-entry
+/// total-deadline timeout: a target that completes only after the
+/// deadline gives the walker enough time to push earlier completed legs
+/// into the shared `entries` buffer before the outer `tokio::time::timeout`
+/// fires.
+///
+/// Like [`start_failing_stream_upstream`], this bypasses axum so the
+/// sleep happens *between* parsing the request and writing the response,
+/// not inside an async handler that axum might pre-schedule.
+pub fn start_slow_mock_upstream(delay_ms: u64) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow mock");
+    let port = listener.local_addr().expect("local addr").port();
+    listener.set_nonblocking(false).expect("blocking listener");
+
+    std::thread::spawn(move || {
+        loop {
+            let mut stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(_) => return,
+            };
+            // Drain the request head so the client sees its write flush.
+            let mut buf = [0u8; 4096];
+            let mut accumulated = Vec::new();
+            while accumulated.windows(4).all(|w| w != b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => accumulated.extend_from_slice(&buf[..n]),
+                }
+                if accumulated.len() > 64 * 1024 {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            let response = b"HTTP/1.1 200 OK\r\n\
+                Content-Type: application/json\r\n\
+                Content-Length: 13\r\n\
+                Connection: close\r\n\
+                \r\n\
+                {\"ok\":true}\r\n";
+            let _ = stream.write_all(response);
+            drop(stream);
+        }
+    });
+
+    // No readiness probe: the listener is already bound, so the kernel
+    // queues incoming connects in the backlog until the server thread
+    // reaches `accept()`. A naked `TcpStream::connect` probe here would
+    // be accepted as a real request — drained to EOF, then blocked on
+    // `sleep(delay_ms)` — making the first actual test request wait an
+    // extra `delay_ms` for the only worker slot.
+    port
+}
+
 /// Returns a port we briefly bound and then released — subsequent `connect`s
 /// fail with ECONNREFUSED on loopback. Used as a deterministic "unreachable
 /// upstream" sink for `SendError::Network` paths.
