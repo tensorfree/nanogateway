@@ -3,6 +3,7 @@ mod auth;
 mod cli;
 mod metrics;
 mod overhead;
+mod ready;
 mod router;
 
 use axum::extract::DefaultBodyLimit;
@@ -119,6 +120,13 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
         }
     };
 
+    // Snapshot the dependency handles for the `/ready` probe before they
+    // are consumed by `AppState::new` (rate_limit) / `drop(auth_runtime)`
+    // (Postgres pool). Both clones are cheap — `PgPool` is internally
+    // `Arc`-counted and `RateLimitRuntime` is already an `Arc`.
+    let ready_pg_pool = auth_runtime.as_ref().map(|rt| rt.pool.clone());
+    let ready_rate_limit = rate_limit.clone();
+
     let state = match proxy::AppState::new(config, &user_specified_providers, rate_limit).await {
         Ok(s) => Arc::new(s),
         Err(errors) => {
@@ -155,11 +163,20 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
         proxy_router =
             proxy_router.layer(from_fn_with_state(auth_state, tensorzero_auth_middleware));
     }
-    // Registered *after* the auth layer so liveness probes don't require
-    // a Bearer token when `auth.required = true`. Axum's `Router::layer`
+    // Registered *after* the auth layer so liveness/readiness probes don't
+    // require a Bearer token when `auth.required = true`. Axum's `Router::layer`
     // only wraps routes registered before the call, so routes added in
     // afterwards are skipped by the auth middleware.
-    let proxy_router = proxy_router.route("/health", axum::routing::get(|| async { "OK" }));
+    let proxy_router = proxy_router
+        .route("/health", axum::routing::get(|| async { "OK" }))
+        .route(
+            "/ready",
+            axum::routing::get(move || {
+                let pg = ready_pg_pool.clone();
+                let rl = ready_rate_limit.clone();
+                async move { ready::ready_handler(pg, rl).await }
+            }),
+        );
     let app = proxy_router
         // Accept encoded requests and transparently decompress them.
         // Supported encodings: gzip, br, zstd.

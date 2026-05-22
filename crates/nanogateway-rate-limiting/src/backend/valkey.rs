@@ -93,6 +93,24 @@ impl ValkeyBackend {
         })
     }
 
+    /// Issue a `PING` against the backend, honoring the same command
+    /// timeout as `consume` / `force_consume`. Used by the gateway's
+    /// `/ready` readiness probe — it is intentionally on the concrete
+    /// backend rather than the [`RateLimitBackend`] trait because the
+    /// trait scopes itself to token-bucket operations and a health probe
+    /// is an orthogonal concern.
+    pub async fn ping(&self) -> Result<(), BackendError> {
+        let mut conn = self.conn.clone();
+        timeout(
+            self.command_timeout,
+            redis::cmd("PING").query_async::<()>(&mut conn),
+        )
+        .await
+        .map_err(|_| BackendError::Unavailable("valkey ping timed out".into()))?
+        .map_err(|e| BackendError::Unavailable(format!("valkey ping failed: {e}")))?;
+        Ok(())
+    }
+
     /// Emit a single `tracing::error!` the first time any consume call
     /// observes a stale-clock receipt. Subsequent stale receipts are
     /// silently absorbed — they're a soft, recoverable condition (the Lua

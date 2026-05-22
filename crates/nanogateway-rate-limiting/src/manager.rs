@@ -146,6 +146,16 @@ impl<B: RateLimitBackend> RateLimitManager<B> {
     }
 }
 
+impl RateLimitManager<crate::backend::valkey::ValkeyBackend> {
+    /// Backend reachability probe for the gateway's `/ready` endpoint.
+    /// Specialized to the Valkey backend because `ping` is not on the
+    /// general [`RateLimitBackend`] trait — see the comment on
+    /// [`crate::backend::valkey::ValkeyBackend::ping`].
+    pub async fn ping(&self) -> Result<(), BackendError> {
+        self.backend.ping().await
+    }
+}
+
 /// Hand-off from pre-check to post-consume. Carries per-token-bucket info so
 /// post_consume doesn't have to re-resolve the tree.
 #[derive(Debug, Clone, Default)]
