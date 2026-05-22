@@ -97,7 +97,11 @@ pub fn operation_name_for(route: &SpecialRoute) -> &'static str {
         | SpecialRoute::AwsBedrockConverse { .. }
         | SpecialRoute::AwsBedrockConverseStream { .. }
         | SpecialRoute::AwsBedrockInvokeModel { .. }
-        | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. } => "chat",
+        | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. }
+        // Anthropic Claude on Vertex via `:rawPredict` speaks Anthropic
+        // Messages on the wire — same operation shape as direct Anthropic.
+        | SpecialRoute::GcpVertexV1ModelsRawPredictAnthropic { .. }
+        | SpecialRoute::GcpVertexV1ModelsStreamRawPredictAnthropic { .. } => "chat",
         SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
         | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. }
         | SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }

@@ -29,6 +29,22 @@ credentials = [{ type = "gcp" }]
 special_routes = [
     { type = "gcp_vertex_v1_models_generate_content", route = "regex::/locations/(?<region>[^/]+)/publishers/[^/]+/models/(?<model>[^/:]+):generateContent", region_capture_group = "region" },
     { type = "gcp_vertex_v1_models_stream_generate_content", route = "regex::/locations/(?<region>[^/]+)/publishers/[^/]+/models/(?<model>[^/:]+):streamGenerateContent", region_capture_group = "region" },
+    # Vertex's Anthropic surface: Claude on Vertex still exposes
+    # `:rawPredict` / `:streamRawPredict` for snapshots Anthropic hasn't
+    # migrated to the unified `:generateContent` surface. The body wire
+    # format is plain Anthropic Messages, so OTel parser dispatch reuses
+    # the anthropic_messages parser.
+    #
+    # The default route is intentionally restricted to
+    # `publishers/anthropic/` rather than the publisher-agnostic
+    # `publishers/[^/]+/`. Other Vertex publishers (Mistral, Llama,
+    # OSS via Model Garden) also expose `:rawPredict`, but their body
+    # formats differ and the Anthropic parser would misclassify them.
+    # Operators who want broader rawPredict coverage can override these
+    # routes in their own config with a publisher-agnostic regex and
+    # accept the parser caveat.
+    { type = "gcp_vertex_v1_models_raw_predict_anthropic", route = "regex::/locations/(?<region>[^/]+)/publishers/anthropic/models/(?<model>[^/:]+):rawPredict", region_capture_group = "region" },
+    { type = "gcp_vertex_v1_models_stream_raw_predict_anthropic", route = "regex::/locations/(?<region>[^/]+)/publishers/anthropic/models/(?<model>[^/:]+):streamRawPredict", region_capture_group = "region" },
 ]
 
 [providers.google_ai_studio]

@@ -279,6 +279,8 @@ pub enum SpecialRouteKind {
     AwsBedrockInvokeModelWithResponseStream,
     GcpVertexV1ModelsGenerateContent,
     GcpVertexV1ModelsStreamGenerateContent,
+    GcpVertexV1ModelsRawPredictAnthropic,
+    GcpVertexV1ModelsStreamRawPredictAnthropic,
     GoogleV1betaModelsGenerateContent,
     GoogleV1betaModelsStreamGenerateContent,
     OpenaiV1ChatCompletions,
@@ -305,6 +307,12 @@ impl SpecialRouteKind {
             }
             SpecialRouteKind::GcpVertexV1ModelsStreamGenerateContent => {
                 "gcp_vertex_v1_models_stream_generate_content"
+            }
+            SpecialRouteKind::GcpVertexV1ModelsRawPredictAnthropic => {
+                "gcp_vertex_v1_models_raw_predict_anthropic"
+            }
+            SpecialRouteKind::GcpVertexV1ModelsStreamRawPredictAnthropic => {
+                "gcp_vertex_v1_models_stream_raw_predict_anthropic"
             }
             SpecialRouteKind::GoogleV1betaModelsGenerateContent => {
                 "google_v1beta_models_generate_content"
@@ -406,6 +414,24 @@ pub enum SpecialRoute {
         #[serde(default)]
         region_capture_group: Option<String>,
     },
+    GcpVertexV1ModelsRawPredictAnthropic {
+        #[serde(default)]
+        name: Option<String>,
+        route: Route,
+        #[serde(default)]
+        credentials: Option<Credentials>,
+        #[serde(default)]
+        region_capture_group: Option<String>,
+    },
+    GcpVertexV1ModelsStreamRawPredictAnthropic {
+        #[serde(default)]
+        name: Option<String>,
+        route: Route,
+        #[serde(default)]
+        credentials: Option<Credentials>,
+        #[serde(default)]
+        region_capture_group: Option<String>,
+    },
     GoogleV1betaModelsGenerateContent {
         #[serde(default)]
         name: Option<String>,
@@ -475,6 +501,12 @@ impl SpecialRoute {
             SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. } => {
                 SpecialRouteKind::GcpVertexV1ModelsStreamGenerateContent
             }
+            SpecialRoute::GcpVertexV1ModelsRawPredictAnthropic { .. } => {
+                SpecialRouteKind::GcpVertexV1ModelsRawPredictAnthropic
+            }
+            SpecialRoute::GcpVertexV1ModelsStreamRawPredictAnthropic { .. } => {
+                SpecialRouteKind::GcpVertexV1ModelsStreamRawPredictAnthropic
+            }
             SpecialRoute::GoogleV1betaModelsGenerateContent { .. } => {
                 SpecialRouteKind::GoogleV1betaModelsGenerateContent
             }
@@ -499,6 +531,8 @@ impl SpecialRoute {
             | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { route, .. }
             | SpecialRoute::GcpVertexV1ModelsGenerateContent { route, .. }
             | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { route, .. }
+            | SpecialRoute::GcpVertexV1ModelsRawPredictAnthropic { route, .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamRawPredictAnthropic { route, .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { route, .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { route, .. }
             | SpecialRoute::OpenaiV1ChatCompletions { route, .. }
@@ -517,6 +551,8 @@ impl SpecialRoute {
             | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { credentials, .. }
             | SpecialRoute::GcpVertexV1ModelsGenerateContent { credentials, .. }
             | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { credentials, .. }
+            | SpecialRoute::GcpVertexV1ModelsRawPredictAnthropic { credentials, .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamRawPredictAnthropic { credentials, .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { credentials, .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { credentials, .. }
             | SpecialRoute::OpenaiV1ChatCompletions { credentials, .. }
@@ -558,6 +594,14 @@ impl SpecialRoute {
                 region_capture_group,
                 ..
             }
+            | SpecialRoute::GcpVertexV1ModelsRawPredictAnthropic {
+                region_capture_group,
+                ..
+            }
+            | SpecialRoute::GcpVertexV1ModelsStreamRawPredictAnthropic {
+                region_capture_group,
+                ..
+            }
             | SpecialRoute::GoogleV1betaModelsGenerateContent {
                 region_capture_group,
                 ..
@@ -595,6 +639,8 @@ impl SpecialRoute {
             | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { route, .. }
             | SpecialRoute::GcpVertexV1ModelsGenerateContent { route, .. }
             | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { route, .. }
+            | SpecialRoute::GcpVertexV1ModelsRawPredictAnthropic { route, .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamRawPredictAnthropic { route, .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { route, .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { route, .. } => {
                 route.capture_named(path, "model")
@@ -619,6 +665,8 @@ impl SpecialRoute {
             | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. }
             | SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
             | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. }
+            | SpecialRoute::GcpVertexV1ModelsRawPredictAnthropic { .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamRawPredictAnthropic { .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => true,
 
@@ -643,7 +691,9 @@ impl SpecialRoute {
             | SpecialRoute::AwsBedrockInvokeModel { .. }
             | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. }
             | SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
-            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. } => true,
+            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. }
+            | SpecialRoute::GcpVertexV1ModelsRawPredictAnthropic { .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamRawPredictAnthropic { .. } => true,
 
             SpecialRoute::AnthropicV1Messages { .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
@@ -707,7 +757,9 @@ impl SpecialRoute {
                 }
             }
             SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
-            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. } => {
+            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. }
+            | SpecialRoute::GcpVertexV1ModelsRawPredictAnthropic { .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamRawPredictAnthropic { .. } => {
                 let region = self
                     .region_capture_group()
                     .and_then(|name| self.route().capture_named(path, name))
@@ -743,6 +795,8 @@ impl SpecialRoute {
             | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { name, .. }
             | SpecialRoute::GcpVertexV1ModelsGenerateContent { name, .. }
             | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { name, .. }
+            | SpecialRoute::GcpVertexV1ModelsRawPredictAnthropic { name, .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamRawPredictAnthropic { name, .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { name, .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { name, .. }
             | SpecialRoute::OpenaiV1ChatCompletions { name, .. }
@@ -773,6 +827,8 @@ impl SpecialRoute {
             | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { .. }
             | SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
             | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. }
+            | SpecialRoute::GcpVertexV1ModelsRawPredictAnthropic { .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamRawPredictAnthropic { .. }
             | SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => false,
         }
@@ -1921,6 +1977,8 @@ mod tests {
                     sr,
                     SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
                         | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. }
+                        | SpecialRoute::GcpVertexV1ModelsRawPredictAnthropic { .. }
+                        | SpecialRoute::GcpVertexV1ModelsStreamRawPredictAnthropic { .. }
                 ),
                 "default gcp_vertex provider should only declare GcpVertex* routes, got {sr:?}"
             );
@@ -1929,6 +1987,12 @@ mod tests {
             let regional_path = match sr {
                 SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. } => {
                     "/v1/projects/p/locations/us-central1/publishers/google/models/gemini-3:streamGenerateContent"
+                }
+                SpecialRoute::GcpVertexV1ModelsRawPredictAnthropic { .. } => {
+                    "/v1/projects/p/locations/us-central1/publishers/anthropic/models/claude-3-5-haiku:rawPredict"
+                }
+                SpecialRoute::GcpVertexV1ModelsStreamRawPredictAnthropic { .. } => {
+                    "/v1/projects/p/locations/us-central1/publishers/anthropic/models/claude-3-5-haiku:streamRawPredict"
                 }
                 _ => {
                     "/v1/projects/p/locations/us-central1/publishers/google/models/gemini-3:generateContent"
@@ -1946,6 +2010,12 @@ mod tests {
             let global_path = match sr {
                 SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. } => {
                     "/v1/projects/p/locations/global/publishers/google/models/gemini-3:streamGenerateContent"
+                }
+                SpecialRoute::GcpVertexV1ModelsRawPredictAnthropic { .. } => {
+                    "/v1/projects/p/locations/global/publishers/anthropic/models/claude-3-5-haiku:rawPredict"
+                }
+                SpecialRoute::GcpVertexV1ModelsStreamRawPredictAnthropic { .. } => {
+                    "/v1/projects/p/locations/global/publishers/anthropic/models/claude-3-5-haiku:streamRawPredict"
                 }
                 _ => {
                     "/v1/projects/p/locations/global/publishers/google/models/gemini-3:generateContent"
@@ -2284,6 +2354,14 @@ mod tests {
             (
                 "gcp_vertex_v1_models_stream_generate_content",
                 SpecialRouteKind::GcpVertexV1ModelsStreamGenerateContent,
+            ),
+            (
+                "gcp_vertex_v1_models_raw_predict_anthropic",
+                SpecialRouteKind::GcpVertexV1ModelsRawPredictAnthropic,
+            ),
+            (
+                "gcp_vertex_v1_models_stream_raw_predict_anthropic",
+                SpecialRouteKind::GcpVertexV1ModelsStreamRawPredictAnthropic,
             ),
             (
                 "google_v1beta_models_generate_content",

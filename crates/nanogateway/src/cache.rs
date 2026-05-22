@@ -60,6 +60,8 @@ const ALL_INFERENCE_KINDS: &[SpecialRouteKind] = &[
     SpecialRouteKind::AwsBedrockInvokeModelWithResponseStream,
     SpecialRouteKind::GcpVertexV1ModelsGenerateContent,
     SpecialRouteKind::GcpVertexV1ModelsStreamGenerateContent,
+    SpecialRouteKind::GcpVertexV1ModelsRawPredictAnthropic,
+    SpecialRouteKind::GcpVertexV1ModelsStreamRawPredictAnthropic,
     SpecialRouteKind::GoogleV1betaModelsGenerateContent,
     SpecialRouteKind::GoogleV1betaModelsStreamGenerateContent,
     SpecialRouteKind::OpenaiV1ChatCompletions,

@@ -53,7 +53,16 @@ pub fn request_parser_for(route: &SpecialRoute) -> Option<RequestParser> {
         SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_request),
         SpecialRoute::OpenaiV1Embeddings { .. } => Some(openai_embeddings::parse_request),
         SpecialRoute::OpenaiV1Responses { .. } => Some(openai_responses::parse_request),
-        SpecialRoute::AnthropicV1Messages { .. } => Some(anthropic_messages::parse_request),
+        // Anthropic-native body shape (direct Anthropic, plus Anthropic
+        // Claude on Vertex via `:rawPredict` / `:streamRawPredict` —
+        // Vertex's Anthropic surface forwards Anthropic Messages bytes
+        // verbatim, only the `anthropic_version` field's value differs
+        // and the parser ignores it).
+        SpecialRoute::AnthropicV1Messages { .. }
+        | SpecialRoute::GcpVertexV1ModelsRawPredictAnthropic { .. }
+        | SpecialRoute::GcpVertexV1ModelsStreamRawPredictAnthropic { .. } => {
+            Some(anthropic_messages::parse_request)
+        }
         // Both Google AI Studio and Vertex use the same Gemini wire format
         // for {stream,}generateContent — request bodies are byte-identical
         // (system_instruction, contents, tools, generation_config, ...).
@@ -106,7 +115,22 @@ pub fn response_parser_for(route: &SpecialRoute) -> Option<ResponseParser> {
         SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_response),
         SpecialRoute::OpenaiV1Embeddings { .. } => Some(openai_embeddings::parse_response),
         SpecialRoute::OpenaiV1Responses { .. } => Some(openai_responses::parse_response),
-        SpecialRoute::AnthropicV1Messages { .. } => Some(anthropic_messages::parse_response),
+        // Vertex's Anthropic `:rawPredict` response is byte-identical
+        // to a direct Anthropic Messages response. `:streamRawPredict`
+        // also lands here because Vertex defaults to JSON mode when
+        // `?alt=sse` is not set on the request; the upstream
+        // `Content-Type` is then `application/json` and the proxy
+        // takes the non-streaming branch. The body in that case is
+        // still an Anthropic Messages response (the unified-stream
+        // body, with `usage` populated), so reusing
+        // `anthropic_messages::parse_response` correctly extracts
+        // gen_ai.usage.*. (When `?alt=sse` IS set, the streaming
+        // parser below handles the SSE frames.)
+        SpecialRoute::AnthropicV1Messages { .. }
+        | SpecialRoute::GcpVertexV1ModelsRawPredictAnthropic { .. }
+        | SpecialRoute::GcpVertexV1ModelsStreamRawPredictAnthropic { .. } => {
+            Some(anthropic_messages::parse_response)
+        }
         SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
         | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. }
         | SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
@@ -137,7 +161,10 @@ pub fn streaming_response_parser_for(route: &SpecialRoute) -> Option<ResponsePar
     match route {
         SpecialRoute::OpenaiV1ChatCompletions { .. } => Some(openai_chat::parse_streaming_response),
         SpecialRoute::OpenaiV1Responses { .. } => Some(openai_responses::parse_streaming_response),
-        SpecialRoute::AnthropicV1Messages { .. } => {
+        // Vertex's Anthropic `:streamRawPredict` emits the same SSE
+        // message_* event sequence as direct Anthropic streaming.
+        SpecialRoute::AnthropicV1Messages { .. }
+        | SpecialRoute::GcpVertexV1ModelsStreamRawPredictAnthropic { .. } => {
             Some(anthropic_messages::parse_streaming_response)
         }
         SpecialRoute::GoogleV1betaModelsGenerateContent { .. }

@@ -138,6 +138,23 @@ static GATEWAY_ROUTES: LazyLock<Vec<GatewayRoute>> = LazyLock::new(|| {
             SpecialRouteKind::GcpVertexV1ModelsStreamGenerateContent,
             r"^/v1/gateway/gcp_vertex/v1/projects/[^/]+/locations/[^/]+/publishers/[^/]+/models/([^/]+):streamGenerateContent$",
         ),
+        // Anthropic-only on the gateway path: the variant name itself
+        // encodes the wire format (`...RawPredictAnthropic`), and the
+        // parser dispatch in `nanogateway-otel/src/parsers/mod.rs`
+        // hardwires it to `anthropic_messages`. Matching
+        // `publishers/anthropic/` here keeps the `/v1/gateway/` surface
+        // aligned with the `defaults.toml` proxy route's publisher
+        // restriction; other Vertex publishers (Mistral, Llama, OSS via
+        // Model Garden) would need their own kind-per-wire-format
+        // variants.
+        re(
+            SpecialRouteKind::GcpVertexV1ModelsRawPredictAnthropic,
+            r"^/v1/gateway/gcp_vertex/v1/projects/[^/]+/locations/[^/]+/publishers/anthropic/models/([^/]+):rawPredict$",
+        ),
+        re(
+            SpecialRouteKind::GcpVertexV1ModelsStreamRawPredictAnthropic,
+            r"^/v1/gateway/gcp_vertex/v1/projects/[^/]+/locations/[^/]+/publishers/anthropic/models/([^/]+):streamRawPredict$",
+        ),
         re(
             SpecialRouteKind::AwsBedrockConverse,
             r"^/v1/gateway/aws_bedrock/model/([^/]+)/converse$",
@@ -655,6 +672,8 @@ mod tests {
             SpecialRouteKind::AwsBedrockInvokeModelWithResponseStream,
             SpecialRouteKind::GcpVertexV1ModelsGenerateContent,
             SpecialRouteKind::GcpVertexV1ModelsStreamGenerateContent,
+            SpecialRouteKind::GcpVertexV1ModelsRawPredictAnthropic,
+            SpecialRouteKind::GcpVertexV1ModelsStreamRawPredictAnthropic,
             SpecialRouteKind::GoogleV1betaModelsGenerateContent,
             SpecialRouteKind::GoogleV1betaModelsStreamGenerateContent,
             SpecialRouteKind::OpenaiV1ChatCompletions,
