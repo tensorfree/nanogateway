@@ -38,16 +38,17 @@
 //! `OPENROUTER_API_KEY` for the OpenRouter test, `BASETEN_API_KEY` for
 //! the Baseten test, `FIREWORKS_API_KEY` for the Fireworks test,
 //! `MISTRAL_API_KEY` for the Mistral test, `TOGETHER_API_KEY` for the
-//! Together test, an AWS credential triple — `AWS_ACCESS_KEY_ID` /
+//! Together test, `XAI_API_KEY` for the xAI test, an AWS credential
+//! triple — `AWS_ACCESS_KEY_ID` /
 //! `AWS_SECRET_ACCESS_KEY` (+ optionally `AWS_SESSION_TOKEN` /
 //! `AWS_PROFILE`) — for the AWS Bedrock test; forwarded to the gateway
 //! so it can authenticate against the real provider) and Python 3 with
 //! the corresponding SDK package (`openai`, `anthropic`, `boto3`,
-//! `fireworks-ai`, `mistralai`, `together`) on `PATH`. The OpenRouter
-//! and Baseten tests reuse the `openai` SDK since both speak the OpenAI
-//! wire format. In CI the gateway routes outbound provider calls
-//! through the caching MITM proxy via `NANOGATEWAY_E2E_PROXY`, which is
-//! already plumbed by `helpers::nanogateway_bin`.
+//! `fireworks-ai`, `mistralai`, `together`) on `PATH`. The OpenRouter,
+//! Baseten, and xAI tests reuse the `openai` SDK since all three speak
+//! the OpenAI wire format. In CI the gateway routes outbound provider
+//! calls through the caching MITM proxy via `NANOGATEWAY_E2E_PROXY`,
+//! which is already plumbed by `helpers::nanogateway_bin`.
 
 use super::helpers::start_gateway;
 use nanogateway_otel::test_collector::OtlpTestCollector;
@@ -1737,6 +1738,127 @@ async fn test_otel_exact_match_mistral_chat() {
         gateway_subpath: "/v1/proxy/mistral",
         client_extra_env: &[],
         extra_masked_attributes: &[],
+        expected,
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_otel_exact_match_xai_chat() {
+    // xAI's Chat Completions API is OpenAI-compatible and rooted at
+    // `/v1/chat/completions` on `api.x.ai` (see
+    // https://docs.x.ai/developers/quickstart). xAI also publishes a
+    // native `xai-sdk` Python package, but it's gRPC-based — the gateway
+    // is an HTTP/1.1 reverse proxy and can't route gRPC traffic — so the
+    // Python script uses the `openai` SDK pointed at xAI's REST endpoint,
+    // the same pattern as the Baseten and OpenRouter tests. The OpenAI
+    // SDK appends `/chat/completions` to its `base_url`, so we point it
+    // at `<gateway>/v1/proxy/xai/v1` — the builtin `xai` provider routes
+    // `/v1/proxy/xai/v1/chat/completions` to
+    // `api.x.ai/v1/chat/completions` with the resolved bearer token.
+    //
+    // `gen_ai.provider.name` falls through to the TOML key (`xai`) since
+    // xAI is not in the built-in mapping in `genai_attrs.rs`.
+    //
+    // `gen_ai.usage.cache_read.input_tokens` is redacted via
+    // `extra_masked_attributes`: xAI's API auto-caches the system prompt
+    // prefix it prepends server-side, and the cached-token count swings
+    // between cold-cache (0) and warm-cache (non-zero) reads across
+    // back-to-back live calls. The CI MITM cache pins the exact bytes,
+    // but for portability we redact the single attribute rather than
+    // asserting on it.
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.instance.id": "<REDACTED>",
+          "service.name": "nanogateway-otel-e2e",
+          "service.version": "0.0.0",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.31.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway-otel",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/xai",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "nanogateway_otel::middleware",
+                "http.request.method": "POST",
+                "http.response.status_code": "200",
+                "http.route": "/v1/proxy/xai",
+                "idle_ns": "<REDACTED>",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1",
+                "target": "nanogateway",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/xai/v1/chat/completions",
+                "url.query": "",
+                "url.scheme": "http",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "nanogateway/src/upstream.rs",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "xai",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "grok-4.20-0309-non-reasoning",
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "grok-4.20-0309-non-reasoning",
+                    "gen_ai.usage.cache_read.input_tokens": "<REDACTED>",
+                    "gen_ai.usage.input_tokens": 131,
+                    "gen_ai.usage.output_tokens": 1,
+                    "gen_ai.usage.reasoning.output_tokens": 0,
+                    "http.request.method": "POST",
+                    "http.response.status_code": "200",
+                    "idle_ns": "<REDACTED>",
+                    "server.address": "api.x.ai",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
+        client_module: "xai_chat_simple",
+        required_env_vars: &["XAI_API_KEY"],
+        optional_env_vars: &[],
+        gateway_subpath: "/v1/proxy/xai/v1",
+        client_extra_env: &[],
+        extra_masked_attributes: &["gen_ai.usage.cache_read.input_tokens"],
         expected,
     })
     .await;
