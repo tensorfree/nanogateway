@@ -698,7 +698,7 @@ TODO: `--config` and so on.
 
                 | Type                                                | Model source                  |
                 | --------------------------------------------------- | ----------------------------- |
-                | `anthropic_v1_messages`                             | Request body `model` field    |
+                | `anthropic_v1_messages`                             | URL path if the route regex declares a `model` capture group (e.g. Anthropic on Vertex `:rawPredict`); otherwise request body `model` field |
                 | `aws_bedrock_converse`                              | URL path                      |
                 | `aws_bedrock_converse_stream`                       | URL path                      |
                 | `aws_bedrock_invoke_model`                          | URL path                      |

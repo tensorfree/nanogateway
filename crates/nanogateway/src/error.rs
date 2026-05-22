@@ -130,6 +130,21 @@ pub enum NanogatewayError {
     GcpAuthFailed,
     #[error("AWS region was not resolved (internal invariant)")]
     AwsRegionUnresolved,
+    #[error(
+        "routing dispatched to provider '{provider}'s special_route `{route}`, which carries \
+         the model in the URL (a regex route), but the inbound request had no URL model (a \
+         body-based schema), so the gateway cannot construct the upstream path; point this \
+         leg at a body-based route or send via a model-in-URL schema"
+    )]
+    UrlRouteFromBodyInbound { provider: String, route: String },
+    #[error(
+        "routing dispatched to provider '{provider}'s special_route `{route}`, which carries \
+         the model in the request body (a body-based schema), but the inbound request had its \
+         model in the URL (a URL-based schema); the resolved model would never reach the body's \
+         `model` field, so the request would silently forward stale or missing model bytes — \
+         point this leg at a model-in-URL route or send via a body-based schema"
+    )]
+    BodyRouteFromUrlInbound { provider: String, route: String },
     #[error("failed to build response")]
     ResponseBuildFailed,
 }
@@ -186,6 +201,8 @@ impl NanogatewayError {
             | E::AwsSigningFailed
             | E::GcpAuthFailed
             | E::AwsRegionUnresolved
+            | E::UrlRouteFromBodyInbound { .. }
+            | E::BodyRouteFromUrlInbound { .. }
             | E::ResponseBuildFailed => StatusCode::INTERNAL_SERVER_ERROR,
             E::RateLimit(e) => {
                 StatusCode::from_u16(e.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)

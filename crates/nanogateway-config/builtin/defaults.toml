@@ -29,6 +29,24 @@ credentials = [{ type = "gcp" }]
 special_routes = [
     { type = "gcp_vertex_v1_models_generate_content", route = "regex::/locations/(?<region>[^/]+)/publishers/[^/]+/models/(?<model>[^/:]+):generateContent", region_capture_group = "region" },
     { type = "gcp_vertex_v1_models_stream_generate_content", route = "regex::/locations/(?<region>[^/]+)/publishers/[^/]+/models/(?<model>[^/:]+):streamGenerateContent", region_capture_group = "region" },
+    # Vertex's Anthropic surface: Claude on Vertex exposes `:rawPredict`
+    # / `:streamRawPredict` with a plain Anthropic Messages body, so it's
+    # configured as an `anthropic_v1_messages` route rather than a bespoke
+    # Vertex variant. `anthropic_v1_messages` is hybrid: it extracts the
+    # model from the URL when the route regex declares a `(?<model>...)`
+    # capture (as here) and from the body otherwise (direct Anthropic's
+    # literal `/v1/messages`). The `region_capture_group` drives the
+    # `{region}-aiplatform.googleapis.com` hostname rewrite. One route
+    # covers both endpoints; streaming vs non-streaming is decided by the
+    # response content-type.
+    #
+    # Restricted to `publishers/anthropic/` rather than the
+    # publisher-agnostic `publishers/[^/]+/`: other Vertex publishers
+    # (Mistral, Llama, OSS via Model Garden) also expose `:rawPredict`,
+    # but their body formats differ and the Anthropic parser would
+    # misclassify them. Operators who want broader coverage can override
+    # this route in their own config.
+    { type = "anthropic_v1_messages", route = "regex::/locations/(?<region>[^/]+)/publishers/anthropic/models/(?<model>[^/:]+):(?:rawPredict|streamRawPredict)", region_capture_group = "region" },
 ]
 
 [providers.google_ai_studio]

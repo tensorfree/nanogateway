@@ -138,6 +138,20 @@ static GATEWAY_ROUTES: LazyLock<Vec<GatewayRoute>> = LazyLock::new(|| {
             SpecialRouteKind::GcpVertexV1ModelsStreamGenerateContent,
             r"^/v1/gateway/gcp_vertex/v1/projects/[^/]+/locations/[^/]+/publishers/[^/]+/models/([^/]+):streamGenerateContent$",
         ),
+        // Anthropic Claude on Vertex via `:rawPredict` / `:streamRawPredict`.
+        // Configured as an `anthropic_v1_messages` route on the gcp_vertex
+        // provider (the body wire format is plain Anthropic Messages), so
+        // the kind here is `AnthropicV1Messages` — the `/v1/gateway/gcp_vertex`
+        // URL prefix is what scopes the lookup to the Vertex provider's
+        // routes rather than direct Anthropic's. A single pattern covers
+        // both endpoints; streaming vs non-streaming is decided by the
+        // response content-type, not the route. Restricted to
+        // `publishers/anthropic/` to match the `defaults.toml` proxy
+        // route — other Vertex publishers ship different body formats.
+        re(
+            SpecialRouteKind::AnthropicV1Messages,
+            r"^/v1/gateway/gcp_vertex/v1/projects/[^/]+/locations/[^/]+/publishers/anthropic/models/([^/]+):(?:rawPredict|streamRawPredict)$",
+        ),
         re(
             SpecialRouteKind::AwsBedrockConverse,
             r"^/v1/gateway/aws_bedrock/model/([^/]+)/converse$",

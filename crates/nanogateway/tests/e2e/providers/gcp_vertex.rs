@@ -9,6 +9,14 @@ use crate::sdk_matrix::{AuthMode, Language, SdkCell, run_sdk_cell};
 // Global endpoint model that accepts `locations/global` for generateContent.
 const VERTEX_MODEL: &str = "gemini-3-flash-preview";
 
+// Anthropic Claude on Vertex uses the `:rawPredict` surface (canonical
+// Anthropic-on-Vertex route; takes Anthropic Messages bodies directly,
+// unlike `:generateContent` which wants Gemini's request shape).
+// Pinned to the snapshot + region the upstream tensorzero OSS e2e
+// suite targets for its Vertex Anthropic tests.
+const VERTEX_ANTHROPIC_MODEL: &str = "claude-haiku-4-5@20251001";
+const VERTEX_ANTHROPIC_REGION: &str = "us-east5";
+
 const GCP_ENV_VARS: &[&str] = &[
     "GOOGLE_APPLICATION_CREDENTIALS",
     "GOOGLE_CLOUD_PROJECT",
@@ -135,6 +143,159 @@ async fn test_gcp_vertex_regional_endpoint_returns_tokyo() {
                 {
                     "role": "user",
                     "parts": [{"text": "What is the capital of Japan? Reply in one word."}]
+                }
+            ]
+        }))
+        .send()
+        .await
+        .expect("request failed");
+
+    let status = resp.status();
+    let body = resp.text().await.expect("read body");
+    assert_eq!(status, 200, "body: {body}");
+    assert!(
+        body.to_ascii_lowercase().contains("tokyo"),
+        "body did not mention Tokyo: {body}"
+    );
+}
+
+/// Drives Anthropic Claude through Vertex Model Garden via
+/// `:rawPredict` with the Anthropic Messages wire format. Both direct
+/// Anthropic and Anthropic-on-Vertex share the `anthropic_v1_messages`
+/// route type; what this test pins is the Vertex *instance* of that
+/// route on the `gcp_vertex` provider (the regex variant with URL
+/// model + region captures), which `defaults.toml` didn't carry before
+/// this PR. Prerequisite for #293's R2 fallback (Anthropic →
+/// Bedrock-Anthropic → Vertex-Anthropic); #293 itself still needs the
+/// body-inbound-to-URL-route URL synthesis that this PR defers (see
+/// the `UrlRouteFromBodyInbound` runtime guard in `strategy.rs`).
+#[tokio::test]
+async fn test_gcp_vertex_anthropic_raw_predict_returns_tokyo() {
+    let gw = start_vertex_gateway();
+    let project =
+        std::env::var("GOOGLE_CLOUD_PROJECT").expect("GOOGLE_CLOUD_PROJECT must be set for e2e");
+
+    let path = format!(
+        "/v1/proxy/gcp_vertex/v1/projects/{project}/locations/{VERTEX_ANTHROPIC_REGION}/publishers/anthropic/models/{VERTEX_ANTHROPIC_MODEL}:rawPredict"
+    );
+    let resp = crate::helpers::http_client()
+        .post(gw.url(&path))
+        .header("Content-Type", "application/json")
+        .json(&serde_json::json!({
+            // Vertex-flavored Anthropic Messages: same shape as a direct
+            // Anthropic call, with `anthropic_version` swapped to the
+            // Vertex marker so the upstream knows to dispatch via Vertex
+            // rather than serve a "use bedrock-2023-05-31 instead" error.
+            "anthropic_version": "vertex-2023-10-16",
+            "max_tokens": 64,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "What is the capital of Japan? Reply in one word."
+                }
+            ]
+        }))
+        .send()
+        .await
+        .expect("request failed");
+
+    let status = resp.status();
+    let body = resp.text().await.expect("read body");
+    assert_eq!(status, 200, "body: {body}");
+    assert!(
+        body.to_ascii_lowercase().contains("tokyo"),
+        "body did not mention Tokyo: {body}"
+    );
+}
+
+/// Streaming variant of the Vertex Anthropic `:rawPredict` test. Vertex's
+/// `:streamRawPredict` emits the same `event: message_*` SSE sequence as
+/// direct Anthropic streaming when `?alt=sse` is set; verify the gateway
+/// proxies it through with a non-empty body (the parser dispatch into
+/// `anthropic_messages::parse_streaming_response` is exercised by the
+/// otel exact-match test, so we only assert the proxy path here).
+#[tokio::test]
+async fn test_gcp_vertex_stream_anthropic_raw_predict_returns_tokyo() {
+    let gw = start_vertex_gateway();
+    let project =
+        std::env::var("GOOGLE_CLOUD_PROJECT").expect("GOOGLE_CLOUD_PROJECT must be set for e2e");
+
+    let path = format!(
+        "/v1/proxy/gcp_vertex/v1/projects/{project}/locations/{VERTEX_ANTHROPIC_REGION}/publishers/anthropic/models/{VERTEX_ANTHROPIC_MODEL}:streamRawPredict?alt=sse"
+    );
+    let resp = crate::helpers::http_client()
+        .post(gw.url(&path))
+        .header("Content-Type", "application/json")
+        .header("Accept", "text/event-stream")
+        .json(&serde_json::json!({
+            "anthropic_version": "vertex-2023-10-16",
+            "max_tokens": 64,
+            "stream": true,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "What is the capital of Japan? Reply in one word."
+                }
+            ]
+        }))
+        .send()
+        .await
+        .expect("request failed");
+
+    let status = resp.status();
+    let body = resp.text().await.expect("read body");
+    assert_eq!(status, 200, "body: {body}");
+
+    // Anthropic SSE uses named events; require at least one
+    // `content_block_delta` (proves text streamed) and a `message_stop`
+    // terminator. Mirrors the assertions in the direct-Anthropic and
+    // Azure-Anthropic streaming tests.
+    let delta_events = body
+        .lines()
+        .filter(|l| l.starts_with("event: content_block_delta"))
+        .count();
+    assert!(
+        delta_events > 0,
+        "expected at least one `event: content_block_delta` line, got 0: {body}"
+    );
+    assert!(
+        body.contains("event: message_stop"),
+        "expected `event: message_stop` terminator, got: {body}"
+    );
+    assert!(
+        body.to_ascii_lowercase().contains("tokyo"),
+        "streamed body did not mention Tokyo: {body}"
+    );
+}
+
+/// Same shape as `test_gcp_vertex_anthropic_raw_predict_returns_tokyo`
+/// but driven through the `/v1/gateway/` surface (gateway-direct
+/// dispatch with the model token in the URL path). Pins the regex
+/// route in `gateway.rs::GATEWAY_ROUTES` for the Vertex Anthropic
+/// rawPredict surface (kind `AnthropicV1Messages`) closed.
+#[tokio::test]
+async fn test_gcp_vertex_gateway_anthropic_raw_predict_returns_tokyo() {
+    let gw = start_vertex_gateway();
+    let project =
+        std::env::var("GOOGLE_CLOUD_PROJECT").expect("GOOGLE_CLOUD_PROJECT must be set for e2e");
+
+    // `/v1/gateway/` URL-based dispatch carries the model token *in the
+    // URL* with the `<provider>::<model>` direct-dispatch prefix. The
+    // matched route's `region_capture_group` extracts `us-east5` so the
+    // hostname rewrite kicks in.
+    let path = format!(
+        "/v1/gateway/gcp_vertex/v1/projects/{project}/locations/{VERTEX_ANTHROPIC_REGION}/publishers/anthropic/models/gcp_vertex::{VERTEX_ANTHROPIC_MODEL}:rawPredict"
+    );
+    let resp = crate::helpers::http_client()
+        .post(gw.url(&path))
+        .header("Content-Type", "application/json")
+        .json(&serde_json::json!({
+            "anthropic_version": "vertex-2023-10-16",
+            "max_tokens": 64,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "What is the capital of Japan? Reply in one word."
                 }
             ]
         }))

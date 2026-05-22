@@ -35,7 +35,7 @@ use bytes::Bytes;
 use http::HeaderMap;
 use http::request::Parts;
 use nanogateway_aws::region_from_sigv4_auth_header;
-use nanogateway_config::{LiteralOrRegex, SpecialRouteKind, Strategy};
+use nanogateway_config::{LiteralOrRegex, SpecialRoute, SpecialRouteKind, Strategy};
 use tensorzero_auth::middleware::RequestApiKeyExtension;
 
 use crate::error::{NanogatewayError, RequestEntry};
@@ -289,9 +289,11 @@ async fn execute_request_leaf(
 ///     back to the client by phase 2) or for a pre-send error already
 ///     rendered via `IntoResponse`.
 ///   - [`AttemptOutcome::Wrapped`] for every upstream failure — network/
-///     DNS/TLS errors and any non-2xx HTTP response — carrying a
-///     [`RequestEntry`] for the caller to embed in an
-///     [`crate::error::NanogatewayError::UpstreamEnvelope`].
+///     DNS/TLS errors and any non-2xx HTTP response — plus the pre-send
+///     model-source mismatches (`UrlRouteFromBodyInbound` and
+///     `BodyRouteFromUrlInbound`), wrapped so a fallback strategy keeps
+///     trying later targets. Carries a [`RequestEntry`] for the caller to
+///     embed in an [`crate::error::NanogatewayError::UpstreamEnvelope`].
 pub async fn dispatch_resolved(
     state: &Arc<AppState>,
     provider_name: &str,
@@ -309,6 +311,16 @@ pub async fn dispatch_resolved(
     .await
     {
         Ok(outcome) => outcome,
+        // Model-source mismatches between the inbound and the matched target
+        // route (`UrlRouteFromBodyInbound` from `derive_upstream_path`,
+        // `BodyRouteFromUrlInbound` from `dispatch_resolved_inner`). Record
+        // either as a failed attempt rather than committing a terminal error,
+        // so a `fallback` strategy still tries its remaining targets; the
+        // reason surfaces in the 503 envelope if every target fails.
+        Err(
+            e @ (NanogatewayError::UrlRouteFromBodyInbound { .. }
+            | NanogatewayError::BodyRouteFromUrlInbound { .. }),
+        ) => AttemptOutcome::Wrapped(network_request_entry(provider_name, &e.to_string())),
         Err(e) => AttemptOutcome::Committed(e.into_response()),
     }
 }
@@ -354,6 +366,24 @@ async fn dispatch_resolved_inner(
     // than in the fallback walker) means each attempt only pays for what
     // it actually forwards.
     let url_based = url_model_range.is_some();
+    // Model-source compatibility check between the inbound and the matched
+    // target route. The body-based-inbound + URL-target case (`None` +
+    // model-in-URL route) is caught in `derive_upstream_path` below as
+    // `UrlRouteFromBodyInbound`; the symmetric URL-inbound + body-target
+    // case has to fire *here* because `url_based = true` skips
+    // `rewrite_body_model` — so without this guard the upstream would
+    // receive the inbound's stale body model (or none at all, e.g. a
+    // Vertex-shaped Anthropic body whose model lives in the URL routed
+    // to direct Anthropic's literal `/v1/messages`). Wrapped as a failed
+    // attempt in `dispatch_resolved` so a `fallback` strategy keeps trying
+    // its remaining targets.
+    let matched_route = &provider.special_routes[matched_special_route_index];
+    if is_url_inbound_to_body_route_mismatch(matched_route, url_model_range.as_ref()) {
+        return Err(NanogatewayError::BodyRouteFromUrlInbound {
+            provider: provider_name.to_owned(),
+            route: matched_route.effective_name().to_owned(),
+        });
+    }
     let (rewritten_body, rewritten_parsed) = if url_based {
         (body.clone(), parsed_body.clone())
     } else {
@@ -377,45 +407,14 @@ async fn dispatch_resolved_inner(
         _ => None,
     });
 
-    // Derive the upstream path from the *matched* `special_route`'s
-    // configured `route`, not from blindly stripping `/v1/gateway/<schema>/`.
-    // Stripping ignores provider-specific path overrides — e.g. the built-in
-    // `google_ai_studio` `openai_v1_chat_completions` route lives at
-    // `/v1beta/openai/chat/completions`, so a request like
-    // `POST /v1/gateway/openai/v1/chat/completions` with
-    // `model = "google_ai_studio::..."` must reach the configured literal,
-    // not the canonical schema path.
-    //
-    // - Literal routes (body-based schemas, plus any provider override):
-    //   use the literal directly.
-    // - Regex routes (URL-based schemas): the regex doesn't yield a literal
-    //   path, so fall back to strip-and-substitute against the gateway URL.
-    //   This assumes the provider's URL pattern shares the canonical shape
-    //   of the gateway route (true for all built-in URL-based routes).
-    let upstream_path = match provider.special_routes[matched_special_route_index]
-        .route()
-        .path()
-    {
-        LiteralOrRegex::Literal(path) => path.clone(),
-        LiteralOrRegex::Regex(_) => {
-            let original = parts.uri.path();
-            let rewritten_original = match url_model_range.clone() {
-                Some(range) => match rewrite_url_model_in_path(original, range, model) {
-                    Some(p) => p,
-                    None => {
-                        return Err(NanogatewayError::ResponseBuildFailed);
-                    }
-                },
-                None => original.to_owned(),
-            };
-            match strip_gateway_prefix(&rewritten_original) {
-                Some(p) => p,
-                None => {
-                    return Err(NanogatewayError::ResponseBuildFailed);
-                }
-            }
-        }
-    };
+    // Upstream path from the *matched* route (see `derive_upstream_path`).
+    let upstream_path = derive_upstream_path(
+        &provider.special_routes[matched_special_route_index],
+        provider_name,
+        parts.uri.path(),
+        url_model_range.clone(),
+        model,
+    )?;
     let downstream_path = match parts.uri.query() {
         Some(qs) => format!("{upstream_path}?{qs}"),
         None => upstream_path.clone(),
@@ -591,9 +590,193 @@ fn strip_gateway_prefix(path: &str) -> Option<String> {
     Some(rest[slash_idx..].to_owned())
 }
 
+/// Derives the upstream path for a request matched to `route`, *not* by blindly
+/// stripping `/v1/gateway/<schema>/` — that ignores provider-specific overrides
+/// (e.g. the built-in `google_ai_studio` `openai_v1_chat_completions` route
+/// lives at `/v1beta/openai/chat/completions`).
+///
+/// - Literal routes (body-based schemas, plus any provider override): use the
+///   literal directly.
+/// - Regex routes (URL-based schemas): substitute the resolved model into the
+///   inbound URL and strip the gateway prefix. This assumes the inbound URL
+///   shares the canonical shape of the route (true for all built-in URL-based
+///   routes).
+///
+/// Returns [`NanogatewayError::UrlRouteFromBodyInbound`] when a model-in-URL
+/// route is reached by a body-based inbound (`url_model_range` is `None` but
+/// the route needs a URL model): the inbound URL carries no model/region to
+/// build the upstream path from, so forwarding the stripped canonical path
+/// would silently misroute — e.g. `POST /v1/messages` to the Vertex host
+/// instead of the `:rawPredict` URL. Synthesizing the real upstream URL from
+/// provider defaults plus the body model is tracked in #293.
+fn derive_upstream_path(
+    route: &SpecialRoute,
+    provider_name: &str,
+    inbound_path: &str,
+    url_model_range: Option<std::ops::Range<usize>>,
+    model: &str,
+) -> Result<String, NanogatewayError> {
+    match route.route().path() {
+        LiteralOrRegex::Literal(path) => Ok(path.clone()),
+        LiteralOrRegex::Regex(_) => {
+            let rewritten_original = match url_model_range {
+                Some(range) => rewrite_url_model_in_path(inbound_path, range, model)
+                    .ok_or(NanogatewayError::ResponseBuildFailed)?,
+                None if route.must_check_model_in_url() => {
+                    return Err(NanogatewayError::UrlRouteFromBodyInbound {
+                        provider: provider_name.to_owned(),
+                        route: route.effective_name().to_owned(),
+                    });
+                }
+                None => inbound_path.to_owned(),
+            };
+            strip_gateway_prefix(&rewritten_original).ok_or(NanogatewayError::ResponseBuildFailed)
+        }
+    }
+}
+
+/// Symmetric counterpart to the body-inbound/URL-target check in
+/// [`derive_upstream_path`]. Returns `true` when a URL-based inbound (model
+/// captured in the inbound URL) is dispatched to a body-based target route —
+/// in that case `dispatch_resolved_inner`'s `url_based` branch would skip
+/// [`rewrite_body_model`], so the resolved model would never reach the body's
+/// `model` field and the upstream would receive the inbound's stale-or-missing
+/// model. Canonical hazard: a Vertex-shaped Anthropic body whose model lives
+/// only in the URL, routed to direct Anthropic's literal `/v1/messages`.
+fn is_url_inbound_to_body_route_mismatch(
+    route: &SpecialRoute,
+    url_model_range: Option<&std::ops::Range<usize>>,
+) -> bool {
+    url_model_range.is_some() && route.must_check_model_in_body()
+}
+
 #[cfg(test)]
 mod tests {
+    use nanogateway_config::Route;
+
     use super::*;
+
+    fn vertex_anthropic_route() -> SpecialRoute {
+        SpecialRoute::AnthropicV1Messages {
+            name: None,
+            route: Route::path_only(
+                LiteralOrRegex::regex(
+                    "/locations/(?<region>[^/]+)/publishers/anthropic/models/(?<model>[^/:]+):(?:rawPredict|streamRawPredict)",
+                )
+                .expect("valid regex"),
+            ),
+            credentials: None,
+            region_capture_group: Some("region".to_owned()),
+        }
+    }
+
+    #[test]
+    fn derive_upstream_path_errors_on_body_inbound_to_url_route() {
+        // A body-based inbound (`/v1/gateway/anthropic/v1/messages`, no URL
+        // model) dispatched to the model-in-URL Vertex rawPredict route can't
+        // synthesize the upstream path, so dispatch must fail loud rather than
+        // silently forward the stripped canonical `/v1/messages`.
+        let err = derive_upstream_path(
+            &vertex_anthropic_route(),
+            "gcp_vertex",
+            "/v1/gateway/anthropic/v1/messages",
+            None,
+            "claude-sonnet-4-5",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, NanogatewayError::UrlRouteFromBodyInbound { .. }),
+            "expected UrlRouteFromBodyInbound, got: {err}"
+        );
+    }
+
+    #[test]
+    fn derive_upstream_path_url_route_with_url_model_substitutes() {
+        // The same route reached via a URL-based inbound (model captured in
+        // the URL) substitutes the resolved model and strips the prefix.
+        let inbound = "/v1/gateway/gcp_vertex/v1/projects/p/locations/us-east5/publishers/anthropic/models/gcp_vertex::claude:rawPredict";
+        let token = "gcp_vertex::claude";
+        let start = inbound.find(token).expect("token present");
+        let out = derive_upstream_path(
+            &vertex_anthropic_route(),
+            "gcp_vertex",
+            inbound,
+            Some(start..start + token.len()),
+            "claude-sonnet-4-5",
+        )
+        .expect("url-based dispatch");
+        assert_eq!(
+            out,
+            "/v1/projects/p/locations/us-east5/publishers/anthropic/models/claude-sonnet-4-5:rawPredict",
+        );
+    }
+
+    #[test]
+    fn derive_upstream_path_literal_route_passes_through() {
+        let route = SpecialRoute::AnthropicV1Messages {
+            name: None,
+            route: Route::path_only(LiteralOrRegex::Literal("/v1/messages".into())),
+            credentials: None,
+            region_capture_group: None,
+        };
+        let out = derive_upstream_path(
+            &route,
+            "anthropic",
+            "/v1/gateway/anthropic/v1/messages",
+            None,
+            "claude-sonnet-4-5",
+        )
+        .expect("literal route");
+        assert_eq!(out, "/v1/messages");
+    }
+
+    fn direct_anthropic_route() -> SpecialRoute {
+        SpecialRoute::AnthropicV1Messages {
+            name: None,
+            route: Route::path_only(LiteralOrRegex::Literal("/v1/messages".into())),
+            credentials: None,
+            region_capture_group: None,
+        }
+    }
+
+    #[test]
+    fn url_inbound_to_body_route_mismatch_detected_for_vertex_url_to_direct_anthropic() {
+        // The canonical hazard from the second bot review: a URL-based inbound
+        // (Anthropic-on-Vertex `:rawPredict`, model captured in the inbound URL)
+        // dispatched to direct Anthropic's literal `/v1/messages`. The body has
+        // no `model` field (Vertex carries it in the URL), and the URL-based
+        // branch skips `rewrite_body_model`, so without this guard direct
+        // Anthropic would receive a model-less Vertex-shaped body.
+        let range = 0..10;
+        assert!(is_url_inbound_to_body_route_mismatch(
+            &direct_anthropic_route(),
+            Some(&range),
+        ));
+    }
+
+    #[test]
+    fn url_inbound_to_url_route_is_not_a_mismatch() {
+        // URL-based inbound + URL-based target (Vertex `:rawPredict` end-to-end)
+        // is the normal happy path: the inbound URL's model token is spliced
+        // into the upstream URL via `derive_upstream_path`, no body rewrite
+        // needed.
+        let range = 0..10;
+        assert!(!is_url_inbound_to_body_route_mismatch(
+            &vertex_anthropic_route(),
+            Some(&range),
+        ));
+    }
+
+    #[test]
+    fn body_inbound_to_body_route_is_not_a_mismatch() {
+        // Body-based inbound + body-based target (direct Anthropic
+        // `/v1/messages` end-to-end) is the other happy path: `rewrite_body_model`
+        // splices the resolved model into the body's `model` field.
+        assert!(!is_url_inbound_to_body_route_mismatch(
+            &direct_anthropic_route(),
+            None,
+        ));
+    }
 
     #[test]
     fn rewrite_body_model_replaces_existing_field() {

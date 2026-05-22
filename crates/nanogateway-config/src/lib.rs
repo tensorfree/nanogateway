@@ -636,9 +636,15 @@ impl SpecialRoute {
 
     /// Tries to extract the model from the URL path using the named `model`
     /// capture group in the route's regex. Returns `Some(model)` if extracted,
-    /// `None` if this route type doesn't use URL extraction or the capture
-    /// failed. URL-extracting routes are required to declare a named `model`
-    /// group — validated at config load.
+    /// `None` if this route doesn't use URL extraction or the capture
+    /// failed. Whether a route uses URL extraction is data-driven for the
+    /// hybrid `anthropic_v1_messages` route (URL when its regex declares a
+    /// `(?<model>...)` capture, body-based otherwise — the literal
+    /// `/v1/messages` is body-based and needs no `model` group) and fixed
+    /// for the URL-based route types (AWS Bedrock, GCP Vertex, Google
+    /// v1beta). Routes that *do* extract from the URL are required to
+    /// declare the named `model` group — config load rejects regex routes
+    /// on body-based dispatch and validates the named capture exists.
     pub fn check_model_in_url<'a>(&self, path: &'a str) -> Option<&'a str> {
         match self {
             // URL-based model extraction (model is in the path).
@@ -652,12 +658,18 @@ impl SpecialRoute {
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { route, .. } => {
                 route.capture_named(path, "model")
             }
+            // Anthropic Messages is hybrid: direct Anthropic carries the
+            // model in the body (literal `/v1/messages` route, no `model`
+            // capture), while Anthropic-on-Vertex via `:rawPredict` puts
+            // the model in the URL (regex route with a `(?<model>...)`
+            // capture). Extract from the URL only when the route declares
+            // the capture; otherwise fall through to body extraction.
+            SpecialRoute::AnthropicV1Messages { route, .. } => route.capture_named(path, "model"),
             // Body-based model extraction — no URL extraction. This
             // covers Azure OpenAI as well: the deployment name in the
             // path is an operator-defined alias, and the canonical OTel
             // model value comes from the `"model"` field in the body.
-            SpecialRoute::AnthropicV1Messages { .. }
-            | SpecialRoute::OpenaiV1ChatCompletions { .. }
+            SpecialRoute::OpenaiV1ChatCompletions { .. }
             | SpecialRoute::OpenaiV1Embeddings { .. }
             | SpecialRoute::OpenaiV1Responses { .. } => None,
         }
@@ -675,8 +687,13 @@ impl SpecialRoute {
             | SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. } => true,
 
-            SpecialRoute::AnthropicV1Messages { .. }
-            | SpecialRoute::OpenaiV1ChatCompletions { .. }
+            // Anthropic Messages extracts from the URL only when the route
+            // declares a `model` capture (Anthropic-on-Vertex `:rawPredict`);
+            // direct Anthropic's literal `/v1/messages` route has no such
+            // capture and stays body-based.
+            SpecialRoute::AnthropicV1Messages { route, .. } => route.has_capture_name("model"),
+
+            SpecialRoute::OpenaiV1ChatCompletions { .. }
             | SpecialRoute::OpenaiV1Embeddings { .. }
             | SpecialRoute::OpenaiV1Responses { .. } => false,
         }
@@ -691,6 +708,19 @@ impl SpecialRoute {
     /// special case that keeps the bare hostname).
     pub fn is_region_compatible(&self) -> bool {
         match self {
+            // `AnthropicV1Messages` is hybrid: it's region-compatible only
+            // when it declares a `region_capture_group` (URL/Vertex mode,
+            // which extracts the region for the
+            // `{region}-aiplatform.googleapis.com` rewrite). Its
+            // `upstream_routing` arm derives the region *solely* from that
+            // capture with no `default_region` fallback, so a route without
+            // one — the literal direct-Anthropic `/v1/messages` route, or a
+            // regex route that only captures `model` — can never yield a
+            // region. Keeping those region-incompatible preserves the
+            // config-load guarantee that a `region_allowlist` /
+            // `default_region` is rejected rather than silently unenforced.
+            SpecialRoute::AnthropicV1Messages { .. } => self.region_capture_group().is_some(),
+
             SpecialRoute::AwsBedrockConverse { .. }
             | SpecialRoute::AwsBedrockConverseStream { .. }
             | SpecialRoute::AwsBedrockInvokeModel { .. }
@@ -698,8 +728,7 @@ impl SpecialRoute {
             | SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
             | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. } => true,
 
-            SpecialRoute::AnthropicV1Messages { .. }
-            | SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
+            SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. }
             | SpecialRoute::OpenaiV1ChatCompletions { .. }
             | SpecialRoute::OpenaiV1Embeddings { .. }
@@ -774,8 +803,29 @@ impl SpecialRoute {
                     region: region.map(str::to_owned),
                 }
             }
-            SpecialRoute::AnthropicV1Messages { .. }
-            | SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
+            // Anthropic-on-Vertex `:rawPredict` captures the region from
+            // the URL and rewrites to `{region}-aiplatform.googleapis.com`.
+            // Direct Anthropic declares no `region_capture_group`, so the
+            // region is `None` and the bare `api.anthropic.com` hostname
+            // is kept. Unlike the GCP-Vertex branch there's no
+            // `default_region` fallback — a matched Vertex rawPredict URL
+            // always carries `/locations/<region>/`, and direct Anthropic
+            // must never be region-rewritten even if a `default_region` is
+            // configured on the provider.
+            SpecialRoute::AnthropicV1Messages { .. } => {
+                let region = self
+                    .region_capture_group()
+                    .and_then(|name| self.route().capture_named(path, name));
+                let hostname = match region {
+                    Some(r) if r != "global" => format!("{r}-{base_hostname}"),
+                    _ => base_hostname.to_owned(),
+                };
+                UpstreamRouting {
+                    hostname,
+                    region: region.map(str::to_owned),
+                }
+            }
+            SpecialRoute::GoogleV1betaModelsGenerateContent { .. }
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. }
             | SpecialRoute::OpenaiV1ChatCompletions { .. }
             | SpecialRoute::OpenaiV1Embeddings { .. }
@@ -815,8 +865,14 @@ impl SpecialRoute {
     /// Returns `true` if this route type extracts the model from the JSON request body.
     pub fn must_check_model_in_body(&self) -> bool {
         match self {
-            SpecialRoute::AnthropicV1Messages { .. }
-            | SpecialRoute::OpenaiV1ChatCompletions { .. }
+            // Inverse of `must_check_model_in_url` for Anthropic Messages:
+            // body-based unless the route declares a `model` capture
+            // (Anthropic-on-Vertex `:rawPredict`). This also gates the
+            // config-load check that body-based routes must use a literal
+            // `route`, so the Vertex regex route is correctly allowed.
+            SpecialRoute::AnthropicV1Messages { route, .. } => !route.has_capture_name("model"),
+
+            SpecialRoute::OpenaiV1ChatCompletions { .. }
             | SpecialRoute::OpenaiV1Embeddings { .. }
             | SpecialRoute::OpenaiV1Responses { .. } => true,
 
@@ -1481,11 +1537,44 @@ mod tests {
     #[test]
     fn test_region_denylist_alone_triggers_validation() {
         // Same check but via region_denylist on a brand-new provider that
-        // explicitly declares a non-bedrock special route.
+        // explicitly declares a non-region-compatible special route.
+        // (`anthropic_v1_messages` is region-compatible — it backs the
+        // Anthropic-on-Vertex rawPredict surface — so use
+        // `openai_v1_chat_completions`, which never carries a region.)
         let tmp = write_temp_config(
             r#"
             [providers.custom]
             hostname = "api.example.com"
+            region_denylist = ["us-west-1"]
+            special_routes = [
+              { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
+            ]
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::ProviderRegionIncompatibleRoute {
+                    route_kind: SpecialRouteKind::OpenaiV1ChatCompletions,
+                    ..
+                }
+            ),
+            "expected ProviderRegionIncompatibleRoute for openai_v1_chat_completions, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_region_list_rejected_on_direct_anthropic_literal_route() {
+        // `anthropic_v1_messages` is region-compatible only as a *regex*
+        // (URL/Vertex) route. A direct Anthropic provider with the literal
+        // `/v1/messages` route must still be rejected when it declares a
+        // region list — region resolves to `None` there, so the policy
+        // would silently never enforce.
+        let tmp = write_temp_config(
+            r#"
+            [providers.custom]
+            hostname = "api.anthropic.com"
             region_denylist = ["us-west-1"]
             special_routes = [
               { type = "anthropic_v1_messages", route = "/v1/messages" },
@@ -1501,7 +1590,57 @@ mod tests {
                     ..
                 }
             ),
-            "expected ProviderRegionIncompatibleRoute for anthropic_v1_messages, got: {err}"
+            "expected ProviderRegionIncompatibleRoute for the literal anthropic_v1_messages route, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_region_list_allowed_on_vertex_anthropic_regex_route() {
+        // The Vertex Anthropic rawPredict route is a regex with a region
+        // capture, so it *is* region-compatible — a provider carrying it
+        // alongside a region list must load cleanly.
+        let tmp = write_temp_config(
+            r#"
+            [providers.custom]
+            hostname = "aiplatform.googleapis.com"
+            region_allowlist = ["us-east5"]
+            special_routes = [
+              { type = "anthropic_v1_messages", route = "regex::/locations/(?<region>[^/]+)/publishers/anthropic/models/(?<model>[^/:]+):(?:rawPredict|streamRawPredict)", region_capture_group = "region" },
+            ]
+            "#,
+        );
+        Config::from_file(tmp.path())
+            .expect("vertex anthropic regex route with a region list should load");
+    }
+
+    #[test]
+    fn test_region_list_rejected_on_anthropic_regex_route_without_region_capture() {
+        // A regex `anthropic_v1_messages` route that captures only `model`
+        // (no `region_capture_group`) can never yield a region — the
+        // `upstream_routing` arm reads the region solely from the capture
+        // and has no `default_region` fallback. Being regex-shaped is not
+        // enough; without a region capture a region list would be silently
+        // unenforced, so the config must be rejected at load.
+        let tmp = write_temp_config(
+            r#"
+            [providers.custom]
+            hostname = "aiplatform.googleapis.com"
+            region_allowlist = ["us-east5"]
+            special_routes = [
+              { type = "anthropic_v1_messages", route = "regex::/publishers/anthropic/models/(?<model>[^/:]+):(?:rawPredict|streamRawPredict)" },
+            ]
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::ProviderRegionIncompatibleRoute {
+                    route_kind: SpecialRouteKind::AnthropicV1Messages,
+                    ..
+                }
+            ),
+            "expected ProviderRegionIncompatibleRoute for the region-capture-less regex anthropic_v1_messages route, got: {err}"
         );
     }
 
@@ -1782,11 +1921,28 @@ mod tests {
             credentials: None,
             region_capture_group: None,
         };
+        // Anthropic-on-Vertex: regex route with a `model` capture flips the
+        // hybrid `anthropic_v1_messages` route to URL-based extraction.
+        let anthropic_vertex = SpecialRoute::AnthropicV1Messages {
+            name: None,
+            route: Route::path_only(
+                LiteralOrRegex::regex(
+                    "/locations/(?<region>[^/]+)/publishers/anthropic/models/(?<model>[^/:]+):(?:rawPredict|streamRawPredict)",
+                )
+                .expect("valid regex"),
+            ),
+            credentials: None,
+            region_capture_group: Some("region".to_owned()),
+        };
 
         assert!(google.must_check_model_in_url());
         assert!(google_stream.must_check_model_in_url());
         assert!(!openai.must_check_model_in_url());
         assert!(!anthropic.must_check_model_in_url());
+        assert!(anthropic_vertex.must_check_model_in_url());
+        // Inverse must hold: body-check is the negation of url-check.
+        assert!(anthropic.must_check_model_in_body());
+        assert!(!anthropic_vertex.must_check_model_in_body());
     }
 
     #[test]
@@ -2074,14 +2230,22 @@ mod tests {
                     sr,
                     SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
                         | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. }
+                        | SpecialRoute::AnthropicV1Messages { .. }
                 ),
-                "default gcp_vertex provider should only declare GcpVertex* routes, got {sr:?}"
+                "default gcp_vertex provider should only declare GcpVertex generateContent \
+                 routes plus the anthropic_v1_messages rawPredict route, got {sr:?}"
             );
             // The route extracts `us-central1` from the URL's `region`
             // capture group and rewrites the hostname accordingly.
             let regional_path = match sr {
                 SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. } => {
                     "/v1/projects/p/locations/us-central1/publishers/google/models/gemini-3:streamGenerateContent"
+                }
+                // The combined Anthropic-on-Vertex route handles both
+                // `:rawPredict` and `:streamRawPredict`; exercise the
+                // rawPredict form here.
+                SpecialRoute::AnthropicV1Messages { .. } => {
+                    "/v1/projects/p/locations/us-central1/publishers/anthropic/models/claude-3-5-haiku:rawPredict"
                 }
                 _ => {
                     "/v1/projects/p/locations/us-central1/publishers/google/models/gemini-3:generateContent"
@@ -2100,6 +2264,9 @@ mod tests {
                 SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. } => {
                     "/v1/projects/p/locations/global/publishers/google/models/gemini-3:streamGenerateContent"
                 }
+                SpecialRoute::AnthropicV1Messages { .. } => {
+                    "/v1/projects/p/locations/global/publishers/anthropic/models/claude-3-5-haiku:rawPredict"
+                }
                 _ => {
                     "/v1/projects/p/locations/global/publishers/google/models/gemini-3:generateContent"
                 }
@@ -2113,19 +2280,25 @@ mod tests {
             );
             // Path that doesn't match the route's regex → `default_region`
             // fallback drives both the hostname and the resolved region.
-            assert_eq!(
-                sr.upstream_routing(
-                    "aiplatform.googleapis.com",
-                    "/unmatched",
-                    Some("us-central1"),
-                    None,
-                    None,
-                ),
-                UpstreamRouting {
-                    hostname: "us-central1-aiplatform.googleapis.com".to_owned(),
-                    region: Some("us-central1".to_owned()),
-                },
-            );
+            // The `anthropic_v1_messages` Vertex route deliberately has no
+            // default_region fallback (see `upstream_routing` and
+            // `test_upstream_routing_anthropic_messages_region_behavior`),
+            // so skip it here.
+            if !matches!(sr, SpecialRoute::AnthropicV1Messages { .. }) {
+                assert_eq!(
+                    sr.upstream_routing(
+                        "aiplatform.googleapis.com",
+                        "/unmatched",
+                        Some("us-central1"),
+                        None,
+                        None,
+                    ),
+                    UpstreamRouting {
+                        hostname: "us-central1-aiplatform.googleapis.com".to_owned(),
+                        region: Some("us-central1".to_owned()),
+                    },
+                );
+            }
             // No URL match and no default → bare hostname, no region.
             assert_eq!(
                 sr.upstream_routing("aiplatform.googleapis.com", "/unmatched", None, None, None),
@@ -2170,9 +2343,6 @@ mod tests {
                 .unwrap_or_else(|| panic!("no matching route in `{provider}`"))
         };
         let cases: &[&SpecialRoute] = &[
-            pick("anthropic", |sr| {
-                matches!(sr, SpecialRoute::AnthropicV1Messages { .. })
-            }),
             pick("openai", |sr| {
                 matches!(sr, SpecialRoute::OpenaiV1ChatCompletions { .. })
             }),
@@ -2208,6 +2378,56 @@ mod tests {
                 "non-regional route should not rewrite the hostname: {sr:?}",
             );
         }
+    }
+
+    #[test]
+    fn test_upstream_routing_anthropic_messages_region_behavior() {
+        // Direct Anthropic (literal `/v1/messages`, no region_capture_group):
+        // never rewrite the hostname or report a region, even when a
+        // `default_region` is supplied — Anthropic Messages is hybrid but a
+        // route without a region capture is the direct-Anthropic shape.
+        let direct = SpecialRoute::AnthropicV1Messages {
+            name: None,
+            route: Route::path_only(LiteralOrRegex::Literal("/v1/messages".into())),
+            credentials: None,
+            region_capture_group: None,
+        };
+        assert_eq!(
+            direct.upstream_routing(
+                "api.anthropic.com",
+                "/v1/messages",
+                Some("us-east5"),
+                None,
+                None
+            ),
+            UpstreamRouting {
+                hostname: "api.anthropic.com".to_owned(),
+                region: None,
+            },
+        );
+
+        // Anthropic-on-Vertex (regex route with region + model captures):
+        // extract the region from the URL and rewrite to the regional
+        // Vertex hostname.
+        let vertex = SpecialRoute::AnthropicV1Messages {
+            name: None,
+            route: Route::path_only(
+                LiteralOrRegex::regex(
+                    "/locations/(?<region>[^/]+)/publishers/anthropic/models/(?<model>[^/:]+):(?:rawPredict|streamRawPredict)",
+                )
+                .expect("valid regex"),
+            ),
+            credentials: None,
+            region_capture_group: Some("region".to_owned()),
+        };
+        let path = "/v1/projects/p/locations/us-east5/publishers/anthropic/models/claude-haiku-4-5:rawPredict";
+        assert_eq!(
+            vertex.upstream_routing("aiplatform.googleapis.com", path, None, None, None),
+            UpstreamRouting {
+                hostname: "us-east5-aiplatform.googleapis.com".to_owned(),
+                region: Some("us-east5".to_owned()),
+            },
+        );
     }
 
     #[test]

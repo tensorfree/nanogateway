@@ -2447,6 +2447,157 @@ async fn test_otel_exact_match_gcp_vertex_regional() {
     .await;
 }
 
+/// Vertex Anthropic via `:rawPredict` — pins the OTel span tree for the
+/// Vertex Anthropic rawPredict surface, configured as an
+/// `anthropic_v1_messages` route with a region + model capture. Dispatches
+/// the Anthropic Messages parser against Vertex's Model Garden Claude
+/// surface (hostname rewrite to `<region>-aiplatform.googleapis.com`,
+/// `gen_ai.operation.name = "chat"`).
+#[tokio::test]
+async fn test_otel_exact_match_gcp_vertex_anthropic_raw_predict() {
+    fn required_env(name: &str) -> String {
+        let val = std::env::var(name).unwrap_or_else(|_| {
+            panic!("{name} must be set for the Vertex Anthropic otel exact-match test")
+        });
+        assert!(
+            !val.is_empty(),
+            "{name} must be non-empty for the Vertex Anthropic otel exact-match test",
+        );
+        val
+    }
+    let _project = required_env("GOOGLE_CLOUD_PROJECT");
+
+    // Vertex model id + region. Hardcoded rather than env-driven
+    // because they're part of the test's deployment contract (matching
+    // the consts in `providers/gcp_vertex.rs`). The project id stays
+    // env-driven via `GOOGLE_CLOUD_PROJECT` because it's tenant-
+    // specific, and it shows up in `url.path` already masked as
+    // `<REDACTED>` by the comparator's project-id mask.
+    const MODEL: &str = "claude-haiku-4-5@20251001";
+    const REGION: &str = "us-east5";
+
+    // Captured against the live Vertex Anthropic Marketplace deployment
+    // in `us-east5`; the response is stable across reruns because the
+    // provider-proxy caches it (4-token reply to "Please respond with
+    // only the word 'Hello'.").
+    //
+    // `__MODEL__` / `__REGION__` are interpolated from the consts above
+    // so a model or region repoint only requires updating them once.
+    // `gen_ai.response.model` is the dash-form snapshot id Vertex
+    // returns (`claude-haiku-4-5-20251001`), distinct from the
+    // `@`-form request id; both are pinned here — change if Anthropic
+    // ships a newer snapshot on the Marketplace deployment.
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.name": "nanogateway-otel-e2e",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.32.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/gcp_vertex",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "<REDACTED>",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "tensorzero_otel",
+                "http.request.method": "POST",
+                "http.response.status_code": 200,
+                "http.route": "/v1/proxy/gcp_vertex",
+                "idle_ns": "<REDACTED>",
+                "level": "INFO",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/gcp_vertex/v1/projects/<REDACTED>/locations/__REGION__/publishers/anthropic/models/__MODEL__:rawPredict",
+                "url.scheme": "",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat __MODEL__",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "<REDACTED>",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "gcp.vertex_ai",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "__MODEL__",
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "claude-haiku-4-5-20251001",
+                    "gen_ai.usage.cache_creation.input_tokens": 0,
+                    "gen_ai.usage.cache_read.input_tokens": 0,
+                    "gen_ai.usage.input_tokens": 17,
+                    "gen_ai.usage.output_tokens": 4,
+                    "http.request.method": "POST",
+                    "http.response.status_code": 200,
+                    "idle_ns": "<REDACTED>",
+                    "level": "INFO",
+                    "server.address": "__REGION__-aiplatform.googleapis.com",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#
+    .replace("__MODEL__", MODEL)
+    .replace("__REGION__", REGION);
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
+        client_module: "gcp_vertex_anthropic_raw_predict_simple",
+        required_env_vars: &["GOOGLE_CLOUD_PROJECT"],
+        // Mirror the ADC forward list from `run_gcp_vertex_exact_match`:
+        // `nanogateway_bin()` env-clears the child, so without these the
+        // gateway can't find `$HOME/.config/gcloud/application_default_
+        // credentials.json` or honor the quota-project hint when
+        // `GOOGLE_APPLICATION_CREDENTIALS` is unset.
+        optional_env_vars: &[
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_CLOUD_QUOTA_PROJECT",
+            "HOME",
+        ],
+        // The AnthropicVertex SDK appends `/v1/projects/.../publishers/
+        // anthropic/models/<model>:rawPredict` itself, so anchor the
+        // subpath at the bare provider root under `/v1/proxy/`.
+        gateway_subpath: "/v1/proxy/gcp_vertex",
+        client_extra_env: &[],
+        extra_masked_attributes: &[],
+        config_toml: None,
+        expected: &expected,
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn test_otel_exact_match_together_chat() {
     // Together's Chat Completions API is OpenAI-compatible and rooted at
