@@ -63,6 +63,54 @@ async fn test_gcp_vertex_generate_content_returns_tokyo() {
     );
 }
 
+/// Issues a Vertex request against a real regional location through the
+/// `/v1/gateway/` surface (gateway-direct dispatch with the model
+/// token in the URL path). Pins the regression #330 closed: previously,
+/// the gateway path fell back to the bare `aiplatform.googleapis.com`
+/// hostname for non-AWS credentials and 404'd regional resources.
+/// Mirrors `test_gcp_vertex_regional_endpoint_returns_tokyo` below but
+/// on the `/v1/gateway/` surface instead of `/v1/proxy/`.
+#[tokio::test]
+async fn test_gcp_vertex_gateway_regional_endpoint_returns_tokyo() {
+    let gw = start_vertex_gateway();
+    let project =
+        std::env::var("GOOGLE_CLOUD_PROJECT").expect("GOOGLE_CLOUD_PROJECT must be set for e2e");
+
+    // `/v1/gateway/` URL-based dispatch carries the model token *in the
+    // URL* with the `<provider>::<model>` direct-dispatch prefix —
+    // body-based routing would use the body's `model` field, but the
+    // GCP Vertex `:generateContent` route is URL-based (matched against
+    // `SpecialRouteKind::GcpVertexV1ModelsGenerateContent`). The gateway
+    // rewrites the URL slice to the resolved model before forwarding.
+    // The matched route's `region_capture_group` extracts `us-central1`
+    // from the path so the hostname rewrite kicks in.
+    let path = format!(
+        "/v1/gateway/gcp_vertex/v1/projects/{project}/locations/us-central1/publishers/google/models/gcp_vertex::gemini-2.5-flash:generateContent"
+    );
+    let resp = crate::helpers::http_client()
+        .post(gw.url(&path))
+        .header("Content-Type", "application/json")
+        .json(&serde_json::json!({
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"text": "What is the capital of Japan? Reply in one word."}]
+                }
+            ]
+        }))
+        .send()
+        .await
+        .expect("request failed");
+
+    let status = resp.status();
+    let body = resp.text().await.expect("read body");
+    assert_eq!(status, 200, "body: {body}");
+    assert!(
+        body.to_ascii_lowercase().contains("tokyo"),
+        "body did not mention Tokyo: {body}"
+    );
+}
+
 /// Issues a Vertex request against a real regional location to verify the
 /// gateway rewrites the upstream hostname to `{region}-aiplatform.googleapis.com`
 /// based on the `region_capture_group` extracted from the URL.

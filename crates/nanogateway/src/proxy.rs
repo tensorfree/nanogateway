@@ -457,29 +457,23 @@ pub async fn proxy_handler(
         Some(ProviderCredential::Aws(aws_cred)) => Some(aws_cred.service_subdomain()),
         _ => None,
     };
-    let routing = provider.upstream_routing(
-        matched_special_route_index,
-        path_without_provider,
-        aws_region.as_deref(),
-        aws_service_subdomain,
-    );
-
-    // Region allowlist/denylist. Applies to whichever region the route
-    // resolved for this request — AWS uses the SigV4/URL/default chain above
-    // (passed through `aws_region`); GCP uses the URL/default chain handled
-    // inside `provider.upstream_routing`.
-    if let Some(region) = routing.region.as_deref()
-        && !is_allowed(
-            region,
-            provider.region_allowlist.as_deref(),
-            provider.region_denylist.as_deref(),
+    // `provider.upstream_routing` returns the rewritten hostname plus
+    // the route-resolved region, and applies the provider's
+    // `region_allowlist` / `region_denylist` to that region: AWS uses
+    // the SigV4/URL/default chain above (passed through `aws_region`),
+    // GCP uses the URL/default chain handled inside `upstream_routing`.
+    // A denied region propagates back as a 403 via the typed gateway
+    // error.
+    let routing = provider
+        .upstream_routing(
+            matched_special_route_index,
+            path_without_provider,
+            aws_region.as_deref(),
+            aws_service_subdomain,
         )
-    {
-        return Err(NanogatewayError::RegionNotAllowed {
-            region: region.to_owned(),
-        });
-    }
-
+        .map_err(|nanogateway_config::RegionNotAllowed { region }| {
+            NanogatewayError::RegionNotAllowed { region }
+        })?;
     // Auth identity for the rate-limit key — `None` for unauthenticated
     // requests (only legal when `auth.required = false`); the rate-limit
     // tree walker silently skips the workspace and api-key tiers in that

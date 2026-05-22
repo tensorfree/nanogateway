@@ -195,21 +195,25 @@ impl ProviderConfig {
     /// Handles both the matched-special-route case (delegating to
     /// [`SpecialRoute::upstream_routing`]) and the no-matched-route case
     /// (bare provider hostname, with `region` falling back to the caller's
-    /// `aws_region` and then the provider's `default_region`). Callers
-    /// should use the returned `region` for the region allowlist/denylist
-    /// check — no separate region lookup is required. The `default_region`
-    /// fallback in the no-matched-route case is what keeps the
-    /// allowlist/denylist gate on a region-compatible provider (e.g. GCP
-    /// Vertex with a `default_region` set) when a request hits an
-    /// unrecognized path.
+    /// `aws_region` and then the provider's `default_region`).
+    ///
+    /// The resolved region is then validated against the provider's
+    /// `region_allowlist` / `region_denylist`; a denied region returns
+    /// `Err(RegionNotAllowed { region })`. Callers convert that into
+    /// their crate-local error type (e.g.
+    /// `nanogateway::error::NanogatewayError::RegionNotAllowed`). The
+    /// `default_region` fallback in the no-matched-route case is what
+    /// keeps the allowlist/denylist gate on a region-compatible provider
+    /// (e.g. GCP Vertex with a `default_region` set) when a request hits
+    /// an unrecognized path.
     pub fn upstream_routing(
         &self,
         matched_special_route_index: Option<usize>,
         path: &str,
         aws_region: Option<&str>,
         aws_service_subdomain: Option<&str>,
-    ) -> UpstreamRouting {
-        match matched_special_route_index {
+    ) -> Result<UpstreamRouting, RegionNotAllowed> {
+        let routing = match matched_special_route_index {
             Some(idx) => self.special_routes[idx].upstream_routing(
                 &self.hostname,
                 path,
@@ -223,7 +227,19 @@ impl ProviderConfig {
                     .map(str::to_owned)
                     .or_else(|| self.default_region.clone()),
             },
+        };
+        if let Some(region) = routing.region.as_deref()
+            && !is_allowed(
+                region,
+                self.region_allowlist.as_deref(),
+                self.region_denylist.as_deref(),
+            )
+        {
+            return Err(RegionNotAllowed {
+                region: region.to_owned(),
+            });
         }
+        Ok(routing)
     }
 }
 
@@ -236,6 +252,16 @@ impl ProviderConfig {
 pub struct UpstreamRouting {
     pub hostname: String,
     pub region: Option<String>,
+}
+
+/// Error returned by [`ProviderConfig::upstream_routing`] when the
+/// resolved region is rejected by the provider's
+/// `region_allowlist` / `region_denylist`. Callers translate this into
+/// their crate-local error type (the gateway crate wraps it into
+/// `NanogatewayError::RegionNotAllowed`, which surfaces as a 403).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegionNotAllowed {
+    pub region: String,
 }
 
 /// Identifier mirror of [`SpecialRoute`] for use as a rate-limiting scope
@@ -2035,10 +2061,10 @@ mod tests {
 
         assert_eq!(
             vertex.upstream_routing(None, "/unmatched", None, None),
-            UpstreamRouting {
+            Ok(UpstreamRouting {
                 hostname: vertex.hostname.clone(),
                 region: Some("us-central1".to_owned()),
-            },
+            }),
         );
 
         // `aws_region` (already reconciled by the caller) wins over
@@ -2046,10 +2072,10 @@ mod tests {
         // authoritative for AWS providers.
         assert_eq!(
             vertex.upstream_routing(None, "/unmatched", Some("us-east-1"), None),
-            UpstreamRouting {
+            Ok(UpstreamRouting {
                 hostname: vertex.hostname.clone(),
                 region: Some("us-east-1".to_owned()),
-            },
+            }),
         );
     }
 

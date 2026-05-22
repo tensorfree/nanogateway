@@ -375,43 +375,14 @@ async fn dispatch_resolved_inner(
         rewrite_body_model(parsed_body.clone(), model)?
     };
 
-    // Credential / region / hostname.
-    // NOTE: in the future we will substantially generalize AWS credential handling
-    // and this should get refactored
+    // Credential resolution. AWS regions and hostnames depend on the
+    // upstream path (for `region_capture_group` extraction on Vertex),
+    // so we resolve the credential first but defer the hostname/region
+    // construction until after `upstream_path` is computed below.
     let credential = state
         .resolved_credentials
         .get(provider_name)
         .map(|creds| creds.for_request(Some(matched_special_route_index)));
-    let (aws_region, hostname) = match credential {
-        Some(ProviderCredential::Aws(aws_cred)) => {
-            let region =
-                resolve_gateway_aws_region(&parts.headers, provider.default_region.as_deref())?;
-            if !is_allowed(
-                &region,
-                provider.region_allowlist.as_deref(),
-                provider.region_denylist.as_deref(),
-            ) {
-                return Err(NanogatewayError::RegionNotAllowed { region });
-            }
-            let hostname = format!(
-                "{}.{}.{}",
-                aws_cred.service_subdomain(),
-                region,
-                provider.hostname,
-            );
-            (Some(region), hostname)
-        }
-        _ => (None, provider.hostname.clone()),
-    };
-
-    // Auth identity for the rate-limit key (the pre-check itself runs
-    // inside `send_once`, after the route gate).
-    let rl_auth = request_api_key
-        .as_ref()
-        .map(|ext| nanogateway_rate_limiting::Authenticated {
-            workspace: ext.key_info.workspace.as_str(),
-            api_key_public_id: ext.key_info.public_id.as_str(),
-        });
 
     // Derive the upstream path from the *matched* `special_route`'s
     // configured `route`, not from blindly stripping `/v1/gateway/<schema>/`.
@@ -456,6 +427,58 @@ async fn dispatch_resolved_inner(
         Some(qs) => format!("{upstream_path}?{qs}"),
         None => upstream_path.clone(),
     };
+
+    // Resolve region + hostname through the same `ProviderConfig::upstream_routing`
+    // entrypoint the proxy handler uses, so `/v1/gateway/` and `/v1/proxy/`
+    // share one implementation of:
+    //   - AWS Bedrock → `{service_subdomain}.{region}.{base}` (with SigV4
+    //     header reconciliation against `provider.default_region`)
+    //   - GCP Vertex → `{region}-{base}` (region pulled from the matched
+    //     route's `region_capture_group`, with `locations/global` keeping
+    //     the bare host)
+    //   - everything else → unchanged base hostname
+    //
+    // See #330 for the gap this closes: gateway dispatch used to fall back
+    // to the bare provider hostname for any non-AWS credential, so Vertex
+    // regional requests on `/v1/gateway/` hit `aiplatform.googleapis.com`
+    // and 404'd. The proxy handler at `proxy.rs` already routed through
+    // `upstream_routing`; this mirrors that.
+    let aws_region = match credential {
+        Some(ProviderCredential::Aws(_)) => Some(resolve_gateway_aws_region(
+            &parts.headers,
+            provider.default_region.as_deref(),
+        )?),
+        _ => None,
+    };
+    let aws_service_subdomain = match credential {
+        Some(ProviderCredential::Aws(aws_cred)) => Some(aws_cred.service_subdomain()),
+        _ => None,
+    };
+    // `provider.upstream_routing` resolves both the rewritten hostname
+    // and the per-request region, and applies the provider's region
+    // allowlist/denylist to that region — AWS reconciliation feeds in
+    // via `aws_region`, GCP Vertex resolves from the URL/default chain
+    // inside `upstream_routing`. A denied region returns 403.
+    let routing = provider
+        .upstream_routing(
+            Some(matched_special_route_index),
+            &upstream_path,
+            aws_region.as_deref(),
+            aws_service_subdomain,
+        )
+        .map_err(|nanogateway_config::RegionNotAllowed { region }| {
+            NanogatewayError::RegionNotAllowed { region }
+        })?;
+    let hostname = routing.hostname;
+
+    // Auth identity for the rate-limit key (the pre-check itself runs
+    // inside `send_once`, after the route gate).
+    let rl_auth = request_api_key
+        .as_ref()
+        .map(|ext| nanogateway_rate_limiting::Authenticated {
+            workspace: ext.key_info.workspace.as_str(),
+            api_key_public_id: ext.key_info.public_id.as_str(),
+        });
 
     let attempt = ResolvedAttempt {
         provider_name,
