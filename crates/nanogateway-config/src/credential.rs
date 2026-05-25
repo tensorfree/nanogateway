@@ -33,6 +33,7 @@ pub enum CredentialKind {
     None(NoneCred),
     Aws(AwsCred),
     Bearer(BearerCred),
+    File(FileCred),
     Header(HeaderCred),
     Gcp(GcpCredential),
 }
@@ -80,6 +81,19 @@ pub struct AwsCred {
 #[serde(deny_unknown_fields)]
 pub struct BearerCred {
     pub source: CredentialSource,
+}
+
+/// `type = "file"`: reads a bearer token from a file on disk and injects
+/// `Authorization: Bearer <contents>`. Equivalent in wire behavior to
+/// `type = "bearer", source = "file::<path>"`, but more ergonomic for the
+/// common case of a key file. Trailing whitespace/newline is stripped.
+///
+/// For non-`Authorization` headers backed by a file, use
+/// `type = "header", source = "file::<path>", header = "..."` instead.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileCred {
+    pub path: PathBuf,
 }
 
 /// `type = "header"`: injects an arbitrary `<header>: <value>` pair.
@@ -179,6 +193,7 @@ impl CredentialKind {
             },
             CredentialKind::None(_)
             | CredentialKind::Bearer(_)
+            | CredentialKind::File(_)
             | CredentialKind::Header(_)
             | CredentialKind::Gcp(_) => Ok(()),
         }
@@ -199,6 +214,23 @@ impl BearerCred {
         let token = resolve_source(&self.source, env)?;
         Ok(ResolvedCredentialKind::Header {
             value: SecretString::from(format!("Bearer {token}")),
+            header: "Authorization".to_owned(),
+        })
+    }
+}
+
+impl FileCred {
+    /// Reads the file at `path`, strips trailing whitespace, and assembles
+    /// the `Authorization: Bearer <contents>` header. Shorthand for the common
+    /// case of `type = "bearer", source = "file::<path>"`.
+    pub fn resolve(&self) -> Result<ResolvedCredentialKind, CredentialError> {
+        let contents =
+            std::fs::read_to_string(&self.path).map_err(|err| CredentialError::FileReadFailed {
+                path: self.path.clone(),
+                reason: err.to_string(),
+            })?;
+        Ok(ResolvedCredentialKind::Header {
+            value: SecretString::from(format!("Bearer {}", contents.trim_end())),
             header: "Authorization".to_owned(),
         })
     }
@@ -993,6 +1025,77 @@ source = "env::FALLBACK"
         let fb2 = fb1.fallback.expect("second fallback");
         assert!(matches!(fb2.kind, CredentialKind::None(_)));
         assert!(fb2.fallback.is_none());
+    }
+
+    #[test]
+    fn test_deserialize_credential_file() {
+        let toml_str = r#"
+            type = "file"
+            path = "/etc/secrets/openai_key"
+        "#;
+        let cred: Credential = toml::from_str(toml_str).expect("deserialize");
+        match cred.kind {
+            CredentialKind::File(f) => {
+                assert_eq!(f.path, PathBuf::from("/etc/secrets/openai_key"));
+            }
+            other => panic!("expected File, got {other:?}"),
+        }
+        assert!(cred.fallback.is_none());
+    }
+
+    #[test]
+    fn test_deserialize_credential_file_missing_path() {
+        let toml_str = r#"type = "file""#;
+        assert!(toml::from_str::<Credential>(toml_str).is_err());
+    }
+
+    #[test]
+    fn test_credential_file_rejects_unknown_field() {
+        let toml_str = r#"type = "file"
+path = "/etc/secrets/key"
+header = "X-API-Key"
+"#;
+        let err = toml::from_str::<Credential>(toml_str).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field `header`"),
+            "expected unknown-field error on `header`, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_file_cred_resolves_and_trims() {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+        tmp.write_all(b"sk-test-key\n").expect("write secret");
+        let cred = FileCred {
+            path: tmp.path().to_path_buf(),
+        };
+        let resolved = cred.resolve().expect("resolve");
+        match resolved {
+            ResolvedCredentialKind::Header { value, header } => {
+                assert_eq!(header, "Authorization");
+                assert_eq!(
+                    secrecy::ExposeSecret::expose_secret(&value),
+                    "Bearer sk-test-key"
+                );
+            }
+            other => panic!("expected Header, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_file_cred_missing_file_errors() {
+        let missing = PathBuf::from("/nonexistent/path/that/should/not/exist/credential");
+        let cred = FileCred {
+            path: missing.clone(),
+        };
+        let err = cred.resolve().expect_err("should fail");
+        match err {
+            CredentialError::FileReadFailed { path, .. } => {
+                assert_eq!(path, missing);
+            }
+            other => panic!("expected FileReadFailed, got {other:?}"),
+        }
     }
 
     #[test]

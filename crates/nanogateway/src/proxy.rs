@@ -129,6 +129,10 @@ async fn resolve_kind(
             .resolve(env)
             .map(ProviderCredential::Simple)
             .map_err(|e| vec![e]),
+        CredentialKind::File(f) => f
+            .resolve()
+            .map(ProviderCredential::Simple)
+            .map_err(|e| vec![e]),
         CredentialKind::Header(h) => h
             .resolve(env)
             .map(ProviderCredential::Simple)

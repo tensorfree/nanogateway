@@ -285,6 +285,7 @@ TODO: `--config` and so on.
             | -------- | ------------------------------------------------------------------ |
             | `aws`    | Signs requests with AWS SigV4.                                     |
             | `bearer` | Adds an `Authorization: Bearer <token>` header.                    |
+            | `file`   | Reads a bearer token from a file on disk.                          |
             | `gcp`    | Uses Google Application Default Credentials (ADC).                 |
             | `header` | Adds an arbitrary header.                                          |
             | `none`   | No credential is attached.                                         |
@@ -413,6 +414,29 @@ TODO: `--config` and so on.
                     [providers.openai]
                     # ...
                     credential = { type = "bearer", source = "env::OPENAI_API_KEY" }
+                    # ...
+                    ```
+
+                    </Expandable>
+
+                </ResponseField>
+
+            </Expandable>
+
+            <Expandable title='properties for type = "file"' defaultOpen={true}>
+
+                <ResponseField name="path" type="string" required>
+
+                    Specifies the path to a file containing a bearer token. The contents are read once at startup; trailing whitespace and newlines are stripped, and the value is injected as `Authorization: Bearer <contents>`.
+
+                    For non-`Authorization` headers backed by a file, use `type = "header"` with `source = "file::<path>"` instead.
+
+                    <Expandable title="example">
+
+                    ```toml title="nanogateway.toml" icon="wrench"
+                    [providers.openai]
+                    # ...
+                    credential = { type = "file", path = "/etc/secrets/openai_key" }
                     # ...
                     ```
 
