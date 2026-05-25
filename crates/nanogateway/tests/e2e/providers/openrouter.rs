@@ -3,6 +3,7 @@
     reason = "e2e test reads `OPENROUTER_API_KEY` to drive the real OpenRouter API"
 )]
 
+use super::assertions::{assert_openai_error_envelope, assert_openai_sse_stream};
 use crate::helpers::{GatewayProcess, start_gateway};
 
 const OPENROUTER_MODEL: &str = "openai/gpt-4o-mini";
@@ -83,21 +84,7 @@ async fn test_openrouter_stream_chat_completions_returns_tokyo() {
     let status = resp.status();
     let body = resp.text().await.expect("read body");
     assert_eq!(status, 200, "body: {body}");
-
-    // Validate the response is *actually* streamed, not a buffered 200
-    // pretending to be one — collecting `.text()` would otherwise pass
-    // regardless. Counting `data:` event prefixes is a cheap proxy for
-    // "this came over the wire as SSE frames"; OpenRouter consistently
-    // emits one frame per token-delta plus a terminal `[DONE]` event.
-    let data_frames = body.lines().filter(|l| l.starts_with("data:")).count();
-    assert!(
-        data_frames > 1,
-        "expected >1 SSE `data:` frame in the streamed response, got {data_frames}: {body}"
-    );
-    assert!(
-        body.contains("[DONE]"),
-        "expected `[DONE]` terminator in the SSE stream, got: {body}"
-    );
+    assert_openai_sse_stream(&body);
     assert!(
         body.to_ascii_lowercase().contains("tokyo"),
         "streamed body did not mention Tokyo: {body}"
@@ -134,16 +121,5 @@ async fn test_openrouter_chat_completions_rejects_unknown_model() {
         status.is_client_error(),
         "expected a 4xx from OpenRouter for an unknown model id, got {status}: {body}"
     );
-    // Parse the body as JSON and assert the OpenAI-style envelope
-    // (`{"error": {...}}`) rather than substring-matching the word
-    // "error" — a body like `"errored: ..."` or `"error_code": ...` at
-    // the wrong nesting would falsely pass the substring check.
-    let parsed: serde_json::Value = serde_json::from_str(&body)
-        .unwrap_or_else(|e| panic!("error response was not valid JSON ({e}): {body}"));
-    assert!(
-        parsed
-            .get("error")
-            .is_some_and(serde_json::Value::is_object),
-        "expected an `error` object in the JSON envelope, got: {body}"
-    );
+    assert_openai_error_envelope(&body);
 }
