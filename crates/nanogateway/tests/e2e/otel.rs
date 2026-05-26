@@ -346,6 +346,185 @@ async fn test_otel_traceparent_propagated_to_upstream() {
 }
 
 // =============================================================================
+// Per-request OTLP customization headers
+// =============================================================================
+//
+// The `tensorzero-otlp-traces-extra-{header,resource,attribute}-*` request
+// headers are implemented by the upstream `tensorzero-otel` crate, which the
+// gateway wires in via `apply_top_level_otel_http_trace_layer`. They let a
+// caller customize how *that one request's* trace is exported:
+//
+//   - `...-extra-header-<name>: <value>`     → `<name>: <value>` on the OTLP
+//     export request (e.g. an Arize/tenant API key). Observable only on the
+//     export POST itself, so these tests read `captured_request_headers()`.
+//   - `...-extra-resource-<key>: <value>`    → a string resource attribute on
+//     the exported `Resource` (`ResourceSpans.resource`).
+//   - `...-extra-attribute-<key>: <json>`    → a span attribute on every
+//     exported span; the value is parsed as JSON (string / bool supported).
+//
+// Header names are case-insensitive and lowercased on the wire, so the suffix
+// (and thus the resulting key / exported header name) arrives lowercase.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_otel_extra_header_rides_along_on_export_request() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_mock_upstream();
+    let config = write_mock_provider_config(mock_port);
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    // The suffix after the prefix becomes the exported header name.
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/v1/proxy/mock/health"))
+        .header(
+            "tensorzero-otlp-traces-extra-header-x-tensorzero-e2e",
+            "e2e-header-value",
+        )
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(
+        collector.wait_for_spans(1, Duration::from_secs(5)).await,
+        "no spans received from gateway",
+    );
+
+    // The export POST carrying our spans must also carry the custom header.
+    // Assert on "any" export request to stay robust against extra flushes.
+    let headers = collector.captured_request_headers();
+    let saw_header = headers.iter().any(|h| {
+        h.get("x-tensorzero-e2e").and_then(|v| v.to_str().ok()) == Some("e2e-header-value")
+    });
+    assert!(
+        saw_header,
+        "no export request carried x-tensorzero-e2e=e2e-header-value; saw: {headers:#?}",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_otel_extra_resource_added_to_resource_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_mock_upstream();
+    let config = write_mock_provider_config(mock_port);
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/v1/proxy/mock/health"))
+        .header(
+            "tensorzero-otlp-traces-extra-resource-my-custom-resource",
+            "resource-e2e-value",
+        )
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+
+    // The extra resource attribute lands on the exported `Resource`, not on a
+    // span.
+    let captured = collector.captured_spans();
+    let found = captured.iter().any(|rs| {
+        rs.resource
+            .as_ref()
+            .map(|r| string_attr(&r.attributes, "my-custom-resource") == Some("resource-e2e-value"))
+            .unwrap_or(false)
+    });
+    assert!(
+        found,
+        "no resource carries my-custom-resource=resource-e2e-value: {captured:#?}",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_otel_extra_attribute_added_to_span_attributes() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_mock_upstream();
+    let config = write_mock_provider_config(mock_port);
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/v1/proxy/mock/health"))
+        // JSON string -> string attribute (note the embedded quotes).
+        .header(
+            "tensorzero-otlp-traces-extra-attribute-my-custom-attribute",
+            "\"attr-e2e-value\"",
+        )
+        // JSON bool -> bool attribute.
+        .header(
+            "tensorzero-otlp-traces-extra-attribute-my-custom-flag",
+            "true",
+        )
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+
+    // The exporter wrapper appends the extra attributes to *every* exported
+    // span, so any captured span carries them.
+    let captured = collector.captured_spans();
+    let string_ok = all_spans(&captured).any(|(_rs, span)| {
+        string_attr(&span.attributes, "my-custom-attribute") == Some("attr-e2e-value")
+    });
+    assert!(
+        string_ok,
+        "no span carries my-custom-attribute=attr-e2e-value: {captured:#?}",
+    );
+    let bool_ok = all_spans(&captured)
+        .any(|(_rs, span)| bool_attr(&span.attributes, "my-custom-flag") == Some(true));
+    assert!(
+        bool_ok,
+        "no span carries my-custom-flag=true: {captured:#?}",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_otel_extra_attribute_rejects_non_json_value() {
+    // The attribute header value must be valid JSON. A bare, unquoted string
+    // isn't, so the tensorzero-otel middleware rejects the request with 400
+    // *before* creating a span — exercising the validation path of the
+    // `tensorzero-otlp-traces-extra-attribute-*` header.
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_mock_upstream();
+    let config = write_mock_provider_config(mock_port);
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/v1/proxy/mock/health"))
+        .header(
+            "tensorzero-otlp-traces-extra-attribute-my-custom-attribute",
+            "not-json",
+        )
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 400);
+
+    // Request was rejected at the middleware, so no span should have been
+    // exported. Drop the gateway (killed on `Drop`) without a graceful flush.
+    drop(gw);
+    let _ = collector;
+}
+
+// =============================================================================
 // Inference attribute coverage (CLIENT span)
 // =============================================================================
 //

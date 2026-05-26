@@ -38,7 +38,7 @@
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::post;
 use opentelemetry_proto::tonic::collector::trace::v1::{
@@ -56,6 +56,11 @@ use tokio::net::TcpListener;
 pub struct OtlpTestCollector {
     endpoint: String,
     captured: Arc<Mutex<Vec<ResourceSpans>>>,
+    /// Request headers from every export POST, in arrival order. The OTLP
+    /// exporter is the only place a `tensorzero-otlp-traces-extra-header-*`
+    /// value lands on the wire, so capturing the export request's headers is
+    /// the only way an e2e test can observe that feature.
+    captured_headers: Arc<Mutex<Vec<HeaderMap>>>,
     /// Holding `Arc<()>` keeps the count below; the server task is only
     /// detected as "live" while the parent collector exists (it doesn't
     /// shut down on drop — kept alive by the tokio runtime — but the
@@ -69,8 +74,10 @@ impl OtlpTestCollector {
     /// once the listener is ready.
     pub async fn start() -> Self {
         let captured: Arc<Mutex<Vec<ResourceSpans>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_headers: Arc<Mutex<Vec<HeaderMap>>> = Arc::new(Mutex::new(Vec::new()));
         let state = CollectorState {
             captured: Arc::clone(&captured),
+            captured_headers: Arc::clone(&captured_headers),
         };
         // Accept on both the spec path `/v1/traces` (used when callers
         // resolve `OTEL_EXPORTER_OTLP_ENDPOINT` and the SDK appends the
@@ -104,6 +111,7 @@ impl OtlpTestCollector {
         Self {
             endpoint,
             captured,
+            captured_headers,
             _keepalive: Arc::new(()),
         }
     }
@@ -127,6 +135,17 @@ impl OtlpTestCollector {
     /// re-read.
     pub fn captured_spans(&self) -> Vec<ResourceSpans> {
         match self.captured.lock() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+
+    /// Snapshot of the HTTP request headers from every export POST received,
+    /// in arrival order. Each entry is one export call's request head. Used to
+    /// assert that a `tensorzero-otlp-traces-extra-header-*` header sent to the
+    /// gateway rode along on the OTLP export request to this collector.
+    pub fn captured_request_headers(&self) -> Vec<HeaderMap> {
+        match self.captured_headers.lock() {
             Ok(g) => g.clone(),
             Err(p) => p.into_inner().clone(),
         }
@@ -164,12 +183,19 @@ impl OtlpTestCollector {
 #[derive(Clone)]
 struct CollectorState {
     captured: Arc<Mutex<Vec<ResourceSpans>>>,
+    captured_headers: Arc<Mutex<Vec<HeaderMap>>>,
 }
 
 async fn receive_traces(
     State(state): State<CollectorState>,
+    // `HeaderMap` is a borrowing-free extractor, so it must precede the
+    // body-consuming `Bytes` in the argument list.
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<axum::response::Response, StatusCode> {
+    if let Ok(mut g) = state.captured_headers.lock() {
+        g.push(headers);
+    }
     let req = ExportTraceServiceRequest::decode(body).map_err(|_| StatusCode::BAD_REQUEST)?;
     if let Ok(mut g) = state.captured.lock() {
         g.extend(req.resource_spans);
