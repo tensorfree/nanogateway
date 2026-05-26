@@ -405,7 +405,7 @@ TODO: `--config` and so on.
 
                 <ResponseField name="source" type="string" required>
 
-                    Specifies the bearer token. Must be an `"env::VAR_NAME"` reference.
+                    Specifies the bearer token. Either an `"env::VAR_NAME"` reference (read from the environment) or a `"file::/path/to/secret"` reference (read from disk; trailing whitespace and newlines are stripped).
 
                     <Expandable title="example">
 
@@ -413,6 +413,8 @@ TODO: `--config` and so on.
                     [providers.openai]
                     # ...
                     credential = { type = "bearer", source = "env::OPENAI_API_KEY" }
+                    # ...
+                    credential = { type = "bearer", source = "file::/etc/nanogateway/openai_api_key" }
                     # ...
                     ```
 
@@ -502,7 +504,7 @@ TODO: `--config` and so on.
 
                 <ResponseField name="source" type="string" required>
 
-                    Specifies the header value. Must be an `"env::VAR_NAME"` reference.
+                    Specifies the header value. Either an `"env::VAR_NAME"` reference (read from the environment) or a `"file::/path/to/secret"` reference (read from disk; trailing whitespace and newlines are stripped).
 
                     <Expandable title="example">
 
@@ -510,6 +512,8 @@ TODO: `--config` and so on.
                     [providers.anthropic]
                     # ...
                     credential = { type = "header", source = "env::ANTHROPIC_API_KEY", header = "X-API-Key" }
+                    # ...
+                    credential = { type = "header", source = "file::/etc/nanogateway/anthropic_api_key", header = "X-API-Key" }
                     # ...
                     ```
 

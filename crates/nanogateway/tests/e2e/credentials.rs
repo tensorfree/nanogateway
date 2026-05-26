@@ -72,6 +72,47 @@ async fn test_credential_header_injected() {
     assert_eq!(body["x-api-key"], "test-header-token-99");
 }
 
+/// Bearer credential whose value is loaded from a file via `file::/path`.
+/// Mirrors `test_credential_bearer_injected` but proves the `file::` source
+/// reaches the upstream end-to-end. The trailing newline in the secret file
+/// must be stripped by the resolver.
+#[tokio::test]
+async fn test_credential_bearer_from_file() {
+    let mock_port = start_mock_upstream();
+
+    let mut secret = tempfile::NamedTempFile::new().expect("create secret file");
+    secret
+        .write_all(b"file-sourced-token-xyz\n")
+        .expect("write secret");
+    let secret_path = secret.path().to_str().expect("utf8 secret path");
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            credential = {{ type = "bearer", source = "file::{secret_path}" }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/v1/proxy/mock/headers"))
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(body["authorization"], "Bearer file-sourced-token-xyz");
+}
+
 #[tokio::test]
 async fn test_credential_none_no_auth_header() {
     let mock_port = start_mock_upstream();
