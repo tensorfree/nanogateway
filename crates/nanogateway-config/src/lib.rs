@@ -21,8 +21,8 @@ pub use env::{EnvKey, EnvSource, StdEnvSource};
 pub use gateway::{DEFAULT_GLOBAL_OUTBOUND_HTTP_TIMEOUT_MS, GatewayConfig};
 pub use literal_or_regex::{LiteralOrRegex, is_allowed, is_route_allowed};
 pub use observability::{
-    ObservabilityConfig, ObservabilityError, OtlpConfig, OtlpProtocol, OtlpTracesConfig,
-    ResolvedOtlpTracesConfig,
+    DEFAULT_MAX_ATTRIBUTE_BYTES, ObservabilityConfig, ObservabilityError, OtlpConfig, OtlpProtocol,
+    OtlpTracesConfig, ResolvedOtlpTracesConfig,
 };
 pub use rate_limiting::{
     Bucket, BucketSet, BucketSpec, ExpandedBucket, InferenceBuckets, Interval, ModelBucketSet,

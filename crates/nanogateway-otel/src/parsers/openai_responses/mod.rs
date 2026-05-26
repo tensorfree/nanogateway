@@ -18,18 +18,26 @@
 //!   `code_interpreter_call`, `mcp_call`, …) map to
 //!   [`GenAiPart::ServerToolCall`]; their matching `*_output` variants map
 //!   to [`GenAiPart::ServerToolCallResponse`]. Both preserve the raw item
-//!   payload verbatim.
+//!   payload verbatim. The end-of-pipeline attribute cap (see
+//!   [`crate::report::report_fallible`]) collapses oversized payloads
+//!   (e.g. base64 image bytes on `image_generation_call.result`) to
+//!   `"<TRUNCATED>"` once the serialized attribute exceeds the configured
+//!   maximum — the parser itself doesn't single out any one tool type.
 //! - `compaction` items become a single
 //!   `GenAiPart::NanogatewayUnknown { type: "compaction" }` sentinel; the
 //!   `encrypted_content` blob is dropped.
 //! - Anything else falls through to [`GenAiPart::Generic`] with the original
 //!   `type` preserved and an `UnknownContentBlock` parse-error signal.
 //!
-//! Tool definitions: only `function` and `custom` tools convert into
-//! [`GenAiToolDefinition::Function`]. All other tool types
-//! (`web_search`, `mcp`, `code_interpreter`, …) are dropped with an
-//! `UnknownContentBlock` signal, matching the chat-completions parser's
-//! convention.
+//! Tool definitions: `function` and `custom` tools convert into
+//! [`GenAiToolDefinition::Function`]; the `image_generation` hosted tool
+//! converts into [`GenAiToolDefinition::Generic`], preserving every
+//! operator-supplied knob (`quality`, `size`, `output_format`, …) under
+//! `extra` and synthesizing `name = "image_generation"` so downstream
+//! OTel consumers can identify it via `gen_ai.tool.definitions[].name`.
+//! All other hosted tool types (`web_search`, `mcp`, `code_interpreter`,
+//! …) are dropped with an `UnknownContentBlock` signal, matching the
+//! chat-completions parser's convention.
 //!
 //! Streaming: the SSE body uses semantic events (`response.created`,
 //! `response.output_text.delta`, `response.completed`, …). The terminal
@@ -617,6 +625,16 @@ fn convert_one_tool(tool: Value) -> Option<GenAiToolDefinition> {
                 parameters,
             })
         }
+        // Built-in `image_generation` hosted tool: the request spec is
+        // `{"type":"image_generation", quality?, size?, output_format?, ...}`
+        // — no operator-supplied `name`. Surface every knob under
+        // `extra` and synthesize `name = "image_generation"` so OTel
+        // consumers can identify the tool via
+        // `gen_ai.tool.definitions[].name`. Other hosted tools
+        // (`web_search`, `mcp`, …) still fall through to the
+        // `UnknownContentBlock` arm until we have a request-side use
+        // case for them.
+        "image_generation" => Some(generic_hosted_tool("image_generation", tool)),
         other => {
             ParseErr::capture_with_context(
                 ParseErrorKind::UnknownContentBlock,
@@ -624,6 +642,26 @@ fn convert_one_tool(tool: Value) -> Option<GenAiToolDefinition> {
             );
             None
         }
+    }
+}
+
+/// Wrap a hosted-tool value as a [`GenAiToolDefinition::Generic`]. The
+/// `type` and synthetic `name` both default to `type_tag`; every other
+/// field on the input survives verbatim under `extra`. Non-object inputs
+/// (defensive — the wire schema is always an object) round-trip with an
+/// empty `extra`.
+fn generic_hosted_tool(type_tag: &str, tool: Value) -> GenAiToolDefinition {
+    let mut extra = match tool {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    // `type` is reified into [`GenAiToolDefinition::Generic`]'s own field;
+    // dropping it from `extra` avoids double-tagging on serialize.
+    extra.remove("type");
+    GenAiToolDefinition::Generic {
+        r#type: type_tag.to_owned(),
+        name: type_tag.to_owned(),
+        extra,
     }
 }
 
@@ -1027,6 +1065,57 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == ParseErrorKind::UnknownContentBlock),
             "errors: {:?}",
+            loose.errors
+        );
+    }
+
+    #[test]
+    fn parse_request_image_generation_tool_converts_to_generic() {
+        // `image_generation` is OpenAI's hosted image tool; it carries no
+        // operator-supplied `name`, just a `type` plus configuration
+        // knobs. The parser should accept it (no parse error), reify it
+        // as `GenAiToolDefinition::Generic { type: "image_generation",
+        // name: "image_generation", extra: {…knobs…} }`, and preserve
+        // every knob under `extra`.
+        let bytes = br#"{
+            "model":"gpt-4.1-mini",
+            "input":"Generate a small red circle.",
+            "tools":[
+                {"type":"image_generation","quality":"low","size":"1024x1024","output_format":"png"}
+            ]
+        }"#;
+        let loose = loose_chat(parse_request_from_bytes(bytes));
+        let tools = unwrap_ok(loose.value.tool_definitions.expect("tool defs"));
+        assert_eq!(tools.len(), 1);
+        match &tools[0] {
+            GenAiToolDefinition::Generic {
+                r#type,
+                name,
+                extra,
+            } => {
+                assert_eq!(r#type, "image_generation");
+                assert_eq!(name, "image_generation");
+                assert_eq!(extra.get("quality").and_then(Value::as_str), Some("low"));
+                assert_eq!(extra.get("size").and_then(Value::as_str), Some("1024x1024"),);
+                assert_eq!(
+                    extra.get("output_format").and_then(Value::as_str),
+                    Some("png"),
+                );
+                // `type` is reified into the variant's own field; it
+                // must not also linger under `extra` or it would
+                // double-tag on serialize.
+                assert!(!extra.contains_key("type"));
+            }
+            other => panic!("expected Generic, got {other:?}"),
+        }
+        // No parse error: image_generation is no longer treated as
+        // unknown.
+        assert!(
+            !loose
+                .errors
+                .iter()
+                .any(|e| e.kind == ParseErrorKind::UnknownContentBlock),
+            "unexpected UnknownContentBlock: {:?}",
             loose.errors
         );
     }

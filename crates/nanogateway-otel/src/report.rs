@@ -22,6 +22,35 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use tracing::Span;
 
+/// Sentinel emitted in place of a per-attribute string value whose
+/// serialized byte length exceeds the caller-supplied cap. Stable across
+/// crate versions — renaming is a breaking change for any consumer that
+/// matches on it.
+pub const TRUNCATED_ATTRIBUTE_SENTINEL: &str = "<TRUNCATED>";
+
+/// Pure gating function: return `s` verbatim when its byte length is
+/// within `max`, else return [`TRUNCATED_ATTRIBUTE_SENTINEL`]. Factored
+/// out of [`record_string`] so the truncation rule can be unit-tested
+/// without constructing a `tracing::Span`. The cap is exclusive on the
+/// upper bound (`> max`, not `>= max`) so an exact-fit string still
+/// passes through.
+fn gate_record_string(s: &str, max: usize) -> &str {
+    if s.len() > max {
+        TRUNCATED_ATTRIBUTE_SENTINEL
+    } else {
+        s
+    }
+}
+
+/// Record `s` against `span` under `attribute`, collapsing to
+/// [`TRUNCATED_ATTRIBUTE_SENTINEL`] when `s.len()` exceeds `max_bytes`.
+/// Centralized so [`report_fallible`] and [`report_fallible_redact_blobs`]
+/// share the gate. `s.len()` is byte length, matching `max_bytes`'s units;
+/// `tracing::Span::record` writes the `&str` straight through.
+fn record_string(span: &Span, attribute: &'static str, s: &str, max_bytes: usize) {
+    span.record(attribute, gate_record_string(s, max_bytes));
+}
+
 /// Which side of the request/response cycle an error belongs to. Selects
 /// the attribute name [`finish_parse_errors`] writes to.
 #[derive(Debug, Clone, Copy)]
@@ -53,6 +82,7 @@ pub fn report_fallible<T: Serialize>(
     span: &Span,
     attribute: &'static str,
     value: &Option<Fallible<T>>,
+    max_bytes: usize,
 ) {
     match value {
         Some(Fallible::Ok(v)) => {
@@ -61,9 +91,11 @@ pub fn report_fallible<T: Serialize>(
             };
             match json {
                 Value::String(s) => {
-                    span.record(attribute, s.as_str());
+                    record_string(span, attribute, s.as_str(), max_bytes);
                 }
                 Value::Number(n) => {
+                    // Numeric primitives are at most 8 bytes on the wire —
+                    // they can't trip the cap, so go straight to record.
                     if let Some(i) = n.as_i64() {
                         span.record(attribute, i);
                     } else if let Some(u) = n.as_u64() {
@@ -77,9 +109,10 @@ pub fn report_fallible<T: Serialize>(
                     span.record(attribute, b);
                 }
                 other => {
-                    // Object / Array / Null — JSON-encode to a string.
+                    // Object / Array / Null — JSON-encode to a string,
+                    // then gate through the cap.
                     if let Ok(s) = serde_json::to_string(&other) {
-                        span.record(attribute, s.as_str());
+                        record_string(span, attribute, s.as_str(), max_bytes);
                     }
                 }
             }
@@ -103,6 +136,7 @@ pub fn report_fallible_redact_blobs<T: Serialize>(
     span: &Span,
     attribute: &'static str,
     value: &Option<Fallible<T>>,
+    max_bytes: usize,
 ) {
     match value {
         Some(Fallible::Ok(v)) => {
@@ -112,9 +146,10 @@ pub fn report_fallible_redact_blobs<T: Serialize>(
             redact_blob_content(&mut json);
             // After redaction the value is always a structured container
             // (Array of messages, or Array of system-instruction parts).
-            // JSON-encode for the span attribute.
+            // JSON-encode for the span attribute, then gate through the
+            // attribute-size cap.
             if let Ok(s) = serde_json::to_string(&json) {
-                span.record(attribute, s.as_str());
+                record_string(span, attribute, s.as_str(), max_bytes);
             }
         }
         Some(Fallible::Err(e)) => e.set_field_name(attribute),
@@ -185,6 +220,11 @@ mod tests {
     use super::*;
     use crate::loose::{ParseErr, ParseErrorKind};
 
+    /// Cap value the tests below pass when they don't care about the
+    /// gating path — picked well above any string the cases construct,
+    /// so `gate_record_string` always returns the original.
+    const UNCAPPED: usize = usize::MAX;
+
     #[test]
     fn err_field_name_is_attached_by_report_fallible() {
         let scope = crate::loose::ParseErrorScope::enter();
@@ -193,7 +233,7 @@ mod tests {
         let v: Option<Fallible<String>> = Some(Fallible::Err(err));
 
         let span = tracing::Span::none();
-        report_fallible(&span, "gen_ai.request.temperature", &v);
+        report_fallible(&span, "gen_ai.request.temperature", &v, UNCAPPED);
         let errors = scope.drain();
         assert_eq!(errors.len(), 1);
         assert_eq!(
@@ -206,21 +246,66 @@ mod tests {
     fn report_fallible_records_primitive_value() {
         let span = tracing::Span::none();
         let v: Option<Fallible<f64>> = Some(Fallible::Ok(0.7));
-        report_fallible(&span, "gen_ai.request.temperature", &v);
+        report_fallible(&span, "gen_ai.request.temperature", &v, UNCAPPED);
     }
 
     #[test]
     fn report_fallible_records_string_value() {
         let span = tracing::Span::none();
         let v: Option<Fallible<String>> = Some(Fallible::Ok("gpt-4o".into()));
-        report_fallible(&span, "gen_ai.request.model", &v);
+        report_fallible(&span, "gen_ai.request.model", &v, UNCAPPED);
     }
 
     #[test]
     fn report_fallible_records_vec_value() {
         let span = tracing::Span::none();
         let v: Option<Fallible<Vec<String>>> = Some(Fallible::Ok(vec!["a".into(), "b".into()]));
-        report_fallible(&span, "gen_ai.request.stop_sequences", &v);
+        report_fallible(&span, "gen_ai.request.stop_sequences", &v, UNCAPPED);
+    }
+
+    // ---------- attribute cap ----------
+
+    #[test]
+    fn gate_record_string_passes_through_at_or_below_cap() {
+        // At and below the cap, the original string flows through.
+        assert_eq!(gate_record_string("hello", 5), "hello");
+        assert_eq!(gate_record_string("hello", 100), "hello");
+        assert_eq!(gate_record_string("", 0), "");
+    }
+
+    #[test]
+    fn gate_record_string_truncates_above_cap() {
+        // One byte over the cap is enough to trip the sentinel — the cap
+        // is exclusive on the upper bound (`> max`, not `>= max`) so an
+        // exact-fit string still passes through.
+        assert_eq!(
+            gate_record_string("hello!", 5),
+            TRUNCATED_ATTRIBUTE_SENTINEL
+        );
+        assert_eq!(
+            gate_record_string(&"x".repeat(1_000_000), 1024),
+            TRUNCATED_ATTRIBUTE_SENTINEL,
+        );
+    }
+
+    #[test]
+    fn gate_record_string_handles_multibyte_chars() {
+        // The cap is on byte length, not char count — a single 4-byte
+        // emoji is over a `max = 3` cap even though it's one `char`.
+        assert_eq!(gate_record_string("🦀", 3), TRUNCATED_ATTRIBUTE_SENTINEL);
+        assert_eq!(gate_record_string("🦀", 4), "🦀");
+    }
+
+    #[test]
+    fn truncated_sentinel_is_short() {
+        // The sentinel itself must fit under any reasonable cap a user
+        // might configure (down to a few dozen bytes) — otherwise a
+        // truncated attribute would itself trip a smaller downstream
+        // limit. Twelve bytes leaves ample headroom.
+        assert!(
+            TRUNCATED_ATTRIBUTE_SENTINEL.len() < 32,
+            "sentinel `{TRUNCATED_ATTRIBUTE_SENTINEL}` is too long",
+        );
     }
 
     #[test]
@@ -338,6 +423,6 @@ mod tests {
                 {"type": "blob", "modality": "image", "content": "AAAA"}
             ]}
         ])));
-        report_fallible_redact_blobs(&span, "gen_ai.input.messages", &v);
+        report_fallible_redact_blobs(&span, "gen_ai.input.messages", &v, UNCAPPED);
     }
 }

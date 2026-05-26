@@ -594,6 +594,7 @@ mod tests {
             capture_content: true,
             request_body_cap_bytes: 1,
             response_body_cap_bytes: 1,
+            max_attribute_bytes: 4_194_304,
         };
         assert!(build_otlp_exporter(&cfg).is_ok());
     }
@@ -609,6 +610,7 @@ mod tests {
             capture_content: true,
             request_body_cap_bytes: 1,
             response_body_cap_bytes: 1,
+            max_attribute_bytes: 4_194_304,
         };
         assert!(build_otlp_exporter(&cfg).is_ok());
     }
@@ -629,6 +631,7 @@ mod tests {
             capture_content: true,
             request_body_cap_bytes: 1,
             response_body_cap_bytes: 1,
+            max_attribute_bytes: 4_194_304,
         };
         let err = build_otlp_exporter(&cfg);
         assert!(matches!(err, Err(ObservabilityError::OtlpBuild(_))));

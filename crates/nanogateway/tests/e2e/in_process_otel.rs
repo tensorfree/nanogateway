@@ -185,6 +185,7 @@ async fn test_in_process_no_span_leak_after_clean_shutdown() {
         capture_content: true,
         request_body_cap_bytes: 4 * 1024 * 1024,
         response_body_cap_bytes: 4 * 1024 * 1024,
+        max_attribute_bytes: 4 * 1024 * 1024,
     };
     handle.enable_otel(&resolved).expect("enable otel");
 

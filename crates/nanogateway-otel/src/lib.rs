@@ -58,8 +58,8 @@ pub use parts::{
     EmbeddingsResponseParts, RequestParts, ResponseParts, SamplingParams, TokenUsage,
 };
 pub use report::{
-    ParseSide, finish_parse_errors, redact_blob_content, report_fallible,
-    report_fallible_redact_blobs,
+    ParseSide, TRUNCATED_ATTRIBUTE_SENTINEL, finish_parse_errors, redact_blob_content,
+    report_fallible, report_fallible_redact_blobs,
 };
 pub use span_leak_detector::SpanLeakDetector;
 pub use subscriber::{

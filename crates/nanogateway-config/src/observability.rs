@@ -59,6 +59,19 @@ const DEFAULT_PROTOCOL: OtlpProtocol = OtlpProtocol::Grpc;
 const DEFAULT_CAPTURE_CONTENT: bool = true;
 const DEFAULT_REQUEST_BODY_CAP_BYTES: usize = 1_048_576; // 1 MiB
 const DEFAULT_RESPONSE_BODY_CAP_BYTES: usize = 4_194_304; // 4 MiB
+/// Per-attribute serialized-string cap (4 MiB). Mirrors the response body cap;
+/// the wire-encoding overhead between a parsed body and its captured attribute
+/// is small, so an attribute that would exceed this is almost certainly a
+/// blob payload (base64 image / audio / video bytes) that doesn't belong in
+/// the OTel export. Values over the cap collapse to `"<TRUNCATED>"` —
+/// see `nanogateway_otel::report::report_fallible`.
+///
+/// Typed `usize` because the cap is compared against string byte lengths
+/// in the consumer (`nanogateway_otel::report::report_fallible`); using
+/// the consumer's native unit-of-length removes a per-request `try_from`
+/// at every read site. Exposed `pub` so request-handling code can resolve
+/// the cap directly from `state.config.observability.otlp.traces`.
+pub const DEFAULT_MAX_ATTRIBUTE_BYTES: usize = 4 * 1024 * 1024;
 
 // =============================================================================
 // Config (TOML shape)
@@ -88,18 +101,16 @@ pub struct OtlpConfig {
 }
 
 /// TOML shape for the `[observability.otlp.traces]` section.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct OtlpTracesConfig {
     /// Whether the OTLP trace exporter is wired up. If unset, defaults to
     /// `true` when `OTEL_EXPORTER_OTLP_ENDPOINT` resolves, else `false`.
-    #[serde(default)]
     pub enabled: Option<bool>,
 
     /// Whether to record `gen_ai.{input,output}.messages`,
     /// `gen_ai.system_instructions`, and `gen_ai.tool.definitions`. Falls back
     /// to `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`, then `true`.
-    #[serde(default)]
     pub capture_content: Option<bool>,
 
     /// Cap on the request body size that the OTel request-parse pass will
@@ -117,6 +128,45 @@ pub struct OtlpTracesConfig {
     /// skipped, and `nanogateway.otel.body_dropped` is set on the span.
     #[serde(default)]
     pub response_body_cap_bytes: Option<usize>,
+
+    /// Cap on the serialized size of any one OTel span attribute, in bytes.
+    /// Defaults to 4 MiB. Strings (and JSON-encoded structured values) above
+    /// this length are replaced with `"<TRUNCATED>"` at record time by
+    /// [`nanogateway_otel::report::report_fallible`]. Non-string primitives
+    /// (`i64` / `f64` / `bool`) are never subject to the cap.
+    ///
+    /// The intent is to keep a single oversized payload (e.g. a base64
+    /// image returned by the Responses-API `image_generation` hosted tool,
+    /// which is hundreds of KB to several MB per call) from inflating OTel
+    /// spans and overwhelming downstream collectors. Operators dealing
+    /// with very large captured prompts can raise the cap; setting it to a
+    /// small value is a knob for "structural metadata only" deployments.
+    ///
+    /// Typed `usize` (not `Option<u64>`) so request handlers can read
+    /// the resolved value off `AppState.config` without re-applying the
+    /// default and without an integer cast at every read site — the
+    /// consumer
+    /// ([`nanogateway_otel::report::report_fallible`]) compares against
+    /// `str::len()`, which is already `usize`. Serde fills in
+    /// [`DEFAULT_MAX_ATTRIBUTE_BYTES`] when the TOML field is omitted.
+    #[serde(default = "default_max_attribute_bytes")]
+    pub max_attribute_bytes: usize,
+}
+
+fn default_max_attribute_bytes() -> usize {
+    DEFAULT_MAX_ATTRIBUTE_BYTES
+}
+
+impl Default for OtlpTracesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: None,
+            capture_content: None,
+            request_body_cap_bytes: None,
+            response_body_cap_bytes: None,
+            max_attribute_bytes: DEFAULT_MAX_ATTRIBUTE_BYTES,
+        }
+    }
 }
 
 /// OTLP transport protocol.
@@ -184,6 +234,9 @@ pub struct ResolvedOtlpTracesConfig {
     pub request_body_cap_bytes: usize,
 
     pub response_body_cap_bytes: usize,
+
+    /// See [`OtlpTracesConfig::max_attribute_bytes`].
+    pub max_attribute_bytes: usize,
 }
 
 // =============================================================================
@@ -272,6 +325,7 @@ impl ObservabilityConfig {
         let response_body_cap_bytes = traces
             .response_body_cap_bytes
             .unwrap_or(DEFAULT_RESPONSE_BODY_CAP_BYTES);
+        let max_attribute_bytes = traces.max_attribute_bytes;
 
         // headers — env only. Skip parsing when disabled so a malformed
         // `OTEL_EXPORTER_OTLP_HEADERS` doesn't break startup for a gateway
@@ -290,6 +344,7 @@ impl ObservabilityConfig {
             capture_content,
             request_body_cap_bytes,
             response_body_cap_bytes,
+            max_attribute_bytes,
         })
     }
 }
@@ -384,6 +439,7 @@ mod tests {
         assert!(r.capture_content);
         assert_eq!(r.request_body_cap_bytes, 1_048_576);
         assert_eq!(r.response_body_cap_bytes, 4_194_304);
+        assert_eq!(r.max_attribute_bytes, 4_194_304);
     }
 
     // --- endpoint --------------------------------------------------------
@@ -659,6 +715,29 @@ mod tests {
         assert_eq!(r.response_body_cap_bytes, 8_000_000);
     }
 
+    // --- max_attribute_bytes --------------------------------------------
+
+    #[test]
+    fn max_attribute_bytes_defaults_to_4_mib() {
+        let cfg = ObservabilityConfig::default();
+        let r = cfg.resolve_with_env(&FakeEnv::new()).expect("resolve");
+        assert_eq!(r.max_attribute_bytes, 4_194_304);
+    }
+
+    #[test]
+    fn max_attribute_bytes_can_be_overridden() {
+        let cfg = ObservabilityConfig {
+            otlp: OtlpConfig {
+                traces: OtlpTracesConfig {
+                    max_attribute_bytes: 65_536,
+                    ..Default::default()
+                },
+            },
+        };
+        let r = cfg.resolve_with_env(&FakeEnv::new()).expect("resolve");
+        assert_eq!(r.max_attribute_bytes, 65_536);
+    }
+
     // --- TOML deserialize round-trip ------------------------------------
 
     #[test]
@@ -669,12 +748,14 @@ mod tests {
             capture_content = false
             request_body_cap_bytes = 65536
             response_body_cap_bytes = 524288
+            max_attribute_bytes = 131072
         "#;
         let cfg: ObservabilityConfig = toml::from_str(toml_str).expect("parse");
         assert_eq!(cfg.otlp.traces.enabled, Some(true));
         assert_eq!(cfg.otlp.traces.capture_content, Some(false));
         assert_eq!(cfg.otlp.traces.request_body_cap_bytes, Some(65_536));
         assert_eq!(cfg.otlp.traces.response_body_cap_bytes, Some(524_288));
+        assert_eq!(cfg.otlp.traces.max_attribute_bytes, 131_072);
     }
 
     #[test]
@@ -709,6 +790,10 @@ mod tests {
         assert!(cfg.otlp.traces.enabled.is_none());
         assert!(cfg.otlp.traces.request_body_cap_bytes.is_none());
         assert!(cfg.otlp.traces.response_body_cap_bytes.is_none());
+        // `max_attribute_bytes` uses a value-typed serde default rather
+        // than `Option<u64>`, so an omitted TOML field deserializes to
+        // the 4 MiB default directly.
+        assert_eq!(cfg.otlp.traces.max_attribute_bytes, 4_194_304);
     }
 
     // --- protocol helpers ------------------------------------------------

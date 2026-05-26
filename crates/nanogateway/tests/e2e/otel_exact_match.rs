@@ -132,8 +132,124 @@ fn mask_attribute(key: &str, value: Value, extra: &[&str]) -> Value {
             Some(s) => Value::String(redact_url_path_project(s)),
             None => value,
         },
+        // `gen_ai.output.messages` is a JSON-encoded string. For most
+        // providers it's deterministic at `temperature=0.0` and asserted
+        // exactly; for the Responses-API image-generation case it
+        // contains the hosted-tool-call payload — a per-call `ig_*` id,
+        // a multi-hundred-kilobyte base64 `result`, the model-rewritten
+        // `revised_prompt`, and a natural-language follow-up text part.
+        // [`redact_output_messages_image_gen`] structurally redacts just
+        // those bits when the payload includes an `image_generation_call`
+        // (matched on the inner item's `type`); other tests pass through
+        // unchanged.
+        "gen_ai.output.messages" => match value.as_str() {
+            Some(s) => Value::String(redact_output_messages_image_gen(s)),
+            None => value,
+        },
         other if extra.contains(&other) => json!("<REDACTED>"),
         _ => value,
+    }
+}
+
+/// Structurally redact the variable bits of an
+/// `image_generation_call`-bearing `gen_ai.output.messages` payload.
+/// Pass-through for payloads that don't contain an `image_generation_call`
+/// item — the redaction is keyed on the inner item's `type` so chat /
+/// embeddings cases (which assert exact assistant text) are unaffected.
+///
+/// Redacted in place:
+/// - any `id` field on a `server_tool_call` part or an
+///   `image_generation_call` payload (the live API generates a fresh
+///   `ig_*` per call);
+/// - the `result` field on an `image_generation_call` (the base64 image
+///   payload, which varies per call in both content and byte length —
+///   well under the default 4 MiB per-attribute cap, so the parser-side
+///   truncation in [`nanogateway_otel::report::report_fallible`] does
+///   not trip on it);
+/// - the `revised_prompt` field on an `image_generation_call` (the model
+///   rewrites the user prompt and the phrasing drifts);
+/// - the `content` field on any `text` part inside the messages tree
+///   (the assistant's natural-language follow-up after the tool call is
+///   LLM-variable even at `temperature=0.0`).
+///
+/// All other fields (status, action, background, output_format, quality,
+/// size, finish_reason, the structural shape of the messages tree) flow
+/// through verbatim and are asserted exactly. Invalid JSON / serde
+/// failures pass the input through unchanged so a malformed value
+/// surfaces in the diff rather than silently disappearing.
+fn redact_output_messages_image_gen(s: &str) -> String {
+    let mut v: Value = match serde_json::from_str(s) {
+        Ok(v) => v,
+        Err(_) => return s.to_owned(),
+    };
+    if !contains_image_generation_call(&v) {
+        return s.to_owned();
+    }
+    redact_image_gen_variables(&mut v);
+    serde_json::to_string(&v).unwrap_or_else(|_| s.to_owned())
+}
+
+/// True if `v` (or any nested value) is a JSON object whose `type` field
+/// equals `"image_generation_call"`. Used to gate
+/// [`redact_output_messages_image_gen`] — the structural redaction only
+/// kicks in for the image-generation case so unrelated tests pass through.
+fn contains_image_generation_call(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => {
+            if matches!(
+                m.get("type"),
+                Some(Value::String(s)) if s == "image_generation_call",
+            ) {
+                return true;
+            }
+            m.values().any(contains_image_generation_call)
+        }
+        Value::Array(arr) => arr.iter().any(contains_image_generation_call),
+        _ => false,
+    }
+}
+
+/// Walk `v` in place and replace the four variable fields documented on
+/// [`redact_output_messages_image_gen`] with `"<REDACTED>"`. Other fields
+/// (and non-object/non-array values) pass through.
+fn redact_image_gen_variables(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            let type_tag = m
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_default();
+            match type_tag.as_str() {
+                "server_tool_call" => {
+                    if let Some(slot) = m.get_mut("id") {
+                        *slot = json!("<REDACTED>");
+                    }
+                }
+                "image_generation_call" => {
+                    for field in ["id", "result", "revised_prompt"] {
+                        if let Some(slot) = m.get_mut(field) {
+                            *slot = json!("<REDACTED>");
+                        }
+                    }
+                }
+                "text" => {
+                    if let Some(slot) = m.get_mut("content") {
+                        *slot = json!("<REDACTED>");
+                    }
+                }
+                _ => {}
+            }
+            for vv in m.values_mut() {
+                redact_image_gen_variables(vv);
+            }
+        }
+        Value::Array(arr) => {
+            for vv in arr.iter_mut() {
+                redact_image_gen_variables(vv);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -610,6 +726,157 @@ async fn test_otel_exact_match_openai_chat() {
         gateway_subpath: "/v1/proxy/openai/v1",
         client_extra_env: &[],
         extra_masked_attributes: &[],
+        expected,
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_otel_exact_match_openai_responses_image() {
+    // The OpenAI SDK appends `/responses` to whatever `base_url` we hand
+    // it, so we point it at `<gateway>/v1/proxy/openai/v1` — the builtin
+    // `openai` provider routes `/v1/proxy/openai/v1/responses` to
+    // `api.openai.com/v1/responses` with the resolved bearer token.
+    //
+    // The client (Python `openai_responses_image`) hits the Responses API
+    // with the built-in `image_generation` hosted tool. The Responses
+    // parser maps `image_generation_call` output items to
+    // `GenAiPart::ServerToolCall` and preserves the raw item verbatim.
+    // The variable bits of that payload (the per-call `ig_*` id, the
+    // >900 KB base64 `result`, the model-rewritten `revised_prompt`, and
+    // the assistant's natural-language follow-up text) are redacted
+    // structurally via [`redact_output_messages_image_gen`] in
+    // [`mask_attribute`] — so `gen_ai.output.messages` is asserted
+    // exactly on the deterministic structure (parts ordering, item type
+    // tags, status, action, output_format, quality, size, background,
+    // finish_reason) while the variable fields collapse to `<REDACTED>`.
+    // Token counters (`gen_ai.usage.{input,output,reasoning.output,
+    // cache_read.input}_tokens`) still swing per call (image generation
+    // is stochastic; even orchestration tokens vary), and
+    // `gen_ai.response.model` carries a dated snapshot
+    // (`gpt-4.1-mini-YYYY-MM-DD`) that drifts across model refreshes —
+    // both are redacted via `extra_masked_attributes`.
+    //
+    // The request-side parser surfaces the `image_generation` tool as a
+    // `GenAiToolDefinition::Generic { type, name, extra }` (synthesizing
+    // `name = "image_generation"` since the wire schema has no `name`
+    // field), preserving the operator-supplied knobs (`quality`, `size`,
+    // `output_format`) verbatim under `extra`. That definition surfaces
+    // here as the `gen_ai.tool.definitions` attribute and is asserted
+    // exactly — it's the load-bearing signal that the parser learned
+    // about the hosted tool rather than dropping it with an
+    // `UnknownContentBlock`.
+    //
+    // What this test pins, then, is the structural shape: the route,
+    // operation, provider, request model id, finish reason, the exact
+    // user prompt under `gen_ai.input.messages`, the captured tool
+    // definition, and the deterministic skeleton of
+    // `gen_ai.output.messages` (the hosted-tool-call envelope plus its
+    // configuration knobs). The ids/result/revised_prompt/follow-up text
+    // and the variable usage counters are recorded-but-redacted because
+    // the live image API gives us no determinism handle for those.
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.instance.id": "<REDACTED>",
+          "service.name": "nanogateway-otel-e2e",
+          "service.version": "0.0.0",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.31.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway-otel",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/openai",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "nanogateway_otel::middleware",
+                "http.request.method": "POST",
+                "http.response.status_code": "200",
+                "http.route": "/v1/proxy/openai",
+                "idle_ns": "<REDACTED>",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1",
+                "target": "nanogateway",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/openai/v1/responses",
+                "url.query": "",
+                "url.scheme": "http",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "nanogateway/src/upstream.rs",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Generate a small image of a red circle on a white background.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"server_tool_call\",\"id\":\"<REDACTED>\",\"name\":\"image_generation_call\",\"server_tool_call\":{\"id\":\"<REDACTED>\",\"type\":\"image_generation_call\",\"status\":\"completed\",\"action\":\"generate\",\"background\":\"opaque\",\"output_format\":\"webp\",\"quality\":\"low\",\"result\":\"<REDACTED>\",\"revised_prompt\":\"<REDACTED>\",\"size\":\"1024x1024\"}},{\"type\":\"text\",\"content\":\"<REDACTED>\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "openai",
+                    "gen_ai.request.model": "gpt-4.1-mini",
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "<REDACTED>",
+                    "gen_ai.tool.definitions": "[{\"type\":\"image_generation\",\"name\":\"image_generation\",\"output_compression\":0,\"quality\":\"low\",\"size\":\"1024x1024\",\"output_format\":\"webp\"}]",
+                    "gen_ai.usage.cache_read.input_tokens": "<REDACTED>",
+                    "gen_ai.usage.input_tokens": "<REDACTED>",
+                    "gen_ai.usage.output_tokens": "<REDACTED>",
+                    "gen_ai.usage.reasoning.output_tokens": "<REDACTED>",
+                    "http.request.method": "POST",
+                    "http.response.status_code": "200",
+                    "idle_ns": "<REDACTED>",
+                    "server.address": "api.openai.com",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
+        client_module: "openai_responses_image",
+        required_env_vars: &["OPENAI_API_KEY"],
+        optional_env_vars: &[],
+        gateway_subpath: "/v1/proxy/openai/v1",
+        client_extra_env: &[],
+        // See the comment above the expected tree: the base64 image result,
+        // the response model snapshot, and every usage counter vary per
+        // call, so we record-but-redact them. The user-visible structural
+        // shape (route, operation, request model, finish reason, prompt,
+        // unknown-tool warning) is asserted exactly.
+        extra_masked_attributes: &[
+            "gen_ai.response.model",
+            "gen_ai.usage.cache_read.input_tokens",
+            "gen_ai.usage.input_tokens",
+            "gen_ai.usage.output_tokens",
+            "gen_ai.usage.reasoning.output_tokens",
+        ],
         expected,
     })
     .await;

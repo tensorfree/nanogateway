@@ -467,6 +467,13 @@ pub async fn send_attempt(
     if suppress_content {
         inner_span.record("nanogateway.otel.content_suppressed", true);
     }
+    // Per-attribute serialized-size cap. Read off the raw TOML field on
+    // `AppState.config` (serde defaults it to
+    // `nanogateway_config::DEFAULT_MAX_ATTRIBUTE_BYTES`, 4 MiB) and
+    // threaded through every `report_fallible` /
+    // `report_fallible_redact_blobs` call so the cap is configurable
+    // without a process-global.
+    let max_attribute_bytes = state.config.observability.otlp.traces.max_attribute_bytes;
     // Skip request-side parsing entirely when the body exceeds the configured
     // cap — bigger than the cap means the operator told us not to spend CPU
     // (and span attribute budget) parsing it. Set
@@ -485,7 +492,7 @@ pub async fn send_attempt(
         let route = &provider.special_routes[idx];
         if has_request_parser(route) {
             let loose = parse_request_for(route, parts, parsed);
-            record_request_parts(&inner_span, &loose, suppress_content);
+            record_request_parts(&inner_span, &loose, suppress_content, max_attribute_bytes);
         }
     }
 
@@ -778,6 +785,12 @@ pub async fn commit_attempt(
     let cache_runtime = state.cache.clone();
     let cached_resp_headers = resp_headers.clone();
     let needs_tee = response_parser.is_some() || cache_key_for_store.is_some();
+    // Resolve the per-attribute cap up front so we can move it into the
+    // spawned parse-and-record task without holding a reference to
+    // `state` (which would extend its borrow across the `tokio::spawn`).
+    // serde defaults the TOML field to
+    // `nanogateway_config::DEFAULT_MAX_ATTRIBUTE_BYTES` (4 MiB).
+    let max_attribute_bytes = state.config.observability.otlp.traces.max_attribute_bytes;
 
     let response_body = if needs_tee {
         let (forwarded, captured_rx) = tee_stream(resp_body, RESPONSE_CAPTURE_BUFFER_BYTES);
@@ -822,6 +835,7 @@ pub async fn commit_attempt(
                         captured,
                         response_parser,
                         suppress_content,
+                        max_attribute_bytes,
                         otel_response_body_cap_bytes,
                     );
                     rate_limiting::post_consume(rate_limit_ticket, usage).await;
@@ -1005,6 +1019,10 @@ fn response_headers_for_envelope(headers: &HeaderMap) -> Vec<(String, String)> {
 /// (the §10.1 capture-content opt-out flag, snapshotted from the request
 /// extensions in phase 1 and threaded through `UpstreamAttempt`).
 ///
+/// `max_attribute_bytes` is the per-attribute serialized-size cap resolved
+/// from `[observability.otlp.traces].max_attribute_bytes` and threaded in
+/// from `commit_attempt`.
+///
 /// `otel_response_body_cap_bytes` is the OTel-side cap from
 /// `[observability.otlp.traces].response_body_cap_bytes`; a captured body
 /// longer than this is treated equivalently to the tee buffer overflowing
@@ -1017,6 +1035,7 @@ fn record_captured_response(
     captured: CapturedBody,
     parser: Option<ResponseParser>,
     suppress_content: bool,
+    max_attribute_bytes: usize,
     otel_response_body_cap_bytes: usize,
 ) -> Option<ResponseTokenUsage> {
     // The OTel cap is an upper bound on what we'll *parse* — the tee may
@@ -1061,7 +1080,7 @@ fn record_captured_response(
     }
 
     let loose = parser(bytes);
-    record_response_parts(span, &loose, suppress_content);
+    record_response_parts(span, &loose, suppress_content, max_attribute_bytes);
     let usage = loose.value.usage();
     let input = token_count(usage.input.as_ref())?;
     let output = token_count(usage.output.as_ref())?;
@@ -1088,11 +1107,14 @@ fn token_count(field: Option<&Fallible<i64>>) -> Option<Option<u64>> {
 
 /// Drain a parsed `Loose<ResponseParts>` onto the inner CLIENT span. Non-
 /// content fields land unconditionally; content fields gate on
-/// `suppress_content` (§10.1).
+/// `suppress_content` (§10.1). `max_attribute_bytes` caps the serialized
+/// per-attribute size — see
+/// [`nanogateway_otel::report::report_fallible`].
 fn record_response_parts(
     span: &tracing::Span,
     loose: &nanogateway_otel::Loose<nanogateway_otel::ResponseParts>,
     suppress_content: bool,
+    max_attribute_bytes: usize,
 ) {
     // `gen_ai.response.model` and `gen_ai.usage.input_tokens` are present on
     // every variant — pull them through the common accessors so we don't
@@ -1100,39 +1122,68 @@ fn record_response_parts(
     // fields (`cache_creation.input_tokens`, `cache_read.input_tokens`) are
     // chat-only (embeddings has no generation phase, no prompt cache) and
     // emitted in that arm.
-    report_fallible(span, "gen_ai.response.model", loose.value.response_model());
+    report_fallible(
+        span,
+        "gen_ai.response.model",
+        loose.value.response_model(),
+        max_attribute_bytes,
+    );
     let usage = loose.value.usage();
-    report_fallible(span, "gen_ai.usage.input_tokens", &usage.input);
+    report_fallible(
+        span,
+        "gen_ai.usage.input_tokens",
+        &usage.input,
+        max_attribute_bytes,
+    );
 
     let any_value_set = match &loose.value {
         nanogateway_otel::ResponseParts::ChatCompletion(parts) => {
-            report_fallible(span, "gen_ai.response.id", &parts.response_id);
+            report_fallible(
+                span,
+                "gen_ai.response.id",
+                &parts.response_id,
+                max_attribute_bytes,
+            );
             report_fallible(
                 span,
                 "gen_ai.response.finish_reasons",
                 &parts.finish_reasons,
+                max_attribute_bytes,
             );
-            report_fallible(span, "gen_ai.usage.output_tokens", &parts.usage.output);
+            report_fallible(
+                span,
+                "gen_ai.usage.output_tokens",
+                &parts.usage.output,
+                max_attribute_bytes,
+            );
             report_fallible(
                 span,
                 "gen_ai.usage.cache_read.input_tokens",
                 &parts.usage.cache_read,
+                max_attribute_bytes,
             );
             report_fallible(
                 span,
                 "gen_ai.usage.cache_creation.input_tokens",
                 &parts.usage.cache_creation,
+                max_attribute_bytes,
             );
             report_fallible(
                 span,
                 "gen_ai.usage.reasoning.output_tokens",
                 &parts.usage.reasoning,
+                max_attribute_bytes,
             );
 
             // Content field — gated on the §10.1 opt-out flag. Blob
             // payloads are redacted (see request-side comment).
             if !suppress_content {
-                report_fallible_redact_blobs(span, "gen_ai.output.messages", &parts.messages);
+                report_fallible_redact_blobs(
+                    span,
+                    "gen_ai.output.messages",
+                    &parts.messages,
+                    max_attribute_bytes,
+                );
             }
 
             parts.response_id.is_some()
@@ -1179,48 +1230,98 @@ fn record_request_parts(
     span: &tracing::Span,
     loose: &nanogateway_otel::Loose<nanogateway_otel::RequestParts>,
     suppress_content: bool,
+    max_attribute_bytes: usize,
 ) {
     // `gen_ai.request.model` is present on every variant — record it through
     // the common accessor so we don't have to repeat the call inside each arm.
     // Body-extracted model wins over the URL-extracted model recorded earlier:
     // for OpenAI/Anthropic the model is in the body, never in the URL.
-    report_fallible(span, "gen_ai.request.model", loose.value.model());
+    report_fallible(
+        span,
+        "gen_ai.request.model",
+        loose.value.model(),
+        max_attribute_bytes,
+    );
 
     let any_value_set = match &loose.value {
         nanogateway_otel::RequestParts::ChatCompletion(parts) => {
             // Header-sourced conversation id (Anthropic's
             // `X-Claude-Code-Session-Id`). `Fallible` because the header
             // value can fail UTF-8 conversion.
-            report_fallible(span, "gen_ai.conversation.id", &parts.conversation_id);
+            report_fallible(
+                span,
+                "gen_ai.conversation.id",
+                &parts.conversation_id,
+                max_attribute_bytes,
+            );
             report_fallible(
                 span,
                 "gen_ai.request.temperature",
                 &parts.sampling.temperature,
+                max_attribute_bytes,
             );
-            report_fallible(span, "gen_ai.request.top_p", &parts.sampling.top_p);
-            report_fallible(span, "gen_ai.request.top_k", &parts.sampling.top_k);
+            report_fallible(
+                span,
+                "gen_ai.request.top_p",
+                &parts.sampling.top_p,
+                max_attribute_bytes,
+            );
+            report_fallible(
+                span,
+                "gen_ai.request.top_k",
+                &parts.sampling.top_k,
+                max_attribute_bytes,
+            );
             report_fallible(
                 span,
                 "gen_ai.request.max_tokens",
                 &parts.sampling.max_tokens,
+                max_attribute_bytes,
             );
             report_fallible(
                 span,
                 "gen_ai.request.frequency_penalty",
                 &parts.sampling.frequency_penalty,
+                max_attribute_bytes,
             );
             report_fallible(
                 span,
                 "gen_ai.request.presence_penalty",
                 &parts.sampling.presence_penalty,
+                max_attribute_bytes,
             );
-            report_fallible(span, "gen_ai.request.stream", &parts.stream);
-            report_fallible(span, "gen_ai.request.seed", &parts.seed);
+            report_fallible(
+                span,
+                "gen_ai.request.stream",
+                &parts.stream,
+                max_attribute_bytes,
+            );
+            report_fallible(
+                span,
+                "gen_ai.request.seed",
+                &parts.seed,
+                max_attribute_bytes,
+            );
             // OTel attribute values can be string arrays — JSON-encode for now;
             // PR 12's e2e harness will assert the shape arrives intact.
-            report_fallible(span, "gen_ai.request.stop_sequences", &parts.stop_sequences);
-            report_fallible(span, "gen_ai.request.choice.count", &parts.choice_count);
-            report_fallible(span, "gen_ai.output.type", &parts.output_type);
+            report_fallible(
+                span,
+                "gen_ai.request.stop_sequences",
+                &parts.stop_sequences,
+                max_attribute_bytes,
+            );
+            report_fallible(
+                span,
+                "gen_ai.request.choice.count",
+                &parts.choice_count,
+                max_attribute_bytes,
+            );
+            report_fallible(
+                span,
+                "gen_ai.output.type",
+                &parts.output_type,
+                max_attribute_bytes,
+            );
 
             // Content fields — gated on the §10.1 opt-out flag.
             // Blob payloads (base64 image / audio / video) are stripped
@@ -1228,13 +1329,24 @@ fn record_request_parts(
             // before recording so multimodal inputs don't bloat (or leak
             // raw bytes into) the OTel export. See `redact_blob_content`.
             if !suppress_content {
-                report_fallible_redact_blobs(span, "gen_ai.input.messages", &parts.messages);
+                report_fallible_redact_blobs(
+                    span,
+                    "gen_ai.input.messages",
+                    &parts.messages,
+                    max_attribute_bytes,
+                );
                 report_fallible_redact_blobs(
                     span,
                     "gen_ai.system_instructions",
                     &parts.system_instructions,
+                    max_attribute_bytes,
                 );
-                report_fallible(span, "gen_ai.tool.definitions", &parts.tool_definitions);
+                report_fallible(
+                    span,
+                    "gen_ai.tool.definitions",
+                    &parts.tool_definitions,
+                    max_attribute_bytes,
+                );
             }
 
             parts.model.is_some()
@@ -1254,6 +1366,7 @@ fn record_request_parts(
                 span,
                 "gen_ai.request.encoding_formats",
                 &parts.encoding_formats,
+                max_attribute_bytes,
             );
             parts.model.is_some() || parts.encoding_formats.is_some()
         }
