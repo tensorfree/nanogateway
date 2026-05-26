@@ -24,11 +24,13 @@ nanogateway-config = { path = "../nanogateway-config" }
 nanogateway-gcp = { path = "../nanogateway-gcp" }
 nanogateway-otel = { path = "../nanogateway-otel" }
 nanogateway-rate-limiting = { path = "../nanogateway-rate-limiting" }
+opentelemetry-otlp = { workspace = true }
 regex = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tensorzero-http = { workspace = true }
+tensorzero-otel = { workspace = true }
 tensorzero-overhead = { workspace = true }
 sha2 = { workspace = true }
 sqlx = { workspace = true }
@@ -38,6 +40,8 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+opentelemetry = { workspace = true }
 # We explicitly depend on 'reqwest' to make sure that we get all of the decompression features.
 # (e.g. 'gzip') that we enable in our workspace 'Cargo.toml'
 reqwest = { workspace = true }
@@ -61,7 +65,9 @@ aws-sdk-bedrockruntime = { version = "1", default-features = false, features = [
 # `OtlpTestCollector` module + `opentelemetry-proto` types are visible only
 # under that feature.
 nanogateway-otel = { path = "../nanogateway-otel", features = ["e2e_tests"] }
+opentelemetry = { workspace = true }
 opentelemetry-proto = { workspace = true }
+opentelemetry_sdk = { workspace = true }
 proptest = { workspace = true }
 # Needed for `prost::Message::encode`/`decode` when the e2e otel tests
 # hand-build / verify protobuf payloads.
@@ -77,7 +83,11 @@ tokio-stream = { workspace = true }
 # `tensorzero-http/e2e_tests` so the outbound HTTP client honors the
 # `NANOGATEWAY_E2E_PROXY` env var (proxying upstream provider traffic
 # through the caching MITM proxy in CI).
-e2e_tests = ["nanogateway-otel/e2e_tests", "tensorzero-http/e2e_tests"]
+e2e_tests = [
+    "nanogateway-otel/e2e_tests",
+    "tensorzero-http/e2e_tests",
+    "tensorzero-otel/e2e_tests",
+]
 
 [lints]
 workspace = true

@@ -12,7 +12,7 @@
 //!   when an [`AdminState`] is supplied.
 
 use axum::Router;
-use axum::middleware::from_fn_with_state;
+use axum::middleware::{from_fn, from_fn_with_state};
 use axum::routing::{any, get, post};
 use metrics_exporter_prometheus::PrometheusHandle;
 use nanogateway::{gateway, proxy};
@@ -22,14 +22,14 @@ use crate::admin::{
     AdminState, admin_auth_middleware, admin_not_found, create_api_key, disable_api_key,
     get_api_key, list_api_keys, patch_api_key,
 };
-use crate::overhead::overhead_tracking_middleware;
+use crate::overhead::proxy_request_middleware;
 
 pub fn router() -> Router<Arc<proxy::AppState>> {
     Router::new()
         .route("/v1/proxy/", any(proxy::proxy_handler))
         .route("/v1/proxy/{*path}", any(proxy::proxy_handler))
         .route("/v1/gateway/{*path}", any(gateway::gateway_handler))
-        .layer(axum::middleware::from_fn(overhead_tracking_middleware))
+        .layer(from_fn(proxy_request_middleware))
 }
 
 /// Builds the admin REST API router. `/metrics` is always served

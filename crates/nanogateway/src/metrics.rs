@@ -1,6 +1,12 @@
 use metrics::{Unit, describe_counter, describe_histogram};
 use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, PrometheusHandle};
-use nanogateway_otel::OVERHEAD_HISTOGRAM_NAME;
+
+/// Histogram name recorded by [`tensorzero_overhead::OverheadTimingLayer`].
+/// Wired into the upstream `tensorzero-otel` subscriber via
+/// `ObservabilitySettings::overhead_metric_name` in `main.rs`, and registered
+/// here with explicit Prometheus buckets + `# HELP` text so the metric reads
+/// as a first-party `nanogateway_*` signal.
+pub const OVERHEAD_HISTOGRAM_NAME: &str = "nanogateway_inference_latency_overhead_seconds";
 
 /// Buckets (seconds) for the gateway-overhead histogram. Sized for typical
 /// gateway-internal latency: sub-millisecond floor, with headroom for slow

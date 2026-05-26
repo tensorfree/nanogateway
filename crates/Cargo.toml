@@ -19,7 +19,7 @@ publish = false
 edition = "2024"
 
 [workspace.dependencies]
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde-untagged = "0.1"
 aws-config = "1"
 backon = "1"
@@ -35,35 +35,41 @@ http-body = "1"
 jsonschema = { version = "0.46", default-features = false }
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
-opentelemetry = "0.31"
-opentelemetry-otlp = { version = "0.31", features = [
+opentelemetry = "0.32"
+opentelemetry-otlp = { version = "0.32", default-features = false, features = [
+    "trace",
     "grpc-tonic",
     "tls",
     "tls-roots",
     "http-proto",
+    # Blocking reqwest client. `opentelemetry_sdk::trace::BatchSpanProcessor`
+    # drives `export(...)` from a `std::thread` worker with no tokio runtime
+    # in scope — the blocking client doesn't care, so we get batching for
+    # free without our own facade.
     "reqwest-blocking-client",
 ] }
 # `gen-tonic-messages` gives us the `ExportTraceServiceRequest` / `ResourceSpans`
 # prost-decodable types used by the in-process e2e OTLP/HTTP collector. We
 # never pull in the gRPC server stubs (no `gen-tonic` / `tonic` feature) — the
 # collector is a plain axum handler that decodes protobuf request bodies.
-opentelemetry-proto = { version = "0.31", default-features = false, features = [
+opentelemetry-proto = { version = "0.32", default-features = false, features = [
     "gen-tonic-messages",
     "trace",
 ] }
-opentelemetry-semantic-conventions = "0.31"
-opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
+opentelemetry-semantic-conventions = "0.32"
+opentelemetry_sdk = { version = "0.32", features = ["rt-tokio"] }
 prost = "0.14"
 regex = "1"
 secrecy = "0.10"
 axum = "0.8"
 reqwest = { version = "0.13", features = ["json", "stream", "gzip", "brotli", "zstd", "deflate"] }
-tensorzero-http = { git = "https://github.com/tensorzero/tensorzero", rev = "e2bde73cf96b4bf8331a1eb52e4ffc666c74c581" }
-tensorzero-overhead = { git = "https://github.com/tensorzero/tensorzero", rev = "e2bde73cf96b4bf8331a1eb52e4ffc666c74c581" }
+tensorzero-http = { git = "https://github.com/tensorzero/tensorzero", rev = "3d9c439d4cb6443d2cac93e06989f65fdd2c9421" }
+tensorzero-overhead = { git = "https://github.com/tensorzero/tensorzero", rev = "3d9c439d4cb6443d2cac93e06989f65fdd2c9421" }
+tensorzero-otel = { git = "https://github.com/tensorzero/tensorzero", rev = "3d9c439d4cb6443d2cac93e06989f65fdd2c9421" }
 # Auth — keep `sqlx` feature set + `chrono` / `moka` versions in lockstep with
 # the upstream `tensorzero/tensorzero` workspace, since `tensorzero-auth` is
 # pulled in as a git dep and feature unification crosses workspaces.
-tensorzero-auth = { git = "https://github.com/tensorzero/tensorzero", rev = "e2bde73cf96b4bf8331a1eb52e4ffc666c74c581" }
+tensorzero-auth = { git = "https://github.com/tensorzero/tensorzero", rev = "3d9c439d4cb6443d2cac93e06989f65fdd2c9421" }
 
 serde_json = "1"
 socket2 = { version = "0.5", features = ["all"] }
@@ -76,7 +82,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tower-http = { version = "0.6", features = ["decompression-full"] }
 thiserror = "2"
 tracing = { version = "0.1", features = ["log"] }
-tracing-opentelemetry = "0.32"
+tracing-opentelemetry = "0.33"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json", "registry", "tracing-log"] }
 uuid = { version = "1", features = ["v7"] }
 toml = { version = "1", features = ["preserve_order"] }

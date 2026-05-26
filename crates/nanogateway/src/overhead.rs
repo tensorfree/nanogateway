@@ -1,18 +1,43 @@
-//! Gateway-overhead tracking middleware.
+//! Proxy-side per-request middleware.
 //!
-//! Records `nanogateway_inference_latency_overhead_seconds` — total request
-//! wall time minus the union of all egress HTTP intervals — as a Prometheus
-//! histogram. The arithmetic is owned by `tensorzero_overhead::OverheadTimingLayer`,
-//! which is registered on the global tracing subscriber by `nanogateway-otel`.
-//! This module's job is to:
+//! Does four jobs on every proxy/gateway request:
 //!
-//! 1. Open a per-request **tracking span** carrying the
-//!    `tensorzero.overhead.track` attribute, so the overhead layer attaches
-//!    its accumulator to that span.
-//! 2. Run the downstream handler under that span.
-//! 3. Wrap the response body so the elapsed time is recorded the moment the
-//!    last frame is sent — *not* on body drop. This keeps any post-response
-//!    background work (e.g. parse-and-record) out of the numerator.
+//! 1. **§10.1 capture-content marker.** If the inbound request carries
+//!    `nanogateway-otel-capture-content: false`, attaches a
+//!    [`nanogateway_otel::CaptureContentOptOut`] marker to `request.extensions()`
+//!    so `send_attempt` (which only has access to `parts`, not the original
+//!    headers post-strip) can read the per-request override back later.
+//!    Then strips the entire `nanogateway-otel-*` header family so these
+//!    gateway-internal controls never leak onto the upstream provider
+//!    request. The override is one-way (no opt-IN), per §10.1.
+//! 2. **Synthesized `http.route` + OTel span name.** Overwrites the SERVER
+//!    span's `http.route` attribute and its OTel span name with a
+//!    synthesized `/v1/proxy/{provider}` value — mirroring the
+//!    pre-`tensorzero-otel` behavior from main's `http_trace_middleware`.
+//!    The upstream OTel layer records `http.route` from axum's
+//!    `MatchedPath`, which for nanogateway's catch-all router is the
+//!    uninformative template `/v1/proxy/{*path}`, and derives the span
+//!    name from the same value (`POST /v1/proxy/{*path}`). This middleware
+//!    runs inside the SERVER span, so `Span::current()` resolves to it:
+//!    `record("http.route", ...)` overwrites the tracing field, and
+//!    `update_name` on the live OTel `SpanRef` overwrites the SDK span's
+//!    name (a plain `record("otel.name", ...)` is read at span-creation
+//!    only and doesn't reach the live span). Folded into this middleware
+//!    (rather than a separate one) because the proxy-side SERVER span is
+//!    the only place we want the synthesized form; admin routes keep
+//!    their concrete `MatchedPath` templates.
+//! 3. **Overhead tracking span.** Opens a per-request span carrying the
+//!    `tensorzero.overhead.track` attribute so
+//!    `tensorzero_overhead::OverheadTimingLayer` attaches its accumulator
+//!    to that span. Runs the downstream handler under that span.
+//! 4. **Overhead histogram recording.** Wraps the response body so the
+//!    elapsed time is recorded the moment the last frame is sent — *not*
+//!    on body drop. This keeps any post-response background work (e.g.
+//!    parse-and-record) out of the numerator. The histogram itself is
+//!    `nanogateway_inference_latency_overhead_seconds`: total request wall
+//!    time minus the union of all egress HTTP intervals. The arithmetic
+//!    is owned by `OverheadTimingLayer`, which is registered on the global
+//!    tracing subscriber via the upstream `tensorzero-otel` setup.
 //!
 //! Egress spans (the upstream HTTP calls made via `tensorzero-http`) are
 //! already tagged `tensorzero.overhead.external_span = true` upstream, so
@@ -31,25 +56,52 @@ use axum::response::Response;
 use bytes::Bytes;
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use metrics::Label;
+use nanogateway_otel::{attach_opt_out, header_opts_out, strip_internal_headers, synthesize_route};
+use opentelemetry::trace::TraceContextExt;
 use std::cell::Cell;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Instant;
 use tensorzero_overhead::{OverheadSpanExt, TENSORZERO_TRACK_OVERHEAD_ATTRIBUTE_NAME};
 use tracing::{Instrument, Level, Span};
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 /// Mounts onto the proxy router (NOT the `/metrics` route) via
 /// [`axum::middleware::from_fn`].
 ///
-/// The middleware sits *inside* `http_trace_middleware`, so the SERVER span
-/// is a descendant of the tracking span at the tracing level — sufficient
-/// for `OverheadTimingLayer::on_close` to walk parent chains from any egress
-/// span up to this tracking span as ancestor.
-pub async fn overhead_tracking_middleware(request: Request, next: Next) -> Response {
+/// The middleware sits *inside* the upstream `tensorzero-otel` SERVER-span
+/// layer, so `Span::current()` resolves to that span (jobs 1–2) and the
+/// tracking span opened in job 3 is a descendant of it at the tracing
+/// level — sufficient for `OverheadTimingLayer::on_close` to walk parent
+/// chains from any egress span up to this tracking span as ancestor.
+pub async fn proxy_request_middleware(mut request: Request, next: Next) -> Response {
     let start = Instant::now();
 
+    // §10.1 capture-content marker: stash the per-request opt-out on
+    // `extensions()` before stripping so `send_attempt` (which only sees
+    // post-strip `parts`) can read it back via `is_content_suppressed_in`.
+    if header_opts_out(request.headers()) {
+        attach_opt_out(request.extensions_mut());
+    }
+    strip_internal_headers(request.headers_mut());
+
+    // Overwrite the SERVER span's `http.route` and OTel span name with
+    // `synthesize_route`'s `/v1/proxy/{provider}` form — restoring the
+    // route shape that main's `http_trace_middleware` produced before
+    // the migration to `tensorzero-otel`. `Span::current()` resolves to
+    // the SERVER span here because this middleware sits inside the OTel
+    // SERVER-span layer applied in `main.rs`. `record("otel.name", ...)`
+    // is consumed at span-creation only by `tracing-opentelemetry`, so
+    // we reach through to the live SDK span via `OpenTelemetrySpanExt`
+    // and call `update_name` directly.
+    let route = synthesize_route(request.uri().path());
+    let server_span = Span::current();
+    server_span.record("http.route", &route);
+    let new_name = format!("{} {route}", request.method().as_str());
+    server_span.context().span().update_name(new_name);
+
     // The provider sits after the `/v1/proxy/` namespace prefix —
-    // `provider_route_segment` in `nanogateway-otel/src/middleware.rs`
+    // `namespace_provider_segment` in `nanogateway-otel/src/middleware.rs`
     // uses the same convention. The value is captured before the handler
     // runs so it stays available even if the handler short-circuits (e.g.
     // unmapped provider returns 404).
@@ -147,7 +199,7 @@ impl HttpBody for OverheadBody {
 
 /// Provider segment from a proxy path of the form
 /// `/v1/proxy/{provider}/...`, or `None` when the prefix is absent or the
-/// provider slot is empty. Mirrors `provider_route_segment` in
+/// provider slot is empty. Mirrors `namespace_provider_segment` in
 /// `nanogateway-otel/src/middleware.rs`.
 fn provider_from_proxy_path(path: &str) -> Option<&str> {
     let trimmed = path.strip_prefix("/v1/proxy/")?;

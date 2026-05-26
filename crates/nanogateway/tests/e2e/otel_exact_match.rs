@@ -127,7 +127,23 @@ fn mask_attribute(key: &str, value: Value, extra: &[&str]) -> Value {
         | "gen_ai.response.id"
         // Resource-level: the OTel SDK auto-generates a fresh UUIDv7 per
         // gateway process.
-        | "service.instance.id" => json!("<REDACTED>"),
+        | "service.instance.id"
+        // `code.file.path` for the SERVER span lives in the upstream
+        // `tensorzero-otel` crate. Cargo resolves git deps under
+        // `~/.cargo/git/checkouts/<repo>-<hash>/<short-sha>/...`; both the
+        // hash and short SHA change when the pinned rev is bumped, so
+        // the path isn't a useful invariant. The `code.module.name`
+        // attribute on the same span captures the equivalent info more
+        // stably.
+        | "code.file.path" => json!("<REDACTED>"),
+        // Local listener addresses include a fresh OS-assigned port per
+        // gateway invocation (`127.0.0.1:0` resolves to `127.0.0.1:NNNN`).
+        // Pin only the host portion; upstream provider addresses
+        // (e.g. `api.openai.com`) are preserved verbatim.
+        "server.address" => match value.as_str() {
+            Some(s) if s.starts_with("127.0.0.1") => json!("127.0.0.1:<REDACTED>"),
+            _ => value,
+        },
         "url.path" => match value.as_str() {
             Some(s) => Value::String(redact_url_path_project(s)),
             None => value,
@@ -541,7 +557,7 @@ async fn run_otel_exact_match(case: ExactMatchCase<'_>) {
     let collector = OtlpTestCollector::start().await;
     let traces_url = collector.traces_url();
     let mut env_pairs: Vec<(&str, &str)> = vec![
-        ("OTEL_EXPORTER_OTLP_ENDPOINT", &traces_url),
+        ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", &traces_url),
         ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
         ("OTEL_SERVICE_NAME", "nanogateway-otel-e2e"),
     ];
@@ -639,17 +655,15 @@ async fn test_otel_exact_match_openai_chat() {
     {
       "resource": {
         "attributes": {
-          "service.instance.id": "<REDACTED>",
           "service.name": "nanogateway-otel-e2e",
-          "service.version": "0.0.0",
           "telemetry.sdk.language": "rust",
           "telemetry.sdk.name": "opentelemetry",
-          "telemetry.sdk.version": "0.31.0"
+          "telemetry.sdk.version": "0.32.0"
         }
       },
       "scope_spans": [
         {
-          "scope_name": "nanogateway-otel",
+          "scope_name": "nanogateway",
           "scope_version": "",
           "spans": [
             {
@@ -658,21 +672,22 @@ async fn test_otel_exact_match_openai_chat() {
               "status_code": "STATUS_CODE_OK",
               "attributes": {
                 "busy_ns": "<REDACTED>",
-                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.file.path": "<REDACTED>",
                 "code.line.number": "<REDACTED>",
-                "code.module.name": "nanogateway_otel::middleware",
+                "code.module.name": "tensorzero_otel",
                 "http.request.method": "POST",
-                "http.response.status_code": "200",
+                "http.response.status_code": 200,
                 "http.route": "/v1/proxy/openai",
                 "idle_ns": "<REDACTED>",
+                "level": "INFO",
                 "network.protocol.version": "1.1",
-                "server.address": "127.0.0.1",
-                "target": "nanogateway",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
                 "thread.id": "<REDACTED>",
                 "thread.name": "tokio-rt-worker",
                 "url.path": "/v1/proxy/openai/v1/chat/completions",
-                "url.query": "",
-                "url.scheme": "http",
+                "url.scheme": "",
                 "user_agent.original": "<REDACTED>"
               },
               "children": [
@@ -682,7 +697,7 @@ async fn test_otel_exact_match_openai_chat() {
                   "status_code": "STATUS_CODE_OK",
                   "attributes": {
                     "busy_ns": "<REDACTED>",
-                    "code.file.path": "nanogateway/src/upstream.rs",
+                    "code.file.path": "<REDACTED>",
                     "code.line.number": "<REDACTED>",
                     "code.module.name": "nanogateway::upstream",
                     "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello from the exact-match test.\"}]}]",
@@ -702,6 +717,7 @@ async fn test_otel_exact_match_openai_chat() {
                     "http.request.method": "POST",
                     "http.response.status_code": "200",
                     "idle_ns": "<REDACTED>",
+                    "level": "INFO",
                     "server.address": "api.openai.com",
                     "server.port": "443",
                     "target": "nanogateway",
@@ -725,6 +741,130 @@ async fn test_otel_exact_match_openai_chat() {
         optional_env_vars: &[],
         gateway_subpath: "/v1/proxy/openai/v1",
         client_extra_env: &[],
+        extra_masked_attributes: &[],
+        expected,
+    })
+    .await;
+}
+
+/// Same shape as [`test_otel_exact_match_openai_chat`], but driven through
+/// the `/v1/gateway/openai/v1/chat/completions` surface instead of the
+/// `/v1/proxy/openai/...` passthrough. The gateway route is a SERVER-span
+/// ingress just like the proxy route, so the captured tree must carry the
+/// top-level SERVER span (kind, route synthesis, `url.path`) — this test
+/// is the regression guard for the upstream OTel layer's
+/// `proxy_otel_routes` list including the `/v1/gateway/{*path}` template
+/// and for [`synthesize_route`] recognizing gateway paths. We pass the
+/// direct-dispatch model token `openai::gpt-4o-mini` in the request body
+/// so this works against the builtin defaults config without needing a
+/// `[routing]` entry; `rewrite_body_model` strips the `openai::` prefix
+/// before forwarding upstream, so the OpenAI API still sees
+/// `model = "gpt-4o-mini"` and the CLIENT-span `gen_ai.*` attributes
+/// match the proxy-route test verbatim.
+#[tokio::test]
+async fn test_otel_exact_match_gateway_openai_chat() {
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.name": "nanogateway-otel-e2e",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.32.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/gateway/openai",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "<REDACTED>",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "tensorzero_otel",
+                "http.request.method": "POST",
+                "http.response.status_code": 200,
+                "http.route": "/v1/gateway/openai",
+                "idle_ns": "<REDACTED>",
+                "level": "INFO",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/gateway/openai/v1/chat/completions",
+                "url.scheme": "",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "<REDACTED>",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello from the exact-match test.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello! How can I assist you today?\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "openai",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "gpt-4o-mini",
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "gpt-4o-mini-2024-07-18",
+                    "gen_ai.usage.cache_read.input_tokens": 0,
+                    "gen_ai.usage.input_tokens": 14,
+                    "gen_ai.usage.output_tokens": 9,
+                    "gen_ai.usage.reasoning.output_tokens": 0,
+                    "http.request.method": "POST",
+                    "http.response.status_code": "200",
+                    "idle_ns": "<REDACTED>",
+                    "level": "INFO",
+                    "server.address": "api.openai.com",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
+        client_module: "openai_chat_simple",
+        required_env_vars: &["OPENAI_API_KEY"],
+        optional_env_vars: &[],
+        // Drive the gateway-route ingress, not the proxy-passthrough one.
+        // The OpenAI SDK appends `/chat/completions` to its `base_url`, so
+        // the final URL is `<gw>/v1/gateway/openai/v1/chat/completions` —
+        // exactly the literal pattern registered in `GATEWAY_ROUTES` for
+        // `SpecialRouteKind::OpenaiV1ChatCompletions`.
+        gateway_subpath: "/v1/gateway/openai/v1",
+        // Direct-dispatch token: the gateway parses `openai::gpt-4o-mini`
+        // as `ModelRef::Direct { provider: "openai", model: "gpt-4o-mini" }`
+        // (see `parse_model_token`), so we don't need a `[routing]` entry
+        // in a custom config to exercise this path under the builtin
+        // defaults. `rewrite_body_model` strips the `openai::` prefix
+        // before forwarding upstream.
+        client_extra_env: &[("NANOGATEWAY_MODEL", "openai::gpt-4o-mini")],
         extra_masked_attributes: &[],
         expected,
     })
@@ -780,17 +920,15 @@ async fn test_otel_exact_match_openai_responses_image() {
     {
       "resource": {
         "attributes": {
-          "service.instance.id": "<REDACTED>",
           "service.name": "nanogateway-otel-e2e",
-          "service.version": "0.0.0",
           "telemetry.sdk.language": "rust",
           "telemetry.sdk.name": "opentelemetry",
-          "telemetry.sdk.version": "0.31.0"
+          "telemetry.sdk.version": "0.32.0"
         }
       },
       "scope_spans": [
         {
-          "scope_name": "nanogateway-otel",
+          "scope_name": "nanogateway",
           "scope_version": "",
           "spans": [
             {
@@ -799,21 +937,22 @@ async fn test_otel_exact_match_openai_responses_image() {
               "status_code": "STATUS_CODE_OK",
               "attributes": {
                 "busy_ns": "<REDACTED>",
-                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.file.path": "<REDACTED>",
                 "code.line.number": "<REDACTED>",
-                "code.module.name": "nanogateway_otel::middleware",
+                "code.module.name": "tensorzero_otel",
                 "http.request.method": "POST",
-                "http.response.status_code": "200",
+                "http.response.status_code": 200,
                 "http.route": "/v1/proxy/openai",
                 "idle_ns": "<REDACTED>",
+                "level": "INFO",
                 "network.protocol.version": "1.1",
-                "server.address": "127.0.0.1",
-                "target": "nanogateway",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
                 "thread.id": "<REDACTED>",
                 "thread.name": "tokio-rt-worker",
                 "url.path": "/v1/proxy/openai/v1/responses",
-                "url.query": "",
-                "url.scheme": "http",
+                "url.scheme": "",
                 "user_agent.original": "<REDACTED>"
               },
               "children": [
@@ -823,7 +962,7 @@ async fn test_otel_exact_match_openai_responses_image() {
                   "status_code": "STATUS_CODE_OK",
                   "attributes": {
                     "busy_ns": "<REDACTED>",
-                    "code.file.path": "nanogateway/src/upstream.rs",
+                    "code.file.path": "<REDACTED>",
                     "code.line.number": "<REDACTED>",
                     "code.module.name": "nanogateway::upstream",
                     "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Generate a small image of a red circle on a white background.\"}]}]",
@@ -842,6 +981,7 @@ async fn test_otel_exact_match_openai_responses_image() {
                     "http.request.method": "POST",
                     "http.response.status_code": "200",
                     "idle_ns": "<REDACTED>",
+                    "level": "INFO",
                     "server.address": "api.openai.com",
                     "server.port": "443",
                     "target": "nanogateway",
@@ -893,17 +1033,15 @@ async fn test_otel_exact_match_anthropic_messages() {
     {
       "resource": {
         "attributes": {
-          "service.instance.id": "<REDACTED>",
           "service.name": "nanogateway-otel-e2e",
-          "service.version": "0.0.0",
           "telemetry.sdk.language": "rust",
           "telemetry.sdk.name": "opentelemetry",
-          "telemetry.sdk.version": "0.31.0"
+          "telemetry.sdk.version": "0.32.0"
         }
       },
       "scope_spans": [
         {
-          "scope_name": "nanogateway-otel",
+          "scope_name": "nanogateway",
           "scope_version": "",
           "spans": [
             {
@@ -912,21 +1050,22 @@ async fn test_otel_exact_match_anthropic_messages() {
               "status_code": "STATUS_CODE_OK",
               "attributes": {
                 "busy_ns": "<REDACTED>",
-                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.file.path": "<REDACTED>",
                 "code.line.number": "<REDACTED>",
-                "code.module.name": "nanogateway_otel::middleware",
+                "code.module.name": "tensorzero_otel",
                 "http.request.method": "POST",
-                "http.response.status_code": "200",
+                "http.response.status_code": 200,
                 "http.route": "/v1/proxy/anthropic",
                 "idle_ns": "<REDACTED>",
+                "level": "INFO",
                 "network.protocol.version": "1.1",
-                "server.address": "127.0.0.1",
-                "target": "nanogateway",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
                 "thread.id": "<REDACTED>",
                 "thread.name": "tokio-rt-worker",
                 "url.path": "/v1/proxy/anthropic/v1/messages",
-                "url.query": "",
-                "url.scheme": "http",
+                "url.scheme": "",
                 "user_agent.original": "<REDACTED>"
               },
               "children": [
@@ -936,7 +1075,7 @@ async fn test_otel_exact_match_anthropic_messages() {
                   "status_code": "STATUS_CODE_OK",
                   "attributes": {
                     "busy_ns": "<REDACTED>",
-                    "code.file.path": "nanogateway/src/upstream.rs",
+                    "code.file.path": "<REDACTED>",
                     "code.line.number": "<REDACTED>",
                     "code.module.name": "nanogateway::upstream",
                     "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
@@ -955,6 +1094,7 @@ async fn test_otel_exact_match_anthropic_messages() {
                     "http.request.method": "POST",
                     "http.response.status_code": "200",
                     "idle_ns": "<REDACTED>",
+                    "level": "INFO",
                     "server.address": "api.anthropic.com",
                     "server.port": "443",
                     "target": "nanogateway",
@@ -1009,17 +1149,15 @@ async fn test_otel_exact_match_aws_bedrock_converse() {
     {
       "resource": {
         "attributes": {
-          "service.instance.id": "<REDACTED>",
           "service.name": "nanogateway-otel-e2e",
-          "service.version": "0.0.0",
           "telemetry.sdk.language": "rust",
           "telemetry.sdk.name": "opentelemetry",
-          "telemetry.sdk.version": "0.31.0"
+          "telemetry.sdk.version": "0.32.0"
         }
       },
       "scope_spans": [
         {
-          "scope_name": "nanogateway-otel",
+          "scope_name": "nanogateway",
           "scope_version": "",
           "spans": [
             {
@@ -1028,21 +1166,22 @@ async fn test_otel_exact_match_aws_bedrock_converse() {
               "status_code": "STATUS_CODE_OK",
               "attributes": {
                 "busy_ns": "<REDACTED>",
-                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.file.path": "<REDACTED>",
                 "code.line.number": "<REDACTED>",
-                "code.module.name": "nanogateway_otel::middleware",
+                "code.module.name": "tensorzero_otel",
                 "http.request.method": "POST",
-                "http.response.status_code": "200",
+                "http.response.status_code": 200,
                 "http.route": "/v1/proxy/aws_bedrock",
                 "idle_ns": "<REDACTED>",
+                "level": "INFO",
                 "network.protocol.version": "1.1",
-                "server.address": "127.0.0.1",
-                "target": "nanogateway",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
                 "thread.id": "<REDACTED>",
                 "thread.name": "tokio-rt-worker",
                 "url.path": "/v1/proxy/aws_bedrock/model/global.anthropic.claude-haiku-4-5-20251001-v1%3A0/converse",
-                "url.query": "",
-                "url.scheme": "http",
+                "url.scheme": "",
                 "user_agent.original": "<REDACTED>"
               },
               "children": [
@@ -1052,7 +1191,7 @@ async fn test_otel_exact_match_aws_bedrock_converse() {
                   "status_code": "STATUS_CODE_OK",
                   "attributes": {
                     "busy_ns": "<REDACTED>",
-                    "code.file.path": "nanogateway/src/upstream.rs",
+                    "code.file.path": "<REDACTED>",
                     "code.line.number": "<REDACTED>",
                     "code.module.name": "nanogateway::upstream",
                     "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
@@ -1070,6 +1209,7 @@ async fn test_otel_exact_match_aws_bedrock_converse() {
                     "http.request.method": "POST",
                     "http.response.status_code": "200",
                     "idle_ns": "<REDACTED>",
+                    "level": "INFO",
                     "server.address": "bedrock-runtime.us-east-1.amazonaws.com",
                     "server.port": "443",
                     "target": "nanogateway",
@@ -1135,17 +1275,15 @@ async fn test_otel_exact_match_fireworks_chat() {
     {
       "resource": {
         "attributes": {
-          "service.instance.id": "<REDACTED>",
           "service.name": "nanogateway-otel-e2e",
-          "service.version": "0.0.0",
           "telemetry.sdk.language": "rust",
           "telemetry.sdk.name": "opentelemetry",
-          "telemetry.sdk.version": "0.31.0"
+          "telemetry.sdk.version": "0.32.0"
         }
       },
       "scope_spans": [
         {
-          "scope_name": "nanogateway-otel",
+          "scope_name": "nanogateway",
           "scope_version": "",
           "spans": [
             {
@@ -1154,21 +1292,22 @@ async fn test_otel_exact_match_fireworks_chat() {
               "status_code": "STATUS_CODE_OK",
               "attributes": {
                 "busy_ns": "<REDACTED>",
-                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.file.path": "<REDACTED>",
                 "code.line.number": "<REDACTED>",
-                "code.module.name": "nanogateway_otel::middleware",
+                "code.module.name": "tensorzero_otel",
                 "http.request.method": "POST",
-                "http.response.status_code": "200",
+                "http.response.status_code": 200,
                 "http.route": "/v1/proxy/fireworks",
                 "idle_ns": "<REDACTED>",
+                "level": "INFO",
                 "network.protocol.version": "1.1",
-                "server.address": "127.0.0.1",
-                "target": "nanogateway",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
                 "thread.id": "<REDACTED>",
                 "thread.name": "tokio-rt-worker",
                 "url.path": "/v1/proxy/fireworks/inference/v1/chat/completions",
-                "url.query": "",
-                "url.scheme": "http",
+                "url.scheme": "",
                 "user_agent.original": "<REDACTED>"
               },
               "children": [
@@ -1178,7 +1317,7 @@ async fn test_otel_exact_match_fireworks_chat() {
                   "status_code": "STATUS_CODE_OK",
                   "attributes": {
                     "busy_ns": "<REDACTED>",
-                    "code.file.path": "nanogateway/src/upstream.rs",
+                    "code.file.path": "<REDACTED>",
                     "code.line.number": "<REDACTED>",
                     "code.module.name": "nanogateway::upstream",
                     "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
@@ -1197,6 +1336,7 @@ async fn test_otel_exact_match_fireworks_chat() {
                     "http.request.method": "POST",
                     "http.response.status_code": "200",
                     "idle_ns": "<REDACTED>",
+                    "level": "INFO",
                     "server.address": "api.fireworks.ai",
                     "server.port": "443",
                     "target": "nanogateway",
@@ -1267,17 +1407,15 @@ fn gcp_vertex_expected_span_tree(
     {{
       "resource": {{
         "attributes": {{
-          "service.instance.id": "<REDACTED>",
           "service.name": "nanogateway-otel-e2e",
-          "service.version": "0.0.0",
           "telemetry.sdk.language": "rust",
           "telemetry.sdk.name": "opentelemetry",
-          "telemetry.sdk.version": "0.31.0"
+          "telemetry.sdk.version": "0.32.0"
         }}
       }},
       "scope_spans": [
         {{
-          "scope_name": "nanogateway-otel",
+          "scope_name": "nanogateway",
           "scope_version": "",
           "spans": [
             {{
@@ -1286,21 +1424,22 @@ fn gcp_vertex_expected_span_tree(
               "status_code": "STATUS_CODE_OK",
               "attributes": {{
                 "busy_ns": "<REDACTED>",
-                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.file.path": "<REDACTED>",
                 "code.line.number": "<REDACTED>",
-                "code.module.name": "nanogateway_otel::middleware",
+                "code.module.name": "tensorzero_otel",
                 "http.request.method": "POST",
-                "http.response.status_code": "200",
+                "http.response.status_code": 200,
                 "http.route": "/v1/proxy/gcp_vertex",
                 "idle_ns": "<REDACTED>",
+                "level": "INFO",
                 "network.protocol.version": "1.1",
-                "server.address": "127.0.0.1",
-                "target": "nanogateway",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
                 "thread.id": "<REDACTED>",
                 "thread.name": "tokio-rt-worker",
                 "url.path": "/v1/proxy/gcp_vertex/v1beta1/projects/<REDACTED>/locations/{region}/publishers/google/models/{model}:generateContent",
-                "url.query": "",
-                "url.scheme": "http",
+                "url.scheme": "",
                 "user_agent.original": "<REDACTED>"
               }},
               "children": [
@@ -1310,7 +1449,7 @@ fn gcp_vertex_expected_span_tree(
                   "status_code": "STATUS_CODE_OK",
                   "attributes": {{
                     "busy_ns": "<REDACTED>",
-                    "code.file.path": "nanogateway/src/upstream.rs",
+                    "code.file.path": "<REDACTED>",
                     "code.line.number": "<REDACTED>",
                     "code.module.name": "nanogateway::upstream",
                     "gen_ai.input.messages": "[{{\"role\":\"user\",\"parts\":[{{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}}]}}]",
@@ -1328,6 +1467,7 @@ fn gcp_vertex_expected_span_tree(
                     "http.request.method": "POST",
                     "http.response.status_code": "200",
                     "idle_ns": "<REDACTED>",
+                    "level": "INFO",
                     "server.address": "{server_address}",
                     "server.port": "443",
                     "target": "nanogateway",
@@ -1466,17 +1606,15 @@ async fn test_otel_exact_match_together_chat() {
     {
       "resource": {
         "attributes": {
-          "service.instance.id": "<REDACTED>",
           "service.name": "nanogateway-otel-e2e",
-          "service.version": "0.0.0",
           "telemetry.sdk.language": "rust",
           "telemetry.sdk.name": "opentelemetry",
-          "telemetry.sdk.version": "0.31.0"
+          "telemetry.sdk.version": "0.32.0"
         }
       },
       "scope_spans": [
         {
-          "scope_name": "nanogateway-otel",
+          "scope_name": "nanogateway",
           "scope_version": "",
           "spans": [
             {
@@ -1485,21 +1623,22 @@ async fn test_otel_exact_match_together_chat() {
               "status_code": "STATUS_CODE_OK",
               "attributes": {
                 "busy_ns": "<REDACTED>",
-                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.file.path": "<REDACTED>",
                 "code.line.number": "<REDACTED>",
-                "code.module.name": "nanogateway_otel::middleware",
+                "code.module.name": "tensorzero_otel",
                 "http.request.method": "POST",
-                "http.response.status_code": "200",
+                "http.response.status_code": 200,
                 "http.route": "/v1/proxy/together",
                 "idle_ns": "<REDACTED>",
+                "level": "INFO",
                 "network.protocol.version": "1.1",
-                "server.address": "127.0.0.1",
-                "target": "nanogateway",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
                 "thread.id": "<REDACTED>",
                 "thread.name": "tokio-rt-worker",
                 "url.path": "/v1/proxy/together/v1/chat/completions",
-                "url.query": "",
-                "url.scheme": "http",
+                "url.scheme": "",
                 "user_agent.original": "<REDACTED>"
               },
               "children": [
@@ -1509,7 +1648,7 @@ async fn test_otel_exact_match_together_chat() {
                   "status_code": "STATUS_CODE_OK",
                   "attributes": {
                     "busy_ns": "<REDACTED>",
-                    "code.file.path": "nanogateway/src/upstream.rs",
+                    "code.file.path": "<REDACTED>",
                     "code.line.number": "<REDACTED>",
                     "code.module.name": "nanogateway::upstream",
                     "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
@@ -1528,6 +1667,7 @@ async fn test_otel_exact_match_together_chat() {
                     "http.request.method": "POST",
                     "http.response.status_code": "200",
                     "idle_ns": "<REDACTED>",
+                    "level": "INFO",
                     "server.address": "api.together.xyz",
                     "server.port": "443",
                     "target": "nanogateway",
@@ -1575,17 +1715,15 @@ async fn test_otel_exact_match_baseten_chat() {
     {
       "resource": {
         "attributes": {
-          "service.instance.id": "<REDACTED>",
           "service.name": "nanogateway-otel-e2e",
-          "service.version": "0.0.0",
           "telemetry.sdk.language": "rust",
           "telemetry.sdk.name": "opentelemetry",
-          "telemetry.sdk.version": "0.31.0"
+          "telemetry.sdk.version": "0.32.0"
         }
       },
       "scope_spans": [
         {
-          "scope_name": "nanogateway-otel",
+          "scope_name": "nanogateway",
           "scope_version": "",
           "spans": [
             {
@@ -1594,21 +1732,22 @@ async fn test_otel_exact_match_baseten_chat() {
               "status_code": "STATUS_CODE_OK",
               "attributes": {
                 "busy_ns": "<REDACTED>",
-                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.file.path": "<REDACTED>",
                 "code.line.number": "<REDACTED>",
-                "code.module.name": "nanogateway_otel::middleware",
+                "code.module.name": "tensorzero_otel",
                 "http.request.method": "POST",
-                "http.response.status_code": "200",
+                "http.response.status_code": 200,
                 "http.route": "/v1/proxy/baseten",
                 "idle_ns": "<REDACTED>",
+                "level": "INFO",
                 "network.protocol.version": "1.1",
-                "server.address": "127.0.0.1",
-                "target": "nanogateway",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
                 "thread.id": "<REDACTED>",
                 "thread.name": "tokio-rt-worker",
                 "url.path": "/v1/proxy/baseten/v1/chat/completions",
-                "url.query": "",
-                "url.scheme": "http",
+                "url.scheme": "",
                 "user_agent.original": "<REDACTED>"
               },
               "children": [
@@ -1618,7 +1757,7 @@ async fn test_otel_exact_match_baseten_chat() {
                   "status_code": "STATUS_CODE_OK",
                   "attributes": {
                     "busy_ns": "<REDACTED>",
-                    "code.file.path": "nanogateway/src/upstream.rs",
+                    "code.file.path": "<REDACTED>",
                     "code.line.number": "<REDACTED>",
                     "code.module.name": "nanogateway::upstream",
                     "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
@@ -1638,6 +1777,7 @@ async fn test_otel_exact_match_baseten_chat() {
                     "http.request.method": "POST",
                     "http.response.status_code": "200",
                     "idle_ns": "<REDACTED>",
+                    "level": "INFO",
                     "server.address": "inference.baseten.co",
                     "server.port": "443",
                     "target": "nanogateway",
@@ -1697,17 +1837,15 @@ async fn test_otel_exact_match_openrouter_chat() {
     {
       "resource": {
         "attributes": {
-          "service.instance.id": "<REDACTED>",
           "service.name": "nanogateway-otel-e2e",
-          "service.version": "0.0.0",
           "telemetry.sdk.language": "rust",
           "telemetry.sdk.name": "opentelemetry",
-          "telemetry.sdk.version": "0.31.0"
+          "telemetry.sdk.version": "0.32.0"
         }
       },
       "scope_spans": [
         {
-          "scope_name": "nanogateway-otel",
+          "scope_name": "nanogateway",
           "scope_version": "",
           "spans": [
             {
@@ -1716,21 +1854,22 @@ async fn test_otel_exact_match_openrouter_chat() {
               "status_code": "STATUS_CODE_OK",
               "attributes": {
                 "busy_ns": "<REDACTED>",
-                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.file.path": "<REDACTED>",
                 "code.line.number": "<REDACTED>",
-                "code.module.name": "nanogateway_otel::middleware",
+                "code.module.name": "tensorzero_otel",
                 "http.request.method": "POST",
-                "http.response.status_code": "200",
+                "http.response.status_code": 200,
                 "http.route": "/v1/proxy/openrouter",
                 "idle_ns": "<REDACTED>",
+                "level": "INFO",
                 "network.protocol.version": "1.1",
-                "server.address": "127.0.0.1",
-                "target": "nanogateway",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
                 "thread.id": "<REDACTED>",
                 "thread.name": "tokio-rt-worker",
                 "url.path": "/v1/proxy/openrouter/api/v1/chat/completions",
-                "url.query": "",
-                "url.scheme": "http",
+                "url.scheme": "",
                 "user_agent.original": "<REDACTED>"
               },
               "children": [
@@ -1740,7 +1879,7 @@ async fn test_otel_exact_match_openrouter_chat() {
                   "status_code": "STATUS_CODE_OK",
                   "attributes": {
                     "busy_ns": "<REDACTED>",
-                    "code.file.path": "nanogateway/src/upstream.rs",
+                    "code.file.path": "<REDACTED>",
                     "code.line.number": "<REDACTED>",
                     "code.module.name": "nanogateway::upstream",
                     "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello from the exact-match test.\"}]}]",
@@ -1760,6 +1899,7 @@ async fn test_otel_exact_match_openrouter_chat() {
                     "http.request.method": "POST",
                     "http.response.status_code": "200",
                     "idle_ns": "<REDACTED>",
+                    "level": "INFO",
                     "server.address": "openrouter.ai",
                     "server.port": "443",
                     "target": "nanogateway",
@@ -1805,17 +1945,15 @@ async fn test_otel_exact_match_openai_chat_langchain() {
     {
       "resource": {
         "attributes": {
-          "service.instance.id": "<REDACTED>",
           "service.name": "nanogateway-otel-e2e",
-          "service.version": "0.0.0",
           "telemetry.sdk.language": "rust",
           "telemetry.sdk.name": "opentelemetry",
-          "telemetry.sdk.version": "0.31.0"
+          "telemetry.sdk.version": "0.32.0"
         }
       },
       "scope_spans": [
         {
-          "scope_name": "nanogateway-otel",
+          "scope_name": "nanogateway",
           "scope_version": "",
           "spans": [
             {
@@ -1824,21 +1962,22 @@ async fn test_otel_exact_match_openai_chat_langchain() {
               "status_code": "STATUS_CODE_OK",
               "attributes": {
                 "busy_ns": "<REDACTED>",
-                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.file.path": "<REDACTED>",
                 "code.line.number": "<REDACTED>",
-                "code.module.name": "nanogateway_otel::middleware",
+                "code.module.name": "tensorzero_otel",
                 "http.request.method": "POST",
-                "http.response.status_code": "200",
+                "http.response.status_code": 200,
                 "http.route": "/v1/proxy/openai",
                 "idle_ns": "<REDACTED>",
+                "level": "INFO",
                 "network.protocol.version": "1.1",
-                "server.address": "127.0.0.1",
-                "target": "nanogateway",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
                 "thread.id": "<REDACTED>",
                 "thread.name": "tokio-rt-worker",
                 "url.path": "/v1/proxy/openai/v1/chat/completions",
-                "url.query": "",
-                "url.scheme": "http",
+                "url.scheme": "",
                 "user_agent.original": "<REDACTED>"
               },
               "children": [
@@ -1848,7 +1987,7 @@ async fn test_otel_exact_match_openai_chat_langchain() {
                   "status_code": "STATUS_CODE_OK",
                   "attributes": {
                     "busy_ns": "<REDACTED>",
-                    "code.file.path": "nanogateway/src/upstream.rs",
+                    "code.file.path": "<REDACTED>",
                     "code.line.number": "<REDACTED>",
                     "code.module.name": "nanogateway::upstream",
                     "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello from the exact-match test.\"}]}]",
@@ -1869,6 +2008,7 @@ async fn test_otel_exact_match_openai_chat_langchain() {
                     "http.request.method": "POST",
                     "http.response.status_code": "200",
                     "idle_ns": "<REDACTED>",
+                    "level": "INFO",
                     "server.address": "api.openai.com",
                     "server.port": "443",
                     "target": "nanogateway",
@@ -1918,17 +2058,15 @@ async fn test_otel_exact_match_mistral_chat() {
     {
       "resource": {
         "attributes": {
-          "service.instance.id": "<REDACTED>",
           "service.name": "nanogateway-otel-e2e",
-          "service.version": "0.0.0",
           "telemetry.sdk.language": "rust",
           "telemetry.sdk.name": "opentelemetry",
-          "telemetry.sdk.version": "0.31.0"
+          "telemetry.sdk.version": "0.32.0"
         }
       },
       "scope_spans": [
         {
-          "scope_name": "nanogateway-otel",
+          "scope_name": "nanogateway",
           "scope_version": "",
           "spans": [
             {
@@ -1937,21 +2075,22 @@ async fn test_otel_exact_match_mistral_chat() {
               "status_code": "STATUS_CODE_OK",
               "attributes": {
                 "busy_ns": "<REDACTED>",
-                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.file.path": "<REDACTED>",
                 "code.line.number": "<REDACTED>",
-                "code.module.name": "nanogateway_otel::middleware",
+                "code.module.name": "tensorzero_otel",
                 "http.request.method": "POST",
-                "http.response.status_code": "200",
+                "http.response.status_code": 200,
                 "http.route": "/v1/proxy/mistral",
                 "idle_ns": "<REDACTED>",
+                "level": "INFO",
                 "network.protocol.version": "1.1",
-                "server.address": "127.0.0.1",
-                "target": "nanogateway",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
                 "thread.id": "<REDACTED>",
                 "thread.name": "tokio-rt-worker",
                 "url.path": "/v1/proxy/mistral/v1/chat/completions",
-                "url.query": "",
-                "url.scheme": "http",
+                "url.scheme": "",
                 "user_agent.original": "<REDACTED>"
               },
               "children": [
@@ -1961,7 +2100,7 @@ async fn test_otel_exact_match_mistral_chat() {
                   "status_code": "STATUS_CODE_OK",
                   "attributes": {
                     "busy_ns": "<REDACTED>",
-                    "code.file.path": "nanogateway/src/upstream.rs",
+                    "code.file.path": "<REDACTED>",
                     "code.line.number": "<REDACTED>",
                     "code.module.name": "nanogateway::upstream",
                     "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
@@ -1981,6 +2120,7 @@ async fn test_otel_exact_match_mistral_chat() {
                     "http.request.method": "POST",
                     "http.response.status_code": "200",
                     "idle_ns": "<REDACTED>",
+                    "level": "INFO",
                     "server.address": "api.mistral.ai",
                     "server.port": "443",
                     "target": "nanogateway",
@@ -2039,17 +2179,15 @@ async fn test_otel_exact_match_xai_chat() {
     {
       "resource": {
         "attributes": {
-          "service.instance.id": "<REDACTED>",
           "service.name": "nanogateway-otel-e2e",
-          "service.version": "0.0.0",
           "telemetry.sdk.language": "rust",
           "telemetry.sdk.name": "opentelemetry",
-          "telemetry.sdk.version": "0.31.0"
+          "telemetry.sdk.version": "0.32.0"
         }
       },
       "scope_spans": [
         {
-          "scope_name": "nanogateway-otel",
+          "scope_name": "nanogateway",
           "scope_version": "",
           "spans": [
             {
@@ -2058,21 +2196,22 @@ async fn test_otel_exact_match_xai_chat() {
               "status_code": "STATUS_CODE_OK",
               "attributes": {
                 "busy_ns": "<REDACTED>",
-                "code.file.path": "nanogateway-otel/src/middleware.rs",
+                "code.file.path": "<REDACTED>",
                 "code.line.number": "<REDACTED>",
-                "code.module.name": "nanogateway_otel::middleware",
+                "code.module.name": "tensorzero_otel",
                 "http.request.method": "POST",
-                "http.response.status_code": "200",
+                "http.response.status_code": 200,
                 "http.route": "/v1/proxy/xai",
                 "idle_ns": "<REDACTED>",
+                "level": "INFO",
                 "network.protocol.version": "1.1",
-                "server.address": "127.0.0.1",
-                "target": "nanogateway",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
                 "thread.id": "<REDACTED>",
                 "thread.name": "tokio-rt-worker",
                 "url.path": "/v1/proxy/xai/v1/chat/completions",
-                "url.query": "",
-                "url.scheme": "http",
+                "url.scheme": "",
                 "user_agent.original": "<REDACTED>"
               },
               "children": [
@@ -2082,7 +2221,7 @@ async fn test_otel_exact_match_xai_chat() {
                   "status_code": "STATUS_CODE_OK",
                   "attributes": {
                     "busy_ns": "<REDACTED>",
-                    "code.file.path": "nanogateway/src/upstream.rs",
+                    "code.file.path": "<REDACTED>",
                     "code.line.number": "<REDACTED>",
                     "code.module.name": "nanogateway::upstream",
                     "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
@@ -2102,6 +2241,7 @@ async fn test_otel_exact_match_xai_chat() {
                     "http.request.method": "POST",
                     "http.response.status_code": "200",
                     "idle_ns": "<REDACTED>",
+                    "level": "INFO",
                     "server.address": "api.x.ai",
                     "server.port": "443",
                     "target": "nanogateway",

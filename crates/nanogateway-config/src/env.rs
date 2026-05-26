@@ -88,7 +88,9 @@ pub mod valkey {
 pub mod otel {
     use super::EnvKey;
     pub const ENDPOINT: EnvKey = EnvKey("OTEL_EXPORTER_OTLP_ENDPOINT");
+    pub const TRACES_ENDPOINT: EnvKey = EnvKey("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT");
     pub const PROTOCOL: EnvKey = EnvKey("OTEL_EXPORTER_OTLP_PROTOCOL");
+    pub const TRACES_PROTOCOL: EnvKey = EnvKey("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL");
     pub const SERVICE_NAME: EnvKey = EnvKey("OTEL_SERVICE_NAME");
     pub const HEADERS: EnvKey = EnvKey("OTEL_EXPORTER_OTLP_HEADERS");
     pub const CAPTURE_CONTENT: EnvKey =

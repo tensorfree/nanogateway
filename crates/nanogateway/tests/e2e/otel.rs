@@ -61,8 +61,18 @@ async fn test_otel_collector_self_check() {
 /// Pull a string attribute off a list of `KeyValue` pairs. Returns `None`
 /// if the key is missing or the value isn't a string. Used to read both
 /// resource attributes (on `Resource`) and span attributes (on `Span`).
+///
+/// Returns the LAST matching entry rather than the first. The OTel SDK
+/// (`opentelemetry_sdk::trace::span::Span::set_attribute`) just `push`-es
+/// into a `Vec<KeyValue>` without deduping, so repeated `span.record()`
+/// calls accumulate duplicate keys in the export. Per the OTel spec
+/// attributes are unique with latest-write-wins semantics, which is what
+/// `attributes_to_json` in `otel_exact_match.rs` enforces via
+/// `serde_json::Map::from_iter`. Mirroring that here keeps these
+/// cherry-picked assertions consistent with the exact-match assertions.
 fn string_attr<'a>(kvs: &'a [KeyValue], key: &str) -> Option<&'a str> {
     kvs.iter()
+        .rev()
         .find(|kv| kv.key == key)
         .and_then(|kv| kv.value.as_ref())
         .and_then(|AnyValue { value }| value.as_ref())
@@ -74,9 +84,11 @@ fn string_attr<'a>(kvs: &'a [KeyValue], key: &str) -> Option<&'a str> {
 
 /// Same as [`string_attr`] but for integer attributes
 /// (`gen_ai.usage.input_tokens`, etc.). The OTel SDK encodes Rust `i64`
-/// values as `IntValue`.
+/// values as `IntValue`. See [`string_attr`] for the rationale behind
+/// the `.rev()`.
 fn int_attr(kvs: &[KeyValue], key: &str) -> Option<i64> {
     kvs.iter()
+        .rev()
         .find(|kv| kv.key == key)
         .and_then(|kv| kv.value.as_ref())
         .and_then(|AnyValue { value }| value.as_ref())
@@ -112,7 +124,7 @@ fn all_spans(captured: &[ResourceSpans]) -> impl Iterator<Item = (&ResourceSpans
         .flat_map(|(rs, ss)| ss.spans.iter().map(move |s| (rs, s)))
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_otel_server_span_exported_with_http_attributes() {
     // 1. Bring up the in-process collector.
     let collector = OtlpTestCollector::start().await;
@@ -127,7 +139,10 @@ async fn test_otel_server_span_exported_with_http_attributes() {
     let gw = start_gateway(
         Some(config.path()),
         vec![
-            ("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.traces_url()),
+            (
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                &collector.traces_url(),
+            ),
             ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
             ("OTEL_SERVICE_NAME", "nanogateway-otel-e2e"),
         ],
@@ -176,8 +191,10 @@ async fn test_otel_server_span_exported_with_http_attributes() {
     );
 
     // 8. Assert at least one SERVER span carries the HTTP semconv tuple
-    //    PR 4 emits. We look for the `http.route` synthesized as
-    //    `/v1/proxy/{provider}` (so `/v1/proxy/mock` here) plus a `GET` method.
+    //    we emit. `http.route` is overwritten by `overhead_tracking_middleware`
+    //    to `/v1/proxy/{provider}` (synthesize_route), so the value carries
+    //    the provider segment instead of axum's catch-all template. The
+    //    underlying URL still lives on `url.path`.
     let mut found_http_span = false;
     for (_rs, span) in all_spans(&captured) {
         let route = string_attr(&span.attributes, "http.route");
@@ -193,7 +210,7 @@ async fn test_otel_server_span_exported_with_http_attributes() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_otel_traceparent_propagated_to_upstream() {
     // The middleware extracts inbound `traceparent` and the inner CLIENT
     // span injects an outbound `traceparent` toward the upstream. The mock
@@ -206,7 +223,10 @@ async fn test_otel_traceparent_propagated_to_upstream() {
     let gw = start_gateway(
         Some(config.path()),
         vec![
-            ("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.traces_url()),
+            (
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                &collector.traces_url(),
+            ),
             ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
             ("OTEL_SERVICE_NAME", "nanogateway-otel-e2e"),
         ],
@@ -270,7 +290,7 @@ fn collector_env<'a>(
 ) -> Vec<(&'a str, &'a str)> {
     let _ = collector;
     vec![
-        ("OTEL_EXPORTER_OTLP_ENDPOINT", traces_url),
+        ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", traces_url),
         ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
         ("OTEL_SERVICE_NAME", "nanogateway-otel-e2e"),
     ]
@@ -287,7 +307,7 @@ fn first_client_span(captured: &[ResourceSpans]) -> Option<&Span> {
         .find(|s| s.kind == SPAN_KIND_CLIENT)
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_otel_openai_chat_inference_emits_gen_ai_attributes() {
     let collector = OtlpTestCollector::start().await;
     let traces_url = collector.traces_url();
@@ -607,7 +627,7 @@ async fn test_otel_request_body_truncated_when_over_custom_cap() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_otel_openai_chat_streaming_aggregates_into_gen_ai_attributes() {
     let collector = OtlpTestCollector::start().await;
     let traces_url = collector.traces_url();
@@ -676,7 +696,7 @@ async fn test_otel_openai_chat_streaming_aggregates_into_gen_ai_attributes() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_otel_anthropic_messages_inference_emits_gen_ai_attributes() {
     let collector = OtlpTestCollector::start().await;
     let traces_url = collector.traces_url();
@@ -763,7 +783,7 @@ async fn test_otel_anthropic_messages_inference_emits_gen_ai_attributes() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_otel_anthropic_messages_lifts_claude_code_session_header() {
     // Header → attribute mapping exercised end-to-end: the Anthropic
     // request parser pulls `X-Claude-Code-Session-Id` off the request
@@ -812,7 +832,7 @@ async fn test_otel_anthropic_messages_lifts_claude_code_session_header() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_otel_upstream_response_stream_error_records_on_span() {
     // Drive the tee's error-capture path end-to-end. The upstream returns
     // a 200 (so the gateway already wrote the response head) and then
@@ -887,7 +907,7 @@ async fn test_otel_upstream_response_stream_error_records_on_span() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_otel_anthropic_messages_streaming_aggregates_into_gen_ai_attributes() {
     let collector = OtlpTestCollector::start().await;
     let traces_url = collector.traces_url();
@@ -950,7 +970,7 @@ async fn test_otel_anthropic_messages_streaming_aggregates_into_gen_ai_attribute
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_otel_google_ai_studio_inference_emits_gen_ai_attributes() {
     let collector = OtlpTestCollector::start().await;
     let traces_url = collector.traces_url();
@@ -1040,7 +1060,7 @@ async fn test_otel_google_ai_studio_inference_emits_gen_ai_attributes() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_otel_google_ai_studio_streaming_aggregates_into_gen_ai_attributes() {
     let collector = OtlpTestCollector::start().await;
     let traces_url = collector.traces_url();
@@ -1123,7 +1143,7 @@ async fn test_otel_google_ai_studio_streaming_aggregates_into_gen_ai_attributes(
 // The parser maps that to a `GenAiPart::Blob { modality: image, mime_type,
 // content: <base64> }`. The `content` field is what we expect to see
 // redacted on `gen_ai.input.messages`.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_otel_request_image_content_is_redacted_in_span_attributes() {
     let collector = OtlpTestCollector::start().await;
     let traces_url = collector.traces_url();
@@ -1206,7 +1226,7 @@ async fn test_otel_request_image_content_is_redacted_in_span_attributes() {
 // Google AI Studio, and the resulting span carries `gen_ai.operation.name
 // = "generate_content"` (per the OTel GenAI spec, same as AI Studio).
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_otel_gcp_vertex_inference_emits_gen_ai_attributes() {
     let collector = OtlpTestCollector::start().await;
     let traces_url = collector.traces_url();
@@ -1272,7 +1292,7 @@ async fn test_otel_gcp_vertex_inference_emits_gen_ai_attributes() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_otel_gcp_vertex_streaming_aggregates_into_gen_ai_attributes() {
     let collector = OtlpTestCollector::start().await;
     let traces_url = collector.traces_url();
@@ -1338,7 +1358,7 @@ async fn test_otel_gcp_vertex_streaming_aggregates_into_gen_ai_attributes() {
 // array body for `streamGenerateContent` when `?alt=sse` is omitted.
 // This test pins that the gateway aggregates the same gen_ai attributes
 // out of that wire format as it does out of the SSE variant above.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_otel_gcp_vertex_streaming_json_array_aggregates_into_gen_ai_attributes() {
     let collector = OtlpTestCollector::start().await;
     let traces_url = collector.traces_url();
@@ -1408,7 +1428,7 @@ async fn test_otel_gcp_vertex_streaming_json_array_aggregates_into_gen_ai_attrib
 //
 // `gen_ai.operation.name` is "chat" (per the OTel GenAI spec — the
 // AwsBedrockConverse route maps to `chat`, same as OpenAI/Anthropic).
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_otel_aws_bedrock_converse_inference_emits_gen_ai_attributes() {
     let collector = OtlpTestCollector::start().await;
     let traces_url = collector.traces_url();

@@ -167,12 +167,9 @@ pub struct UpstreamAttempt {
     /// Rate-limit ticket acquired in phase 1's pre-check. Threaded
     /// through to the post-flight `post_consume` task in phase 2.
     rate_limit_ticket: Option<rate_limiting::TicketHandle>,
-    /// §10.1 capture-content opt-out: snapshot of
-    /// `is_content_suppressed_in(&parts.extensions)` taken in phase 1.
-    /// Threaded through phase 2 so the spawned response-parse task — which
-    /// runs after the request handler has returned and no longer has
-    /// access to `parts` — can gate `gen_ai.output.messages` on the same
-    /// flag the request side used for `gen_ai.input.messages`.
+    /// §10.1 capture-content decision carried from phase 1 into phase 2 so
+    /// the spawned parse task can gate `gen_ai.output.messages` recording
+    /// without re-deriving it.
     suppress_content: bool,
     /// Cache state acquired in phase 1. `Eligible` when the lookup decided
     /// the response is cacheable and the request missed (so phase 2 should
@@ -456,14 +453,14 @@ pub async fn send_attempt(
     // parameters and `gen_ai.request.model` (body-extracted) always land
     // on the span; content fields (`gen_ai.input.messages`,
     // `gen_ai.system_instructions`, `gen_ai.tool.definitions`) gate on
-    // `suppress_content`, which folds together
-    // `[observability.otlp.traces].capture_content = false` (global opt-out)
-    // and the §10.1 per-request `nanogateway-otel-capture-content: false`
-    // marker the middleware may have attached to `parts.extensions`. The
-    // global is one-way (it can only suppress, never re-enable), so OR
-    // here matches the spec.
+    // `suppress_content` (computed at the top of this function), which folds
+    // together `[observability.otlp.traces].capture_content = false` (global
+    // opt-out) and the §10.1 per-request `nanogateway-otel-capture-content:
+    // false` marker on `parts.extensions`. The global is one-way (it can
+    // only suppress, never re-enable), so the OR matches the spec.
     let suppress_content =
         !state.observability.capture_content || is_content_suppressed_in(&parts.extensions);
+
     if suppress_content {
         inner_span.record("nanogateway.otel.content_suppressed", true);
     }
@@ -919,9 +916,9 @@ pub async fn drain_attempt_into_entry(
         provider_name,
         matched_special_route_index: _,
         rate_limit_ticket,
-        // Drain path doesn't parse the response body, so the opt-out flag
-        // never reaches a content recorder. Discard it explicitly so the
-        // destructure stays exhaustive.
+        // The envelope path doesn't run the parse-and-record machinery
+        // (no response parser is invoked on the captured body here), so
+        // there's nothing to gate on `suppress_content` — drop it.
         suppress_content: _,
         // Non-2xx upstream responses don't get cached, so we can drop
         // the cache state here — even if it was `Eligible`, the
@@ -1016,8 +1013,9 @@ fn response_headers_for_envelope(headers: &HeaderMap) -> Vec<(String, String)> {
 /// Drain the tee's captured body onto the inner CLIENT span. Records the
 /// disconnect / over-cap markers regardless of parsing outcome; runs the
 /// supplied parser when present; gates content writes on `suppress_content`
-/// (the §10.1 capture-content opt-out flag, snapshotted from the request
-/// extensions in phase 1 and threaded through `UpstreamAttempt`).
+/// (the §10.1 capture-content decision the dispatch handler resolved from
+/// the gateway-wide default + inbound header, threaded through
+/// `UpstreamAttempt`).
 ///
 /// `max_attribute_bytes` is the per-attribute serialized-size cap resolved
 /// from `[observability.otlp.traces].max_attribute_bytes` and threaded in
@@ -1175,7 +1173,7 @@ fn record_response_parts(
                 max_attribute_bytes,
             );
 
-            // Content field — gated on the §10.1 opt-out flag. Blob
+            // Content field — gated on the §10.1 opt-out decision. Blob
             // payloads are redacted (see request-side comment).
             if !suppress_content {
                 report_fallible_redact_blobs(
@@ -1323,7 +1321,7 @@ fn record_request_parts(
                 max_attribute_bytes,
             );
 
-            // Content fields — gated on the §10.1 opt-out flag.
+            // Content fields — gated on the §10.1 opt-out decision.
             // Blob payloads (base64 image / audio / video) are stripped
             // from `gen_ai.input.messages` / `gen_ai.system_instructions`
             // before recording so multimodal inputs don't bloat (or leak

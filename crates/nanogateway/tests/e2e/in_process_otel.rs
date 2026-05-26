@@ -9,20 +9,37 @@
 //! This test constructs the gateway router and observability handle in the
 //! test process itself, drives real OpenAI-shaped requests through the
 //! canned upstream — one for each parsed route (`/v1/chat/completions`,
-//! `/v1/responses`) — gracefully shuts down the server, and then asserts
-//! two things:
+//! `/v1/responses`) — gracefully shuts down the server, and then asserts:
 //!
 //! 1. The leak detector saw `on_close` for every span it observed in
 //!    `on_new_span`. The CLIENT inference span is the interesting one: the
 //!    response-body tee spawns a parse-and-record task that holds a clone
 //!    of the inner span across an `await` boundary (see `proxy.rs` §7), and
 //!    this is the leak shape `SpanLeakDetector`'s docstring calls out.
-//! 2. The parser → `IntoGenAi` → span-record pipeline populated the expected
-//!    `gen_ai.*` attributes on each CLIENT span. The subprocess-based tests
-//!    in [`super::otel`] cover this for chat; doing it again here covers
-//!    Responses-API specifically, including the
+//! 2. The parser → `IntoGenAi` → span-record pipeline populated the
+//!    expected `gen_ai.*` attributes on each CLIENT span. The
+//!    subprocess-based tests in [`super::otel`] cover this for chat;
+//!    doing it again here covers Responses-API specifically, including the
 //!    `gen_ai.usage.reasoning.output_tokens` attribute the canned mock
 //!    populates only for that route.
+//!
+//! ## Wiring (migrated to upstream `tensorzero-otel`)
+//!
+//! - Subscriber installed via
+//!   [`tensorzero_otel::setup_observability_with_exporter_override`] with a
+//!   `CapturingOtelExporter` so the test can read `SpanData` directly without
+//!   running an OTLP server. The leak detector is owned by the resulting
+//!   [`ObservabilityHandle::leak_detector`] (`Some` because we depend on
+//!   `tensorzero-otel/e2e_tests`).
+//! - The router mirrors `nanogateway/src/main.rs`: catch-all proxy routes
+//!   wrapped with `apply_top_level_otel_http_trace_layer`. The §10.1
+//!   capture-content opt-out is resolved inside `proxy_handler` (gateway-wide
+//!   `AppState.capture_content_default` merged with the per-request
+//!   `nanogateway-otel-capture-content` header), so there's no separate
+//!   middleware to mount here. `overhead_tracking_middleware` lives in the
+//!   binary crate and is omitted — the assertions don't depend on it, and
+//!   pulling it in would require exposing `nanogateway::router`/`overhead`
+//!   from the lib.
 //!
 //! ## Why this is the only in-process test in the e2e binary
 //!
@@ -34,27 +51,81 @@
 //! second subscriber-installing test is ever genuinely needed, move it to
 //! its own `tests/<name>.rs` file (each top-level test file becomes its
 //! own binary).
-//!
-//! [`SpanLeakDetector`]: nanogateway_otel::SpanLeakDetector
 
 use super::helpers::start_canned_genai_upstream;
+use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::routing::any;
 use nanogateway::proxy;
-use nanogateway_config::{Config, OtlpProtocol, ResolvedOtlpTracesConfig};
-use nanogateway_otel::test_collector::OtlpTestCollector;
-use nanogateway_otel::{
-    HttpTraceState, LogFormat, SpanLeakDetector, http_trace_middleware, setup_observability,
-};
-use opentelemetry_proto::tonic::common::v1::any_value::Value as AnyValueInner;
-use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
-use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, Span};
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use nanogateway_config::{Config, ResolvedOtlpTracesConfig};
+use opentelemetry::Value;
+use opentelemetry::trace::SpanKind;
+use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::trace::{SpanData, SpanExporter};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tensorzero_otel::{
+    LogFormat, ObservabilityHandle, ObservabilitySettings, OtelEnabledRoutes, OtlpProtocol,
+    RouterExt, TracerWrapper, default_response_error_extractor,
+    setup_observability_with_exporter_override,
+};
 use tower_http::decompression::RequestDecompressionLayer;
 
-/// OTLP span-kind enum: 3 == CLIENT. We want the inner inference span,
-/// which the proxy records as `otel.kind = "client"`.
-const SPAN_KIND_CLIENT: i32 = 3;
+/// `ObservabilitySettings` for the test. Mirrors the gateway binary's
+/// constants in `main.rs` so the same scope name / metric name / log
+/// directives apply to spans emitted under test.
+const TEST_OBSERVABILITY_SETTINGS: ObservabilitySettings = ObservabilitySettings {
+    service_name: "nanogateway-leak-detector-e2e",
+    tracer_name: "nanogateway",
+    overhead_metric_name: "nanogateway_inference_latency_overhead_seconds",
+    default_log_directives: "warn,nanogateway=info,nanogateway_otel=info",
+    debug_log_directives: "warn,nanogateway=debug,nanogateway_otel=debug",
+    // Overhead layer requires a Prometheus `metrics` recorder to be installed;
+    // we don't install one in this test, so leave the histogram off.
+    register_overhead_layer: false,
+    // Doesn't matter — this test installs an in-memory `SpanExporter` override
+    // via `setup_observability_with_exporter_override`, so the OTLP transport
+    // is never built. Field is required, value is unused.
+    otlp_protocol: OtlpProtocol::HttpBinary,
+};
+
+/// In-memory `SpanExporter` that stores every `export()`-ed `SpanData`
+/// without dropping them on shutdown. Mirrors the pattern used by
+/// `tensorzero-core`'s own otel e2e tests
+/// (`tensorzero-core/tests/e2e/otel.rs::CapturingOtelExporter`).
+///
+/// The SDK's `InMemorySpanExporter` would otherwise work, but its
+/// `shutdown_with_timeout` clears the buffer by default and the
+/// `keep_records_on_shutdown` builder method is `#[cfg(test)]`-gated
+/// inside `opentelemetry_sdk`. Rolling our own is simpler than reaching
+/// inside that gate.
+#[derive(Clone, Debug)]
+struct CapturingOtelExporter {
+    spans: Arc<Mutex<Vec<SpanData>>>,
+}
+
+impl CapturingOtelExporter {
+    fn new() -> Self {
+        Self {
+            spans: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn take_spans(&self) -> Vec<SpanData> {
+        std::mem::take(&mut self.spans.lock().expect("spans lock poisoned"))
+    }
+}
+
+impl SpanExporter for CapturingOtelExporter {
+    async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
+        self.spans
+            .lock()
+            .expect("spans lock poisoned")
+            .extend(batch);
+        Ok(())
+    }
+}
 
 /// One request to drive through the in-process gateway, plus the
 /// expectations the resulting CLIENT span must satisfy.
@@ -82,112 +153,86 @@ enum StrMatch {
     Contains(&'static str),
 }
 
-/// Build the same router shape as `nanogateway::main`. Kept locally rather
-/// than refactored into a shared helper because the only other caller is
-/// `main.rs` and the binary's wiring still includes a couple of bits
-/// (CLI parsing, signal handling) that don't belong in test scaffolding.
-fn build_app(state: Arc<proxy::AppState>, trace_state: HttpTraceState) -> axum::Router {
-    use axum::Router;
-    use axum::extract::DefaultBodyLimit;
-    use axum::middleware::from_fn_with_state;
-    use axum::routing::any;
+/// Build the same router shape as `nanogateway::main`. Kept inline rather
+/// than reusing `nanogateway::router::router()` because that lives in the
+/// binary crate, not the library, and isn't reachable from this test
+/// target.
+fn build_app(state: Arc<proxy::AppState>, tracer: Option<Arc<TracerWrapper>>) -> Router {
+    // Route templates registered on the proxy router. The upstream OTel
+    // middleware compares `MatchedPath::as_str()` against this list to
+    // decide whether to open a SERVER span.
+    let proxy_otel_routes = OtelEnabledRoutes {
+        routes: vec!["/v1/proxy/", "/v1/proxy/{*path}"],
+    };
     Router::new()
         .route("/v1/proxy/", any(proxy::proxy_handler))
         .route("/v1/proxy/{*path}", any(proxy::proxy_handler))
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
         .layer(RequestDecompressionLayer::new())
-        .layer(from_fn_with_state(trace_state, http_trace_middleware))
+        .apply_top_level_otel_http_trace_layer(
+            tracer,
+            proxy_otel_routes,
+            default_response_error_extractor,
+        )
         .with_state(state)
 }
 
-/// Pull a string-typed attribute off an OTLP `KeyValue` list. Mirrors the
-/// same-named helper in `super::otel`; duplicated locally because the
-/// privacy boundary between sibling test modules would require lifting it
-/// out to `helpers.rs`, which feels like more API surface than warranted
-/// for two callsites.
-fn string_attr<'a>(kvs: &'a [KeyValue], key: &str) -> Option<&'a str> {
-    kvs.iter()
-        .find(|kv| kv.key == key)
-        .and_then(|kv| kv.value.as_ref())
-        .and_then(|AnyValue { value }| value.as_ref())
-        .and_then(|v| match v {
-            AnyValueInner::StringValue(s) => Some(s.as_str()),
-            _ => None,
-        })
-}
-
-fn int_attr(kvs: &[KeyValue], key: &str) -> Option<i64> {
-    kvs.iter()
-        .find(|kv| kv.key == key)
-        .and_then(|kv| kv.value.as_ref())
-        .and_then(|AnyValue { value }| value.as_ref())
-        .and_then(|v| match v {
-            AnyValueInner::IntValue(i) => Some(*i),
-            _ => None,
-        })
-}
-
-/// Iterator over every `Span` across every `ResourceSpans`/`ScopeSpans`
-/// payload the collector ingested.
-fn all_spans(captured: &[ResourceSpans]) -> impl Iterator<Item = &Span> {
-    captured
+/// Pull a string-typed attribute off a `SpanData.attributes` list. The
+/// upstream SDK doesn't dedupe duplicate keys, so we take the LAST match —
+/// matches OTel "latest-write-wins" semantics. Mirrors the same change
+/// applied to `string_attr` in [`super::otel`].
+fn string_attr<'a>(attrs: &'a [opentelemetry::KeyValue], key: &str) -> Option<&'a str> {
+    attrs
         .iter()
-        .flat_map(|rs| rs.scope_spans.iter())
-        .flat_map(|ss| ss.spans.iter())
+        .rev()
+        .find(|kv| kv.key.as_str() == key)
+        .and_then(|kv| match &kv.value {
+            Value::String(s) => Some(s.as_str()),
+            _ => None,
+        })
 }
 
-/// Poll the collector until at least `n` CLIENT-kind spans have been
-/// captured, or the deadline elapses. The OTLP exporter doesn't expose
-/// flush-completion synchronously even after `handle.shutdown` returns —
-/// `BatchSpanProcessor.Shutdown` only guarantees the *attempt* to flush,
-/// not the completion of the receive-side HTTP roundtrip — so a short
-/// poll keeps the assertion robust without an unconditional sleep.
-async fn wait_for_client_spans(collector: &OtlpTestCollector, n: usize, timeout: Duration) -> bool {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        let captured = collector.captured_spans();
-        let client_count = all_spans(&captured)
-            .filter(|s| s.kind == SPAN_KIND_CLIENT)
-            .count();
-        if client_count >= n {
-            return true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+fn int_attr(attrs: &[opentelemetry::KeyValue], key: &str) -> Option<i64> {
+    attrs
+        .iter()
+        .rev()
+        .find(|kv| kv.key.as_str() == key)
+        .and_then(|kv| match &kv.value {
+            Value::I64(i) => Some(*i),
+            _ => None,
+        })
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_in_process_no_span_leak_after_clean_shutdown() {
-    // ---- Wire observability with the leak detector layer ------------------
-    let detector = SpanLeakDetector::new();
-    let mut handle =
-        setup_observability(LogFormat::Pretty, detector.clone()).expect("install subscriber");
+    // ---- Wire observability with the capturing exporter + leak detector ----
+    // The leak detector is installed by `setup_observability_with_exporter_override`
+    // when `tensorzero-otel/e2e_tests` is enabled; we just pull it off the
+    // returned handle.
+    let exporter = CapturingOtelExporter::new();
+    let ObservabilityHandle {
+        delayed_otel,
+        delayed_debug_logs: _,
+        otel_tracer,
+        leak_detector,
+    } = setup_observability_with_exporter_override(
+        LogFormat::Pretty,
+        Some(exporter.clone()),
+        TEST_OBSERVABILITY_SETTINGS,
+    )
+    .await
+    .expect("install subscriber");
 
-    // ---- Point OTel at the in-process collector ---------------------------
-    // Enabling OTel matters for two reasons:
-    //   1. The trace-context middleware attaches an `InFlightOtelOnlySpan`
-    //      token to the OTel `Context`; that token only propagates to the
-    //      parse-and-record task when the OTel layer is actually live, and
-    //      `handle.shutdown` waits on the resulting `TaskTracker` to drain.
-    //   2. Without enabling, the OTel layer's filter rejects every span and
-    //      the parent-context plumbing silently no-ops.
-    let collector = OtlpTestCollector::start().await;
-    let traces_url = collector.traces_url();
-    let resolved = ResolvedOtlpTracesConfig {
-        enabled: true,
-        endpoint: Some(traces_url),
-        protocol: OtlpProtocol::HttpProtobuf,
-        service_name: "nanogateway-leak-detector-e2e".to_owned(),
-        headers: HashMap::new(),
-        capture_content: true,
-        request_body_cap_bytes: 4 * 1024 * 1024,
-        response_body_cap_bytes: 4 * 1024 * 1024,
-        max_attribute_bytes: 4 * 1024 * 1024,
-    };
-    handle.enable_otel(&resolved).expect("enable otel");
+    delayed_otel
+        .expect("build OTel exporter")
+        .enable_otel()
+        .expect("enable otel");
+
+    let leak_detector = leak_detector.expect(
+        "leak detector should be `Some` under tensorzero-otel/e2e_tests; \
+         check the test-binary feature wiring if this panics",
+    );
+    let otel_tracer = otel_tracer.expect("otel tracer should be wired by setup_observability");
 
     // ---- Build gateway state from a TOML config ---------------------------
     // Going through the public `Config::from_file` path keeps this honest —
@@ -211,14 +256,28 @@ async fn test_in_process_no_span_leak_after_clean_shutdown() {
     std::io::Write::write_all(&mut config_file, config_toml.as_bytes()).expect("write config");
     let loaded = Config::from_file(config_file.path()).expect("parse config");
     let user_specified: HashSet<String> = loaded.user_specified_providers;
+    // `capture_content = true`: parsers must record
+    // `gen_ai.input.messages` / `gen_ai.output.messages` so the case
+    // assertions can pin their shape. Body caps mirror the gateway's
+    // 4 MiB defaults so the parse path stays enabled for the
+    // canned-upstream payloads. `enabled = false` because the OTel
+    // transport was already wired up by `setup_observability_with_exporter_override`
+    // + `enable_otel()` above; we don't fire `DelayedOtelEnable` a
+    // second time here.
+    let observability = ResolvedOtlpTracesConfig {
+        enabled: false,
+        capture_content: true,
+        request_body_cap_bytes: 4 * 1024 * 1024,
+        response_body_cap_bytes: 4 * 1024 * 1024,
+        max_attribute_bytes: 4 * 1024 * 1024,
+    };
     let state = Arc::new(
-        proxy::AppState::new(loaded.config, &user_specified, None, None, resolved)
+        proxy::AppState::new(loaded.config, &user_specified, None, None, observability)
             .await
             .expect("AppState::new"),
     );
 
-    let trace_state: HttpTraceState = Arc::clone(&handle.shutdown_tracker);
-    let app = build_app(state, trace_state);
+    let app = build_app(state, Some(Arc::clone(&otel_tracer)));
 
     // ---- Serve on an OS-assigned port ------------------------------------
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -319,35 +378,49 @@ async fn test_in_process_no_span_leak_after_clean_shutdown() {
     // ---- Stop the server, drain in-flight, flush --------------------------
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;
-    handle.shutdown(Duration::from_secs(5)).await;
+    // `TracerWrapper::shutdown` polls indefinitely waiting for the
+    // `InFlightOtelOnlySpan` token-tracker to drain; wrap in a timeout to
+    // bound test runtime if a span ever leaks. We assert on the leak
+    // detector below regardless.
+    let _ = tokio::time::timeout(
+        Duration::from_secs(15),
+        otel_tracer.shutdown(Some(&leak_detector)),
+    )
+    .await;
 
     // ---- Assert no leaks --------------------------------------------------
-    // After `handle.shutdown` returns, the §11.3 task tracker has drained
-    // (the parse-and-record task's token has dropped) and the OTLP exporter
+    // After shutdown returns, the task tracker has drained (the
+    // parse-and-record task's token has dropped) and the OTLP exporter
     // has flushed. Every span the detector saw open should have closed.
-    let still_open = detector.open_spans();
-    assert!(
-        still_open.is_empty(),
+    let open_count = leak_detector.open_span_count();
+    assert_eq!(
+        open_count,
+        0,
         "spans still open after clean shutdown: {:#?}",
-        detector.debug_open_spans(),
+        leak_detector.format_active_spans(),
     );
 
     // ---- Assert CLIENT-span attributes -----------------------------------
-    // Poll briefly: `handle.shutdown` returns once the exporter's flush
-    // attempt has been dispatched, but the receive-side HTTP roundtrip into
-    // the in-process collector still has to complete.
+    // `shutdown` flushes the batch span processor synchronously, so by the
+    // time it returns every exported span is in our buffer — no polling
+    // needed unlike the OTLP-HTTP roundtrip path.
+    let captured = exporter.take_spans();
+    let client_spans: Vec<&SpanData> = captured
+        .iter()
+        .filter(|s| s.span_kind == SpanKind::Client)
+        .collect();
     assert!(
-        wait_for_client_spans(&collector, cases.len(), Duration::from_secs(5)).await,
-        "fewer than {} CLIENT spans captured by the collector",
+        client_spans.len() >= cases.len(),
+        "expected at least {} CLIENT spans, got {}: {captured:#?}",
         cases.len(),
+        client_spans.len(),
     );
-    let captured = collector.captured_spans();
     for case in &cases {
-        let client_span = all_spans(&captured)
+        let client_span = client_spans
+            .iter()
+            .copied()
             .find(|s| {
-                s.kind == SPAN_KIND_CLIENT
-                    && string_attr(&s.attributes, "gen_ai.request.model")
-                        == Some(case.request_model)
+                string_attr(&s.attributes, "gen_ai.request.model") == Some(case.request_model)
             })
             .unwrap_or_else(|| {
                 panic!(

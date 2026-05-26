@@ -16,13 +16,14 @@
 //! [`CaptureContentOptOut`] marker to the request's [`http::Extensions`].
 //! Downstream code (`send_attempt`, the response parse-and-record task)
 //! pulls the marker out of `parts.extensions` and reads it via
-//! [`is_content_suppressed_in`] before serializing `gen_ai.input.messages` /
-//! `gen_ai.output.messages` / `gen_ai.system_instructions` /
-//! `gen_ai.tool.definitions`. Request extensions stay attached to the
-//! request as it flows through axum, so they're available wherever the
-//! request `Parts` are in scope — no `Context::current()` magic, no
-//! tracing-instrument coupling, and no surprise leak across unrelated
-//! spans that happen to share a context.
+//! [`is_content_suppressed_in`], OR-ing it with the gateway-wide
+//! `[observability.otlp.traces].capture_content = false` default before
+//! serializing `gen_ai.input.messages` / `gen_ai.output.messages` /
+//! `gen_ai.system_instructions` / `gen_ai.tool.definitions`. Request
+//! extensions stay attached to the request as it flows through axum, so
+//! they're available wherever the request `Parts` are in scope — no
+//! `Context::current()` magic, no tracing-instrument coupling, and no
+//! surprise leak across unrelated spans that happen to share a context.
 //!
 //! When suppressed, the request still emits a span — non-content attributes
 //! (model, usage, finish_reasons, ids) are recorded — and the span carries
@@ -49,8 +50,9 @@ pub struct CaptureContentOptOut;
 /// (case-insensitive). Any other value, including malformed bytes or
 /// absence, returns `false`.
 ///
-/// Used by the middleware to decide whether to attach the
-/// [`CaptureContentOptOut`] marker.
+/// Called by `proxy_handler` and `gateway_handler` to decide the
+/// per-request opt-out before threading the boolean into the dispatch
+/// pipeline.
 pub fn header_opts_out(headers: &http::HeaderMap) -> bool {
     headers
         .get(CAPTURE_CONTENT_HEADER)

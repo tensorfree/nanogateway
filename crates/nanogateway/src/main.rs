@@ -11,10 +11,7 @@ use axum::middleware::from_fn_with_state;
 use clap::Parser;
 use nanogateway::{cache, proxy, rate_limiting, valkey};
 use nanogateway_config::StdEnvSource;
-use nanogateway_otel::{
-    HttpTraceState, Identity, LogFormat, ObservabilityHandle, http_trace_middleware,
-    setup_observability,
-};
+use nanogateway_config::env::{EnvSource, otel};
 use std::collections::HashSet;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -22,39 +19,122 @@ use std::time::Duration;
 use tensorzero_auth::middleware::{
     TensorzeroAuthMiddlewareState, TensorzeroAuthMiddlewareStateInner, tensorzero_auth_middleware,
 };
+use tensorzero_otel::span_leak_detector::SpanLeakDetector;
+use tensorzero_otel::{
+    LogFormat, ObservabilityHandle, ObservabilitySettings, OtelEnabledRoutes, OtlpProtocol,
+    RouterExt, TracerWrapper, default_response_error_extractor, setup_observability,
+};
 use tower_http::decompression::RequestDecompressionLayer;
 
-/// How long `shutdown` waits for in-flight spans before flushing the OTLP
-/// exporter. Matches common k8s `terminationGracePeriodSeconds`.
+/// How long `TracerWrapper::shutdown` is allowed to drain in-flight spans
+/// before we give up and exit. Matches common k8s
+/// `terminationGracePeriodSeconds`. Upstream's `shutdown` internally polls
+/// forever, so we wrap it in a `tokio::time::timeout`.
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Build `ObservabilitySettings` for the gateway. Field-by-field overrides
+/// of upstream's `TENSORZERO_DEFAULTS` so the metric names, scope name, and
+/// log directives all read as first-party `nanogateway_*` signals. The
+/// `otlp_protocol` field is resolved from env at startup — see
+/// [`resolve_otlp_protocol`].
+fn observability_settings(otlp_protocol: OtlpProtocol) -> ObservabilitySettings {
+    ObservabilitySettings {
+        service_name: "nanogateway",
+        tracer_name: "nanogateway",
+        overhead_metric_name: metrics::OVERHEAD_HISTOGRAM_NAME,
+        default_log_directives: "warn,nanogateway=info,nanogateway_otel=info",
+        debug_log_directives: "warn,nanogateway=debug,nanogateway_otel=debug",
+        register_overhead_layer: true,
+        otlp_protocol,
+    }
+}
+
+/// Resolve the OTLP trace transport protocol from the OpenTelemetry env vars.
+/// The signal-specific `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` wins over the
+/// generic `OTEL_EXPORTER_OTLP_PROTOCOL` (mirrors the SDK's own priority).
+/// Recognized values are `"grpc"` and `"http/protobuf"`; anything else is
+/// rejected at startup so a misconfigured operator hears about it instead of
+/// silently getting the default. Unset / empty falls back to gRPC over
+/// HTTP/2 — the pre-`tensorzero-otel` default, provided by the `grpc-tonic`
+/// feature on `opentelemetry-otlp`.
+fn resolve_otlp_protocol(env: &impl EnvSource) -> Result<OtlpProtocol, String> {
+    let raw = env
+        .get(otel::TRACES_PROTOCOL)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env.get(otel::PROTOCOL).filter(|s| !s.is_empty()));
+    match raw.as_deref() {
+        None => Ok(OtlpProtocol::Grpc),
+        Some("grpc") => Ok(OtlpProtocol::Grpc),
+        Some("http/protobuf") => Ok(OtlpProtocol::HttpBinary),
+        Some(other) => Err(format!(
+            "unsupported OTLP protocol `{other}`; nanogateway supports `grpc` and `http/protobuf`"
+        )),
+    }
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let mut handle = match setup_observability(LogFormat::Pretty, Identity::new()) {
-        Ok(h) => h,
+    let otlp_protocol = match resolve_otlp_protocol(&StdEnvSource) {
+        Ok(p) => p,
         Err(e) => {
             // Bootstrap-only path: this runs before the subscriber is
-            // installed, so `tracing::error!` would be a no-op. eprintln is
-            // the only way to surface this to the operator.
+            // installed, so `tracing::error!` would be a no-op.
             #[expect(
                 clippy::print_stderr,
                 reason = "subscriber setup failed; tracing isn't available yet"
             )]
             {
-                eprintln!("failed to install tracing subscriber: {e}");
+                eprintln!("{e}");
             }
             return ExitCode::FAILURE;
         }
     };
-    let exit_code = main_inner(&mut handle).await;
+    let handle =
+        match setup_observability(LogFormat::Pretty, observability_settings(otlp_protocol)).await {
+            Ok(h) => h,
+            Err(e) => {
+                // Bootstrap-only path: this runs before the subscriber is
+                // installed, so `tracing::error!` would be a no-op. eprintln is
+                // the only way to surface this to the operator.
+                #[expect(
+                    clippy::print_stderr,
+                    reason = "subscriber setup failed; tracing isn't available yet"
+                )]
+                {
+                    eprintln!("failed to install tracing subscriber: {e}");
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+
+    // Pull the bits we need for shutdown out of the handle before passing the
+    // rest into `main_inner`. `delayed_otel` is consumed during enable, so
+    // it can't ride alongside; the tracer and leak detector are what we need
+    // to drain on SIGTERM.
+    let otel_tracer = handle.otel_tracer.clone();
+    let leak_detector = handle.leak_detector.clone();
+
+    let exit_code = main_inner(handle).await;
+
     // Wait for in-flight spans to drain, then shut down the OTLP exporter.
-    // Spans owned by background tasks (the §8 parse-and-record path in PR 8)
-    // outlive the request handler, so without this they'd be lost on SIGTERM.
-    handle.shutdown(SHUTDOWN_DRAIN_TIMEOUT).await;
+    // Spans owned by background tasks (the parse-and-record path) outlive
+    // the request handler, so without this they'd be lost on SIGTERM. Wrap
+    // in a timeout because upstream's shutdown polls indefinitely.
+    if let Some(tracer) = &otel_tracer {
+        shutdown_with_timeout(tracer, leak_detector.as_ref(), SHUTDOWN_DRAIN_TIMEOUT).await;
+    }
     exit_code
 }
 
-async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
+async fn shutdown_with_timeout(
+    tracer: &TracerWrapper,
+    leak_detector: Option<&SpanLeakDetector>,
+    timeout: Duration,
+) {
+    let _ = tokio::time::timeout(timeout, tracer.shutdown(leak_detector)).await;
+}
+
+async fn main_inner(handle: ObservabilityHandle) -> ExitCode {
     let args = cli::Args::parse();
     let env = StdEnvSource;
 
@@ -69,11 +149,13 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
         None => (nanogateway_config::Config::default(), HashSet::new()),
     };
 
-    // Resolve `[observability]` (TOML > env > default) and hand a borrow to
-    // `enable_otel` to build the OTLP exporter. The resolved config is then
-    // moved into `AppState::new` so the request path can read the runtime
-    // body-capture knobs (`capture_content`, `request_body_cap_bytes`,
-    // `response_body_cap_bytes`) off it later.
+    // Resolve `[observability]` (TOML > env > default). The transport config
+    // (endpoint/protocol/headers/service.name) is consumed directly from env
+    // vars by the upstream tensorzero-otel crate; what we read here is the
+    // `enabled` switch (decides whether to fire `DelayedOtelEnable`),
+    // `capture_content`, and the request/response body caps. The resolved
+    // config is then moved into `AppState::new` so the request path can read
+    // the runtime body-capture knobs off it later.
     let observability = match config.observability.resolve() {
         Ok(t) => t,
         Err(e) => {
@@ -81,9 +163,30 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Err(e) = handle.enable_otel(&observability) {
-        tracing::error!("failed to enable OTel: {e}");
-        return ExitCode::FAILURE;
+    // Enable OTel only when `[observability.otlp.traces].enabled` resolves
+    // to `true` (explicit TOML, else derived from `OTEL_EXPORTER_OTLP_*`
+    // endpoint env vars). Firing the delayed-enable handle without an
+    // endpoint installs a propagator into the process for no benefit;
+    // gating here keeps the no-OTel path zero-overhead.
+    let ObservabilityHandle {
+        delayed_otel,
+        delayed_debug_logs: _,
+        otel_tracer,
+        leak_detector: _,
+    } = handle;
+    if observability.enabled {
+        match delayed_otel {
+            Ok(enable) => {
+                if let Err(e) = enable.enable_otel() {
+                    tracing::error!("failed to enable OTel: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            Err(e) => {
+                tracing::error!("failed to build OTel exporter: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
 
     let metrics_handle = match metrics::setup_metrics() {
@@ -168,10 +271,16 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
         }
     };
 
-    // The trace-context middleware wraps every request: extracts incoming
-    // W3C `traceparent`, opens the SERVER span, attaches a TaskTracker token
-    // so graceful shutdown waits for in-flight spans (§11.3, §9, §8.2).
-    let trace_state: HttpTraceState = Arc::clone(&handle.shutdown_tracker);
+    // Route templates registered in `router::router()`. The upstream OTel
+    // middleware compares `MatchedPath::as_str()` against this list to
+    // decide whether to open a SERVER span, so the strings have to match
+    // the route templates verbatim. Both the `/v1/proxy/` passthrough
+    // surface and the `/v1/gateway/` schema surface emit SERVER spans;
+    // `proxy_request_middleware` rewrites `http.route` and the span name
+    // to a synthesized `/v1/{namespace}/{provider}` form for either.
+    let proxy_otel_routes = OtelEnabledRoutes {
+        routes: vec!["/v1/proxy/", "/v1/proxy/{*path}", "/v1/gateway/{*path}"],
+    };
 
     // Build the proxy router. The auth middleware lands between request
     // decompression and the body-size limit so it sits inside the trace
@@ -212,10 +321,11 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
         // Accept encoded requests and transparently decompress them.
         // Supported encodings: gzip, br, zstd.
         .layer(RequestDecompressionLayer::new())
-        .layer(from_fn_with_state(
-            trace_state.clone(),
-            http_trace_middleware,
-        ))
+        .apply_top_level_otel_http_trace_layer(
+            otel_tracer.clone(),
+            proxy_otel_routes,
+            default_response_error_extractor,
+        )
         .with_state(state);
 
     // Build the admin state independently from the proxy-side auth
@@ -230,14 +340,25 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
             .map(|key| Arc::new(admin::AdminState::new(rt.pool.clone(), key)))
     });
     let admin_routes_enabled = admin_state.is_some();
+
+    // Admin routes that emit OTel SERVER spans. `/metrics` is intentionally
+    // excluded — Prometheus scrapes would flood the trace stream.
+    let admin_otel_routes = OtelEnabledRoutes {
+        routes: vec![
+            "/v1/api_keys",
+            "/v1/api_keys/{public_id}",
+            "/v1/api_keys/{public_id}/disable",
+        ],
+    };
     let admin_app = router::admin_router(metrics_handle, admin_state)
         // Accept encoded requests and transparently decompress them.
         // Supported encodings: gzip, br, zstd.
         .layer(RequestDecompressionLayer::new())
-        .layer(from_fn_with_state(
-            trace_state.clone(),
-            http_trace_middleware,
-        ));
+        .apply_top_level_otel_http_trace_layer(
+            otel_tracer,
+            admin_otel_routes,
+            default_response_error_extractor,
+        );
     drop(auth_runtime);
 
     let bind_address = args.bind_address.to_string();
@@ -302,9 +423,9 @@ async fn main_inner(handle: &mut ObservabilityHandle) -> ExitCode {
 }
 
 /// Resolves on the first SIGINT or SIGTERM, signaling axum to drain. SIGTERM
-/// is the standard signal Kubernetes sends for pod shutdown, so without it the
-/// graceful drain path would never trigger in containerized deployments and
-/// in-flight spans could be lost.
+/// is the standard signal Kubernetes sends for pod shutdown, so without it
+/// the graceful drain path would never trigger in containerized deployments
+/// and in-flight spans could be lost.
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
