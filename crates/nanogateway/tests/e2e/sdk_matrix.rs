@@ -2,14 +2,6 @@
     clippy::disallowed_methods,
     reason = "e2e test reads per-provider API keys (OPENAI_API_KEY, GOOGLE_APPLICATION_CREDENTIALS, etc.) to forward to the gateway subprocess"
 )]
-// `#[allow(dead_code)]` on the module: PR3/PR4 (the GCP Vertex and
-// Google AI Studio SDK matrix cells in `providers/`) and a later
-// follow-up adding the dynamic-credentials cell are the callers. Until
-// those land the public surface here is unused; `-D warnings` would
-// fail CI without this. Drop the allow once at least one cell calls
-// `run_sdk_cell`.
-#![allow(dead_code)]
-
 //! Shared driver for the F1 SDK matrix (#248).
 //!
 //! Each F1 cell is a tuple of `(client_module, provider, auth_mode,
@@ -60,6 +52,7 @@ pub enum AuthMode {
     /// NOT YET WIRED — this lands once #222 is merged. Reaching this
     /// arm panics so a forgotten cell registration fails loudly rather
     /// than silently doing nothing.
+    #[expect(dead_code, reason = "wired by #222 follow-up")]
     Dynamic,
     /// `auth.required = true`; client sends a gateway-issued bearer
     /// provisioned via `POST /v1/api_keys`.
@@ -83,6 +76,7 @@ impl AuthMode {
 #[derive(Clone, Copy, Debug)]
 pub enum Language {
     Python,
+    #[expect(dead_code, reason = "wired by the TypeScript matrix follow-up")]
     TypeScript,
 }
 

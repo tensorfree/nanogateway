@@ -4,6 +4,7 @@
 )]
 
 use crate::helpers::{GatewayProcess, start_gateway};
+use crate::sdk_matrix::{AuthMode, Language, SdkCell, run_sdk_cell};
 
 // Global endpoint model that accepts `locations/global` for generateContent.
 const VERTEX_MODEL: &str = "gemini-3-flash-preview";
@@ -179,4 +180,49 @@ async fn test_gcp_vertex_stream_generate_content_returns_tokyo() {
     assert_eq!(status, 200, "body: {body:?}");
     // Streamed response is a JSON array of chunks; verify it's non-empty.
     assert!(!body.is_empty(), "expected non-empty streaming response");
+}
+
+/// F1 SDK matrix cell for `gcp_vertex` (#272). Targets `us-central1` +
+/// `gemini-2.5-flash` so the matched
+/// `gcp_vertex_v1_models_generate_content` route exercises the
+/// `region_capture_group` hostname rewrite rather than the `global`
+/// shortcut. `gateway-auth` and `dynamic` cells are follow-ups: the
+/// `google-genai` Vertex client signs every request with an ADC bearer
+/// that collides with the workspace bearer, and `AuthMode::Dynamic`
+/// blocks on #222.
+fn vertex_sdk_cell(stream: bool) -> SdkCell<'static> {
+    SdkCell {
+        language: Language::Python,
+        client_module: "gcp_vertex_generate_simple",
+        gateway_subpath: "/v1/proxy/gcp_vertex",
+        auth_mode: AuthMode::Builtin,
+        stream,
+        required_env_vars: &[],
+        optional_env_vars: &[
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_CLOUD_QUOTA_PROJECT",
+            "HOME",
+        ],
+        client_extra_env: &[
+            ("NANOGATEWAY_MODEL", "gemini-2.5-flash"),
+            ("GCP_VERTEX_REGION", "us-central1"),
+            // Overrides the smoke's `Hello` default so the response contains the
+            // `assert_substring` below.
+            (
+                "NANOGATEWAY_PROMPT",
+                "What is the capital of Japan? Reply in one word.",
+            ),
+        ],
+        assert_substring: "Tokyo",
+    }
+}
+
+#[tokio::test]
+async fn test_gcp_vertex_sdk_matrix_builtin() {
+    run_sdk_cell(vertex_sdk_cell(false)).await;
+}
+
+#[tokio::test]
+async fn test_gcp_vertex_sdk_matrix_builtin_stream() {
+    run_sdk_cell(vertex_sdk_cell(true)).await;
 }
