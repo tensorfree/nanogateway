@@ -24,7 +24,7 @@
 
 use super::helpers::{
     start_canned_genai_upstream, start_failing_stream_upstream, start_gateway, start_mock_upstream,
-    write_config, write_mock_provider_config,
+    start_slow_mock_upstream, write_config, write_mock_provider_config,
 };
 use nanogateway_otel::test_collector::OtlpTestCollector;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
@@ -207,6 +207,86 @@ async fn test_otel_server_span_exported_with_http_attributes() {
     assert!(
         found_http_span,
         "no SERVER span with http.route=/v1/proxy/mock and http.request.method=GET: {captured:#?}",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn test_otel_span_still_exported_when_sigint_arrives_during_in_flight_request() {
+    // Regression test for the Ctrl-C path: when an operator interrupts the
+    // gateway while a request is mid-flight against a slow upstream, the
+    // graceful-shutdown drain in `main.rs` should still allow that request
+    // to finish, the span machinery should still record the SERVER span,
+    // and the OTel batch exporter should still flush before the process
+    // exits. The `shutdown_signal()` future treats SIGINT and SIGTERM the
+    // same, but covering SIGINT explicitly pins the Ctrl-C branch of the
+    // `tokio::select!`.
+    let collector = OtlpTestCollector::start().await;
+
+    // 2s upstream sleep is long enough that the 300ms SIGINT delay below
+    // lands well inside the in-flight window, but short enough that the
+    // whole test still wraps up in a few seconds.
+    let mock_port = start_slow_mock_upstream(2_000);
+    let config = write_mock_provider_config(mock_port);
+
+    let gw = start_gateway(
+        Some(config.path()),
+        vec![
+            (
+                "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+                &collector.traces_url(),
+            ),
+            ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+            ("OTEL_SERVICE_NAME", "nanogateway-otel-e2e"),
+        ],
+    );
+
+    // Drive the request on a background task so we can fire SIGINT while
+    // the gateway is still parked on the slow upstream. The mock's `/slow`
+    // route sleeps `delay_ms` before responding, then returns `{"ok":true}`.
+    let req_url = gw.url("/v1/proxy/mock/slow");
+    let req_task = tokio::spawn(async move {
+        crate::helpers::http_client()
+            .get(req_url)
+            .send()
+            .await
+            .expect("send request")
+    });
+
+    // Give the gateway long enough to accept the connection and dispatch
+    // the upstream call. The slow upstream's 2s sleep guarantees the
+    // request is still in-flight when SIGINT lands.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // SIGINT — same signal handler path as SIGTERM, but explicitly drives
+    // the Ctrl-C branch of `shutdown_signal()`. `shutdown_via_sigint`
+    // polls the child synchronously, so it runs on a blocking thread to
+    // keep the in-process collector's axum task scheduled.
+    let shutdown_task =
+        tokio::task::spawn_blocking(move || gw.shutdown_via_sigint(Duration::from_secs(20)));
+
+    // The in-flight request must complete during axum's graceful drain —
+    // that's the precondition for the span being recorded at all.
+    let resp = req_task.await.expect("request task panicked");
+    assert_eq!(resp.status(), 200);
+
+    shutdown_task.await.expect("shutdown task panicked");
+
+    assert!(
+        collector.wait_for_spans(1, Duration::from_secs(5)).await,
+        "no spans received from gateway after SIGINT during in-flight request",
+    );
+
+    // Pin the assertion to the specific SERVER span this request would
+    // emit. A bare "at least one span" check would also pass on a span
+    // the gateway happens to emit during startup; matching on `url.path`
+    // proves the in-flight request's span survived shutdown.
+    let captured = collector.captured_spans();
+    let saw_slow_route = all_spans(&captured).any(|(_rs, span)| {
+        string_attr(&span.attributes, "url.path") == Some("/v1/proxy/mock/slow")
+    });
+    assert!(
+        saw_slow_route,
+        "expected SERVER span with url.path=/v1/proxy/mock/slow to be exported after SIGINT: {captured:#?}",
     );
 }
 

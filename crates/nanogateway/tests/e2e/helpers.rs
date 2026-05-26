@@ -113,24 +113,17 @@ impl GatewayProcess {
     /// this shells out to `/bin/kill`. Shell ≠ great taste, but the only
     /// alternative is a new dep (`nix`) for one signal send.
     pub fn shutdown_gracefully(mut self, timeout: std::time::Duration) {
-        let pid = self.child.id().to_string();
-        let _ = Command::new("/bin/kill").args(["-TERM", &pid]).status();
+        send_signal_and_wait(&mut self.child, "-TERM", timeout);
+    }
 
-        // Poll for exit. `Child::try_wait` is non-blocking; the OTel
-        // shutdown path waits up to ~15s for in-flight spans + an OTLP
-        // batch flush, so callers should pass a timeout that covers it.
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if std::time::Instant::now() >= deadline => break,
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
-                Err(_) => break,
-            }
-        }
-        // Fell through the timeout; SIGKILL as a last resort.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    /// Same as [`shutdown_gracefully`] but sends SIGINT — what an
+    /// interactive shell delivers on Ctrl-C. The gateway's signal handler
+    /// treats both the same, but tests that specifically exercise the
+    /// Ctrl-C path (e.g. verifying spans are still flushed when the
+    /// operator interrupts an in-flight request) use this entry point so
+    /// the intent is explicit at the call site.
+    pub fn shutdown_via_sigint(mut self, timeout: std::time::Duration) {
+        send_signal_and_wait(&mut self.child, "-INT", timeout);
     }
 }
 
@@ -139,6 +132,28 @@ impl Drop for GatewayProcess {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Send `signal_flag` (e.g. `"-TERM"`, `"-INT"`) to `child` via
+/// `/bin/kill` and poll until it exits or `timeout` elapses, falling back
+/// to SIGKILL if the process doesn't shut down in time. `Child::try_wait`
+/// is non-blocking; the OTel shutdown path waits up to ~15s for in-flight
+/// spans + an OTLP batch flush, so callers pass a timeout that covers it.
+fn send_signal_and_wait(child: &mut Child, signal_flag: &str, timeout: std::time::Duration) {
+    let pid = child.id().to_string();
+    let _ = Command::new("/bin/kill").args([signal_flag, &pid]).status();
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if std::time::Instant::now() >= deadline => break,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Starts the gateway on OS-assigned ports for both the proxy and admin
