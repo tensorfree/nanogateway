@@ -15,6 +15,7 @@ mod providers;
 mod proxy;
 mod rate_limiting;
 mod regions;
+mod request_size_and_timeouts;
 mod routes;
 mod routing;
 mod upstream_errors;
