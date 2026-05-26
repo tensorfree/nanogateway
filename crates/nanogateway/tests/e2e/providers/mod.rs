@@ -1,6 +1,9 @@
 mod anthropic;
 mod aws_bedrock;
+mod fireworks;
 mod gcp_vertex;
 mod google_ai_studio;
+mod mistral;
 mod openai;
 mod openrouter;
+mod xai;
