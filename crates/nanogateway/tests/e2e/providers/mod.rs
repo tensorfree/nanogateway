@@ -1,4 +1,5 @@
 mod anthropic;
+mod assertions;
 mod aws_bedrock;
 mod fireworks;
 mod gcp_vertex;
