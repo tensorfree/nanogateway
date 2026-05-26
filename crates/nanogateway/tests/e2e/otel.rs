@@ -1767,3 +1767,9 @@ async fn test_otel_aws_bedrock_converse_inference_emits_gen_ai_attributes() {
         "finish_reasons missing 'stop' (mapped from end_turn): {client:#?}",
     );
 }
+
+// Azure OpenAI Chat Completions reuses the OpenAI parser pipeline byte-
+// for-byte (same request / response / streaming wire format), so the
+// dispatch-level coverage lives in `otel_exact_match.rs` against a real
+// Azure deployment rather than as a canned-mock duplicate of the OpenAI
+// tests above.

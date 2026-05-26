@@ -45,6 +45,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 ///    | `google_ai_studio` | `gcp.gemini` |
 ///    | `gcp_vertex` | `gcp.vertex_ai` |
 ///    | `aws_bedrock` | `aws.bedrock` |
+///    | `azure_openai` | `azure.ai.openai` |
 ///    | `mistral` | `mistral_ai` |
 ///
 /// 3. The TOML key itself.
@@ -58,6 +59,7 @@ pub fn provider_name_for<'a>(toml_key: &'a str, override_value: Option<&'a str>)
         "google_ai_studio" => "gcp.gemini",
         "gcp_vertex" => "gcp.vertex_ai",
         "aws_bedrock" => "aws.bedrock",
+        "azure_openai" => "azure.ai.openai",
         "mistral" => "mistral_ai",
         other => other,
     }
@@ -192,6 +194,7 @@ mod tests {
         assert_eq!(provider_name_for("google_ai_studio", None), "gcp.gemini");
         assert_eq!(provider_name_for("gcp_vertex", None), "gcp.vertex_ai");
         assert_eq!(provider_name_for("aws_bedrock", None), "aws.bedrock");
+        assert_eq!(provider_name_for("azure_openai", None), "azure.ai.openai");
         assert_eq!(provider_name_for("mistral", None), "mistral_ai");
     }
 

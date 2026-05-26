@@ -24,6 +24,14 @@ services:
       AWS_REGION: ${AWS_REGION:-}
       GOOGLE_APPLICATION_CREDENTIALS: /app/gcp_jwt_key.json
       GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT:-}
+      # Required by the `test_otel_exact_match_azure_openai_chat` e2e test.
+      # The hostname / deployment / api-version vary per tenant, so the
+      # test reads them from the env rather than pinning a builtin.
+      # `AZURE_AI_FOUNDRY_*` to match the existing GH secret/var naming.
+      AZURE_AI_FOUNDRY_API_KEY: ${AZURE_AI_FOUNDRY_API_KEY:-}
+      AZURE_AI_FOUNDRY_HOSTNAME: ${AZURE_AI_FOUNDRY_HOSTNAME:-}
+      AZURE_AI_FOUNDRY_DEPLOYMENT: ${AZURE_AI_FOUNDRY_DEPLOYMENT:-}
+      AZURE_AI_FOUNDRY_API_VERSION: ${AZURE_AI_FOUNDRY_API_VERSION:-}
       # When set, the gateway's reqwest client routes outbound provider calls
       # through the MITM cache (gated by the `e2e_tests` feature, which is on
       # for nextest archive builds). Default empty so `docker compose

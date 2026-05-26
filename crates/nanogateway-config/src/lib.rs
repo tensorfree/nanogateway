@@ -598,7 +598,10 @@ impl SpecialRoute {
             | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { route, .. } => {
                 route.capture_named(path, "model")
             }
-            // Body-based model extraction — no URL extraction.
+            // Body-based model extraction — no URL extraction. This
+            // covers Azure OpenAI as well: the deployment name in the
+            // path is an operator-defined alias, and the canonical OTel
+            // model value comes from the `"model"` field in the body.
             SpecialRoute::AnthropicV1Messages { .. }
             | SpecialRoute::OpenaiV1ChatCompletions { .. }
             | SpecialRoute::OpenaiV1Embeddings { .. }
