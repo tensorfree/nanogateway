@@ -7,6 +7,7 @@ use crate::helpers::{GatewayProcess, start_gateway};
 
 const ANTHROPIC_MODEL: &str = "claude-haiku-4-5";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
+const MESSAGES_PATH: &str = "/v1/proxy/anthropic/v1/messages";
 
 fn start_anthropic_gateway() -> GatewayProcess {
     let api_key = std::env::var("ANTHROPIC_API_KEY").expect("`ANTHROPIC_API_KEY` must be set");
@@ -18,7 +19,7 @@ async fn test_anthropic_messages_returns_tokyo() {
     let gw = start_anthropic_gateway();
 
     let resp = crate::helpers::http_client()
-        .post(gw.url("/v1/proxy/anthropic/v1/messages"))
+        .post(gw.url(MESSAGES_PATH))
         .header("anthropic-version", ANTHROPIC_VERSION)
         .json(&serde_json::json!({
             "model": ANTHROPIC_MODEL,
@@ -40,6 +41,156 @@ async fn test_anthropic_messages_returns_tokyo() {
     assert!(
         body.to_ascii_lowercase().contains("tokyo"),
         "body did not mention Tokyo: {body}"
+    );
+}
+
+#[tokio::test]
+async fn test_anthropic_stream_messages_returns_tokyo() {
+    let gw = start_anthropic_gateway();
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url(MESSAGES_PATH))
+        .header("anthropic-version", ANTHROPIC_VERSION)
+        .header("Accept", "text/event-stream")
+        .json(&serde_json::json!({
+            "model": ANTHROPIC_MODEL,
+            "stream": true,
+            "max_tokens": 64,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "What is the capital of Japan?"
+                }
+            ]
+        }))
+        .send()
+        .await
+        .expect("request failed");
+
+    let status = resp.status();
+    let body = resp.text().await.expect("read body");
+    assert_eq!(status, 200, "body: {body}");
+
+    // Frame-count on the joined body. We deliberately don't assert chunk
+    // arrival or first-byte timing here: CI runs this through the
+    // `provider-proxy` caching MITM, whose replay path collapses chunk
+    // boundaries and removes natural inter-event delays — so neither
+    // signal reflects the gateway's real streaming behaviour. The
+    // gateway-level "is the proxy streaming or buffering" check lives in
+    // `tests/e2e/proxy.rs::test_response_is_streamed_not_buffered`, where
+    // a controlled mock upstream emits chunks with deliberate 500 ms
+    // delays. The role of this test is narrower: verify that the gateway
+    // surfaces a valid Anthropic SSE response end-to-end.
+    //
+    // Anthropic's `/v1/messages` SSE stream emits one `event:` line per
+    // logical event (`message_start`, `content_block_start`, repeated
+    // `content_block_delta`, `content_block_stop`, `message_delta`,
+    // `message_stop`).
+    let event_frames = body.lines().filter(|l| l.starts_with("event:")).count();
+    assert!(
+        event_frames > 1,
+        "expected >1 SSE `event:` frame in the streamed response, got {event_frames}: {body}"
+    );
+    assert!(
+        body.contains("message_stop"),
+        "expected `message_stop` terminator in the SSE stream, got: {body}"
+    );
+    assert!(
+        body.to_ascii_lowercase().contains("tokyo"),
+        "streamed body did not mention Tokyo: {body}"
+    );
+}
+
+#[tokio::test]
+async fn test_anthropic_messages_rejects_invalid_api_key() {
+    // Start the gateway with a deliberately bogus `ANTHROPIC_API_KEY` so
+    // Anthropic returns an `authentication_error`. Asserts the gateway
+    // surfaces the upstream 4xx and JSON error envelope unmodified — the
+    // credential-bearing-header path is otherwise only exercised
+    // implicitly by happy-path tests.
+    let gw = start_gateway(
+        None,
+        vec![(
+            "ANTHROPIC_API_KEY",
+            "definitely-not-a-real-anthropic-api-key",
+        )],
+    );
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url(MESSAGES_PATH))
+        .header("anthropic-version", ANTHROPIC_VERSION)
+        .json(&serde_json::json!({
+            "model": ANTHROPIC_MODEL,
+            "max_tokens": 16,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Hello"
+                }
+            ]
+        }))
+        .send()
+        .await
+        .expect("request failed");
+
+    let status = resp.status();
+    let body = resp.text().await.expect("read body");
+    assert!(
+        status.is_client_error(),
+        "expected a 4xx from Anthropic for an invalid API key, got {status}: {body}"
+    );
+    // Anthropic's error envelope is `{"type": "error", "error": {...}}`.
+    // Parse rather than substring-match so a body like `"errored: ..."`
+    // at the wrong nesting can't falsely pass.
+    let parsed: serde_json::Value = serde_json::from_str(&body)
+        .unwrap_or_else(|e| panic!("error response was not valid JSON ({e}): {body}"));
+    assert!(
+        parsed
+            .get("error")
+            .is_some_and(serde_json::Value::is_object),
+        "expected an `error` object in the JSON envelope, got: {body}"
+    );
+}
+
+#[tokio::test]
+async fn test_anthropic_messages_rejects_unknown_model() {
+    // Anthropic returns 4xx + a JSON `{"type": "error", "error": {...}}`
+    // envelope when the model id doesn't match any of its known models.
+    // Asserting the gateway surfaces both the status and the body shape
+    // verifies the error pass-through works end-to-end — not just the
+    // happy path.
+    let gw = start_anthropic_gateway();
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url(MESSAGES_PATH))
+        .header("anthropic-version", ANTHROPIC_VERSION)
+        .json(&serde_json::json!({
+            "model": "claude-definitely-not-a-real-model",
+            "max_tokens": 16,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Hello"
+                }
+            ]
+        }))
+        .send()
+        .await
+        .expect("request failed");
+
+    let status = resp.status();
+    let body = resp.text().await.expect("read body");
+    assert!(
+        status.is_client_error(),
+        "expected a 4xx from Anthropic for an unknown model id, got {status}: {body}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&body)
+        .unwrap_or_else(|e| panic!("error response was not valid JSON ({e}): {body}"));
+    assert!(
+        parsed
+            .get("error")
+            .is_some_and(serde_json::Value::is_object),
+        "expected an `error` object in the JSON envelope, got: {body}"
     );
 }
 
