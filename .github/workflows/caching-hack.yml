@@ -1,0 +1,26 @@
+# Unfortunately, writing to the Github Actions cache from a merge queue doesn't work correctly.
+# The `merge_group` event runs on a temporary branch, which prevents it from being used from
+# any other branches: https://github.com/orgs/community/discussions/47349
+#
+# The hacky solution is to re-run certain workflows on pushes to `main`,
+# as caches written from `main` are accessible from all other branches.
+name: Caching Hack (re-runs actions on 'main' to update the cache)
+
+on:
+  push:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  validate-rust:
+    if: github.repository == 'tensorzero/nanogateway'
+    uses: ./.github/workflows/validate-rust.yml
+    permissions:
+      contents: read
+      id-token: write  # OIDC token for Namespace runner auth
