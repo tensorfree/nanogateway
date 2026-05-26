@@ -37,6 +37,13 @@ const BEDROCK_MODEL: &str = "global.anthropic.claude-haiku-4-5-20251001-v1:0";
 const BEDROCK_OPENAI_MODEL: &str = "openai.gpt-oss-20b-1:0";
 const BEDROCK_OPENAI_REGION: &str = "us-west-2";
 
+/// Bedrock-served OSS (Meta Llama) model id. Llama 3.3 70b is broadly
+/// available across Bedrock regions and uses a `us.*` cross-region
+/// inference profile, so the SDK's `us-east-1` signing region routes
+/// correctly without a regional pin. Picked over Mistral / DeepSeek to
+/// keep the OSS coverage on the most-deployed open-weight family.
+const BEDROCK_OSS_MODEL: &str = "us.meta.llama3-3-70b-instruct-v1:0";
+
 /// Env vars forwarded to the gateway subprocess. The gateway uses these to
 /// build its real SigV4 credentials for the upstream Bedrock call. The SDK
 /// client inside these tests does NOT read them — it uses fake creds set
@@ -146,6 +153,45 @@ async fn test_aws_bedrock_sdk_converse_openai_model_returns_tokyo() {
     let resp = client
         .converse()
         .model_id(BEDROCK_OPENAI_MODEL)
+        .messages(tokyo_user_message())
+        .send()
+        .await
+        .expect("converse should succeed");
+
+    let text = resp
+        .output()
+        .and_then(|o| o.as_message().ok())
+        .map(|m| {
+            m.content()
+                .iter()
+                .filter_map(|b| b.as_text().ok())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    assert!(
+        text.to_ascii_lowercase().contains("tokyo"),
+        "response did not mention Tokyo: {text:?}"
+    );
+}
+
+// --- Converse against an OSS (Llama) model on Bedrock ---
+
+/// Drives `Converse` against a Meta Llama model on Bedrock. The OpenAI
+/// (P13) and Anthropic Claude (above) variants live in the same file;
+/// this third one closes the OSS bucket so we have one test entry per
+/// Bedrock model-family class. Llama is the most widely-deployed
+/// open-weight family on Bedrock and uses the `Converse` API
+/// unchanged.
+#[tokio::test]
+async fn test_aws_bedrock_sdk_converse_oss_model_returns_tokyo() {
+    let gw = start_bedrock_gateway();
+    let client = fake_creds_client(&gw);
+
+    let resp = client
+        .converse()
+        .model_id(BEDROCK_OSS_MODEL)
         .messages(tokyo_user_message())
         .send()
         .await
