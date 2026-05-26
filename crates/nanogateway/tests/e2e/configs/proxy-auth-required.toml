@@ -1,0 +1,12 @@
+# `gateway-auth` cell of the F1 SDK matrix (#248).
+#
+# Enables `auth.required = true` so every proxy request must arrive with
+# a gateway-issued bearer (provisioned via `POST /v1/api_keys` on the
+# admin port). Provider definitions still come from
+# `crates/nanogateway-config/builtin/defaults.toml` — this file only
+# layers on the auth toggle; the matrix helper sets
+# `NANOGATEWAY_POSTGRES_URL` and `NANOGATEWAY_ADMIN_API_KEY` on the
+# gateway subprocess so the admin routes mount.
+
+[auth]
+required = true

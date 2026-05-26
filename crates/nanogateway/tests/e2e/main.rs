@@ -19,4 +19,5 @@ mod regions;
 mod request_size_and_timeouts;
 mod routes;
 mod routing;
+mod sdk_matrix;
 mod upstream_errors;
