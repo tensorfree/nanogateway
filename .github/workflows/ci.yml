@@ -90,6 +90,53 @@ jobs:
       R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
+  # Post-build e2e tests against the built gateway Docker image. Runs the
+  # `tests/e2e/docker_image` module under `cargo test`, gated on
+  # `NANOGATEWAY_DOCKER_IMAGE` pointing at the just-built tag. The rest of
+  # the e2e suite spawns the host-compiled binary, so this is the only job
+  # that exercises the binary inside the distroless runtime. Designed to
+  # extend — add more `tests/e2e/<post-build-module>.rs` files and filter
+  # them in here as we grow the post-build/post-deploy coverage (e.g.
+  # k8s-based tests).
+  gateway-image-tests:
+    name: Gateway image e2e tests
+    needs: build-gateway-container
+    # Match the `test` job: dependabot PRs don't get secrets. Reads the PR
+    # author from the immutable event payload rather than `github.actor`,
+    # which can be spoofable in some trigger contexts (flagged by zizmor).
+    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]') }}
+    runs-on: namespace-profile-tensorzero-1x2
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write  # OIDC token for Namespace registry auth
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        with:
+          toolchain: "1.93.0"
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: crates
+      - name: Install Namespace CLI
+        uses: namespacelabs/nscloud-setup@df198f982fcecfb8264bea3f1274b56a61b6dfdc # v0.0.12
+      - name: Login to Namespace registry
+        run: nsc docker login
+      - name: Pull gateway image
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          docker pull "nscr.io/igvf4asmf8kri/nanogateway-dev:sha-${GITHUB_SHA}"
+      - name: Run gateway image e2e tests
+        working-directory: crates/nanogateway
+        env:
+          NANOGATEWAY_DOCKER_IMAGE: nscr.io/igvf4asmf8kri/nanogateway-dev:sha-${{ github.sha }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          cargo test --test e2e --features e2e_tests -- --ignored docker_image::
+
   check-all-jobs-passed:
     name: Check all jobs passed
     permissions: {}
@@ -99,6 +146,7 @@ jobs:
       - build-gateway-container
       - build-test-container
       - test
+      - gateway-image-tests
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:

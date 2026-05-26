@@ -5,6 +5,7 @@ mod auth;
 mod cache;
 mod claude_code;
 mod credentials;
+mod docker_image;
 mod helpers;
 mod in_process_otel;
 mod metrics;
