@@ -228,3 +228,99 @@ async fn test_metrics_endpoint_exposes_overhead_histogram() {
         "scraping /metrics must not bump the overhead histogram; scrape: {scrape2}",
     );
 }
+
+fn parse_scrape(
+    scrape: &str,
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<Vec<(String, String)>>> {
+    let mut out: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<Vec<(String, String)>>,
+    > = std::collections::BTreeMap::new();
+    for line in scrape.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let name_and_labels = line.rsplit_once(' ').map(|(l, _)| l).unwrap_or(line);
+        let (name, labels_str) = match name_and_labels.split_once('{') {
+            Some((n, rest)) => (n, rest.trim_end_matches('}')),
+            None => (name_and_labels, ""),
+        };
+        let mut labels: Vec<(String, String)> = Vec::new();
+        for kv in labels_str.split(',').filter(|s| !s.is_empty()) {
+            let Some((k, v)) = kv.split_once('=') else {
+                continue;
+            };
+            labels.push((k.trim().to_owned(), v.trim().trim_matches('"').to_owned()));
+        }
+        labels.sort();
+        out.entry(name.to_owned()).or_default().insert(labels);
+    }
+    out
+}
+
+#[tokio::test]
+async fn test_metrics_endpoint_exposes_expected_metric_names_and_labels() {
+    let mock_port = start_mock_upstream();
+    let tmp = write_mock_provider_config(mock_port);
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+    let client = http_client();
+
+    let resp = client
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "gpt-4o-mini", "messages": []}))
+        .send()
+        .await
+        .expect("mock request failed");
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.expect("read body");
+
+    let scrape = client
+        .get(gw.admin_url("/metrics"))
+        .send()
+        .await
+        .expect("metrics request failed")
+        .text()
+        .await
+        .expect("read metrics body");
+
+    let got = parse_scrape(&scrape);
+
+    let provider = ("gen_ai_provider_name".to_owned(), "mock".to_owned());
+    let bucket_labels: Vec<Vec<(String, String)>> = [
+        "0.0005", "0.001", "0.0025", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1",
+        "+Inf",
+    ]
+    .into_iter()
+    .map(|le| vec![provider.clone(), ("le".to_owned(), le.to_owned())])
+    .collect();
+    let expected: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<Vec<(String, String)>>,
+    > = [
+        ("nanogateway_request_total", vec![vec![]]),
+        (
+            "nanogateway_cache_decisions_total",
+            vec![vec![("outcome".to_owned(), "skip".to_owned())]],
+        ),
+        (
+            "nanogateway_inference_latency_overhead_seconds_bucket",
+            bucket_labels,
+        ),
+        (
+            "nanogateway_inference_latency_overhead_seconds_sum",
+            vec![vec![provider.clone()]],
+        ),
+        (
+            "nanogateway_inference_latency_overhead_seconds_count",
+            vec![vec![provider]],
+        ),
+    ]
+    .into_iter()
+    .map(|(name, label_sets)| (name.to_owned(), label_sets.into_iter().collect()))
+    .collect();
+
+    assert_eq!(
+        got, expected,
+        "produced metric names/labels diverged from the hardcoded list; scrape: {scrape}",
+    );
+}
