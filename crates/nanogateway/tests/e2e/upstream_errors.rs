@@ -667,6 +667,199 @@ async fn test_single_request_retries_exhaust_then_wraps_upstream_503() {
     );
 }
 
+/// Single-target routing entry with `retries = 1` against an upstream that
+/// always returns `429`. The gateway treats `429` like any other non-2xx
+/// (no per-status filtering in the retry loop today), so this should run
+/// the initial attempt + one retry, then wrap into the 503 envelope.
+///
+/// Acceptance for #295: "Test: 429 triggers retry".
+#[tokio::test]
+async fn test_single_request_retries_on_429_status() {
+    let mock_body = serde_json::json!({"error": "rate limited"});
+    let (mock_port, attempts) = start_status_mock_upstream(429, vec![], mock_body.clone());
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            special_routes = [
+                {{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }},
+            ]
+
+            [routing.solo_retry]
+            special_route = "openai_v1_chat_completions"
+            strategy = {{ type = "request", provider = "mock", model = "gpt-5-mini", retries = 1 }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = http_client()
+        .post(gw.url("/v1/gateway/openai/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"model": "solo_retry", "messages": []}"#)
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 503);
+    let body: serde_json::Value = resp.json().await.expect("envelope body must be JSON");
+    let requests = body["error"]["requests"]
+        .as_array()
+        .expect("error.requests array");
+    assert_eq!(
+        requests.len(),
+        2,
+        "429 must trigger a retry: retries = 1 yields 2 entries (initial + retry)",
+    );
+    for entry in requests {
+        assert_eq!(entry["provider"], "mock");
+        assert_eq!(entry["status_code"], 429);
+    }
+    assert_eq!(
+        attempts.load(std::sync::atomic::Ordering::Relaxed),
+        2,
+        "429 must trigger exactly one retry (initial + 1 retry = 2 upstream calls)",
+    );
+}
+
+/// Single-target routing entry with `retries = 1` against an upstream that
+/// always returns `500`. Mirrors
+/// [`test_single_request_retries_exhaust_then_wraps_upstream_503`] but with
+/// a different 5xx status so the broader "any 5xx retries" invariant is
+/// exercised explicitly rather than implied from the 503-only test.
+///
+/// Acceptance for #295: "Test: 5xx triggers retry".
+#[tokio::test]
+async fn test_single_request_retries_on_500_status() {
+    let mock_body = serde_json::json!({"error": "internal server error"});
+    let (mock_port, attempts) = start_status_mock_upstream(500, vec![], mock_body.clone());
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            special_routes = [
+                {{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }},
+            ]
+
+            [routing.solo_retry]
+            special_route = "openai_v1_chat_completions"
+            strategy = {{ type = "request", provider = "mock", model = "gpt-5-mini", retries = 1 }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = http_client()
+        .post(gw.url("/v1/gateway/openai/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"model": "solo_retry", "messages": []}"#)
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 503);
+    let body: serde_json::Value = resp.json().await.expect("envelope body must be JSON");
+    let requests = body["error"]["requests"]
+        .as_array()
+        .expect("error.requests array");
+    assert_eq!(
+        requests.len(),
+        2,
+        "500 must trigger a retry: retries = 1 yields 2 entries (initial + retry)",
+    );
+    for entry in requests {
+        assert_eq!(entry["provider"], "mock");
+        assert_eq!(entry["status_code"], 500);
+    }
+    assert_eq!(
+        attempts.load(std::sync::atomic::Ordering::Relaxed),
+        2,
+        "500 must trigger exactly one retry (initial + 1 retry = 2 upstream calls)",
+    );
+}
+
+/// Single-target routing entry with `retries = 2`. Generalises the cap
+/// proven implicitly by
+/// [`test_single_request_retries_exhaust_then_wraps_upstream_503`] (which
+/// only exercises `retries = 1` → 2 attempts): asserts the cap formula
+/// `total_attempts = retries + 1` holds at a different retries value, so
+/// it's clear the cap isn't an off-by-one accident at `retries = 1`.
+///
+/// `retries = 2` adds ~3 s of cumulative backoff (1 s + 2 s, with jitter),
+/// which is the practical ceiling worth paying in a unit test — `retries
+/// = 3` would push to ~7 s.
+///
+/// Acceptance for #295: "Test: retry budget exhausted → error returned".
+#[tokio::test]
+async fn test_single_request_attempts_cap_at_retries_plus_one() {
+    let mock_body = serde_json::json!({"error": "bad gateway"});
+    let (mock_port, attempts) = start_status_mock_upstream(502, vec![], mock_body.clone());
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            special_routes = [
+                {{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }},
+            ]
+
+            [routing.solo_retry_two]
+            special_route = "openai_v1_chat_completions"
+            strategy = {{ type = "request", provider = "mock", model = "gpt-5-mini", retries = 2 }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = http_client()
+        .post(gw.url("/v1/gateway/openai/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"model": "solo_retry_two", "messages": []}"#)
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 503);
+    let body: serde_json::Value = resp.json().await.expect("envelope body must be JSON");
+    let requests = body["error"]["requests"]
+        .as_array()
+        .expect("error.requests array");
+    assert_eq!(
+        requests.len(),
+        3,
+        "retries = 2 must yield 3 entries (initial + 2 retries)",
+    );
+    for entry in requests {
+        assert_eq!(entry["provider"], "mock");
+        assert_eq!(entry["status_code"], 502);
+    }
+    assert_eq!(
+        attempts.load(std::sync::atomic::Ordering::Relaxed),
+        3,
+        "retries = 2 must run exactly 3 upstream calls (initial + 2 retries) — not more",
+    );
+}
+
 /// Routing entry with `timeout_ms` shorter than the slowest target's wall
 /// clock. The walker pushes each completed leg's `RequestEntry` into the
 /// shared partial buffer as it goes; when the outer `tokio::time::timeout`
