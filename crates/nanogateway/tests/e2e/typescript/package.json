@@ -6,8 +6,8 @@
   "type": "module",
   "description": "SDK dependencies for the nanogateway e2e TypeScript test scripts.",
   "dependencies": {
-    "@langchain/core": "^0.3.0",
-    "@langchain/openai": "^0.4.0"
+    "@langchain/core": "^1.1.48",
+    "@langchain/openai": "^1.4.7"
   },
   "devDependencies": {
     "tsx": "^4.19.0",
