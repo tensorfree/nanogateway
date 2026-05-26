@@ -1,4 +1,4 @@
-#![expect(clippy::expect_used, clippy::print_stderr)]
+#![expect(clippy::expect_used)]
 #![expect(
     clippy::disallowed_methods,
     reason = "integration test reads live `NANOGATEWAY_VALKEY_URL` to find the test Valkey instance"
@@ -18,8 +18,7 @@
 //! 5. `force_consume` honours the stale-clock branch identically (allowed to
 //!    overdraw, last_window_index preserved).
 //!
-//! Skipped when `NANOGATEWAY_VALKEY_URL` is unset so `cargo test` stays
-//! green in environments without a Valkey instance — same convention the
+//! Panics when `NANOGATEWAY_VALKEY_URL` is unset — same convention the
 //! gateway crate's e2e tests use (see
 //! `crates/nanogateway/tests/e2e/helpers.rs::valkey_url`). Each test runs on
 //! its own logical database to keep parallel `cargo test` runs isolated.
@@ -38,9 +37,15 @@ const DB_RECOVERY_AFTER_STALE: u8 = 13;
 const DB_MIXED_BATCH: u8 = 14;
 const DB_FORCE_CONSUME_STALE: u8 = 15;
 
-fn valkey_base_url() -> Option<String> {
-    let url = std::env::var("NANOGATEWAY_VALKEY_URL").ok()?;
-    if url.is_empty() { None } else { Some(url) }
+fn valkey_base_url() -> String {
+    let url = std::env::var("NANOGATEWAY_VALKEY_URL").unwrap_or_default();
+    assert!(
+        !url.is_empty(),
+        "NANOGATEWAY_VALKEY_URL must be set for valkey clock-skew tests \
+         (e.g. `docker compose up valkey -d` then \
+         NANOGATEWAY_VALKEY_URL=redis://localhost:6379)",
+    );
+    url
 }
 
 fn url_with_db(base: &str, db: u8) -> String {
@@ -122,21 +127,18 @@ fn request(key: &str, requested: u64, now_idx: i64) -> ConsumeRequest {
 }
 
 /// Pulls `NANOGATEWAY_VALKEY_URL` from the env and pins this test to `db`.
-/// Returns `None` when the env var is unset so the caller can skip cleanly.
-async fn setup(db: u8) -> Option<(ValkeyBackend, redis::aio::MultiplexedConnection, String)> {
-    let url = url_with_db(&valkey_base_url()?, db);
+/// Panics when the env var is unset.
+async fn setup(db: u8) -> (ValkeyBackend, redis::aio::MultiplexedConnection, String) {
+    let url = url_with_db(&valkey_base_url(), db);
     let mut raw = open_raw(&url).await;
     flushdb(&mut raw).await;
     let backend = connect(&url).await;
-    Some((backend, raw, url))
+    (backend, raw, url)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn monotonic_refill_baseline() {
-    let Some((backend, mut raw, _url)) = setup(DB_MONOTONIC_BASELINE).await else {
-        eprintln!("skipping: NANOGATEWAY_VALKEY_URL unset");
-        return;
-    };
+    let (backend, mut raw, _url) = setup(DB_MONOTONIC_BASELINE).await;
     let key = "rl_test:monotonic";
     // Seed a depleted bucket at window N. The next call at N+1 must refill
     // by exactly `refill_rate = 5` and then debit 1.
@@ -169,10 +171,7 @@ async fn monotonic_refill_baseline() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stale_clock_skips_refill_and_keeps_last_idx() {
-    let Some((backend, mut raw, _url)) = setup(DB_STALE_SKIPS_REFILL).await else {
-        eprintln!("skipping: NANOGATEWAY_VALKEY_URL unset");
-        return;
-    };
+    let (backend, mut raw, _url) = setup(DB_STALE_SKIPS_REFILL).await;
     let key = "rl_test:stale";
     // Stored last_window_index = 100; we'll call with now_idx = 99 (the
     // slow-gateway scenario). Existing balance is 5 — peer has already
@@ -206,10 +205,7 @@ async fn stale_clock_skips_refill_and_keeps_last_idx() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn recovery_after_stale_advances_normally() {
-    let Some((backend, mut raw, _url)) = setup(DB_RECOVERY_AFTER_STALE).await else {
-        eprintln!("skipping: NANOGATEWAY_VALKEY_URL unset");
-        return;
-    };
+    let (backend, mut raw, _url) = setup(DB_RECOVERY_AFTER_STALE).await;
     let key = "rl_test:recovery";
     seed_bucket(&mut raw, key, 3, 100).await;
 
@@ -247,10 +243,7 @@ async fn recovery_after_stale_advances_normally() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn mixed_batch_one_stale_one_fresh() {
-    let Some((backend, mut raw, _url)) = setup(DB_MIXED_BATCH).await else {
-        eprintln!("skipping: NANOGATEWAY_VALKEY_URL unset");
-        return;
-    };
+    let (backend, mut raw, _url) = setup(DB_MIXED_BATCH).await;
     let stale_key = "rl_test:mixed:stale";
     let fresh_key = "rl_test:mixed:fresh";
     seed_bucket(&mut raw, stale_key, 7, 100).await;
@@ -287,10 +280,7 @@ async fn mixed_batch_one_stale_one_fresh() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn force_consume_stale_overdraws_balance_preserves_index() {
-    let Some((backend, mut raw, _url)) = setup(DB_FORCE_CONSUME_STALE).await else {
-        eprintln!("skipping: NANOGATEWAY_VALKEY_URL unset");
-        return;
-    };
+    let (backend, mut raw, _url) = setup(DB_FORCE_CONSUME_STALE).await;
     let key = "rl_test:force_stale";
     // Tiny balance, large debit: force_consume goes negative.
     seed_bucket(&mut raw, key, 2, 100).await;
