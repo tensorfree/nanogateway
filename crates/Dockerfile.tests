@@ -68,6 +68,13 @@ RUN cd /opt/e2e-typescript \
 # leaves a stub on PATH that fails to exec with `Exec format error`.
 RUN npm install -g --no-audit --no-fund @anthropic-ai/claude-code
 
+# Codex CLI — required by `e2e/codex_cli.rs`, which spawns `codex exec`
+# against the gateway with `openai_base_url` set in a tempdir
+# `config.toml`. Installed globally so `codex` resolves on `PATH` from any
+# cwd. Not version-pinned (yet) — pin to a specific tag here if the CLI's
+# `exec`-mode flags or output ever change in a way that breaks the test.
+RUN npm install -g --no-audit --no-fund @openai/codex
+
 FROM base AS builder
 
 WORKDIR /app

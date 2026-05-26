@@ -4,6 +4,7 @@
 mod auth;
 mod cache;
 mod claude_code;
+mod codex_cli;
 mod credentials;
 mod docker_image;
 mod helpers;
