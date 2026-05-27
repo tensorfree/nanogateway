@@ -28,9 +28,11 @@ class TestConfig:
       env (`OPENAI_API_KEY`, ADC, etc.). `api_key` is a placeholder the
       gateway ignores.
     - `'dynamic'`: the operator wired the provider with a `dynamic::`
-      credential source (see #222). `api_key` is the real provider
-      secret; SDKs send it as their normal auth header and the gateway
-      forwards it via the `nanogateway-dynamic-*` mapping.
+      credential source. `api_key` is the real provider secret; clients
+      forward it in a `nanogateway-dynamic-api_key` inbound header,
+      which the gateway substitutes into the configured upstream
+      credential header (e.g., `Authorization: Bearer ...` for OpenAI,
+      `x-api-key: ...` for Anthropic).
     - `'gateway-auth'`: gateway has `auth.required = true`. `api_key`
       is a gateway-issued bearer provisioned via `POST /v1/api_keys`.
     """

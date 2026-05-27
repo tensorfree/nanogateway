@@ -20,10 +20,12 @@
 //                    (`OPENAI_API_KEY`, etc.); `apiKey` is a placeholder
 //                    the gateway ignores.
 //   - 'dynamic'      operator wired the provider with a `dynamic::`
-//                    credential source (see #222); `apiKey` is the real
-//                    provider secret, sent as the SDK's normal auth
-//                    header and forwarded by the gateway via the
-//                    `nanogateway-dynamic-*` mapping.
+//                    credential source; `apiKey` is the real provider
+//                    secret. Clients forward it in a
+//                    `nanogateway-dynamic-api_key` inbound header,
+//                    which the gateway substitutes into the configured
+//                    upstream credential header (e.g. `Authorization`
+//                    for OpenAI, `x-api-key` for Anthropic).
 //   - 'gateway-auth' gateway has `auth.required = true`; `apiKey` is a
 //                    gateway-issued bearer provisioned via
 //                    `POST /v1/api_keys`.

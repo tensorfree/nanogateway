@@ -83,18 +83,17 @@ async fn test_google_ai_studio_stream_generate_content_returns_tokyo() {
 // =============================================================================
 //
 // Drives the `google_ai_studio_generate_simple` Python smoke through
-// the matrix helper in `sdk_matrix.rs`. Three of the four cells are
-// wired: `builtin`, `builtin+stream`, and `gateway-auth`. The fourth
-// (`dynamic`) waits for #222 (the `dynamic::` credential source) —
-// `AuthMode::Dynamic` panics in the helper until that and
-// `proxy-dynamic.toml` land.
+// the matrix helper in `sdk_matrix.rs`.
 //
 // The `google-genai` AI Studio client sends its api key via
 // `x-goog-api-key`; the gateway strips that header and re-signs with
 // its own `GEMINI_API_KEY` on the upstream hop. The smoke also
 // injects `Authorization: Bearer <api_key>` so the gateway-auth cell's
 // workspace-bearer check passes (the builtin cell sends the same
-// header; the gateway ignores it when `auth.required = false`).
+// header; the gateway ignores it when `auth.required = false`). For
+// the `dynamic` cell the smoke additionally injects
+// `nanogateway-dynamic-api_key: <api_key>`, which `proxy-dynamic.toml`
+// substitutes into the upstream `x-goog-api-key` header.
 
 fn google_ai_studio_sdk_cell(auth_mode: AuthMode, stream: bool) -> SdkCell<'static> {
     SdkCell {
@@ -130,6 +129,11 @@ async fn test_google_ai_studio_sdk_matrix_builtin_stream() {
 #[tokio::test]
 async fn test_google_ai_studio_sdk_matrix_gateway_auth() {
     run_sdk_cell(google_ai_studio_sdk_cell(AuthMode::GatewayAuth, false)).await;
+}
+
+#[tokio::test]
+async fn test_google_ai_studio_sdk_matrix_dynamic() {
+    run_sdk_cell(google_ai_studio_sdk_cell(AuthMode::Dynamic, false)).await;
 }
 
 #[tokio::test]

@@ -186,10 +186,12 @@ async fn test_gcp_vertex_stream_generate_content_returns_tokyo() {
 /// `gemini-2.5-flash` so the matched
 /// `gcp_vertex_v1_models_generate_content` route exercises the
 /// `region_capture_group` hostname rewrite rather than the `global`
-/// shortcut. `gateway-auth` and `dynamic` cells are follow-ups: the
-/// `google-genai` Vertex client signs every request with an ADC bearer
-/// that collides with the workspace bearer, and `AuthMode::Dynamic`
-/// blocks on #222.
+/// shortcut. `gateway-auth` and `dynamic` cells are intentionally
+/// omitted: the `google-genai` Vertex client signs every request with
+/// an ADC bearer that collides with the workspace bearer, and the
+/// gateway explicitly rejects the `dynamic::` credential source for
+/// GCP (ADC needs token refresh, which can't be expressed as a single
+/// inbound header).
 fn vertex_sdk_cell(stream: bool) -> SdkCell<'static> {
     SdkCell {
         language: Language::Python,

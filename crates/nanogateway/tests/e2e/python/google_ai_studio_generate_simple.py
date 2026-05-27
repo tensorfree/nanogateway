@@ -41,11 +41,20 @@ class Client:
 
     def setup(self, cfg: TestConfig) -> None:
         self._cfg = cfg
+        # The `Authorization: Bearer ...` header is what the gateway's
+        # auth middleware checks in the gateway-auth cell; in builtin
+        # mode the gateway ignores it. The dynamic cell additionally
+        # sends `nanogateway-dynamic-api_key: <api_key>` so the gateway
+        # substitutes that value into the upstream `x-goog-api-key`
+        # header per `proxy-dynamic.toml`.
+        headers: dict[str, str] = {"Authorization": f"Bearer {cfg.api_key}"}
+        if cfg.auth_mode == "dynamic":
+            headers["nanogateway-dynamic-api_key"] = cfg.api_key
         self._client = genai.Client(
             api_key=cfg.api_key,
             http_options=HttpOptions(
                 base_url=cfg.base_url,
-                headers={"Authorization": f"Bearer {cfg.api_key}"},
+                headers=headers,
             ),
         )
 

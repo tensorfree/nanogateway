@@ -1,0 +1,23 @@
+# `dynamic` cell of the F1 SDK matrix.
+#
+# Switches the credentials of the providers that support per-request
+# secret injection to read from the `nanogateway-dynamic-api_key`
+# inbound header rather than from a startup env var. Provider
+# definitions still come from
+# `crates/nanogateway-config/builtin/defaults.toml` — this file only
+# overrides the `credential` field for each listed provider; hostname,
+# `special_routes`, etc. are inherited.
+#
+# AWS Bedrock and GCP Vertex are intentionally omitted — both
+# explicitly reject the `dynamic::` source at startup since their auth
+# schemes (SigV4 needs two secrets; ADC needs token refresh) can't be
+# expressed as a single inbound header.
+
+[providers.anthropic]
+credential = { type = "header", source = "dynamic::api_key", header = "x-api-key" }
+
+[providers.openai]
+credential = { type = "bearer", source = "dynamic::api_key" }
+
+[providers.google_ai_studio]
+credential = { type = "header", source = "dynamic::api_key", header = "x-goog-api-key" }
