@@ -383,3 +383,98 @@ async fn test_routing_fallback_advances_past_non_retryable_4xx() {
          incorrectly aborted the whole chain. body = {body}",
     );
 }
+
+// =============================================================================
+// Timeout behavior (#296)
+// =============================================================================
+//
+// Only the *entry-level* timeout (`[routing.foo].timeout_ms`) is wired into
+// the strategy walker today (`strategy.rs` wraps the whole walk in
+// `tokio::time::timeout`). Per-attempt timeout fields exist in the config
+// (`RequestStrategy.timeouts.nonstreaming.total_ms`,
+// `RequestStrategy.timeouts.streaming.{ttft_ms, total_ms}`) but no consumer
+// reads them — see `grep timeouts crates/nanogateway/src`. The test below
+// pins the entry-level retry-bounding behavior; "timeout fires + 504
+// envelope shape" is already covered by
+// `upstream_errors::test_routing_entry_timeout_returns_504_envelope_with_partial_requests`,
+// and per-attempt timeout coverage is blocked on the feature being
+// implemented (called out in the issue thread).
+
+/// Retries respect the entry-level timeout boundary: configuring a big
+/// `retries` value does NOT let the walk run past `timeout_ms`. With
+/// `retries = 10`, `max_delay_s = 1.0` (the validator's floor — so each
+/// retry sleeps in `[1s, 2s]`), and a 1.5s entry timeout, the walker
+/// can complete at most ~2 attempts before the timeout interrupts a
+/// backoff sleep. Without the entry-level timeout the walker would
+/// burn the full retry budget — at minimum 1s × 10 ≈ 10s — so capping
+/// the envelope's `requests` length at 3 cleanly proves the boundary
+/// is enforced.
+#[tokio::test]
+async fn test_routing_entry_timeout_bounds_retry_walk() {
+    // Always-failing mock (no delay): each attempt completes fast, so
+    // wall-clock time across retries is dominated by the 1s+ backoff
+    // sleep, which is what the entry timeout interrupts.
+    let mock_port = start_flaky_mock_upstream(500, usize::MAX);
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.flaky_mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            special_routes = [
+                {{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }},
+            ]
+
+            [routing.bounded_route]
+            special_route = "openai_v1_chat_completions"
+            timeout_ms = 1500
+            strategy = {{ type = "request", provider = "flaky_mock", model = "gpt-test", retries = 10, max_delay_s = 1.0 }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let started = std::time::Instant::now();
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/gateway/openai/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"model": "bounded_route", "messages": []}"#)
+        .send()
+        .await
+        .expect("request failed");
+    let elapsed = started.elapsed();
+
+    assert_eq!(resp.status(), 504);
+    // Walker must yield well before the configured retry budget would
+    // have completed (10 retries × 1s minimum backoff ≈ 10s+). 3s is a
+    // generous ceiling that still fails noisily if the entry timeout
+    // doesn't fire.
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "timeout must interrupt the retry walk; elapsed={elapsed:?}",
+    );
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    let requests = body["error"]["requests"]
+        .as_array()
+        .expect("`error.requests` array");
+    // With `retries = 10` configured and a 1.5s entry timeout, the
+    // walker can land at most ~2 completed attempts before the timeout
+    // interrupts the next backoff sleep. Asserting < retries+1 = 11
+    // would be loose; <= 3 keeps the test sharp while leaving room for
+    // CI scheduling jitter.
+    assert!(
+        requests.len() <= 3,
+        "entry timeout should cap the retry walk well below the configured `retries = 10`; \
+         observed {} entries, body = {body}",
+        requests.len(),
+    );
+    assert!(
+        !requests.is_empty(),
+        "at least one attempt should have completed before the timeout interrupted: {body}",
+    );
+}
