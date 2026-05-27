@@ -20,6 +20,13 @@ const T0_PREFIX: &str = "t0";
 pub const PUBLIC_ID_LENGTH: usize = 12;
 const LONG_KEY_LENGTH: usize = 48;
 
+/// Leading marker that uniquely identifies a TensorZero-issued API key.
+///
+/// Exposed so the gateway's outbound-header safety net (and the inbound
+/// foot-gun check in [`crate::middleware`]) can cheaply detect a key
+/// without running the full `TensorZeroApiKey::parse` SHA pass.
+pub const KEY_PREFIX: &str = "sk-t0-";
+
 /// Securely generates a fresh API key
 /// The `crate::postgres::create_key` function will use this to generate a fresh API key and insert it into the database.
 pub(crate) fn secure_fresh_api_key() -> SecretString {
@@ -28,6 +35,7 @@ pub(crate) fn secure_fresh_api_key() -> SecretString {
     let short_key = Alphanumeric.sample_string(&mut rng, PUBLIC_ID_LENGTH);
     let long_key = Alphanumeric.sample_string(&mut rng, LONG_KEY_LENGTH);
     let key = format!("{SK_PREFIX}-{T0_PREFIX}-{short_key}-{long_key}");
+    debug_assert!(key.starts_with(KEY_PREFIX));
     SecretString::from(key)
 }
 
