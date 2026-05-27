@@ -315,3 +315,71 @@ async fn test_routing_no_retry_on_non_retryable_4xx() {
     // the upstream 4xx verbatim. Forward-the-4xx would be a separate
     // policy decision and not what `AllWrapped` currently does.
 }
+
+/// Companion to `test_routing_no_retry_on_non_retryable_4xx`: the
+/// fallback walker *must* still advance to the next leg when the first
+/// returns a 400. The retry-loop short-circuit is intentionally local —
+/// a 400 from provider A says nothing about whether provider B will
+/// also reject the request, so the chain keeps trying.
+///
+/// Config: a `fallback` strategy with two legs. The first leg points at
+/// a flaky mock that always returns 400 (`fail_count = usize::MAX`).
+/// The second leg points at a clean echo mock that always 200s. A
+/// missing fallback advance (e.g. if the leaf-level short-circuit
+/// leaked into the walker) would surface as a 503 envelope; the
+/// expected behavior is a 200 with the second leg's echo body.
+#[tokio::test]
+async fn test_routing_fallback_advances_past_non_retryable_4xx() {
+    let bad_port = start_flaky_mock_upstream(400, usize::MAX);
+    let good_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.bad_mock]
+            hostname = "127.0.0.1:{bad_port}"
+            use_tls = false
+            special_routes = [
+                {{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }},
+            ]
+
+            [providers.good_mock]
+            hostname = "127.0.0.1:{good_port}"
+            use_tls = false
+            special_routes = [
+                {{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }},
+            ]
+
+            [routing.chain]
+            special_route = "openai_v1_chat_completions"
+            strategy = {{ type = "fallback", targets = [
+                {{ type = "request", provider = "bad_mock",  model = "bad-model"  }},
+                {{ type = "request", provider = "good_mock", model = "good-model" }},
+            ] }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/gateway/openai/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"model": "chain", "messages": []}"#)
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(
+        body,
+        serde_json::json!({"model": "good-model", "messages": []}),
+        "fallback walker must advance past the bad_mock's 400 to good_mock; \
+         a 503 envelope here would mean the leaf-level no-retry short-circuit \
+         incorrectly aborted the whole chain. body = {body}",
+    );
+}

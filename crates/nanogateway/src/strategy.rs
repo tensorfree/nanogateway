@@ -881,20 +881,24 @@ mod tests {
         assert!(is_retryable_status(None));
         // 429 specifically: retry (transient rate limit).
         assert!(is_retryable_status(Some(429)));
-        // 5xx server errors: retry.
+        // 5xx server errors: retry. Includes the 500 / 599 boundaries.
         for code in [500, 502, 503, 504, 599] {
             assert!(is_retryable_status(Some(code)), "expected {code} retryable");
         }
         // Other 4xx: do not retry — the request itself is malformed /
         // unauthorized / missing, and a second attempt won't change that.
-        for code in [400, 401, 403, 404, 422, 428] {
+        // Includes the 400 / 499 boundaries.
+        for code in [400, 401, 403, 404, 422, 428, 499] {
             assert!(
                 !is_retryable_status(Some(code)),
                 "expected {code} non-retryable"
             );
         }
         // 3xx isn't expected (reqwest follows redirects) but treat as
-        // non-retryable for safety.
+        // non-retryable for safety. 600+ is not a real HTTP status; pin
+        // the upper boundary so the `500..600` range expression stays
+        // exclusive.
         assert!(!is_retryable_status(Some(301)));
+        assert!(!is_retryable_status(Some(600)));
     }
 }

@@ -372,8 +372,8 @@ pub fn start_mock_upstream() -> u16 {
 }
 
 /// Starts a mock upstream whose `POST /v1/chat/completions` handler
-/// returns a configured failure status for the first `fail_count`
-/// requests, then echoes the body with 200 for every subsequent request.
+/// returns `fail_status` for the first `fail_count` requests, then
+/// echoes the request body with 200 for every subsequent request.
 ///
 /// Used to exercise the retry loop in `Strategy::Request`: a test sets
 /// `retries = N` on the routing entry and points the target at a flaky
@@ -384,24 +384,20 @@ pub fn start_flaky_mock_upstream(fail_status: u16, fail_count: usize) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind flaky mock");
     let port = listener.local_addr().expect("local addr").port();
 
-    let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(fail_count));
+    // Count requests served so we can fail the first `fail_count` and pass
+    // everything after. `fetch_add(1)` returns the *prior* value, so the
+    // first request reads 0, second reads 1, etc. — clean off-by-one-free
+    // comparison against `fail_count`. Unbounded growth doesn't matter:
+    // tests are short-lived and a `usize` won't roll over.
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let fail_status_code =
         axum::http::StatusCode::from_u16(fail_status).expect("valid fail_status");
 
     let chat_handler = post(move |Json(body): Json<serde_json::Value>| {
-        let remaining = Arc::clone(&remaining);
+        let seen = Arc::clone(&seen);
         async move {
-            // `fetch_sub` saturates at 0 so the failure budget is never
-            // negative even under burst load. Returns the *previous*
-            // value, so a positive read means we still owe a failure.
-            let prior = remaining
-                .fetch_update(
-                    std::sync::atomic::Ordering::Relaxed,
-                    std::sync::atomic::Ordering::Relaxed,
-                    |n| Some(n.saturating_sub(1)),
-                )
-                .expect("update never returns None");
-            if prior > 0 {
+            let prior = seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if prior < fail_count {
                 (
                     fail_status_code,
                     Json(serde_json::json!({"error": {"message": "flaky mock failure", "code": fail_status}})),
