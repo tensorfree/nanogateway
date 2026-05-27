@@ -284,6 +284,9 @@ async fn execute_request_leaf(
 /// - `None` (network/DNS/TLS/mid-stream read failure) → retry. The leg
 ///   never reached an upstream response, so the failure could be
 ///   transient.
+/// - `Some(408)` → retry. The upstream says we took too long to send
+///   the request; the next attempt may complete inside its budget.
+///   OpenAI's, Cloudflare's, and most other SDKs treat 408 as retryable.
 /// - `Some(429)` → retry. Rate limits are transient by definition.
 /// - `Some(5xx)` → retry. Server-side errors that may resolve on a
 ///   second try.
@@ -299,7 +302,7 @@ async fn execute_request_leaf(
 fn is_retryable_status(status_code: Option<u16>) -> bool {
     match status_code {
         None => true,
-        Some(429) => true,
+        Some(408 | 429) => true,
         Some(code) if (500..600).contains(&code) => true,
         Some(_) => false,
     }
@@ -879,7 +882,10 @@ mod tests {
     fn is_retryable_status_classifies_each_class() {
         // Network / pre-response failures: retry.
         assert!(is_retryable_status(None));
-        // 429 specifically: retry (transient rate limit).
+        // 408 Request Timeout: retry (transient — the upstream says we
+        // took too long, next attempt may complete in budget).
+        assert!(is_retryable_status(Some(408)));
+        // 429 Too Many Requests: retry (transient rate limit).
         assert!(is_retryable_status(Some(429)));
         // 5xx server errors: retry. Includes the 500 / 599 boundaries.
         for code in [500, 502, 503, 504, 599] {
