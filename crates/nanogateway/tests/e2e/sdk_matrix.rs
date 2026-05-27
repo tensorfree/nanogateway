@@ -61,6 +61,20 @@ impl AuthMode {
             AuthMode::GatewayAuth => "gateway-auth",
         }
     }
+
+    /// Snake-case label for building test/trial names — distinct from
+    /// [`as_env`](Self::as_env)'s hyphenated `NANOGATEWAY_AUTH_MODE` wire form.
+    // Only the `sdk_tests` binary names cells, so this is dead in the `e2e`
+    // binary that also compiles this source. `#[expect]` can't express "dead in
+    // one binary, live in another" (unfulfilled in `sdk_tests`), so `#[allow]`.
+    #[allow(dead_code)]
+    pub fn name(self) -> &'static str {
+        match self {
+            AuthMode::Builtin => "builtin",
+            AuthMode::GatewayAuth => "gateway_auth",
+            AuthMode::Dynamic => "dynamic",
+        }
+    }
 }
 
 /// Which runtime owns the client module — picks the runner binary
@@ -69,6 +83,14 @@ impl AuthMode {
 #[derive(Clone, Copy, Debug)]
 pub enum Language {
     Python,
+    // The TypeScript runner is currently constructed only by the SDK-matrix
+    // cells in the `sdk_tests` binary, which shares this source via `#[path]`.
+    // The `e2e` binary that also compiles this file constructs only `Python`
+    // (its remaining matrix providers are Python-only), so the variant reads
+    // as dead there. `#[expect(dead_code)]` can't express "dead in one binary,
+    // live in another" — it would be reported unfulfilled in `sdk_tests` —
+    // so `#[allow]` is the correct lever.
+    #[allow(dead_code)]
     TypeScript,
 }
 
@@ -106,7 +128,9 @@ impl Language {
         }
     }
 
-    fn label(self) -> &'static str {
+    /// Snake-case label naming the runtime; used for runner diagnostics and
+    /// for building test/trial names.
+    pub fn name(self) -> &'static str {
         match self {
             Language::Python => "python",
             Language::TypeScript => "typescript",
@@ -382,7 +406,7 @@ pub async fn run_sdk_cell(case: SdkCell<'_>) {
     let base_url = gateway.url(case.gateway_subpath);
 
     let client_module = case.client_module.to_owned();
-    let label = case.language.label();
+    let label = case.language.name();
     let cwd = case.language.cwd();
     let mut cmd = case.language.runner_command(&client_module);
     cmd.current_dir(&cwd)

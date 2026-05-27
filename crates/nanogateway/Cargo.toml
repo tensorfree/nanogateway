@@ -65,6 +65,8 @@ aws-sdk-bedrockruntime = { version = "1", default-features = false, features = [
 # `OtlpTestCollector` module + `opentelemetry-proto` types are visible only
 # under that feature.
 nanogateway-otel = { path = "../nanogateway-otel", features = ["e2e_tests"] }
+# Custom test harness for the `sdk_tests` binary (see `[[test]]` below).
+libtest-mimic = { workspace = true }
 opentelemetry = { workspace = true }
 opentelemetry-proto = { workspace = true }
 opentelemetry_sdk = { workspace = true }
@@ -76,6 +78,15 @@ prost = { workspace = true }
 redis = { workspace = true }
 tempfile = { workspace = true }
 tokio-stream = { workspace = true }
+
+# The SDK matrix runs through a custom `libtest-mimic` harness that builds
+# `Trial`s programmatically from a permutation table, so it needs its own
+# `harness = false` test binary distinct from the default-harness `e2e` target
+# (which stays auto-discovered from `tests/e2e/main.rs`).
+[[test]]
+name = "sdk_tests"
+path = "tests/sdk_tests/main.rs"
+harness = false
 
 [features]
 # Cascades into `nanogateway-otel/e2e_tests`, which gates the in-process

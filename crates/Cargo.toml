@@ -79,6 +79,9 @@ serde_json = "1"
 socket2 = { version = "0.5", features = ["all"] }
 tempfile = "3"
 proptest = "1"
+# Custom test harness for the `sdk_tests` e2e binary: builds `Trial`s
+# programmatically from the SDK matrix table. nextest-compatible.
+libtest-mimic = "0.8"
 futures-util = "0.3"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
