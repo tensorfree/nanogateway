@@ -49,6 +49,13 @@
 //! the OpenAI wire format. In CI the gateway routes outbound provider
 //! calls through the caching MITM proxy via `NANOGATEWAY_E2E_PROXY`,
 //! which is already plumbed by `helpers::nanogateway_bin`.
+//!
+//! The chat-completion / messages / generate-content cases live here in
+//! `mod.rs`; the embeddings cases live in the [`embeddings`] submodule
+//! so each operation kind has a single, scannable home rather than this
+//! file growing per-operation.
+
+mod embeddings;
 
 use super::helpers::{start_gateway, write_config};
 use nanogateway_otel::test_collector::OtlpTestCollector;
