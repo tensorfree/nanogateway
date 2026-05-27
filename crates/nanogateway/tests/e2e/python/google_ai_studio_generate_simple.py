@@ -3,17 +3,27 @@
 Driven by `python -m _harness.runner google_ai_studio_generate_simple`.
 The runner passes the gateway base URL via `NANOGATEWAY_BASE_URL`, the
 model id via `NANOGATEWAY_MODEL`, and the api key (a placeholder in
-builtin / the gateway-issued workspace bearer in gateway-auth) via
-`NANOGATEWAY_API_KEY`.
+builtin / a gateway-issued workspace bearer in gateway-auth / the real
+Gemini key in dynamic) via `NANOGATEWAY_API_KEY`.
 
 Uses the `google-genai` SDK in AI Studio mode (no `vertexai=True`).
-The SDK natively sends the api key as `x-goog-api-key` — the gateway
-strips that and re-signs with its own `GEMINI_API_KEY` env on the
-upstream hop. The `gateway-auth` cell additionally needs an
-`Authorization: Bearer <workspace-key>` header so the gateway's auth
-middleware accepts the request; we inject that via
-`HttpOptions(headers=...)`. Builtin mode also injects the bearer for
-symmetry — the gateway ignores it when `auth.required = false`.
+The SDK natively sends the api key as `x-goog-api-key`. Auth-mode
+behavior:
+
+- `builtin`: gateway resolves `x-goog-api-key` from its own
+  `GEMINI_API_KEY` env; the SDK's outbound key is ignored. We still
+  send `Authorization: Bearer <placeholder>` for header-shape parity
+  with the gateway-auth cell.
+- `gateway-auth`: the gateway's auth middleware checks
+  `Authorization: Bearer <workspace-key>` — injected via
+  `HttpOptions(headers=...)`.
+- `dynamic`: the gateway resolves `x-goog-api-key` from the inbound
+  `nanogateway-dynamic-gemini_api_key` header. The client self-supplies
+  the real Gemini key via that header and intentionally passes a fake
+  `api_key` to the SDK so the outbound `x-goog-api-key` is a
+  known-bad value — if the gateway's dynamic override regresses and
+  the SDK's header reaches upstream, the upstream returns 401 and the
+  test fails loudly rather than passing via a silent env-fallback.
 """
 
 from collections.abc import Iterator
@@ -41,12 +51,20 @@ class Client:
 
     def setup(self, cfg: TestConfig) -> None:
         self._cfg = cfg
+        if cfg.auth_mode == "dynamic":
+            # Send the real key only via the dynamic header; pass a fake
+            # `api_key` to the SDK so the outbound `x-goog-api-key` is a
+            # known-bad value. The gateway's dynamic resolution must
+            # replace it; if it doesn't, upstream returns 401 — better
+            # than silently passing via an env-var fallback.
+            headers = {"nanogateway-dynamic-gemini_api_key": cfg.api_key}
+            sdk_api_key = "fake-not-a-real-gemini-key"
+        else:
+            headers = {"Authorization": f"Bearer {cfg.api_key}"}
+            sdk_api_key = cfg.api_key
         self._client = genai.Client(
-            api_key=cfg.api_key,
-            http_options=HttpOptions(
-                base_url=cfg.base_url,
-                headers={"Authorization": f"Bearer {cfg.api_key}"},
-            ),
+            api_key=sdk_api_key,
+            http_options=HttpOptions(base_url=cfg.base_url, headers=headers),
         )
 
     def send_request(self, prompt: str) -> str:

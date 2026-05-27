@@ -213,6 +213,7 @@ fn vertex_sdk_cell(stream: bool) -> SdkCell<'static> {
                 "What is the capital of Japan? Reply in one word.",
             ),
         ],
+        dynamic_credential_env: None,
         assert_substring: "Tokyo",
     }
 }

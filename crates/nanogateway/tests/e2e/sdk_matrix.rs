@@ -8,19 +8,13 @@
 //! stream)`. [`run_sdk_cell`] picks the right per-cell config from
 //! `tests/e2e/configs/proxy-*.toml`, provisions any cell-specific
 //! credentials (a gateway-issued workspace key for the gateway-auth
+//! cell, or the per-cell `dynamic_credential_env` value for the dynamic
 //! cell), then spawns the language-specific runner
 //! (`python -m _harness.runner` or `npx tsx _harness/runner.ts`) with
 //! the env contract the runner expects. The captured stdout is asserted
 //! to contain the per-test substring (typically "Tokyo"); a non-zero
 //! exit dumps both the runner streams and the gateway logs so the
 //! failure mode is visible.
-//!
-//! The `dynamic` cell is intentionally not yet wired — `AuthMode::Dynamic`
-//! panics. That branch fills in once #222 (the `dynamic::` credential
-//! source) is merged and the matching `proxy-dynamic.toml` lands. Until
-//! then the helper covers the `builtin`, `builtin+stream`, and
-//! `gateway-auth` cells for both
-//! languages.
 //!
 //! `otel_exact_match.rs` keeps its own runner-spawn machinery for now
 //! (its OTLP collector + canonical span tree logic is unique to that
@@ -47,13 +41,11 @@ pub enum AuthMode {
     /// Gateway resolves credentials from its own env (`OPENAI_API_KEY`,
     /// ADC, etc.); client sends a placeholder bearer the gateway ignores.
     Builtin,
-    /// Per-request secrets via the `dynamic::` credential source.
-    ///
-    /// The credential source isn't wired into the gateway yet — this
-    /// arm panics rather than silently no-op-ing. Cell tests that
-    /// target this lane should be `#[ignore]`d in the meantime; the
-    /// panic surfaces if the `#[ignore]` is removed before the source
-    /// lands.
+    /// Per-request secrets via the `dynamic::` credential source. The
+    /// client supplies the real provider key on every request via the
+    /// `nanogateway-dynamic-<name>` header; the matrix helper feeds it
+    /// into the runner subprocess as `NANOGATEWAY_API_KEY`, sourced
+    /// from each cell's [`SdkCell::dynamic_credential_env`].
     Dynamic,
     /// `auth.required = true`; client sends a gateway-issued bearer
     /// provisioned via `POST /v1/api_keys`.
@@ -158,6 +150,13 @@ pub struct SdkCell<'a> {
     /// gateway). Use for test-side knobs the SDK reads to parameterize
     /// one shared client across multiple cells (e.g. `GCP_VERTEX_REGION`).
     pub client_extra_env: &'a [(&'a str, &'a str)],
+    /// Env var holding the real per-tenant provider key the client
+    /// should self-supply in the `dynamic` cell via the
+    /// `nanogateway-dynamic-<name>` header. The matrix helper sets
+    /// `NANOGATEWAY_API_KEY` to its value so `cfg.api_key` in the
+    /// runner reflects what the client must send. Ignored for
+    /// `AuthMode::Builtin` and `AuthMode::GatewayAuth`.
+    pub dynamic_credential_env: Option<&'a str>,
     /// Substring the captured runner stdout must contain. Typically
     /// `"Tokyo"` since the smoke prompts all ask for the capital of
     /// Japan; comparison is ASCII-case-insensitive.
@@ -212,36 +211,47 @@ fn collect_provider_env(case: &SdkCell<'_>) -> Vec<(String, String)> {
     out
 }
 
-/// Container for either of the two gateway flavors the helper produces.
-/// `Builtin` reuses the plain [`GatewayProcess`]; `GatewayAuth` carries
-/// the [`AuthGateway`] plus the provisioned workspace bearer the runner
-/// will send.
+/// Container for the three gateway flavors the helper produces.
+/// `Builtin` and `Dynamic` reuse the plain [`GatewayProcess`] (they only
+/// differ in which `proxy-*.toml` is loaded); `GatewayAuth` carries the
+/// [`AuthGateway`] plus the provisioned workspace bearer the runner
+/// sends. `Dynamic` also carries the real per-tenant provider key the
+/// runner forwards as `cfg.api_key` so the client can self-supply it
+/// via the `nanogateway-dynamic-<name>` header.
+#[expect(
+    clippy::enum_variant_names,
+    reason = "`GatewayAuth` names the credential lane (`AuthMode::GatewayAuth`); renaming it would drift from the AuthMode label and the runner's `NANOGATEWAY_AUTH_MODE` value"
+)]
 enum Gateway {
     Builtin(GatewayProcess),
+    Dynamic { gw: GatewayProcess, api_key: String },
     GatewayAuth { gw: AuthGateway, bearer: String },
 }
 
 impl Gateway {
     fn url(&self, path: &str) -> String {
         match self {
-            Gateway::Builtin(gw) => gw.url(path),
+            Gateway::Builtin(gw) | Gateway::Dynamic { gw, .. } => gw.url(path),
             Gateway::GatewayAuth { gw, .. } => gw.proxy_url(path),
         }
     }
 
     /// Bearer the runner should put into `NANOGATEWAY_API_KEY`.
-    /// `builtin` and (later) `dynamic` use the runner's own placeholder
-    /// fallback; `gateway-auth` returns the provisioned workspace key.
+    /// `builtin` returns `None` so the runner falls back to its own
+    /// placeholder; `dynamic` returns the real provider key the client
+    /// must self-supply; `gateway-auth` returns the provisioned
+    /// workspace key.
     fn runner_api_key(&self) -> Option<&str> {
         match self {
             Gateway::Builtin(_) => None,
+            Gateway::Dynamic { api_key, .. } => Some(api_key),
             Gateway::GatewayAuth { bearer, .. } => Some(bearer),
         }
     }
 
     fn captured_output(&self) -> (Vec<String>, Vec<String>) {
         match self {
-            Gateway::Builtin(gw) => gw.captured_output(),
+            Gateway::Builtin(gw) | Gateway::Dynamic { gw, .. } => gw.captured_output(),
             Gateway::GatewayAuth { gw, .. } => gw.captured_output(),
         }
     }
@@ -261,14 +271,31 @@ async fn start_gateway_for_cell(case: &SdkCell<'_>, provider_env: &[(String, Str
             Gateway::Builtin(start_gateway(Some(&path), env_refs))
         }
         AuthMode::Dynamic => {
-            // See module docstring — wait for #222 + proxy-dynamic.toml
-            // before flipping this arm on. Panicking (rather than
-            // silently no-oping) makes a forgotten cell registration
-            // fail loudly.
-            panic!(
-                "AuthMode::Dynamic depends on the `dynamic::` credential source (#222); \
-                 wire this cell after that lands and `proxy-dynamic.toml` exists",
-            );
+            let env_name = case.dynamic_credential_env.unwrap_or_else(|| {
+                panic!(
+                    "AuthMode::Dynamic requires SdkCell::dynamic_credential_env to be set so the \
+                     runner can forward the real per-tenant key into the client",
+                )
+            });
+            let api_key = std::env::var(env_name).unwrap_or_else(|_| {
+                panic!("{env_name} must be set for the dynamic SDK matrix cell")
+            });
+            // Filter the dynamic credential env *out* of the gateway's env so
+            // the per-request `nanogateway-dynamic-<name>` header is the only
+            // path the gateway can use to obtain the upstream credential.
+            // Without this filter, a regression that drops the `dynamic::`
+            // override (e.g. a config-merge bug) would silently fall back to
+            // the builtin `env::<NAME>` source and the test would still pass.
+            let dynamic_env_refs: Vec<(&str, &str)> = env_refs
+                .iter()
+                .filter(|(name, _)| *name != env_name)
+                .copied()
+                .collect();
+            let path = config_path("proxy-dynamic.toml");
+            Gateway::Dynamic {
+                gw: start_gateway(Some(&path), dynamic_env_refs),
+                api_key,
+            }
         }
         AuthMode::GatewayAuth => {
             let path = config_path("proxy-auth-required.toml");

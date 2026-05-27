@@ -78,24 +78,12 @@ async fn test_google_ai_studio_stream_generate_content_returns_tokyo() {
     );
 }
 
-// =============================================================================
-// F1 SDK matrix cells (#273)
-// =============================================================================
-//
-// Drives the `google_ai_studio_generate_simple` Python smoke through
-// the matrix helper in `sdk_matrix.rs`. Three of the four cells are
-// wired: `builtin`, `builtin+stream`, and `gateway-auth`. The fourth
-// (`dynamic`) waits for #222 (the `dynamic::` credential source) —
-// `AuthMode::Dynamic` panics in the helper until that and
-// `proxy-dynamic.toml` land.
-//
-// The `google-genai` AI Studio client sends its api key via
-// `x-goog-api-key`; the gateway strips that header and re-signs with
-// its own `GEMINI_API_KEY` on the upstream hop. The smoke also
-// injects `Authorization: Bearer <api_key>` so the gateway-auth cell's
-// workspace-bearer check passes (the builtin cell sends the same
-// header; the gateway ignores it when `auth.required = false`).
-
+/// F1 SDK matrix cell for `google_ai_studio` (#273). Drives the
+/// `google_ai_studio_generate_simple` Python smoke through the matrix
+/// helper. All four cells (`builtin`, `builtin+stream`, `gateway-auth`,
+/// `dynamic`) are wired: AI Studio's `header`-kind credential composes
+/// cleanly with `dynamic::` so the dynamic cell self-supplies the
+/// `x-goog-api-key` via `nanogateway-dynamic-gemini_api_key`.
 fn google_ai_studio_sdk_cell(auth_mode: AuthMode, stream: bool) -> SdkCell<'static> {
     SdkCell {
         language: Language::Python,
@@ -105,14 +93,15 @@ fn google_ai_studio_sdk_cell(auth_mode: AuthMode, stream: bool) -> SdkCell<'stat
         stream,
         required_env_vars: &["GEMINI_API_KEY"],
         optional_env_vars: &[],
-        // Override the smoke's `Hello`-only default prompt so the model
-        // emits a response that contains the `Tokyo` substring this cell
-        // asserts on. Without this the runner uses `DEFAULT_PROMPT` and
-        // the model dutifully replies `Hello`, failing the assert.
-        client_extra_env: &[(
-            "NANOGATEWAY_PROMPT",
-            "What is the capital of Japan? Reply in one word.",
-        )],
+        client_extra_env: &[
+            // Overrides the smoke's `Hello` default so the response contains the
+            // `assert_substring` below.
+            (
+                "NANOGATEWAY_PROMPT",
+                "What is the capital of Japan? Reply in one word.",
+            ),
+        ],
+        dynamic_credential_env: Some("GEMINI_API_KEY"),
         assert_substring: "Tokyo",
     }
 }
@@ -130,6 +119,11 @@ async fn test_google_ai_studio_sdk_matrix_builtin_stream() {
 #[tokio::test]
 async fn test_google_ai_studio_sdk_matrix_gateway_auth() {
     run_sdk_cell(google_ai_studio_sdk_cell(AuthMode::GatewayAuth, false)).await;
+}
+
+#[tokio::test]
+async fn test_google_ai_studio_sdk_matrix_dynamic() {
+    run_sdk_cell(google_ai_studio_sdk_cell(AuthMode::Dynamic, false)).await;
 }
 
 #[tokio::test]
