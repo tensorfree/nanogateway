@@ -163,6 +163,24 @@ pub fn start_gateway(
     config: Option<&std::path::Path>,
     env_vars: Vec<(&str, &str)>,
 ) -> GatewayProcess {
+    start_gateway_with_env_removes(config, env_vars, &[])
+}
+
+/// Like [`start_gateway`], but also explicitly removes the given env
+/// vars from the spawned gateway's environment.
+///
+/// The default `Command` spawn inherits the parent's environment, so
+/// omitting an env var from the explicit `env_vars` list does *not*
+/// prevent the child from seeing it. Callers that need a
+/// guaranteed-absent env var in the child must list it in
+/// `env_removes` — used by the dynamic SDK matrix cell to verify the
+/// gateway can't silently fall back to an inherited credential env
+/// var when the per-request `dynamic::` override regresses.
+pub fn start_gateway_with_env_removes(
+    config: Option<&std::path::Path>,
+    env_vars: Vec<(&str, &str)>,
+    env_removes: &[&str],
+) -> GatewayProcess {
     let mut cmd = nanogateway_bin();
     cmd.args([
         "--bind-address",
@@ -175,6 +193,9 @@ pub fn start_gateway(
     }
     for (key, value) in env_vars {
         cmd.env(key, value);
+    }
+    for name in env_removes {
+        cmd.env_remove(name);
     }
     // tracing outputs to stdout by default; capture it to parse the listening port.
     cmd.env("RUST_LOG", "info");

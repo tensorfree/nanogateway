@@ -119,6 +119,7 @@ fn openai_sdk_cell(auth_mode: AuthMode, stream: bool) -> SdkCell<'static> {
             "What is the capital of Japan? Reply in one word.",
         )],
         dynamic_credential_env: Some("OPENAI_API_KEY"),
+        dynamic_filter_envs: &[],
         assert_substring: "Tokyo",
     }
 }

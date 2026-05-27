@@ -102,6 +102,7 @@ fn google_ai_studio_sdk_cell(auth_mode: AuthMode, stream: bool) -> SdkCell<'stat
             ),
         ],
         dynamic_credential_env: Some("GEMINI_API_KEY"),
+        dynamic_filter_envs: &[],
         assert_substring: "Tokyo",
     }
 }

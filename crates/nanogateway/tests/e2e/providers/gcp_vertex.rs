@@ -186,16 +186,17 @@ async fn test_gcp_vertex_stream_generate_content_returns_tokyo() {
 /// `gemini-2.5-flash` so the matched
 /// `gcp_vertex_v1_models_generate_content` route exercises the
 /// `region_capture_group` hostname rewrite rather than the `global`
-/// shortcut. `gateway-auth` and `dynamic` cells are follow-ups: the
-/// `google-genai` Vertex client signs every request with an ADC bearer
-/// that collides with the workspace bearer, and `AuthMode::Dynamic`
-/// blocks on #222.
-fn vertex_sdk_cell(stream: bool) -> SdkCell<'static> {
+/// shortcut. Three of the four cells are wired here (`builtin`,
+/// `builtin+stream`, `dynamic`). `gateway-auth` is still a follow-up:
+/// the `google-genai` Vertex client signs every request with an ADC
+/// bearer in `Authorization`, which collides with the workspace bearer
+/// the gateway-auth middleware expects.
+fn vertex_sdk_cell(auth_mode: AuthMode, stream: bool) -> SdkCell<'static> {
     SdkCell {
         language: Language::Python,
         client_module: "gcp_vertex_generate_simple",
         gateway_subpath: "/v1/proxy/gcp_vertex",
-        auth_mode: AuthMode::Builtin,
+        auth_mode,
         stream,
         required_env_vars: &[],
         optional_env_vars: &[
@@ -214,16 +215,30 @@ fn vertex_sdk_cell(stream: bool) -> SdkCell<'static> {
             ),
         ],
         dynamic_credential_env: None,
+        // The full ADC resolution chain: env-var, well-known file under
+        // `$HOME`, and the quota-project hint. Stripping all three from
+        // the gateway in the dynamic cell forces a startup panic if the
+        // `dynamic::vertex_bearer` override fails to apply.
+        dynamic_filter_envs: &[
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_CLOUD_QUOTA_PROJECT",
+            "HOME",
+        ],
         assert_substring: "Tokyo",
     }
 }
 
 #[tokio::test]
 async fn test_gcp_vertex_sdk_matrix_builtin() {
-    run_sdk_cell(vertex_sdk_cell(false)).await;
+    run_sdk_cell(vertex_sdk_cell(AuthMode::Builtin, false)).await;
 }
 
 #[tokio::test]
 async fn test_gcp_vertex_sdk_matrix_builtin_stream() {
-    run_sdk_cell(vertex_sdk_cell(true)).await;
+    run_sdk_cell(vertex_sdk_cell(AuthMode::Builtin, true)).await;
+}
+
+#[tokio::test]
+async fn test_gcp_vertex_sdk_matrix_dynamic() {
+    run_sdk_cell(vertex_sdk_cell(AuthMode::Dynamic, false)).await;
 }

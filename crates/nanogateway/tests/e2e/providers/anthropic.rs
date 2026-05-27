@@ -261,6 +261,7 @@ fn anthropic_sdk_cell(language: Language, auth_mode: AuthMode, stream: bool) -> 
             "What is the capital of Japan? Reply in one word.",
         )],
         dynamic_credential_env: Some("ANTHROPIC_API_KEY"),
+        dynamic_filter_envs: &[],
         assert_substring: "Tokyo",
     }
 }

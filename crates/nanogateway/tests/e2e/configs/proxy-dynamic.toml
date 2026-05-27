@@ -41,3 +41,16 @@ special_routes = [
 
 [providers.openai]
 credentials = [{ type = "bearer", source = "dynamic::openai_api_key" }]
+
+# Vertex's builtin credential is `type = "gcp"`, which #222 explicitly
+# rejects `dynamic::` for (GCP needs ADC-managed token refresh that one
+# inbound header can't carry). The dynamic cell sidesteps this by
+# treating Vertex as a generic bearer-auth provider: the client
+# computes its ADC OAuth2 access token client-side (`google.auth.default()`
+# + `creds.refresh()`) and self-supplies it via
+# `nanogateway-dynamic-vertex_bearer`. The gateway proxies the bearer to
+# upstream via `Authorization: Bearer <token>`. Regional hostname
+# rewriting still works because it's driven by the SpecialRoute's
+# `region_capture_group`, independent of the credential kind.
+[providers.gcp_vertex]
+credentials = [{ type = "bearer", source = "dynamic::vertex_bearer" }]

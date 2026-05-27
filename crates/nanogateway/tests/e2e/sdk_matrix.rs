@@ -31,7 +31,7 @@ use serde_json::json;
 
 use crate::helpers::{
     AuthGateway, GatewayProcess, http_client, postgres_url, start_auth_gateway_with_env,
-    start_gateway,
+    start_gateway, start_gateway_with_env_removes,
 };
 
 /// Which credential lane the cell exercises. Mirrors the runner's
@@ -152,11 +152,27 @@ pub struct SdkCell<'a> {
     pub client_extra_env: &'a [(&'a str, &'a str)],
     /// Env var holding the real per-tenant provider key the client
     /// should self-supply in the `dynamic` cell via the
-    /// `nanogateway-dynamic-<name>` header. The matrix helper sets
-    /// `NANOGATEWAY_API_KEY` to its value so `cfg.api_key` in the
-    /// runner reflects what the client must send. Ignored for
-    /// `AuthMode::Builtin` and `AuthMode::GatewayAuth`.
+    /// `nanogateway-dynamic-<name>` header. When `Some`, the matrix
+    /// helper sets `NANOGATEWAY_API_KEY` to its value so `cfg.api_key`
+    /// in the runner reflects what the client must send, and strips
+    /// the env from the gateway's environment so a config-merge
+    /// regression can't fall back to the builtin `env::<NAME>` source.
+    /// Leave `None` for providers whose smoke computes its own
+    /// per-request credential client-side (e.g. Vertex fetches an
+    /// OAuth2 token from ADC). Ignored for `AuthMode::Builtin` and
+    /// `AuthMode::GatewayAuth`.
     pub dynamic_credential_env: Option<&'a str>,
+    /// Additional env vars to strip from the gateway subprocess in
+    /// the `dynamic` cell, beyond `dynamic_credential_env`. Use for
+    /// providers whose builtin credential type has its own ADC-style
+    /// fallback chain (e.g. Vertex's `type = "gcp"` resolves
+    /// `GOOGLE_APPLICATION_CREDENTIALS` / `HOME`'s well-known ADC
+    /// file): without stripping these, a regression that drops the
+    /// dynamic override would let the gateway silently fall back to
+    /// the builtin credential and the test would pass without
+    /// exercising the per-request dynamic path. Ignored for
+    /// `AuthMode::Builtin` and `AuthMode::GatewayAuth`.
+    pub dynamic_filter_envs: &'a [&'a str],
     /// Substring the captured runner stdout must contain. Typically
     /// `"Tokyo"` since the smoke prompts all ask for the capital of
     /// Japan; comparison is ASCII-case-insensitive.
@@ -212,20 +228,27 @@ fn collect_provider_env(case: &SdkCell<'_>) -> Vec<(String, String)> {
 }
 
 /// Container for the three gateway flavors the helper produces.
-/// `Builtin` and `Dynamic` reuse the plain [`GatewayProcess`] (they only
-/// differ in which `proxy-*.toml` is loaded); `GatewayAuth` carries the
-/// [`AuthGateway`] plus the provisioned workspace bearer the runner
-/// sends. `Dynamic` also carries the real per-tenant provider key the
-/// runner forwards as `cfg.api_key` so the client can self-supply it
-/// via the `nanogateway-dynamic-<name>` header.
+/// `Builtin` and `Dynamic` reuse the plain [`GatewayProcess`] (they
+/// only differ in which `proxy-*.toml` is loaded); `GatewayAuth` carries
+/// the [`AuthGateway`] plus the provisioned workspace bearer the runner
+/// sends. `Dynamic` optionally carries the real per-tenant provider key
+/// the runner forwards as `cfg.api_key`; that's `None` for providers
+/// whose smoke fetches the credential client-side (e.g. Vertex pulls
+/// an OAuth2 token from ADC) and uses the runner's placeholder.
 #[expect(
     clippy::enum_variant_names,
     reason = "`GatewayAuth` names the credential lane (`AuthMode::GatewayAuth`); renaming it would drift from the AuthMode label and the runner's `NANOGATEWAY_AUTH_MODE` value"
 )]
 enum Gateway {
     Builtin(GatewayProcess),
-    Dynamic { gw: GatewayProcess, api_key: String },
-    GatewayAuth { gw: AuthGateway, bearer: String },
+    Dynamic {
+        gw: GatewayProcess,
+        api_key: Option<String>,
+    },
+    GatewayAuth {
+        gw: AuthGateway,
+        bearer: String,
+    },
 }
 
 impl Gateway {
@@ -238,13 +261,14 @@ impl Gateway {
 
     /// Bearer the runner should put into `NANOGATEWAY_API_KEY`.
     /// `builtin` returns `None` so the runner falls back to its own
-    /// placeholder; `dynamic` returns the real provider key the client
-    /// must self-supply; `gateway-auth` returns the provisioned
-    /// workspace key.
+    /// placeholder; `dynamic` returns the real provider key when the
+    /// cell named one in `dynamic_credential_env`, otherwise `None`
+    /// (smoke supplies the credential itself); `gateway-auth` returns
+    /// the provisioned workspace key.
     fn runner_api_key(&self) -> Option<&str> {
         match self {
             Gateway::Builtin(_) => None,
-            Gateway::Dynamic { api_key, .. } => Some(api_key),
+            Gateway::Dynamic { api_key, .. } => api_key.as_deref(),
             Gateway::GatewayAuth { bearer, .. } => Some(bearer),
         }
     }
@@ -271,29 +295,38 @@ async fn start_gateway_for_cell(case: &SdkCell<'_>, provider_env: &[(String, Str
             Gateway::Builtin(start_gateway(Some(&path), env_refs))
         }
         AuthMode::Dynamic => {
-            let env_name = case.dynamic_credential_env.unwrap_or_else(|| {
-                panic!(
-                    "AuthMode::Dynamic requires SdkCell::dynamic_credential_env to be set so the \
-                     runner can forward the real per-tenant key into the client",
-                )
+            let api_key = case.dynamic_credential_env.map(|env_name| {
+                std::env::var(env_name).unwrap_or_else(|_| {
+                    panic!("{env_name} must be set for the dynamic SDK matrix cell")
+                })
             });
-            let api_key = std::env::var(env_name).unwrap_or_else(|_| {
-                panic!("{env_name} must be set for the dynamic SDK matrix cell")
-            });
-            // Filter the dynamic credential env *out* of the gateway's env so
-            // the per-request `nanogateway-dynamic-<name>` header is the only
-            // path the gateway can use to obtain the upstream credential.
-            // Without this filter, a regression that drops the `dynamic::`
-            // override (e.g. a config-merge bug) would silently fall back to
-            // the builtin `env::<NAME>` source and the test would still pass.
+            // Strip *every* env the gateway could use to short-circuit
+            // dynamic resolution into a silent builtin fallback. That
+            // covers `dynamic_credential_env` (the named per-request
+            // key) plus `dynamic_filter_envs` (per-provider extras like
+            // Vertex's ADC chain). With these gone, a config-merge
+            // regression that drops the `dynamic::` override would
+            // surface as a startup failure instead of a passing test.
+            //
+            // The filter has to apply to *both* (a) the explicit
+            // `env_refs` we hand to the child and (b) the parent
+            // process env it would otherwise inherit — `Command` only
+            // unsets inherited env via `env_remove`, so we pass the
+            // same list as `env_removes` below.
+            let filtered: Vec<&str> = case
+                .dynamic_credential_env
+                .iter()
+                .copied()
+                .chain(case.dynamic_filter_envs.iter().copied())
+                .collect();
             let dynamic_env_refs: Vec<(&str, &str)> = env_refs
                 .iter()
-                .filter(|(name, _)| *name != env_name)
+                .filter(|(name, _)| !filtered.contains(name))
                 .copied()
                 .collect();
             let path = config_path("proxy-dynamic.toml");
             Gateway::Dynamic {
-                gw: start_gateway(Some(&path), dynamic_env_refs),
+                gw: start_gateway_with_env_removes(Some(&path), dynamic_env_refs, &filtered),
                 api_key,
             }
         }

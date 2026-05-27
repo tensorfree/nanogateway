@@ -22,12 +22,20 @@ than hand-rolled HTTP so the client side of the call matches what real
 users write. The SDK still resolves ADC and signs the request with a
 bearer token; the gateway strips that and re-signs with its own ADC
 token before forwarding upstream.
+
+In the `dynamic` cell (#222), the gateway's `gcp_vertex` provider is
+overridden to `type = "bearer", source = "dynamic::vertex_bearer"` —
+the gateway no longer resolves ADC itself, so the client computes an
+OAuth2 access token from ADC and self-supplies it via the
+`nanogateway-dynamic-vertex_bearer` header. The token is short-lived
+but the test issues one request per cell so a single refresh suffices.
 """
 
 import os
 from collections.abc import Iterator
 
 import google.auth
+import google.auth.transport.requests
 from google import genai
 from google.genai.types import GenerateContentConfig, HttpOptions, ThinkingConfig
 
@@ -53,18 +61,29 @@ class Client:
     def setup(self, cfg: TestConfig) -> None:
         self._cfg = cfg
         region = os.environ["GCP_VERTEX_REGION"]
-        _, project = google.auth.default()
+        creds, project = google.auth.default(
+            scopes=["https://www.googleapis.com/auth/cloud-platform"],
+        )
         if project is None:
             raise RuntimeError(
                 "ADC did not surface a project id — run "
                 "`gcloud auth application-default login` or set "
                 "`GOOGLE_CLOUD_PROJECT`/`GOOGLE_CLOUD_QUOTA_PROJECT`"
             )
+        headers: dict[str, str] = {}
+        if cfg.auth_mode == "dynamic":
+            # Gateway is on `dynamic::vertex_bearer` — self-supply an
+            # OAuth2 access token from ADC so the gateway can proxy it as
+            # `Authorization: Bearer <token>` upstream. `refresh()` is
+            # synchronous and only needed once: a single Vertex request
+            # well-inside the 1h token lifetime.
+            creds.refresh(google.auth.transport.requests.Request())
+            headers["nanogateway-dynamic-vertex_bearer"] = creds.token
         self._client = genai.Client(
             vertexai=True,
             project=project,
             location=region,
-            http_options=HttpOptions(base_url=cfg.base_url),
+            http_options=HttpOptions(base_url=cfg.base_url, headers=headers or None),
         )
 
     def send_request(self, prompt: str) -> str:
