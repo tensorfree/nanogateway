@@ -8,4 +8,5 @@ mod google_ai_studio;
 mod mistral;
 mod openai;
 mod openrouter;
+mod together;
 mod xai;
