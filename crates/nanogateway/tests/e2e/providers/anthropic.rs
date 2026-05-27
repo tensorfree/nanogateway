@@ -237,13 +237,11 @@ async fn test_anthropic_chat_completions_returns_tokyo() {
 // `ANTHROPIC_API_KEY`. Each smoke also injects an `Authorization:
 // Bearer <api_key>` header so the gateway-auth cell's workspace-bearer
 // check passes — the builtin cell sends the same header and the
-// gateway ignores it when auth is not required.
-//
-// The `dynamic` cell tests exist but are `#[ignore]`d: the matrix
-// helper's `AuthMode::Dynamic` arm panics because the dynamic
-// credential source isn't wired into the gateway yet. Once the source
-// lands and the matching per-cell config is in place, delete the
-// `#[ignore]` lines and the tests run.
+// gateway ignores it when auth is not required. For the `dynamic` cell
+// the smoke additionally injects
+// `nanogateway-dynamic-anthropic_api_key: <api_key>`, which
+// `proxy-dynamic.toml` substitutes into the upstream `x-api-key`
+// header.
 
 fn anthropic_sdk_cell(language: Language, auth_mode: AuthMode, stream: bool) -> SdkCell<'static> {
     SdkCell {
@@ -297,7 +295,6 @@ async fn test_anthropic_sdk_matrix_python_gateway_auth() {
 }
 
 #[tokio::test]
-#[ignore = "dynamic credential source not yet wired in the matrix helper"]
 async fn test_anthropic_sdk_matrix_python_dynamic() {
     run_sdk_cell(anthropic_sdk_cell(
         Language::Python,
@@ -338,7 +335,6 @@ async fn test_anthropic_sdk_matrix_typescript_gateway_auth() {
 }
 
 #[tokio::test]
-#[ignore = "dynamic credential source not yet wired in the matrix helper"]
 async fn test_anthropic_sdk_matrix_typescript_dynamic() {
     run_sdk_cell(anthropic_sdk_cell(
         Language::TypeScript,

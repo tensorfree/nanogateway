@@ -25,12 +25,17 @@ class Client:
         # `ANTHROPIC_API_KEY`. The extra `Authorization: Bearer ...`
         # default header is what the gateway uses for its own
         # client-side workspace-bearer check (gateway-auth cell). In
-        # builtin mode the gateway ignores it, so this same client
-        # shape works for both lanes.
+        # builtin mode the gateway ignores it. For the dynamic cell the
+        # client additionally sends `nanogateway-dynamic-anthropic_api_key`,
+        # which `proxy-dynamic.toml` substitutes into the upstream
+        # `x-api-key` header.
+        headers: dict[str, str] = {"Authorization": f"Bearer {cfg.api_key}"}
+        if cfg.auth_mode == "dynamic":
+            headers["nanogateway-dynamic-anthropic_api_key"] = cfg.api_key
         self._client = Anthropic(
             base_url=cfg.base_url,
             api_key=cfg.api_key,
-            default_headers={"Authorization": f"Bearer {cfg.api_key}"},
+            default_headers=headers,
         )
 
     def send_request(self, prompt: str) -> str:
