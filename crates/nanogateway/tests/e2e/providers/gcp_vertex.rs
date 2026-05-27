@@ -23,6 +23,12 @@ const VERTEX_ANTHROPIC_REGION: &str = "us-east5";
 const VERTEX_OPENAI_MODEL: &str = "openai/gpt-oss-120b-maas";
 const VERTEX_OPENAI_REGION: &str = "us-central1";
 
+// Non-OpenAI OSS model on the same Vertex MaaS surface. The `-maas`
+// suffix selects Google's serverless deployment rather than a
+// self-deployed endpoint.
+const VERTEX_OSS_MODEL: &str = "meta/llama-3.3-70b-instruct-maas";
+const VERTEX_OSS_REGION: &str = "us-central1";
+
 const GCP_ENV_VARS: &[&str] = &[
     "GOOGLE_APPLICATION_CREDENTIALS",
     "GOOGLE_CLOUD_PROJECT",
@@ -327,6 +333,42 @@ async fn test_gcp_vertex_openai_chat_completions_returns_tokyo() {
         .header("Content-Type", "application/json")
         .json(&serde_json::json!({
             "model": VERTEX_OPENAI_MODEL,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "What is the capital of Japan? Reply in one word."
+                }
+            ]
+        }))
+        .send()
+        .await
+        .expect("request failed");
+
+    let status = resp.status();
+    let body = resp.text().await.expect("read body");
+    assert_eq!(status, 200, "body: {body}");
+    assert!(
+        body.to_ascii_lowercase().contains("tokyo"),
+        "body did not mention Tokyo: {body}"
+    );
+}
+
+/// Drives a non-OpenAI OSS model (Meta's Llama) through the same Vertex
+/// MaaS `endpoints/openapi/chat/completions` surface. Closes #282.
+#[tokio::test]
+async fn test_gcp_vertex_oss_chat_completions_returns_tokyo() {
+    let gw = start_vertex_gateway();
+    let project =
+        std::env::var("GOOGLE_CLOUD_PROJECT").expect("GOOGLE_CLOUD_PROJECT must be set for e2e");
+
+    let path = format!(
+        "/v1/proxy/gcp_vertex/v1beta1/projects/{project}/locations/{VERTEX_OSS_REGION}/endpoints/openapi/chat/completions"
+    );
+    let resp = crate::helpers::http_client()
+        .post(gw.url(&path))
+        .header("Content-Type", "application/json")
+        .json(&serde_json::json!({
+            "model": VERTEX_OSS_MODEL,
             "messages": [
                 {
                     "role": "user",
