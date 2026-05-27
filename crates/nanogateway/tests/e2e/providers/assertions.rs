@@ -44,3 +44,31 @@ pub fn assert_openai_sse_stream(body: &str) {
         "expected `[DONE]` terminator in the SSE stream, got: {body}"
     );
 }
+
+/// Concatenates `choices[0].delta.content` across every `data:` frame of
+/// an OpenAI-style SSE chat-completions stream.
+///
+/// Substring-searching the raw body for an expected word (e.g. "Tokyo")
+/// is fragile: a tokenizer can split the word across deltas (e.g.
+/// `"**Tok"`, `"yo**."` when the model wraps the answer in markdown bold)
+/// and the substring then never appears contiguously. Reassembling the
+/// content deltas is what an OpenAI SDK client does internally; this
+/// helper mirrors that so the assertion sees the same text a real client
+/// would.
+///
+/// Returns an empty string for non-OpenAI streams (e.g. Gemini's
+/// `alt=sse`) — pair with [`assert_openai_sse_stream`] to confirm the
+/// stream shape before relying on the extracted content.
+pub fn extract_openai_sse_content(body: &str) -> String {
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(str::trim_start)
+        .filter(|line| *line != "[DONE]")
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|v| {
+            v["choices"][0]["delta"]["content"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect()
+}

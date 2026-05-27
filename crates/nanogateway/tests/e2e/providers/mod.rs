@@ -1,6 +1,7 @@
 mod anthropic;
 mod assertions;
 mod aws_bedrock;
+mod baseten;
 mod fireworks;
 mod gcp_vertex;
 mod google_ai_studio;
