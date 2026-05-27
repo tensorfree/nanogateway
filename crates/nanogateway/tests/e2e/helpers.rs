@@ -371,6 +371,71 @@ pub fn start_mock_upstream() -> u16 {
     panic!("mock server did not start");
 }
 
+/// Starts a mock upstream whose `POST /v1/chat/completions` handler
+/// returns a configured failure status for the first `fail_count`
+/// requests, then echoes the body with 200 for every subsequent request.
+///
+/// Used to exercise the retry loop in `Strategy::Request`: a test sets
+/// `retries = N` on the routing entry and points the target at a flaky
+/// mock to assert which status codes trigger a retry and which don't.
+/// Counter is server-side state so the gateway's repeated dispatches
+/// against the same URL see different responses.
+pub fn start_flaky_mock_upstream(fail_status: u16, fail_count: usize) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind flaky mock");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(fail_count));
+    let fail_status_code =
+        axum::http::StatusCode::from_u16(fail_status).expect("valid fail_status");
+
+    let chat_handler = post(move |Json(body): Json<serde_json::Value>| {
+        let remaining = Arc::clone(&remaining);
+        async move {
+            // `fetch_sub` saturates at 0 so the failure budget is never
+            // negative even under burst load. Returns the *previous*
+            // value, so a positive read means we still owe a failure.
+            let prior = remaining
+                .fetch_update(
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                    |n| Some(n.saturating_sub(1)),
+                )
+                .expect("update never returns None");
+            if prior > 0 {
+                (
+                    fail_status_code,
+                    Json(serde_json::json!({"error": {"message": "flaky mock failure", "code": fail_status}})),
+                )
+                    .into_response()
+            } else {
+                (axum::http::StatusCode::OK, Json(body)).into_response()
+            }
+        }
+    });
+
+    let app = axum::Router::new().route("/v1/chat/completions", chat_handler);
+
+    listener
+        .set_nonblocking(true)
+        .expect("set_nonblocking on flaky mock listener");
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .expect("create runtime")
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("from_std");
+                axum::serve(listener, app).await.expect("serve");
+            });
+    });
+
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+            return port;
+        }
+    }
+    panic!("flaky mock server did not start");
+}
+
 /// Starts a mock upstream that returns canned realistic completion bodies.
 /// Use this when a test needs the parser/IntoGenAi pipeline to actually
 /// see provider-shaped responses — `start_mock_upstream`'s echo handler

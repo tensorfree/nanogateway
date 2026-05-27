@@ -263,7 +263,11 @@ async fn execute_request_leaf(
         {
             AttemptOutcome::Committed(resp) => return WalkOutcome::Committed(resp),
             AttemptOutcome::Wrapped(entry) => {
+                let retryable = is_retryable_status(entry.status_code);
                 entries.push(entry);
+                if !retryable {
+                    break;
+                }
                 let Some(delay) = backoff.next() else {
                     break;
                 };
@@ -272,6 +276,33 @@ async fn execute_request_leaf(
         }
     }
     WalkOutcome::AllWrapped
+}
+
+/// Retry policy for a single `Strategy::Request` leaf: which upstream
+/// outcomes are worth a second attempt against the *same* provider+model.
+///
+/// - `None` (network/DNS/TLS/mid-stream read failure) → retry. The leg
+///   never reached an upstream response, so the failure could be
+///   transient.
+/// - `Some(429)` → retry. Rate limits are transient by definition.
+/// - `Some(5xx)` → retry. Server-side errors that may resolve on a
+///   second try.
+/// - Any other 4xx (400, 401, 403, 404, ...) → don't retry. The client's
+///   request itself is the problem and the same request won't succeed.
+/// - 3xx isn't expected here (reqwest follows redirects); treat as
+///   non-retryable for safety.
+///
+/// The *fallback* walker (which advances on `AllWrapped`) is intentionally
+/// more permissive: a 400 on provider A says nothing about provider B, so
+/// the next leaf still runs. This policy only short-circuits the retry
+/// loop *within* a leaf.
+fn is_retryable_status(status_code: Option<u16>) -> bool {
+    match status_code {
+        None => true,
+        Some(429) => true,
+        Some(code) if (500..600).contains(&code) => true,
+        Some(_) => false,
+    }
 }
 
 /// Shared post-resolution dispatch: runs the pre-send pipeline (allowlists,
@@ -842,5 +873,28 @@ mod tests {
                 "delay {d:?} exceeded 2 * max_delay_s",
             );
         }
+    }
+
+    #[test]
+    fn is_retryable_status_classifies_each_class() {
+        // Network / pre-response failures: retry.
+        assert!(is_retryable_status(None));
+        // 429 specifically: retry (transient rate limit).
+        assert!(is_retryable_status(Some(429)));
+        // 5xx server errors: retry.
+        for code in [500, 502, 503, 504, 599] {
+            assert!(is_retryable_status(Some(code)), "expected {code} retryable");
+        }
+        // Other 4xx: do not retry — the request itself is malformed /
+        // unauthorized / missing, and a second attempt won't change that.
+        for code in [400, 401, 403, 404, 422, 428] {
+            assert!(
+                !is_retryable_status(Some(code)),
+                "expected {code} non-retryable"
+            );
+        }
+        // 3xx isn't expected (reqwest follows redirects) but treat as
+        // non-retryable for safety.
+        assert!(!is_retryable_status(Some(301)));
     }
 }
