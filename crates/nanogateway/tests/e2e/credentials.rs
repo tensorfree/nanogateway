@@ -647,3 +647,330 @@ async fn test_user_override_of_builtin_fails_when_credential_missing() {
         "expected gateway to fail when user overrides builtin with missing credential"
     );
 }
+
+// =============================================================================
+// Dynamic credentials (#31)
+// =============================================================================
+//
+// `source = "dynamic::<name>"` defers credential resolution to request time:
+// the client sends `nanogateway-dynamic-<name>: <secret>` and the gateway
+// pulls the value off that header before forwarding upstream.
+//
+// The tests below pin three properties:
+//
+// 1. Happy path — the bearer / header credential lands on the upstream
+//    request with the inbound secret framed correctly.
+// 2. Missing inbound header → 401 with the expected header name in the
+//    body, so the client can self-correct without reading server logs.
+// 3. The `nanogateway-dynamic-*` headers are stripped from the outbound
+//    request unconditionally — even when no credential references them,
+//    so a misaddressed client can't smuggle secrets to the upstream.
+
+#[tokio::test]
+async fn test_dynamic_credential_bearer_uses_inbound_header() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            credential = {{ type = "bearer", source = "dynamic::api_key" }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    // No env vars passed to the gateway — proves the credential never
+    // needed to resolve at startup. A purely-dynamic credential is a
+    // "configured" credential, not a missing one.
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/v1/proxy/mock/headers"))
+        .header("nanogateway-dynamic-api_key", "sk-tenant-abc")
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    // Bearer framing prepended; inbound secret carries through.
+    assert_eq!(body["authorization"], "Bearer sk-tenant-abc");
+    // Inbound dynamic header must NOT have leaked to upstream — it's
+    // for the gateway only.
+    assert!(
+        body.get("nanogateway-dynamic-api_key").is_none(),
+        "nanogateway-dynamic-* must not leak upstream, got: {body}",
+    );
+}
+
+#[tokio::test]
+async fn test_dynamic_credential_header_kind_uses_inbound_header() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            credential = {{ type = "header", source = "dynamic::tenant_key", header = "X-API-Key" }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/v1/proxy/mock/headers"))
+        .header("nanogateway-dynamic-tenant_key", "raw-tenant-secret")
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    // HeaderCred passes the value verbatim — no "Bearer " framing.
+    assert_eq!(body["x-api-key"], "raw-tenant-secret");
+    assert!(
+        body.get("nanogateway-dynamic-tenant_key").is_none(),
+        "nanogateway-dynamic-* must not leak upstream, got: {body}",
+    );
+}
+
+#[tokio::test]
+async fn test_dynamic_credential_missing_inbound_header_returns_401() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            credential = {{ type = "bearer", source = "dynamic::api_key" }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/v1/proxy/mock/headers"))
+        // No `nanogateway-dynamic-api_key` — gateway has no way to
+        // produce the upstream credential.
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 401);
+    let body = resp.text().await.expect("body text");
+    assert!(
+        body.contains("nanogateway-dynamic-api_key"),
+        "401 body should name the missing header, got: {body}",
+    );
+}
+
+#[tokio::test]
+async fn test_dynamic_credential_non_ascii_value_returns_400_not_401() {
+    // Header *is* sent, but its value contains bytes outside HTTP-visible
+    // ASCII. HTTP allows this on the wire (obsolete-text rule), but the
+    // gateway can't propagate it to the upstream credential header. Must
+    // surface as 400 — *not* 401 "missing" — so the client gets a useful
+    // diagnostic.
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            credential = {{ type = "bearer", source = "dynamic::api_key" }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    // Build a HeaderValue from raw bytes that to_str() will reject.
+    // 0x80 is outside visible ASCII.
+    let bad_value =
+        http::HeaderValue::from_bytes(b"sk-\x80-bad").expect("HeaderValue accepts the byte");
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/v1/proxy/mock/headers"))
+        .header("nanogateway-dynamic-api_key", bad_value)
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 400, "non-ASCII value must be 400");
+    let body = resp.text().await.expect("body text");
+    assert!(
+        body.contains("nanogateway-dynamic-api_key"),
+        "400 body should name the offending header, got: {body}",
+    );
+    assert!(
+        body.contains("ASCII") || body.contains("visible"),
+        "400 body should hint at the ASCII constraint, got: {body}",
+    );
+}
+
+// ---------- AWS dynamic credentials (#222 follow-up, Gabriel's request) ----------
+//
+// AWS `type = "aws"` credentials can have per-field `dynamic::<name>` sources
+// for `access_key_id` / `secret_access_key` (and optionally `session_token`).
+// At request time the gateway reads `nanogateway-dynamic-<name>` headers and
+// materializes a `Static` credential for SigV4 signing. The two tests below
+// pin the error paths the new materialization step introduces; the
+// happy-path (correct signature with the dynamic AK) is unit-tested via
+// `materialize_dynamic_with_present_headers_returns_static` in
+// `nanogateway-aws` (the mock-upstream pattern doesn't compose with AWS
+// hostname construction, which requires `<subdomain>.<region>.<host>`).
+
+#[tokio::test]
+async fn test_dynamic_aws_credential_missing_header_returns_401() {
+    // Provider has AWS dynamic credential. Client sends a valid SigV4
+    // `Authorization` header (so the gateway can extract a region) but
+    // *not* the dynamic AK/SK headers. The gateway should reject with
+    // 401 — the AK/SK headers ARE the credential, so this is
+    // unauthenticated.
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        r#"
+        [providers.aws_bedrock]
+        credential = { type = "aws", access_key_id = "dynamic::aws_ak", secret_access_key = "dynamic::aws_sk", service_name = "bedrock", service_subdomain = "bedrock-runtime" }
+        "#
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/proxy/aws_bedrock/model/foo/converse"))
+        .header("Content-Type", "application/json")
+        .header(
+            "Authorization",
+            "AWS4-HMAC-SHA256 \
+             Credential=AKIAFAKEKEY/20250101/us-east-1/bedrock/aws4_request, \
+             SignedHeaders=host, Signature=ignored",
+        )
+        .body(r#"{"messages":[]}"#)
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 401);
+    let body = resp.text().await.expect("body");
+    assert!(
+        body.contains("nanogateway-dynamic-aws_ak"),
+        "401 body should name the missing AWS AK header, got: {body}",
+    );
+}
+
+#[tokio::test]
+async fn test_dynamic_aws_credential_non_ascii_value_returns_400() {
+    // Headers present but the AK value contains non-visible-ASCII bytes.
+    // The gateway must surface as 400 — *not* 401 "missing" — so the
+    // client gets a useful diagnostic.
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        r#"
+        [providers.aws_bedrock]
+        credential = { type = "aws", access_key_id = "dynamic::aws_ak", secret_access_key = "dynamic::aws_sk", service_name = "bedrock", service_subdomain = "bedrock-runtime" }
+        "#
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let bad_ak =
+        http::HeaderValue::from_bytes(b"AKIA\x80EXAMPLE").expect("HeaderValue accepts the byte");
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/proxy/aws_bedrock/model/foo/converse"))
+        .header("Content-Type", "application/json")
+        .header(
+            "Authorization",
+            "AWS4-HMAC-SHA256 \
+             Credential=AKIAFAKEKEY/20250101/us-east-1/bedrock/aws4_request, \
+             SignedHeaders=host, Signature=ignored",
+        )
+        .header("nanogateway-dynamic-aws_ak", bad_ak)
+        .header("nanogateway-dynamic-aws_sk", "valid-sk")
+        .body(r#"{"messages":[]}"#)
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 400);
+    let body = resp.text().await.expect("body");
+    assert!(
+        body.contains("nanogateway-dynamic-aws_ak"),
+        "400 body should name the offending header, got: {body}",
+    );
+    assert!(
+        body.contains("ASCII") || body.contains("visible"),
+        "400 body should hint at the ASCII constraint, got: {body}",
+    );
+}
+
+#[tokio::test]
+async fn test_dynamic_header_stripped_even_when_no_credential_references_it() {
+    // Provider uses a *static* (env::) credential. Client mistakenly
+    // sends a `nanogateway-dynamic-*` header anyway — perhaps the same
+    // tenant code targets multiple gateway configs. The header must
+    // still be stripped from the outbound request: it carries a secret
+    // intended for the gateway's eyes only.
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            credential = {{ type = "bearer", source = "env::NANOGATEWAY_TEST_SECRET" }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(
+        Some(tmp.path()),
+        vec![("NANOGATEWAY_TEST_SECRET", "static-secret")],
+    );
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/v1/proxy/mock/headers"))
+        .header("nanogateway-dynamic-stray", "leaked-secret")
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    // Static credential still in play; no dynamic resolution happened.
+    assert_eq!(body["authorization"], "Bearer static-secret");
+    // The stray dynamic header must not have reached upstream.
+    assert!(
+        body.get("nanogateway-dynamic-stray").is_none(),
+        "stray nanogateway-dynamic-* header leaked upstream: {body}",
+    );
+}

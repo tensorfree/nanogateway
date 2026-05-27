@@ -4,23 +4,42 @@ use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, si
 use aws_sigv4::sign::v4;
 use aws_smithy_runtime_api::client::identity::Identity;
 use aws_types::SdkConfig;
-use nanogateway_config::{AwsCred, CredentialError, EnvSource};
+use http::HeaderMap;
+use nanogateway_config::{
+    AwsCred, CredentialError, CredentialSource, DYNAMIC_HEADER_PREFIX, EnvSource,
+};
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
 use std::time::SystemTime;
 
-/// AWS credentials resolved at startup, ready for per-request signing.
+/// AWS credentials resolved from operator config, ready (after an
+/// optional per-request materialization step) for SigV4 signing.
 ///
 /// The region is **not** stored here — it is parsed per-request from the
 /// inbound SigV4 `Authorization` header (see [`region_from_sigv4_auth_header`])
 /// and passed into [`sign_request`].
 pub enum ResolvedAwsCredential {
-    /// Credentials loaded from environment variables at startup.
-    Static {
-        access_key_id: String,
-        secret_access_key: SecretString,
-        session_token: Option<SecretString>,
+    /// Credentials supplied directly in config: each of `access_key_id`,
+    /// `secret_access_key`, and (optionally) `session_token` is sourced
+    /// independently as `env::` / `file::` (pre-resolved at startup,
+    /// stored as [`DeferredAwsField::Static`]) or `dynamic::` (read
+    /// per-request from inbound `nanogateway-dynamic-<name>` headers via
+    /// [`ResolvedAwsCredential::materialize_dynamic`], stored as
+    /// [`DeferredAwsField::Dynamic`]).
+    ///
+    /// All-static and all-dynamic configurations are the same variant;
+    /// mixed env+dynamic per field is supported. This matches the legacy
+    /// TensorZero convention:
+    ///
+    /// ```toml
+    /// access_key_id     = "dynamic::aws_access_key_id"
+    /// secret_access_key = "dynamic::aws_secret_access_key"
+    /// ```
+    Explicit {
+        access_key_id: DeferredAwsField,
+        secret_access_key: DeferredAwsField,
+        session_token: Option<DeferredAwsField>,
         service_name: String,
         service_subdomain: String,
     },
@@ -32,17 +51,45 @@ pub enum ResolvedAwsCredential {
     },
 }
 
+/// Per-field state for a [`ResolvedAwsCredential::Explicit`] credential.
+/// Env/file sources resolve once at startup and live here as
+/// `Static(SecretString)`; dynamic sources defer to per-request lookup
+/// from the inbound `HeaderMap`. `access_key_id` goes through
+/// `SecretString` as well even though it isn't strictly a secret —
+/// keeping the per-field shape uniform is worth more than the
+/// non-secret-half optimization, and `SecretString` zeroizes on drop
+/// regardless of whether the wrapped value is sensitive.
+pub enum DeferredAwsField {
+    /// Pre-resolved value from `env::` or `file::` source.
+    Static(SecretString),
+    /// Read at request time from the inbound `nanogateway-dynamic-<name>`
+    /// header. The full pre-formatted header name is captured here so the
+    /// request-time path doesn't re-`format!` on every call and so the
+    /// 401/400 error body can echo the expected header name verbatim.
+    Dynamic { inbound_header_name: String },
+}
+
+/// Error from materializing dynamic fields of a
+/// [`ResolvedAwsCredential::Explicit`] at request time. Distinguishes
+/// "header absent" (401) from "header present but malformed value"
+/// (400) so the caller can produce the right HTTP status.
+#[derive(Debug)]
+pub enum MaterializeError {
+    MissingHeader { header_name: String },
+    InvalidHeaderValue { header_name: String },
+}
+
 impl ResolvedAwsCredential {
     pub fn service_name(&self) -> &str {
         match self {
-            ResolvedAwsCredential::Static { service_name, .. }
+            ResolvedAwsCredential::Explicit { service_name, .. }
             | ResolvedAwsCredential::Sdk { service_name, .. } => service_name,
         }
     }
 
     pub fn service_subdomain(&self) -> &str {
         match self {
-            ResolvedAwsCredential::Static {
+            ResolvedAwsCredential::Explicit {
                 service_subdomain, ..
             }
             | ResolvedAwsCredential::Sdk {
@@ -50,13 +97,86 @@ impl ResolvedAwsCredential {
             } => service_subdomain,
         }
     }
+
+    /// If `self` is [`ResolvedAwsCredential::Explicit`] *and* at least
+    /// one field is [`DeferredAwsField::Dynamic`], read the dynamic
+    /// fields from `inbound_headers` and return a fresh `Explicit` with
+    /// every field reduced to [`DeferredAwsField::Static`]. For `Sdk`,
+    /// or for `Explicit` already fully `Static`, returns `None` — the
+    /// caller already holds a credential `sign_request` can consume
+    /// directly and should keep using the borrowed reference.
+    pub fn materialize_dynamic(
+        &self,
+        inbound_headers: &HeaderMap,
+    ) -> Result<Option<ResolvedAwsCredential>, MaterializeError> {
+        let ResolvedAwsCredential::Explicit {
+            access_key_id,
+            secret_access_key,
+            session_token,
+            service_name,
+            service_subdomain,
+        } = self
+        else {
+            return Ok(None);
+        };
+
+        // Skip the allocation when there's nothing to materialize. Most
+        // request-path hits in env-only deployments take this short-circuit.
+        let has_dynamic = matches!(access_key_id, DeferredAwsField::Dynamic { .. })
+            || matches!(secret_access_key, DeferredAwsField::Dynamic { .. })
+            || session_token
+                .as_ref()
+                .is_some_and(|f| matches!(f, DeferredAwsField::Dynamic { .. }));
+        if !has_dynamic {
+            return Ok(None);
+        }
+
+        let ak = read_deferred(access_key_id, inbound_headers)?;
+        let sk = read_deferred(secret_access_key, inbound_headers)?;
+        let st = session_token
+            .as_ref()
+            .map(|f| read_deferred(f, inbound_headers))
+            .transpose()?;
+
+        Ok(Some(ResolvedAwsCredential::Explicit {
+            access_key_id: DeferredAwsField::Static(ak),
+            secret_access_key: DeferredAwsField::Static(sk),
+            session_token: st.map(DeferredAwsField::Static),
+            service_name: service_name.clone(),
+            service_subdomain: service_subdomain.clone(),
+        }))
+    }
+}
+
+fn read_deferred(
+    field: &DeferredAwsField,
+    inbound_headers: &HeaderMap,
+) -> Result<SecretString, MaterializeError> {
+    match field {
+        DeferredAwsField::Static(s) => Ok(SecretString::from(s.expose_secret().to_owned())),
+        DeferredAwsField::Dynamic {
+            inbound_header_name,
+        } => match inbound_headers.get(inbound_header_name.as_str()) {
+            None => Err(MaterializeError::MissingHeader {
+                header_name: inbound_header_name.clone(),
+            }),
+            Some(raw) => match raw.to_str() {
+                Ok(secret) => Ok(SecretString::from(secret.to_owned())),
+                Err(_) => Err(MaterializeError::InvalidHeaderValue {
+                    header_name: inbound_header_name.clone(),
+                }),
+            },
+        },
+    }
 }
 
 /// Resolve an [`AwsCred`] into a [`ResolvedAwsCredential`].
 ///
-/// For env-based credentials (access_key_id + secret_access_key present),
-/// reads the env vars immediately. For SDK mode (keys absent), builds
-/// an `SdkConfig` using the AWS default credential chain. Chain walking (the
+/// When `access_key_id` and `secret_access_key` are both set in config,
+/// each field (incl. optional `session_token`) is resolved independently
+/// — `env::` / `file::` sources are read at startup, `dynamic::` sources
+/// capture the inbound header name for per-request lookup. When both are
+/// absent, the AWS SDK credential chain is used. Chain walking (the
 /// `Credential::fallback` field) is handled by the caller.
 pub async fn resolve(
     aws: &AwsCred,
@@ -75,16 +195,16 @@ pub async fn resolve(
 
     match (access_key_id, secret_access_key) {
         (Some(ak_source), Some(sk_source)) => {
-            let ak = resolve_source(ak_source, env)?;
-            let sk = resolve_source(sk_source, env)?;
+            let ak = resolve_deferred_field(ak_source, env)?;
+            let sk = resolve_deferred_field(sk_source, env)?;
             let st = session_token
                 .as_ref()
-                .map(|s| resolve_source(s, env))
+                .map(|s| resolve_deferred_field(s, env))
                 .transpose()?;
-            Ok(ResolvedAwsCredential::Static {
+            Ok(ResolvedAwsCredential::Explicit {
                 access_key_id: ak,
-                secret_access_key: SecretString::from(sk),
-                session_token: st.map(SecretString::from),
+                secret_access_key: sk,
+                session_token: st,
                 service_name: service_name.clone(),
                 service_subdomain: service_subdomain.clone(),
             })
@@ -110,23 +230,28 @@ pub async fn resolve(
     }
 }
 
-fn resolve_source(
-    source: &nanogateway_config::CredentialSource,
+/// Resolve a `CredentialSource` into a [`DeferredAwsField`]. Env/file
+/// sources are read once here at startup; dynamic sources capture the
+/// pre-formatted inbound header name for per-request lookup.
+fn resolve_deferred_field(
+    source: &CredentialSource,
     env: &impl EnvSource,
-) -> Result<String, Vec<CredentialError>> {
+) -> Result<DeferredAwsField, Vec<CredentialError>> {
     match source {
-        nanogateway_config::CredentialSource::Env(var_name) => {
-            env.get_dynamic(var_name).ok_or_else(|| {
+        CredentialSource::Env(var_name) => {
+            let value = env.get_dynamic(var_name).ok_or_else(|| {
                 vec![CredentialError::EnvVarNotFound {
                     var_name: var_name.clone(),
                 }]
-            })
+            })?;
+            Ok(DeferredAwsField::Static(SecretString::from(value)))
         }
-        nanogateway_config::CredentialSource::File(_) => {
-            Err(vec![CredentialError::FileSourceUnsupported {
-                service: "AWS",
-            }])
-        }
+        CredentialSource::File(_) => Err(vec![CredentialError::FileSourceUnsupported {
+            service: "AWS",
+        }]),
+        CredentialSource::Dynamic(name) => Ok(DeferredAwsField::Dynamic {
+            inbound_header_name: format!("{DYNAMIC_HEADER_PREFIX}{name}"),
+        }),
     }
 }
 
@@ -212,20 +337,26 @@ async fn resolve_credentials(
     credential: &ResolvedAwsCredential,
 ) -> Result<Credentials, AwsSigningError> {
     match credential {
-        ResolvedAwsCredential::Static {
+        ResolvedAwsCredential::Explicit {
             access_key_id,
             secret_access_key,
             session_token,
             ..
-        } => Ok(Credentials::new(
-            access_key_id.clone(),
-            secret_access_key.expose_secret().to_string(),
-            session_token
+        } => {
+            let ak = expect_static_field(access_key_id, "access_key_id")?;
+            let sk = expect_static_field(secret_access_key, "secret_access_key")?;
+            let st = session_token
                 .as_ref()
-                .map(|s| s.expose_secret().to_string()),
-            None, // expiration
-            "nanogateway",
-        )),
+                .map(|f| expect_static_field(f, "session_token"))
+                .transpose()?;
+            Ok(Credentials::new(
+                ak.expose_secret().to_owned(),
+                sk.expose_secret().to_owned(),
+                st.map(|s| s.expose_secret().to_owned()),
+                None, // expiration
+                "nanogateway",
+            ))
+        }
         ResolvedAwsCredential::Sdk { sdk_config, .. } => {
             let provider = sdk_config.credentials_provider().ok_or_else(|| {
                 AwsSigningError("no credentials provider in SDK config".to_owned())
@@ -235,6 +366,26 @@ async fn resolve_credentials(
                 .await
                 .map_err(|e| AwsSigningError(format!("failed to resolve SDK credentials: {e}")))
         }
+    }
+}
+
+/// Extract the pre-resolved value of a [`DeferredAwsField`]. A `Dynamic`
+/// field reaching `sign_request` means the proxy forgot to call
+/// [`ResolvedAwsCredential::materialize_dynamic`] before signing —
+/// surface a clear error rather than panic so a future caller bug
+/// produces a 500 with a useful message instead of a process crash.
+fn expect_static_field<'a>(
+    field: &'a DeferredAwsField,
+    field_name: &'static str,
+) -> Result<&'a SecretString, AwsSigningError> {
+    match field {
+        DeferredAwsField::Static(s) => Ok(s),
+        DeferredAwsField::Dynamic {
+            inbound_header_name,
+        } => Err(AwsSigningError(format!(
+            "internal error: sign_request was called with a Dynamic {field_name} \
+             ({inbound_header_name}) — caller must materialize_dynamic() first"
+        ))),
     }
 }
 
@@ -297,16 +448,230 @@ pub fn region_from_sigv4_auth_header(value: &str) -> Result<String, SigV4ParseEr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::HeaderValue;
+    use nanogateway_config::AwsCred;
 
-    #[test]
-    fn test_sign_request_produces_auth_headers() {
-        let credential = ResolvedAwsCredential::Static {
-            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_owned(),
-            secret_access_key: SecretString::from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+    /// Empty `EnvSource` for tests where the resolver shouldn't be
+    /// reading process env vars at all (only Dynamic sources, which
+    /// resolve from inbound headers per-request).
+    struct EmptyEnv;
+    impl EnvSource for EmptyEnv {
+        fn get(&self, _: nanogateway_config::EnvKey) -> Option<String> {
+            None
+        }
+        fn get_dynamic(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    /// Build a fully-resolved `Explicit` credential from raw string
+    /// values — the post-`materialize_dynamic` shape used as input to
+    /// `sign_request` in tests.
+    fn explicit_static(
+        access_key_id: &str,
+        secret_access_key: &str,
+        session_token: Option<&str>,
+    ) -> ResolvedAwsCredential {
+        ResolvedAwsCredential::Explicit {
+            access_key_id: DeferredAwsField::Static(SecretString::from(access_key_id.to_owned())),
+            secret_access_key: DeferredAwsField::Static(SecretString::from(
+                secret_access_key.to_owned(),
+            )),
+            session_token: session_token
+                .map(|s| DeferredAwsField::Static(SecretString::from(s.to_owned()))),
+            service_name: "bedrock".to_owned(),
+            service_subdomain: "bedrock-runtime".to_owned(),
+        }
+    }
+
+    // ---------- Explicit / dynamic-field AWS credentials ----------
+
+    #[tokio::test]
+    async fn resolve_with_both_dynamic_sources_produces_dynamic_fields() {
+        let aws = AwsCred {
+            access_key_id: Some(CredentialSource::Dynamic("aws_access_key_id".to_owned())),
+            secret_access_key: Some(CredentialSource::Dynamic(
+                "aws_secret_access_key".to_owned(),
+            )),
             session_token: None,
             service_name: "bedrock".to_owned(),
             service_subdomain: "bedrock-runtime".to_owned(),
         };
+        match resolve(&aws, &EmptyEnv).await.expect("resolve") {
+            ResolvedAwsCredential::Explicit {
+                access_key_id,
+                secret_access_key,
+                session_token,
+                ..
+            } => {
+                assert!(
+                    matches!(access_key_id, DeferredAwsField::Dynamic { ref inbound_header_name }
+                        if inbound_header_name == "nanogateway-dynamic-aws_access_key_id"),
+                );
+                assert!(matches!(
+                    secret_access_key,
+                    DeferredAwsField::Dynamic { .. }
+                ));
+                assert!(session_token.is_none());
+            }
+            other => panic!("expected Explicit, got {}", aws_kind(&other)),
+        }
+    }
+
+    // Mixed-mode (env AK + dynamic SK) is supported by the resolver
+    // but not unit-tested here — `std::env::set_var` is `unsafe` under
+    // the workspace's `-F unsafe-code` lint, and the path is covered
+    // by the dispatch logic any-dynamic case anyway. The first test
+    // (all-dynamic) exercises the same per-field construction branch.
+
+    fn explicit_dynamic(ak_header: &str, sk_header: &str) -> ResolvedAwsCredential {
+        ResolvedAwsCredential::Explicit {
+            access_key_id: DeferredAwsField::Dynamic {
+                inbound_header_name: ak_header.to_owned(),
+            },
+            secret_access_key: DeferredAwsField::Dynamic {
+                inbound_header_name: sk_header.to_owned(),
+            },
+            session_token: None,
+            service_name: "bedrock".to_owned(),
+            service_subdomain: "bedrock-runtime".to_owned(),
+        }
+    }
+
+    #[test]
+    fn materialize_dynamic_with_present_headers_collapses_to_static_fields() {
+        let cred = explicit_dynamic(
+            "nanogateway-dynamic-aws_access_key_id",
+            "nanogateway-dynamic-aws_secret_access_key",
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "nanogateway-dynamic-aws_access_key_id",
+            HeaderValue::from_static("AKIAEXAMPLE"),
+        );
+        headers.insert(
+            "nanogateway-dynamic-aws_secret_access_key",
+            HeaderValue::from_static("verySecretKey"),
+        );
+        let materialized = cred
+            .materialize_dynamic(&headers)
+            .expect("materialize")
+            .expect("Some when at least one field was Dynamic");
+        let ResolvedAwsCredential::Explicit {
+            access_key_id,
+            secret_access_key,
+            session_token,
+            ..
+        } = materialized
+        else {
+            panic!("materialize_dynamic must produce Explicit");
+        };
+        match access_key_id {
+            DeferredAwsField::Static(s) => assert_eq!(s.expose_secret(), "AKIAEXAMPLE"),
+            DeferredAwsField::Dynamic { .. } => {
+                panic!("access_key_id must be Static after materialize")
+            }
+        }
+        match secret_access_key {
+            DeferredAwsField::Static(s) => assert_eq!(s.expose_secret(), "verySecretKey"),
+            DeferredAwsField::Dynamic { .. } => {
+                panic!("secret_access_key must be Static after materialize")
+            }
+        }
+        assert!(session_token.is_none());
+    }
+
+    #[test]
+    fn materialize_dynamic_missing_header_returns_missing_error() {
+        let cred = explicit_dynamic("nanogateway-dynamic-ak", "nanogateway-dynamic-sk");
+        let headers = HeaderMap::new(); // empty — both AK and SK missing
+        let err = match cred.materialize_dynamic(&headers) {
+            Err(e) => e,
+            Ok(_) => panic!("expected error"),
+        };
+        // The first missing header (AK) wins — short-circuit semantics.
+        match err {
+            MaterializeError::MissingHeader { header_name } => {
+                assert_eq!(header_name, "nanogateway-dynamic-ak");
+            }
+            other => panic!("expected MissingHeader, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn materialize_dynamic_non_ascii_value_returns_invalid_error() {
+        let cred = explicit_dynamic("nanogateway-dynamic-ak", "nanogateway-dynamic-sk");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "nanogateway-dynamic-ak",
+            HeaderValue::from_bytes(b"AKIA\x80EXAMPLE").unwrap(),
+        );
+        headers.insert("nanogateway-dynamic-sk", HeaderValue::from_static("sk-ok"));
+        let err = match cred.materialize_dynamic(&headers) {
+            Err(e) => e,
+            Ok(_) => panic!("expected error"),
+        };
+        match err {
+            MaterializeError::InvalidHeaderValue { header_name } => {
+                assert_eq!(header_name, "nanogateway-dynamic-ak");
+            }
+            other => panic!("expected InvalidHeaderValue, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn materialize_dynamic_returns_none_when_no_field_is_dynamic() {
+        // All-Static Explicit and Sdk are already in sign-ready form;
+        // calling materialize_dynamic on either is a no-op.
+        let static_cred = explicit_static("AKIA", "sk", None);
+        let headers = HeaderMap::new();
+        assert!(
+            static_cred
+                .materialize_dynamic(&headers)
+                .expect("ok")
+                .is_none()
+        );
+    }
+
+    fn aws_kind(c: &ResolvedAwsCredential) -> &'static str {
+        match c {
+            ResolvedAwsCredential::Explicit { .. } => "Explicit",
+            ResolvedAwsCredential::Sdk { .. } => "Sdk",
+        }
+    }
+
+    #[test]
+    fn sign_request_with_dynamic_field_errors_clearly() {
+        // A Dynamic field that wasn't materialized before sign_request
+        // is a caller bug; we should surface it as a clear error rather
+        // than panic or silently sign with empty credentials.
+        let cred = explicit_dynamic("nanogateway-dynamic-ak", "nanogateway-dynamic-sk");
+        let rt = tokio::runtime::Runtime::new().expect("create runtime");
+        let err = match rt.block_on(sign_request(
+            &cred,
+            "us-east-1",
+            "POST",
+            "/model/invoke",
+            &[("Host", "bedrock-runtime.us-east-1.amazonaws.com")],
+            b"{}",
+        )) {
+            Err(e) => e,
+            Ok(_) => panic!("must error on un-materialized Dynamic field"),
+        };
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("materialize_dynamic"),
+            "error should point caller to materialize_dynamic, got: {msg}",
+        );
+    }
+
+    #[test]
+    fn test_sign_request_produces_auth_headers() {
+        let credential = explicit_static(
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            None,
+        );
 
         let headers: Vec<(&str, &str)> = vec![("Host", "bedrock-runtime.us-east-1.amazonaws.com")];
 
@@ -349,13 +714,11 @@ mod tests {
 
     #[test]
     fn test_sign_request_with_session_token() {
-        let credential = ResolvedAwsCredential::Static {
-            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_owned(),
-            secret_access_key: SecretString::from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
-            session_token: Some(SecretString::from("FwoGZXIvYXdzEBYaDH")),
-            service_name: "bedrock".to_owned(),
-            service_subdomain: "bedrock-runtime".to_owned(),
-        };
+        let credential = explicit_static(
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            Some("FwoGZXIvYXdzEBYaDH"),
+        );
 
         let headers: Vec<(&str, &str)> = vec![("Host", "bedrock-runtime.us-east-1.amazonaws.com")];
 

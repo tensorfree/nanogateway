@@ -236,6 +236,17 @@ fn resolve_env(
         CredentialSource::File(_) => Err(vec![CredentialError::FileSourceUnsupported {
             service: "GCP",
         }]),
+        // GCP auth uses ADC-managed Bearer tokens with periodic refresh and
+        // optional `x-goog-user-project` for billing; a single per-request
+        // header can't replace that flow. Reject at startup rather than
+        // pretend to support it.
+        CredentialSource::Dynamic(_) => Err(vec![CredentialError::Other(
+            "`dynamic::` credential source is not supported for GCP — \
+             ADC-managed Bearer tokens refresh on a schedule and can't be \
+             replaced by a single inbound header. Use `env::` for the quota \
+             project, or leave GCP credentials to the ADC chain."
+                .to_owned(),
+        )]),
     }
 }
 

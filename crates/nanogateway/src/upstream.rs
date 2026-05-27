@@ -12,15 +12,15 @@
 //! and calls one of the entry points below.
 //!
 //! Two-phase API:
-//! - [`send_attempt`] handles route-policy enforcement, rate-limit
-//!   pre-check, URL/header construction, AWS SigV4 signing, inner CLIENT
-//!   span construction, request-body parsing for OTel, traceparent
-//!   injection, and the outbound `.send()`. It returns an
-//!   [`UpstreamAttempt`] carrying the upstream response + the span state
-//!   and the rate-limit ticket needed to commit. Callers (the strategy
-//!   executor) can peek [`UpstreamAttempt::status`] before deciding
-//!   whether to commit or abandon (the latter advances the fallback
-//!   walker on a retriable status).
+//! - [`send_attempt`] handles route-policy enforcement, dynamic-credential
+//!   header validation, rate-limit pre-check, URL/header construction, AWS
+//!   SigV4 signing, inner CLIENT span construction, request-body parsing
+//!   for OTel, traceparent injection, and the outbound `.send()`. It
+//!   returns an [`UpstreamAttempt`] carrying the upstream response + the
+//!   span state and the rate-limit ticket needed to commit. Callers (the
+//!   strategy executor) can peek [`UpstreamAttempt::status`] before
+//!   deciding whether to commit or abandon (the latter advances the
+//!   fallback walker on a retriable status).
 //! - [`commit_attempt`] consumes an [`UpstreamAttempt`] and produces the
 //!   axum `Response` (sets up the response-body tee + spawns the
 //!   post-flight rate-limit / parse task).
@@ -30,11 +30,11 @@
 //! the existing `/v1/proxy/{provider}/...` surface, which has no
 //! fallback semantics.
 //!
-//! Centralizing both the route gate *and* the rate-limit pre-check here
-//! means every dispatch surface (and every leg of a future fallback
-//! chain) goes through the same checks in the same order — and a
-//! route-denied request can no longer silently debit a `requests_per_X`
-//! bucket.
+//! Centralizing the route gate, dynamic-credential validation, *and* the
+//! rate-limit pre-check here means every dispatch surface (and every leg
+//! of a future fallback chain) goes through the same checks in the same
+//! order — and a route-denied or dynamic-credential-rejected request can
+//! no longer silently debit a `requests_per_X` bucket.
 
 use axum::body::Body;
 use axum::http::{HeaderMap, StatusCode};
@@ -42,9 +42,12 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use http::header::{CONTENT_TYPE, HeaderName};
 use http::request::Parts;
-use nanogateway_aws::sign_request;
+use nanogateway_aws::{DeferredAwsField, ResolvedAwsCredential, sign_request};
 use nanogateway_cache::CacheEntry;
-use nanogateway_config::{ProviderConfig, ResolvedCredentialKind, is_route_allowed};
+use nanogateway_config::{
+    CredentialResolution, DYNAMIC_HEADER_PREFIX, ProviderConfig, ResolvedCredentialKind,
+    credential_header as resolve_credential_header, is_route_allowed,
+};
 use nanogateway_otel::{
     CapturedBody, Fallible, ParseSide, ResponseParser, UNKNOWN_OPERATION, finish_parse_errors,
     has_request_parser, inject_traceparent, inner_span_name, is_content_suppressed_in,
@@ -89,6 +92,18 @@ const ENVELOPE_BODY_CAP_BYTES: usize = 64 * 1024;
 /// ([`ENVELOPE_BODY_CAP_BYTES`]) appends `...[truncated: body cap]` for the
 /// same reason.
 const ENVELOPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Synthetic header name used solely as a cache-key discriminator for
+/// per-tenant AWS credentials resolved from `nanogateway-dynamic-*`
+/// headers. It carries the (non-secret) `access_key_id` into
+/// `build_cache_key`'s hash so two tenants with different AKs don't
+/// collide on one cache entry. Never sent on any request; lives only in
+/// the cloned `HeaderMap` passed to the key builder. Chosen
+/// `x-nanogateway-cache-disc-*` to make accidental real-traffic
+/// collisions impossible (no upstream emits this) and to stay out of
+/// every `*_strip` list and the cache-key denylist.
+const CACHE_KEY_AWS_AK_DISCRIMINATOR: HeaderName =
+    HeaderName::from_static("x-nanogateway-cache-disc-aws-ak");
 
 /// One fully-resolved upstream attempt. The caller has already validated
 /// the request, matched a special route, resolved credentials/region, and
@@ -316,6 +331,8 @@ pub async fn send_attempt(
         parsed_body,
     } = attempt;
 
+    let headers = &parts.headers;
+
     // Route policy gate — enforced here at the upstream-send choke point so
     // every dispatch surface (`/v1/proxy/...`, `/v1/gateway/...`, future
     // routing-entry dispatch) goes through the same check. Callers that
@@ -341,8 +358,85 @@ pub async fn send_attempt(
         }));
     }
 
+    // Dynamic-credential validation — runs ahead of the cache lookup and
+    // the rate-limit pre-check for the same load-bearing reason as the
+    // route gate above: a request rejected for a missing/invalid
+    // `nanogateway-dynamic-*` header (401/400) never reaches the upstream,
+    // so it must not serve a cached response (operator may have just
+    // rotated the credential expectation) nor debit any `requests_per_X`
+    // bucket. Otherwise a client can spam malformed dynamic-credential
+    // requests to exhaust per-tenant or per-provider request budgets while
+    // no upstream call is ever made.
+    //
+    // Both `resolve_credential_header` (Simple) and `materialize_dynamic`
+    // (AWS) are pure header inspections with no I/O, so moving them ahead
+    // of cache/pre_check costs nothing. The resolved outcome is threaded
+    // through to the credential-injection block below so the work happens
+    // once. For Simple credentials we collapse the `CredentialResolution`
+    // into the shape the injection block actually needs:
+    // `Some((name, value))` to insert that header, or `None` to insert
+    // nothing. Folding the already-validated enum down here means the
+    // injection block doesn't have to re-match on dead variants
+    // (`MissingDynamic`/`InvalidDynamic` already returned 401/400 below).
+    let simple_inject: Option<(String, String)> = match credential {
+        Some(ProviderCredential::Simple(resolved)) => {
+            match resolve_credential_header(resolved, headers) {
+                CredentialResolution::Inject(name, value) => Some((name, value)),
+                CredentialResolution::None => None,
+                CredentialResolution::MissingDynamic { header_name } => {
+                    tracing::info!(
+                        provider = %provider_name,
+                        expected_header = %header_name,
+                        "rejecting request: missing dynamic-credential header"
+                    );
+                    return Err(SendError::Internal(
+                        NanogatewayError::MissingDynamicCredentialHeader { header_name },
+                    ));
+                }
+                CredentialResolution::InvalidDynamic { header_name } => {
+                    tracing::info!(
+                        provider = %provider_name,
+                        expected_header = %header_name,
+                        "rejecting request: dynamic-credential header has non-ASCII value"
+                    );
+                    return Err(SendError::Internal(
+                        NanogatewayError::InvalidDynamicCredentialHeader { header_name },
+                    ));
+                }
+            }
+        }
+        _ => None,
+    };
+    let pre_resolved_aws: Option<ResolvedAwsCredential> = match credential {
+        Some(ProviderCredential::Aws(aws_credential)) => {
+            match aws_credential.materialize_dynamic(headers) {
+                Ok(maybe) => maybe,
+                Err(nanogateway_aws::MaterializeError::MissingHeader { header_name }) => {
+                    tracing::info!(
+                        provider = %provider_name,
+                        expected_header = %header_name,
+                        "rejecting request: missing dynamic AWS credential header"
+                    );
+                    return Err(SendError::Internal(
+                        NanogatewayError::MissingDynamicCredentialHeader { header_name },
+                    ));
+                }
+                Err(nanogateway_aws::MaterializeError::InvalidHeaderValue { header_name }) => {
+                    tracing::info!(
+                        provider = %provider_name,
+                        expected_header = %header_name,
+                        "rejecting request: dynamic AWS credential header has non-ASCII value"
+                    );
+                    return Err(SendError::Internal(
+                        NanogatewayError::InvalidDynamicCredentialHeader { header_name },
+                    ));
+                }
+            }
+        }
+        _ => None,
+    };
+
     let method = &parts.method;
-    let headers = &parts.headers;
 
     let scheme = if provider.use_tls { "https" } else { "http" };
     let upstream_url = format!("{scheme}://{hostname}{downstream_path}");
@@ -357,6 +451,7 @@ pub async fn send_attempt(
     let mut upstream_headers = filter_proxy_headers(
         headers,
         strip_auth_headers_for(state.config.auth.required, credential),
+        FilterDirection::InboundToUpstream,
     );
 
     // ---- Inner CLIENT span (§8.2) -----------------------------------------
@@ -496,25 +591,66 @@ pub async fn send_attempt(
     // ---- Cache lookup (pre-rate-limit, pre-credential-injection) ---------
     // The cache key hashes the *filtered* outbound headers + URL + body.
     // We compute it before credential injection so cache hits avoid the
-    // AWS signing roundtrip entirely and so the gateway-injected bearer
-    // (provider-constant for a given credential) doesn't enter the key.
-    // In the default configuration this matters for `authorization`:
-    // `filter_proxy_headers` has already stripped the inbound copy via
-    // `strip_auth_headers_for`, and the gateway credential lands *after*
-    // this point, so `authorization` is absent at key-build time and the
-    // key is naturally caller-agnostic. In BYO-key mode the inbound
-    // `authorization` (and `x-api-key` / `x-goog-api-key` / `api-key`)
-    // passes through, enters the key, and keeps tenants from sharing
-    // cache entries. SigV4-specific headers (`x-amz-date` and friends)
-    // are on the cache-key denylist so the key stays stable across the
-    // timestamps a signer would otherwise inject.
+    // AWS signing roundtrip entirely (SigV4 emits a per-request
+    // `authorization` over a per-request timestamp, which would defeat
+    // hit rate if it entered the key).
+    //
+    // Tenant identity must still enter the key for `dynamic::` sources.
+    // `filter_proxy_headers` strips `nanogateway-dynamic-*` on the way to
+    // `upstream_headers`, so without compensation two callers using
+    // different dynamic secrets but the same request payload would
+    // collide on one cache entry and read each other's response. We
+    // compensate by re-inserting the resolved credential identity into a
+    // clone of `upstream_headers` used *only* for key building:
+    //
+    // - `simple_inject` carries the post-resolution `(name, value)` the
+    //   credential-injection block below will insert. Adding it here
+    //   mirrors what the post-injection header map would look like
+    //   without doing the actual injection yet. For env/file Simple
+    //   sources the value is operator-wide (all callers share the same
+    //   constant, no key-rate change); for `dynamic::` sources the value
+    //   varies per tenant, which is exactly the discriminator we need.
+    // - `pre_resolved_aws` is `Some` only for `Deferred` AWS credentials
+    //   that just materialized from `nanogateway-dynamic-*` headers. We
+    //   contribute the (non-secret) `access_key_id` under a synthetic
+    //   header — different tenants get different AKs and thus different
+    //   keys. Static/Sdk AWS credentials are operator-wide so
+    //   `pre_resolved_aws` is `None` and nothing is added.
+    //
+    // In BYO-key mode the caller's inbound `authorization` /
+    // `x-api-key` / `x-goog-api-key` / `api-key` already passes through
+    // `filter_proxy_headers` into `upstream_headers` and into the key,
+    // so BYO tenants stay separated without any extra work here.
+    // SigV4-specific headers (`x-amz-date` and friends) are on the
+    // cache-key denylist so the key stays stable across the timestamps
+    // a signer would otherwise inject.
     let cache_kind = matched_special_route_index.map(|idx| provider.special_routes[idx].kind());
     // `build_key` runs only after `lookup`'s cheap eligibility checks pass.
     // In the default cache-off deployment this avoids hashing the request
     // body and sorting headers on every request — work that would otherwise
     // be wasted when the decision is `Skip`.
     let cache_decision = cache::lookup(state.cache.as_ref(), cache_kind, &parts.headers, || {
-        cache::build_key(method, &upstream_url, &upstream_headers, &body)
+        let mut key_headers = upstream_headers.clone();
+        if let Some((header_name, header_value)) = simple_inject.as_ref()
+            && let Ok(name) = HeaderName::from_bytes(header_name.as_bytes())
+            && let Ok(value) = header_value.parse()
+        {
+            key_headers.insert(name, value);
+        }
+        // `pre_resolved_aws` is `Some` only when `materialize_dynamic`
+        // walked at least one `Dynamic` field; the result is an
+        // `Explicit` with every field already `Static`. We pull AK
+        // (non-secret half) out of its `SecretString` wrapper and use
+        // it as the tenant discriminator.
+        if let Some(ResolvedAwsCredential::Explicit {
+            access_key_id: DeferredAwsField::Static(ak),
+            ..
+        }) = pre_resolved_aws.as_ref()
+            && let Ok(value) = ak.expose_secret().parse()
+        {
+            key_headers.insert(CACHE_KEY_AWS_AK_DISCRIMINATOR, value);
+        }
+        cache::build_key(method, &upstream_url, &key_headers, &body)
     })
     .await;
 
@@ -567,9 +703,16 @@ pub async fn send_attempt(
     .map_err(NanogatewayError::from)?;
 
     // Inject credential (insert overrides any matching downstream header).
+    // For Simple and AWS credentials the dynamic-header validation already
+    // ran *before* `pre_check` above, so missing/invalid dynamic headers
+    // can no longer reach this block — `simple_inject` is the
+    // already-validated `(name, value)` to insert (or `None` for the
+    // `type = "none"` provider), and `pre_resolved_aws` carries the
+    // materialized `Static` credential for `Deferred` AWS configs (or
+    // `None` for `Static`/`Sdk` configs that need no materialization).
     match credential {
-        Some(ProviderCredential::Simple(resolved)) => {
-            if let Some((header_name, header_value)) = credential_header(resolved) {
+        Some(ProviderCredential::Simple(_)) => {
+            if let Some((header_name, header_value)) = simple_inject {
                 upstream_headers.insert(
                     HeaderName::from_bytes(header_name.as_bytes())
                         .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
@@ -580,6 +723,12 @@ pub async fn send_attempt(
             }
         }
         Some(ProviderCredential::Aws(aws_credential)) => {
+            // `pre_resolved_aws` is `Some` only when the underlying
+            // credential was `Deferred` and was successfully materialized
+            // ahead of pre_check. For `Static`/`Sdk` it's `None` and we
+            // use the borrowed reference directly.
+            let aws_credential = pre_resolved_aws.as_ref().unwrap_or(aws_credential);
+
             let content_type = headers
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
@@ -866,7 +1015,8 @@ pub async fn commit_attempt(
         Body::from_stream(resp_body)
     };
 
-    let filtered_resp_headers = filter_proxy_headers(&resp_headers, &[]);
+    let filtered_resp_headers =
+        filter_proxy_headers(&resp_headers, &[], FilterDirection::UpstreamToClient);
     let mut response = axum::response::Response::builder().status(status);
     for (name, value) in &filtered_resp_headers {
         response = response.header(name, value);
@@ -882,7 +1032,7 @@ pub async fn commit_attempt(
 /// through the cache safely (multi-byte / non-UTF8 values are preserved
 /// as bytes).
 fn cache_entry_headers(headers: &HeaderMap) -> Vec<(String, Vec<u8>)> {
-    let filtered = filter_proxy_headers(headers, &[]);
+    let filtered = filter_proxy_headers(headers, &[], FilterDirection::UpstreamToClient);
     let mut out = Vec::with_capacity(filtered.len());
     for (name, value) in &filtered {
         out.push((name.as_str().to_owned(), value.as_bytes().to_vec()));
@@ -1395,14 +1545,9 @@ fn record_request_parts(
     finish_parse_errors(span, &loose.errors, ParseSide::Request);
 }
 
-fn credential_header(kind: &ResolvedCredentialKind) -> Option<(String, String)> {
-    match kind {
-        ResolvedCredentialKind::Header { value, header } => {
-            Some((header.clone(), value.expose_secret().to_string()))
-        }
-        ResolvedCredentialKind::None => None,
-    }
-}
+// `credential_header` lives in `nanogateway-config::credential` next to
+// the types it operates on (`ResolvedCredentialKind`, `CredentialResolution`).
+// Re-exported here under a clearer call-site alias.
 
 /// The set of inbound auth headers to strip before forwarding upstream.
 ///
@@ -1473,13 +1618,33 @@ pub(crate) const SENSITIVE_AUTH_HEADERS: &[&str] = &[
     "api-key",        // Azure OpenAI
 ];
 
+/// Filter direction: request (inbound → upstream) or response (upstream →
+/// client). Only the request direction strips `nanogateway-dynamic-*`
+/// headers — upstreams don't emit that prefix, but filtering it on the
+/// response path would silently drop any legitimate upstream header that
+/// happens to share the prefix.
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(crate) enum FilterDirection {
+    InboundToUpstream,
+    UpstreamToClient,
+}
+
 /// Filters headers for proxying: removes hop-by-hop headers (RFC 7230 §6.1),
 /// `host`, `content-length`, and any headers listed in the `Connection` header.
 ///
 /// `strip_auth_headers` lists header names (lowercase) to additionally remove —
 /// typically [`SENSITIVE_AUTH_HEADERS`], or empty in BYO-key mode.
 /// See [`strip_auth_headers_for`].
-pub(crate) fn filter_proxy_headers(headers: &HeaderMap, strip_auth_headers: &[&str]) -> HeaderMap {
+///
+/// `direction` scopes the `nanogateway-dynamic-*` strip to the inbound→upstream
+/// direction so client-supplied dynamic-credential headers never leak to
+/// upstream, while legitimate upstream response headers sharing the prefix
+/// aren't dropped on the return path.
+pub(crate) fn filter_proxy_headers(
+    headers: &HeaderMap,
+    strip_auth_headers: &[&str],
+    direction: FilterDirection,
+) -> HeaderMap {
     // The `Connection` header may list additional per-connection headers to strip.
     let connection_headers: Vec<String> = headers
         .get_all("connection")
@@ -1492,11 +1657,18 @@ pub(crate) fn filter_proxy_headers(headers: &HeaderMap, strip_auth_headers: &[&s
     let mut filtered = HeaderMap::new();
     for (name, value) in headers {
         let name_str = name.as_str();
+        // `nanogateway-dynamic-*` headers carry per-request secrets *to*
+        // the gateway and must never leak *through* on the request path.
+        // `HeaderName::as_str()` is always lowercase per the `http` crate
+        // invariant, so a plain `starts_with` is sufficient.
+        let is_dynamic_credential = direction == FilterDirection::InboundToUpstream
+            && name_str.starts_with(DYNAMIC_HEADER_PREFIX);
         let skip = PROXY_SKIP_HEADERS.contains(&name_str)
             || strip_auth_headers
                 .iter()
                 .any(|h| h.eq_ignore_ascii_case(name_str))
-            || connection_headers.iter().any(|h| h == name_str);
+            || connection_headers.iter().any(|h| h == name_str)
+            || is_dynamic_credential;
         if !skip && let Ok(n) = HeaderName::from_bytes(name_str.as_bytes()) {
             filtered.append(n, value.clone());
         }
@@ -1527,7 +1699,11 @@ mod tests {
             ("accept", "*/*"),
             ("x-custom", "value"),
         ]);
-        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
+        let filtered = filter_proxy_headers(
+            &headers,
+            SENSITIVE_AUTH_HEADERS,
+            FilterDirection::InboundToUpstream,
+        );
         assert_eq!(filtered.get("content-type").unwrap(), "application/json");
         assert_eq!(filtered.get("accept").unwrap(), "*/*");
         assert_eq!(filtered.get("x-custom").unwrap(), "value");
@@ -1546,7 +1722,11 @@ mod tests {
             ("proxy-authenticate", "Basic"),
             ("proxy-authorization", "Basic abc"),
         ]);
-        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
+        let filtered = filter_proxy_headers(
+            &headers,
+            SENSITIVE_AUTH_HEADERS,
+            FilterDirection::InboundToUpstream,
+        );
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered.get("content-type").unwrap(), "application/json");
     }
@@ -1560,7 +1740,11 @@ mod tests {
             ("api-key", "azure-secret"),
             ("content-type", "application/json"),
         ]);
-        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
+        let filtered = filter_proxy_headers(
+            &headers,
+            SENSITIVE_AUTH_HEADERS,
+            FilterDirection::InboundToUpstream,
+        );
         assert!(filtered.get("authorization").is_none());
         assert!(filtered.get("x-api-key").is_none());
         assert!(filtered.get("x-goog-api-key").is_none());
@@ -1574,7 +1758,11 @@ mod tests {
             ("X-API-KEY", "leak-me-not"),
             ("Authorization", "Bearer leak-me-not"),
         ]);
-        let filtered = filter_proxy_headers(&headers, &["AUTHORIZATION", "x-API-key"]);
+        let filtered = filter_proxy_headers(
+            &headers,
+            &["AUTHORIZATION", "x-API-key"],
+            FilterDirection::InboundToUpstream,
+        );
         assert!(filtered.get("authorization").is_none());
         assert!(filtered.get("x-api-key").is_none());
     }
@@ -1586,7 +1774,7 @@ mod tests {
             ("x-api-key", "client-anthropic-key"),
             ("content-type", "application/json"),
         ]);
-        let filtered = filter_proxy_headers(&headers, &[]);
+        let filtered = filter_proxy_headers(&headers, &[], FilterDirection::InboundToUpstream);
         assert_eq!(filtered.get("authorization").unwrap(), "Bearer client-key");
         assert_eq!(filtered.get("x-api-key").unwrap(), "client-anthropic-key");
         assert_eq!(filtered.get("content-type").unwrap(), "application/json");
@@ -1598,7 +1786,11 @@ mod tests {
             ("nanogateway-disable-caching", "1"),
             ("content-type", "application/json"),
         ]);
-        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
+        let filtered = filter_proxy_headers(
+            &headers,
+            SENSITIVE_AUTH_HEADERS,
+            FilterDirection::InboundToUpstream,
+        );
         // Inbound-only control header must not leak to the upstream provider.
         assert!(filtered.get("nanogateway-disable-caching").is_none());
         assert_eq!(filtered.get("content-type").unwrap(), "application/json");
@@ -1611,7 +1803,11 @@ mod tests {
             ("content-length", "42"),
             ("accept", "*/*"),
         ]);
-        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
+        let filtered = filter_proxy_headers(
+            &headers,
+            SENSITIVE_AUTH_HEADERS,
+            FilterDirection::InboundToUpstream,
+        );
         assert!(filtered.get("host").is_none());
         assert!(filtered.get("content-length").is_none());
         assert_eq!(filtered.get("accept").unwrap(), "*/*");
@@ -1624,7 +1820,11 @@ mod tests {
             ("x-custom-hop", "secret"),
             ("x-other", "keep"),
         ]);
-        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
+        let filtered = filter_proxy_headers(
+            &headers,
+            SENSITIVE_AUTH_HEADERS,
+            FilterDirection::InboundToUpstream,
+        );
         assert!(filtered.get("connection").is_none());
         assert!(filtered.get("x-custom-hop").is_none());
         assert_eq!(filtered.get("x-other").unwrap(), "keep");
@@ -1638,7 +1838,11 @@ mod tests {
             ("set-cookie", "c=3"),
             ("x-single", "only-one"),
         ]);
-        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
+        let filtered = filter_proxy_headers(
+            &headers,
+            SENSITIVE_AUTH_HEADERS,
+            FilterDirection::InboundToUpstream,
+        );
         let cookies: Vec<&str> = filtered
             .get_all("set-cookie")
             .iter()
@@ -1656,7 +1860,11 @@ mod tests {
             ("x-custom-hop", "secret"),
             ("x-other", "keep"),
         ]);
-        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
+        let filtered = filter_proxy_headers(
+            &headers,
+            SENSITIVE_AUTH_HEADERS,
+            FilterDirection::InboundToUpstream,
+        );
         assert!(filtered.get("connection").is_none());
         assert!(filtered.get("x-custom-hop").is_none());
         assert_eq!(filtered.get("x-other").unwrap(), "keep");
@@ -1665,7 +1873,11 @@ mod tests {
     #[test]
     fn test_filter_proxy_headers_empty() {
         let headers = HeaderMap::new();
-        let filtered = filter_proxy_headers(&headers, SENSITIVE_AUTH_HEADERS);
+        let filtered = filter_proxy_headers(
+            &headers,
+            SENSITIVE_AUTH_HEADERS,
+            FilterDirection::InboundToUpstream,
+        );
         assert!(filtered.is_empty());
     }
 

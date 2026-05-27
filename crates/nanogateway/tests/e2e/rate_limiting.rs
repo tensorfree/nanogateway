@@ -46,6 +46,7 @@ const DB_REJECTED_PERSISTS_REFILL: u8 = 6;
 const DB_NO_PARSER_TOKENS_RULE: u8 = 7;
 const DB_NO_PARSER_REQUESTS_RULE: u8 = 8;
 const DB_STALE_CLOCK: u8 = 9;
+const DB_DYNAMIC_CRED_FAILURE_NO_DEBIT: u8 = 10;
 
 fn config_toml(mock_port: u16, extra_rules: &str) -> String {
     format!(
@@ -739,5 +740,79 @@ async fn no_parser_route_with_requests_rule_does_not_emit_skipped_metric() {
         0,
         "requests-only rule must NOT trip the skip counter on a no-parser \
          route — there's no token borrow to honor: {scrape}",
+    );
+}
+
+/// Regression for PR #222 review: dynamic-credential rejection (401/400) must
+/// run *before* `pre_check` so a request that fails dynamic-credential
+/// validation doesn't burn the matching `requests_per_X` bucket. Without
+/// this ordering a client can repeatedly send malformed
+/// `nanogateway-dynamic-*` headers and exhaust the request quota while no
+/// upstream call is ever made.
+///
+/// We send three back-to-back requests with no dynamic header against a
+/// provider configured with `requests_per_minute = 1`; all three must return
+/// 401, and the Valkey bucket key for the rule must not exist (the gateway
+/// never reached `pre_check`).
+#[tokio::test(flavor = "multi_thread")]
+async fn dynamic_credential_failure_does_not_debit_requests_bucket() {
+    let valkey = valkey_url_with_db(DB_DYNAMIC_CRED_FAILURE_NO_DEBIT);
+    flush_valkey(&valkey).await;
+
+    let mock_port = start_mock_upstream();
+    // Bare-bones config: `mock` upstream + dynamic bearer credential + a
+    // 1-rps global cap. The 1-rps cap is the trip-wire — if even one bad
+    // request slipped past the auth gate into `pre_check`, the bucket key
+    // would materialize in Valkey and the assertion below would fire.
+    let cfg = format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        credential = {{ type = "bearer", source = "dynamic::api_key" }}
+
+        [rate_limiting]
+        enabled = true
+
+        [rate_limiting.rules.global]
+        inference.requests_per_minute = 1
+        "#,
+    );
+    let cfg_file = write_config(&cfg);
+    let gw = start_gateway(
+        Some(cfg_file.path()),
+        vec![("NANOGATEWAY_VALKEY_URL", valkey.as_str())],
+    );
+
+    // Three requests, none of them carrying the expected
+    // `nanogateway-dynamic-api_key` header. Each must 401 — and crucially,
+    // none of them may debit the `requests_per_minute` bucket.
+    for _ in 0..3 {
+        let resp = http_client()
+            .get(gw.url("/v1/proxy/mock/headers"))
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(resp.status(), 401);
+    }
+
+    // The bucket key only exists after `pre_check` has touched it. If the
+    // ordering regressed and `pre_check` ran before the dynamic-credential
+    // gate, HEXISTS would return 1 here and the test would fail.
+    let client = redis::Client::open(valkey.as_str()).expect("open client");
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect");
+    let key = "nanogateway_rl:rules.global.inference.requests_per_minute:requests:minute";
+    let exists: i64 = redis::cmd("EXISTS")
+        .arg(key)
+        .query_async(&mut conn)
+        .await
+        .expect("EXISTS");
+    assert_eq!(
+        exists, 0,
+        "rate-limit bucket key must not exist after dynamic-credential \
+         rejections — the auth gate must short-circuit before pre_check"
     );
 }

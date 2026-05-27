@@ -1,6 +1,7 @@
 use crate::env::EnvSource;
+use http::HeaderMap;
 use http::header::HeaderName;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use std::fmt;
 use std::path::PathBuf;
@@ -124,10 +125,107 @@ pub struct GcpCredential {
 
 /// A resolved simple credential: the secret value has been loaded from its
 /// source and is ready for header injection.
+///
+/// `Header` and `None` carry their final state — they're either ready to
+/// inject or known-no-op. `Dynamic` is a *deferred* marker: the actual
+/// secret lives in the inbound request's `nanogateway-dynamic-<name>`
+/// header and is fetched per-request. The gateway treats `Dynamic` as
+/// "successfully resolved at startup" (the operator's config is valid;
+/// only the runtime extraction can fail), so providers with dynamic-only
+/// credentials register normally even when no env / file source is set.
 #[derive(Debug)]
 pub enum ResolvedCredentialKind {
     None,
-    Header { value: SecretString, header: String },
+    Header {
+        value: SecretString,
+        header: String,
+    },
+    Dynamic {
+        /// Full pre-formatted inbound header name the gateway looks for
+        /// at request time — `nanogateway-dynamic-<name>`. Computed once
+        /// at startup so the request-time path avoids re-`format!`ing on
+        /// every request, and avoids the off-by-one bounds reasoning a
+        /// hand-rolled prefix check would need.
+        inbound_header_name: String,
+        /// Upstream header name to inject into when the dynamic value is
+        /// present — `"Authorization"` for `BearerCred`, the operator-set
+        /// header for `HeaderCred`.
+        outbound_header: String,
+        /// String to prepend to the inbound value before injection.
+        /// `"Bearer "` for `BearerCred`; empty for `HeaderCred`.
+        value_prefix: String,
+    },
+}
+
+/// Outcome of resolving a [`ResolvedCredentialKind`] against an inbound
+/// request. Distinct from `Option<(name, value)>` because dynamic
+/// credentials have two failure modes that callers must distinguish:
+/// the header is absent (401), or the header is present but its value
+/// isn't a valid HTTP-visible ASCII string (400). Collapsing either into
+/// "no credential injected" would yield silent passthrough.
+#[derive(Debug)]
+pub enum CredentialResolution {
+    /// Inject this `(header_name, header_value)` into the upstream request.
+    Inject(String, String),
+    /// No credential to inject (provider configured with `type = "none"`).
+    None,
+    /// Dynamic credential configured but the client didn't send the
+    /// expected `nanogateway-dynamic-<name>` header. Treat as 401.
+    MissingDynamic { header_name: String },
+    /// Dynamic credential configured and the inbound header is present,
+    /// but its value is not valid HTTP-visible ASCII (control bytes /
+    /// non-ASCII). Treat as 400 — the client did send a header, it's
+    /// just unusable. Differentiated from `MissingDynamic` so the
+    /// 401-vs-400 response can name the actual problem.
+    InvalidDynamic { header_name: String },
+}
+
+/// Resolve a [`ResolvedCredentialKind`] against the inbound request's
+/// headers, producing the final outcome the proxy should act on.
+///
+/// Static kinds (`None`, `Header`) resolve trivially — they don't
+/// consult the inbound headers at all. `Dynamic` walks the inbound
+/// `HeaderMap` for its pre-formatted `inbound_header_name`:
+/// - header absent → [`CredentialResolution::MissingDynamic`]
+/// - header present, value is visible ASCII → [`CredentialResolution::Inject`]
+/// - header present, value is not visible ASCII → [`CredentialResolution::InvalidDynamic`]
+///
+/// Lives next to [`ResolvedCredentialKind`] (rather than in the proxy)
+/// so new credential kinds added here pick up resolution in the same
+/// commit.
+pub fn credential_header(
+    kind: &ResolvedCredentialKind,
+    inbound_headers: &HeaderMap,
+) -> CredentialResolution {
+    match kind {
+        ResolvedCredentialKind::None => CredentialResolution::None,
+        ResolvedCredentialKind::Header { value, header } => {
+            CredentialResolution::Inject(header.clone(), value.expose_secret().to_string())
+        }
+        ResolvedCredentialKind::Dynamic {
+            inbound_header_name,
+            outbound_header,
+            value_prefix,
+        } => match inbound_headers.get(inbound_header_name) {
+            None => CredentialResolution::MissingDynamic {
+                header_name: inbound_header_name.clone(),
+            },
+            Some(raw) => match raw.to_str() {
+                Ok(secret) => CredentialResolution::Inject(
+                    outbound_header.clone(),
+                    format!("{value_prefix}{secret}"),
+                ),
+                // Header is present but the bytes aren't visible ASCII.
+                // `HeaderValue::to_str` rejects exactly the bytes that
+                // would be invalid in the outbound header anyway, so
+                // passing this through to `HeaderValue::parse` later
+                // would fail with a less useful 500 error.
+                Err(_) => CredentialResolution::InvalidDynamic {
+                    header_name: inbound_header_name.clone(),
+                },
+            },
+        },
+    }
 }
 
 impl Credential {
@@ -195,7 +293,18 @@ impl NoneCred {
 impl BearerCred {
     /// Reads the bearer token from the configured source and assembles the
     /// `Authorization: Bearer <token>` header.
+    ///
+    /// For a `dynamic::<name>` source, returns a [`ResolvedCredentialKind::Dynamic`]
+    /// marker instead — the actual token is fetched from the request's
+    /// `nanogateway-dynamic-<name>` header at proxy time.
     pub fn resolve(&self, env: &impl EnvSource) -> Result<ResolvedCredentialKind, CredentialError> {
+        if let CredentialSource::Dynamic(name) = &self.source {
+            return Ok(ResolvedCredentialKind::Dynamic {
+                inbound_header_name: format!("{DYNAMIC_HEADER_PREFIX}{name}"),
+                outbound_header: "Authorization".to_owned(),
+                value_prefix: "Bearer ".to_owned(),
+            });
+        }
         let token = resolve_source(&self.source, env)?;
         Ok(ResolvedCredentialKind::Header {
             value: SecretString::from(format!("Bearer {token}")),
@@ -208,12 +317,23 @@ impl HeaderCred {
     /// Reads the value from the configured source and validates the header
     /// name at startup so invalid names fail fast rather than causing runtime
     /// errors on every request.
+    ///
+    /// For a `dynamic::<name>` source, returns a [`ResolvedCredentialKind::Dynamic`]
+    /// marker instead — the actual value is fetched from the request's
+    /// `nanogateway-dynamic-<name>` header at proxy time.
     pub fn resolve(&self, env: &impl EnvSource) -> Result<ResolvedCredentialKind, CredentialError> {
         let header_name = HeaderName::try_from(self.header.as_str()).map_err(|_| {
             CredentialError::InvalidHeaderName {
                 header: self.header.clone(),
             }
         })?;
+        if let CredentialSource::Dynamic(name) = &self.source {
+            return Ok(ResolvedCredentialKind::Dynamic {
+                inbound_header_name: format!("{DYNAMIC_HEADER_PREFIX}{name}"),
+                outbound_header: header_name.to_string(),
+                value_prefix: String::new(),
+            });
+        }
         let value = resolve_source(&self.source, env)?;
         Ok(ResolvedCredentialKind::Header {
             value: SecretString::from(value),
@@ -222,6 +342,11 @@ impl HeaderCred {
     }
 }
 
+/// Resolves a *startup-time* credential source (`env::` or `file::`).
+/// `dynamic::` sources are intentionally rejected here — they are resolved
+/// per-request by the proxy and should never reach this function. Reaching
+/// it would mean a `BearerCred` / `HeaderCred` resolver forgot to special-case
+/// `CredentialSource::Dynamic` before calling through.
 fn resolve_source(
     source: &CredentialSource,
     env: &impl EnvSource,
@@ -241,6 +366,10 @@ fn resolve_source(
                 })?;
             Ok(contents.trim_end().to_owned())
         }
+        CredentialSource::Dynamic(name) => Err(CredentialError::Other(format!(
+            "internal error: dynamic source `{name}` reached resolve_source — \
+             dynamic credentials are resolved per-request, not at startup",
+        ))),
     }
 }
 
@@ -268,16 +397,30 @@ pub enum CredentialError {
 ///
 /// Uses a `prefix::value` string format:
 /// - `"env::MY_API_KEY"` → read from the `MY_API_KEY` environment variable
-/// - `"file::/etc/secrets/api_key"` → read the credential from a file on disk
-///   (trailing whitespace/newline is stripped)
+///   (resolved once at startup)
+/// - `"file::/etc/secrets/api_key"` → read the credential from a file on
+///   disk (resolved once at startup; trailing whitespace/newline stripped)
+/// - `"dynamic::api_key"` → read from the inbound request's
+///   `NANOGATEWAY-DYNAMIC-<name>` header (resolved per-request). Lets clients
+///   supply their own provider credential on each request — useful for
+///   multi-tenant deployments where each tenant's secret stays out of the
+///   gateway's startup environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CredentialSource {
     Env(String),
     File(PathBuf),
+    Dynamic(String),
 }
 
 const ENV_PREFIX: &str = "env::";
 const FILE_PREFIX: &str = "file::";
+const DYNAMIC_PREFIX: &str = "dynamic::";
+
+/// HTTP header prefix the gateway looks for at request time when a
+/// credential's source is `dynamic::<name>`. The full header is
+/// `nanogateway-dynamic-<name>` (HTTP case-insensitive); the suffix
+/// after the prefix must match the name in the credential config.
+pub const DYNAMIC_HEADER_PREFIX: &str = "nanogateway-dynamic-";
 
 impl CredentialSource {
     fn parse(s: &str) -> Result<Self, String> {
@@ -291,10 +434,35 @@ impl CredentialSource {
                 return Err("`file::` source requires a path".to_owned());
             }
             Ok(CredentialSource::File(PathBuf::from(path)))
+        } else if let Some(name) = s.strip_prefix(DYNAMIC_PREFIX) {
+            if name.is_empty() {
+                return Err("`dynamic::` source requires a name".to_owned());
+            }
+            // The name becomes part of the HTTP header suffix
+            // `nanogateway-dynamic-<name>`. Reject characters that aren't
+            // valid in a header name (per RFC 7230 §3.2.6) so startup
+            // surfaces the misconfiguration rather than runtime
+            // `HeaderName::from_bytes` failures inside the per-request hot
+            // path.
+            if !name.bytes().all(is_valid_dynamic_name_byte) {
+                return Err(format!(
+                    "`dynamic::` name must be ASCII alphanumeric, `_`, or `-`: `{name}`",
+                ));
+            }
+            Ok(CredentialSource::Dynamic(name.to_owned()))
         } else {
             Err(format!("unknown credential source: `{s}`"))
         }
     }
+}
+
+/// Per RFC 7230 §3.2.6, header field names are `tchar`s. We use a narrower
+/// subset (ASCII alphanumeric + `-` + `_`) because the dynamic name lives
+/// inside a header *suffix* that operators eyeball and clients send
+/// verbatim — staying inside the common subset avoids any case-folding
+/// or normalization weirdness across HTTP stacks.
+fn is_valid_dynamic_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
 impl fmt::Display for CredentialSource {
@@ -302,6 +470,7 @@ impl fmt::Display for CredentialSource {
         match self {
             CredentialSource::Env(var) => write!(f, "{ENV_PREFIX}{var}"),
             CredentialSource::File(path) => write!(f, "{FILE_PREFIX}{}", path.display()),
+            CredentialSource::Dynamic(name) => write!(f, "{DYNAMIC_PREFIX}{name}"),
         }
     }
 }
@@ -359,9 +528,9 @@ impl<'de> Deserialize<'de> for LiteralOrCredentialSource {
 mod tests {
     use super::*;
 
-    /// Stand-in [`EnvSource`] for tests that exercise the file-source path:
-    /// every lookup returns `None`, so any accidental env read surfaces as a
-    /// `EnvVarNotFound` instead of silently picking up a real env var.
+    /// Stand-in [`EnvSource`] for tests: every lookup returns `None`, so any
+    /// accidental env read surfaces as `EnvVarNotFound` instead of silently
+    /// picking up a real process env var.
     struct EmptyEnv;
 
     impl EnvSource for EmptyEnv {
@@ -400,6 +569,58 @@ mod tests {
         assert_eq!(
             source,
             CredentialSource::File(PathBuf::from("/etc/secrets/api_key"))
+        );
+    }
+
+    #[test]
+    fn test_parse_dynamic_source() {
+        let source = CredentialSource::parse("dynamic::api_key").expect("valid");
+        assert_eq!(source, CredentialSource::Dynamic("api_key".to_owned()));
+    }
+
+    #[test]
+    fn test_parse_dynamic_source_empty_name() {
+        let err = CredentialSource::parse("dynamic::").expect_err("should reject empty name");
+        assert!(err.contains("requires a name"), "got: {err}");
+    }
+
+    #[test]
+    fn test_parse_dynamic_source_rejects_invalid_chars() {
+        // The name forms an HTTP header suffix. Reject characters that
+        // would cause runtime `HeaderName::from_bytes` failures or
+        // ambiguous case-folding (spaces, slashes, dots, etc.).
+        for bad in &[
+            "dynamic::has space",
+            "dynamic::has/slash",
+            "dynamic::has.dot",
+            "dynamic::has:colon",
+            "dynamic::ünicode",
+        ] {
+            assert!(
+                CredentialSource::parse(bad).is_err(),
+                "expected `{bad}` to be rejected",
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_dynamic_source_accepts_alphanumeric_dash_underscore() {
+        for good in &[
+            "dynamic::api_key",
+            "dynamic::API-KEY-V2",
+            "dynamic::a",
+            "dynamic::tenant_42_secret",
+        ] {
+            CredentialSource::parse(good)
+                .unwrap_or_else(|e| panic!("expected `{good}` to parse, got: {e}"));
+        }
+    }
+
+    #[test]
+    fn test_display_dynamic() {
+        assert_eq!(
+            CredentialSource::Dynamic("api_key".into()).to_string(),
+            "dynamic::api_key",
         );
     }
 
@@ -486,6 +707,200 @@ mod tests {
             }
             _ => panic!("expected Header"),
         }
+    }
+
+    #[test]
+    fn test_bearer_resolve_dynamic_produces_dynamic_marker() {
+        // A `dynamic::` source can't be eagerly resolved at startup;
+        // BearerCred should return a `Dynamic` marker the proxy walks at
+        // request time.
+        let cred = BearerCred {
+            source: CredentialSource::Dynamic("openai_key".to_owned()),
+        };
+        match cred.resolve(&EmptyEnv).expect("resolve") {
+            ResolvedCredentialKind::Dynamic {
+                inbound_header_name,
+                outbound_header,
+                value_prefix,
+            } => {
+                // Inbound name is pre-formatted at startup so the
+                // request-time path doesn't allocate the lookup key.
+                assert_eq!(inbound_header_name, "nanogateway-dynamic-openai_key");
+                // BearerCred always injects into Authorization.
+                assert_eq!(outbound_header, "Authorization");
+                // The "Bearer " framing prepends the inbound secret.
+                assert_eq!(value_prefix, "Bearer ");
+            }
+            other => panic!("expected Dynamic, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_header_resolve_dynamic_produces_dynamic_marker() {
+        // HeaderCred passes the operator-set outbound header verbatim,
+        // with an empty `value_prefix` (the inbound value is injected as-is).
+        let cred = HeaderCred {
+            source: CredentialSource::Dynamic("tenant_key".to_owned()),
+            header: "X-API-Key".to_owned(),
+        };
+        match cred.resolve(&EmptyEnv).expect("resolve") {
+            ResolvedCredentialKind::Dynamic {
+                inbound_header_name,
+                outbound_header,
+                value_prefix,
+            } => {
+                assert_eq!(inbound_header_name, "nanogateway-dynamic-tenant_key");
+                assert_eq!(outbound_header, "x-api-key");
+                assert_eq!(value_prefix, "");
+            }
+            other => panic!("expected Dynamic, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_header_resolve_dynamic_validates_outbound_header_name() {
+        // Even with a dynamic source, the *outbound* header name must
+        // be valid — the operator misconfigured the upstream header,
+        // not the inbound credential, so we want this to fail fast.
+        let cred = HeaderCred {
+            source: CredentialSource::Dynamic("api_key".to_owned()),
+            header: "bad header name with spaces".to_owned(),
+        };
+        let err = cred
+            .resolve(&EmptyEnv)
+            .expect_err("invalid outbound header");
+        assert!(
+            matches!(err, CredentialError::InvalidHeaderName { .. }),
+            "got: {err:?}",
+        );
+    }
+
+    #[test]
+    fn test_deserialize_credential_bearer_dynamic_via_toml() {
+        // End-to-end through the TOML deserializer: operator writes
+        // `source = "dynamic::api_key"` and gets a Dynamic-sourced
+        // BearerCred that resolves cleanly with no env / file
+        // dependency.
+        let toml_str = r#"
+            type = "bearer"
+            source = "dynamic::api_key"
+        "#;
+        let cred: Credential = toml::from_str(toml_str).expect("deserialize");
+        match &cred.kind {
+            CredentialKind::Bearer(b) => {
+                assert_eq!(b.source, CredentialSource::Dynamic("api_key".to_owned()));
+            }
+            other => panic!("expected Bearer, got {other:?}"),
+        }
+        let CredentialKind::Bearer(b) = cred.kind else {
+            panic!("expected Bearer after TOML round-trip");
+        };
+        assert!(matches!(
+            b.resolve(&EmptyEnv),
+            Ok(ResolvedCredentialKind::Dynamic { .. })
+        ));
+    }
+
+    #[test]
+    fn test_resolve_source_rejects_dynamic_at_startup() {
+        // `resolve_source` is the startup-time path. A `Dynamic` source
+        // reaching it is a bug in the caller (BearerCred/HeaderCred should
+        // intercept first). Surface as an Other error so the misuse is
+        // visible.
+        let source = CredentialSource::Dynamic("api_key".to_owned());
+        let err = resolve_source(&source, &EmptyEnv).expect_err("dynamic at startup");
+        assert!(
+            matches!(err, CredentialError::Other(ref msg) if msg.contains("dynamic")),
+            "got: {err:?}",
+        );
+    }
+
+    // ---------- credential_header() per-request resolution ----------
+
+    fn dynamic_bearer_marker() -> ResolvedCredentialKind {
+        // The shape `BearerCred { source: dynamic::api_key }` resolves
+        // to at startup. Hand-built here to avoid the indirection
+        // through `resolve()` in the resolver tests.
+        ResolvedCredentialKind::Dynamic {
+            inbound_header_name: "nanogateway-dynamic-api_key".to_owned(),
+            outbound_header: "Authorization".to_owned(),
+            value_prefix: "Bearer ".to_owned(),
+        }
+    }
+
+    #[test]
+    fn test_credential_header_dynamic_injects_with_prefix_framing() {
+        let marker = dynamic_bearer_marker();
+        let mut headers = HeaderMap::new();
+        headers.insert("nanogateway-dynamic-api_key", "sk-secret".parse().unwrap());
+        match credential_header(&marker, &headers) {
+            CredentialResolution::Inject(name, value) => {
+                assert_eq!(name, "Authorization");
+                assert_eq!(value, "Bearer sk-secret");
+            }
+            other => panic!("expected Inject, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_credential_header_dynamic_missing_header_returns_missing() {
+        let marker = dynamic_bearer_marker();
+        let headers = HeaderMap::new();
+        match credential_header(&marker, &headers) {
+            CredentialResolution::MissingDynamic { header_name } => {
+                assert_eq!(header_name, "nanogateway-dynamic-api_key");
+            }
+            other => panic!("expected MissingDynamic, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_credential_header_dynamic_non_ascii_value_returns_invalid_not_missing() {
+        // The bug this test pins: header present, but value contains
+        // bytes `HeaderValue::to_str` rejects (non-visible-ASCII). A
+        // previous version of `credential_header` collapsed this into
+        // `MissingDynamic`, so the client got a 401 saying "missing"
+        // for a header they *did* send. The fix surfaces it as
+        // `InvalidDynamic` so the caller can return 400 instead.
+        let marker = dynamic_bearer_marker();
+        let mut headers = HeaderMap::new();
+        // 0x80 is outside HTTP-visible ASCII; HeaderValue allows it
+        // (per RFC 7230 §3.2.6 obsolete-text rule) but `to_str` doesn't.
+        let raw = http::HeaderValue::from_bytes(b"sk-\x80-secret").unwrap();
+        headers.insert("nanogateway-dynamic-api_key", raw);
+        match credential_header(&marker, &headers) {
+            CredentialResolution::InvalidDynamic { header_name } => {
+                assert_eq!(header_name, "nanogateway-dynamic-api_key");
+            }
+            other => panic!("expected InvalidDynamic, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_credential_header_static_header_passthrough() {
+        // Static `Header` kind ignores inbound headers entirely.
+        let marker = ResolvedCredentialKind::Header {
+            value: SecretString::from("Bearer my-static-key".to_owned()),
+            header: "Authorization".to_owned(),
+        };
+        let headers = HeaderMap::new();
+        match credential_header(&marker, &headers) {
+            CredentialResolution::Inject(name, value) => {
+                assert_eq!(name, "Authorization");
+                assert_eq!(value, "Bearer my-static-key");
+            }
+            other => panic!("expected Inject, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_credential_header_none_returns_none() {
+        let marker = ResolvedCredentialKind::None;
+        let headers = HeaderMap::new();
+        assert!(matches!(
+            credential_header(&marker, &headers),
+            CredentialResolution::None
+        ));
     }
 
     #[test]

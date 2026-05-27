@@ -113,6 +113,10 @@ pub enum NanogatewayError {
 
     #[error("invalid upstream header value")]
     InvalidUpstreamHeader,
+    #[error("missing dynamic-credential header `{header_name}`")]
+    MissingDynamicCredentialHeader { header_name: String },
+    #[error("value of dynamic-credential header `{header_name}` is not valid HTTP-visible ASCII")]
+    InvalidDynamicCredentialHeader { header_name: String },
     #[error("AWS signing failed")]
     AwsSigningFailed,
     #[error("GCP auth failed")]
@@ -143,13 +147,15 @@ impl NanogatewayError {
             | E::UnknownRoutingEntry(_)
             | E::RoutingEntrySchemaMismatch
             | E::AwsRegionMismatch { .. }
-            | E::AwsRegionMissing => StatusCode::BAD_REQUEST,
+            | E::AwsRegionMissing
+            | E::InvalidDynamicCredentialHeader { .. } => StatusCode::BAD_REQUEST,
             E::RouteNotAllowed { .. }
             | E::WorkspaceNotAllowed { .. }
             | E::ModelNotAllowed { .. }
             | E::ModelNotExtractableFromUrl
             | E::RegionNotAllowed { .. } => StatusCode::FORBIDDEN,
             E::UnknownProvider(_) | E::UnknownGatewayRoute => StatusCode::NOT_FOUND,
+            E::MissingDynamicCredentialHeader { .. } => StatusCode::UNAUTHORIZED,
             E::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
             E::UpstreamEnvelope { status, .. } => *status,
             E::RoutingEntryTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,

@@ -14,8 +14,9 @@ mod user_identifier;
 pub use auth::{AuthCacheConfig, AuthConfig};
 pub use cache::{CacheBackendKind, CacheConfig};
 pub use credential::{
-    AwsCred, BearerCred, Credential, CredentialError, CredentialKind, CredentialSource,
-    GcpCredential, HeaderCred, LiteralOrCredentialSource, NoneCred, ResolvedCredentialKind,
+    AwsCred, BearerCred, Credential, CredentialError, CredentialKind, CredentialResolution,
+    CredentialSource, DYNAMIC_HEADER_PREFIX, GcpCredential, HeaderCred, LiteralOrCredentialSource,
+    NoneCred, ResolvedCredentialKind, credential_header,
 };
 pub use env::{EnvKey, EnvSource, StdEnvSource};
 pub use gateway::{DEFAULT_GLOBAL_OUTBOUND_HTTP_TIMEOUT_MS, GatewayConfig};

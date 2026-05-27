@@ -12,6 +12,7 @@ aws-credential-types = { workspace = true }
 aws-sigv4 = { workspace = true }
 aws-smithy-runtime-api = { workspace = true }
 aws-types = { workspace = true }
+http = { workspace = true }
 nanogateway-config = { path = "../nanogateway-config" }
 secrecy = { workspace = true }
 sha2 = "0.11"
