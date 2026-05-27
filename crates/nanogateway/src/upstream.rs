@@ -749,16 +749,22 @@ pub async fn commit_attempt(
             media_type.eq_ignore_ascii_case("text/event-stream")
         });
     let matched_route = matched_special_route_index.map(|idx| &provider.special_routes[idx]);
-    // Vertex/AI Studio `:streamGenerateContent` ships its body as either
-    // SSE (`text/event-stream`, with `?alt=sse`) or a JSON array
-    // (`application/json`, the default). The route variant is the
-    // authoritative streaming signal for these — Content-Type alone
-    // misclassifies the JSON-array variant as non-streaming.
+    // Routes where the route variant is the authoritative streaming
+    // signal (the Content-Type sniff alone would misclassify them):
+    //
+    // - Vertex / AI Studio `:streamGenerateContent` — ships as either
+    //   SSE (`text/event-stream`, with `?alt=sse`) or a JSON array
+    //   (`application/json`, the default). The JSON-array variant
+    //   would otherwise route through the non-streaming parser.
+    // - AWS Bedrock `converse-stream` — ships as binary frames
+    //   (`application/vnd.amazon.eventstream`), not SSE. The
+    //   Content-Type sniff for `text/event-stream` never matches.
     let is_explicit_streaming_route = matches!(
         matched_route,
         Some(
             nanogateway_config::SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. }
                 | nanogateway_config::SpecialRoute::GoogleV1betaModelsStreamGenerateContent { .. }
+                | nanogateway_config::SpecialRoute::AwsBedrockConverseStream { .. }
         )
     );
     let response_parser = matched_route.and_then(|route| {

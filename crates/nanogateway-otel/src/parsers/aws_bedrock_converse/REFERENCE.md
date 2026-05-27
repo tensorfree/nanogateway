@@ -25,10 +25,13 @@ Request bodies of `Converse` and `ConverseStream` are byte-identical;
 the same `parse_request` handles both. **Response parsing**:
 
 - `Converse` → JSON, parsed by `parse_response`.
-- `ConverseStream` → binary event-stream, **not yet parsed** by this
-  crate. Request-side OTel attributes still land on the span; response
-  aggregation (output messages, finish_reasons, usage from the
-  `metadata` event) is missing. Tracked as a follow-up.
+- `ConverseStream` → binary event-stream, parsed by
+  `parse_streaming_response`. The decoder in `eventstream.rs` handles
+  the AWS framing (prelude + CRC + headers + payload + CRC); the
+  aggregator state machine in `mod.rs` runs the per-event JSON
+  payloads and materializes them into a synthetic
+  `BedrockConverseResponse` so the existing `IntoGenAi<ResponseParts>`
+  does the actual OTel mapping.
 
 ## Request body
 
@@ -188,7 +191,7 @@ clients). Document format maps to a standard MIME (`pdf → application/pdf`,
 | (no response `id`) | `response_id: None` (AWS uses `x-amzn-RequestId` header — not surfaced by this parser) |
 | (no response `model`) | `response_model: None` (modelId is on the request URL) |
 
-## `ConverseStream` event types — for the future streaming parser
+## `ConverseStream` event types
 
 [Reference](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStream.html).
 
@@ -207,7 +210,15 @@ JSON payload, and trailing CRC. The `:event-type` header names the event:
 | `internalServerException` / `modelStreamErrorException` / `throttlingException` / `validationException` / `serviceUnavailableException` | `{message}` | record error |
 
 The aggregator state machine mirrors Anthropic's streaming aggregator
-(BlockAcc keyed by index, text + tool-args concatenation, last-wins for
-stopReason/usage). Materializing the aggregated state into a synthetic
-`BedrockConverseResponse` lets the existing `IntoGenAi<ResponseParts>`
-do the OTel mapping in one place.
+(`BlockAcc` keyed by `contentBlockIndex`, text / tool-args / reasoning
+concatenation, last-wins for stopReason and usage). Materializing the
+aggregated state into a synthetic `BedrockConverseResponse` lets the
+existing `IntoGenAi<ResponseParts>` do the OTel mapping in one place.
+
+The binary frame decoding is delegated to
+[`aws_smithy_eventstream::frame::MessageFrameDecoder`] — the AWS SDK
+already validates the prelude / message CRCs and length-skips
+non-string header types. `eventstream.rs` is a thin adapter that
+projects each decoded `Message` to the string headers + payload bytes
+the aggregator actually reads, and surfaces truncated tails / non-
+string headers as parse errors.

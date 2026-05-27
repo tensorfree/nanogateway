@@ -146,6 +146,13 @@ pub fn streaming_response_parser_for(route: &SpecialRoute) -> Option<ResponsePar
         | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. } => {
             Some(google_ai_studio::parse_streaming_response)
         }
+        // ConverseStream returns `application/vnd.amazon.eventstream`
+        // (binary frames, not SSE) — the proxy routes through this
+        // parser via the route variant since the Content-Type sniff
+        // for `text/event-stream` won't fire.
+        SpecialRoute::AwsBedrockConverseStream { .. } => {
+            Some(aws_bedrock_converse::parse_streaming_response)
+        }
         _ => None,
     }
 }
@@ -817,18 +824,17 @@ mod tests {
     }
 
     #[test]
-    fn aws_bedrock_converse_stream_has_no_response_or_streaming_parser() {
-        // The streaming wire format is application/vnd.amazon.eventstream
-        // (binary frames, not SSE), so no streaming parser is wired up.
-        // The non-streaming response_parser is also unwired for the
-        // -stream variant — it would never receive a JSON body.
+    fn aws_bedrock_converse_stream_has_streaming_but_not_response_parser() {
+        // ConverseStream has a streaming parser (eventstream binary
+        // frames). The non-streaming response_parser is intentionally
+        // unwired — that endpoint never returns a JSON response body.
         let route = SpecialRoute::AwsBedrockConverseStream {
             name: None,
             route: lit("/model/m/converse-stream"),
             credential: None,
             region_capture_group: None,
         };
-        assert!(streaming_response_parser_for(&route).is_none());
+        assert!(streaming_response_parser_for(&route).is_some());
         assert!(response_parser_for(&route).is_none());
     }
 

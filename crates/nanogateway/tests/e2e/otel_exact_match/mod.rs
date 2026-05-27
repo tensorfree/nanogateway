@@ -1631,6 +1631,137 @@ async fn test_otel_exact_match_aws_bedrock_converse() {
     .await;
 }
 
+/// Bedrock `ConverseStream` end-to-end span-tree assertion. Drives the
+/// same Python client (`aws_bedrock_converse_simple.send_streaming`)
+/// against live Bedrock, with `NANOGATEWAY_STREAM=1` flipping the
+/// harness from `send_request` → `send_streaming`. boto3's
+/// `converse_stream` POSTs to `/model/<modelId>/converse-stream`, the
+/// gateway's `aws_bedrock` provider routes it to
+/// `bedrock-runtime.<region>.amazonaws.com`, and the response body is
+/// `application/vnd.amazon.eventstream` binary frames that the
+/// streaming parser aggregates into `gen_ai.output.messages` + usage.
+///
+/// The expected attributes mirror the non-streaming `..._converse`
+/// variant — same model + prompt + temperature pin the output, same
+/// per-attribute redactions — modulo the route suffix (`-stream`) and
+/// `gen_ai.request.model`, which carries the streaming endpoint. The
+/// `:` in the model id is URL-encoded as `%3A` by boto3's path
+/// builder, same as the non-streaming variant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_otel_exact_match_aws_bedrock_converse_stream() {
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.name": "nanogateway-otel-e2e",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.32.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/aws_bedrock",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "<REDACTED>",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "tensorzero_otel",
+                "http.request.method": "POST",
+                "http.response.status_code": 200,
+                "http.route": "/v1/proxy/aws_bedrock",
+                "idle_ns": "<REDACTED>",
+                "level": "INFO",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/aws_bedrock/model/global.anthropic.claude-haiku-4-5-20251001-v1%3A0/converse-stream",
+                "url.scheme": "",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat global.anthropic.claude-haiku-4-5-20251001-v1%3A0",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "<REDACTED>",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "aws.bedrock",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "global.anthropic.claude-haiku-4-5-20251001-v1%3A0",
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.usage.input_tokens": 17,
+                    "gen_ai.usage.output_tokens": 4,
+                    "http.request.method": "POST",
+                    "http.response.status_code": "200",
+                    "idle_ns": "<REDACTED>",
+                    "level": "INFO",
+                    "server.address": "bedrock-runtime.us-east-1.amazonaws.com",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    // Unlike the non-streaming variant, `ConverseStream`'s
+    // `metadata.usage` for this prompt doesn't include
+    // `cacheReadInputTokens` / `cacheWriteInputTokens` at all, so
+    // those fields stay `None` on the parsed `BedrockUsage` and the
+    // span omits `gen_ai.usage.cache_{read,creation}.input_tokens`
+    // rather than carrying explicit zeros (as the non-streaming
+    // `Converse` span does). The two payloads differ in shape, not
+    // just values.
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
+        client_module: "aws_bedrock_converse_simple",
+        required_env_vars: &[],
+        optional_env_vars: &[
+            "AWS_ACCESS_KEY_ID",
+            "AWS_CREDENTIAL_EXPIRATION",
+            "AWS_PROFILE",
+            "AWS_REGION",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "HOME",
+        ],
+        gateway_subpath: "/v1/proxy/aws_bedrock",
+        // Flip the Python runner from `send_request` to `send_streaming`,
+        // which calls boto3's `converse_stream` and consumes the
+        // `application/vnd.amazon.eventstream` frames.
+        client_extra_env: &[("NANOGATEWAY_STREAM", "1")],
+        extra_masked_attributes: &[],
+        config_toml: None,
+        expected,
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn test_otel_exact_match_fireworks_chat() {
     // Fireworks's Chat Completions API is rooted at `/inference/v1` on

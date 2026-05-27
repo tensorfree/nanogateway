@@ -70,7 +70,7 @@ async fn test_otel_collector_self_check() {
 /// `attributes_to_json` in `otel_exact_match.rs` enforces via
 /// `serde_json::Map::from_iter`. Mirroring that here keeps these
 /// cherry-picked assertions consistent with the exact-match assertions.
-fn string_attr<'a>(kvs: &'a [KeyValue], key: &str) -> Option<&'a str> {
+pub(crate) fn string_attr<'a>(kvs: &'a [KeyValue], key: &str) -> Option<&'a str> {
     kvs.iter()
         .rev()
         .find(|kv| kv.key == key)
@@ -86,7 +86,7 @@ fn string_attr<'a>(kvs: &'a [KeyValue], key: &str) -> Option<&'a str> {
 /// (`gen_ai.usage.input_tokens`, etc.). The OTel SDK encodes Rust `i64`
 /// values as `IntValue`. See [`string_attr`] for the rationale behind
 /// the `.rev()`.
-fn int_attr(kvs: &[KeyValue], key: &str) -> Option<i64> {
+pub(crate) fn int_attr(kvs: &[KeyValue], key: &str) -> Option<i64> {
     kvs.iter()
         .rev()
         .find(|kv| kv.key == key)
@@ -115,7 +115,7 @@ fn bool_attr(kvs: &[KeyValue], key: &str) -> Option<bool> {
 /// 2 server, 3 client, 4 producer, 5 consumer. We assert on `Client (3)`
 /// for the inner inference span and `Server (2)` for the trace-context
 /// middleware's outer span.
-const SPAN_KIND_CLIENT: i32 = 3;
+pub(crate) const SPAN_KIND_CLIENT: i32 = 3;
 
 fn all_spans(captured: &[ResourceSpans]) -> impl Iterator<Item = (&ResourceSpans, &Span)> {
     captured
@@ -545,7 +545,7 @@ async fn test_otel_extra_attribute_rejects_non_json_value() {
 
 /// Standard OTLP env trio for an in-process collector. Pulled out so the
 /// inference tests below stay readable.
-fn collector_env<'a>(
+pub(crate) fn collector_env<'a>(
     collector: &'a OtlpTestCollector,
     traces_url: &'a str,
 ) -> Vec<(&'a str, &'a str)> {
@@ -560,7 +560,7 @@ fn collector_env<'a>(
 /// Find the first CLIENT-kind span in the captured payloads. The proxy
 /// emits exactly one inference span per request; in tests we only ever
 /// drive a single inference, so picking the first match is safe.
-fn first_client_span(captured: &[ResourceSpans]) -> Option<&Span> {
+pub(crate) fn first_client_span(captured: &[ResourceSpans]) -> Option<&Span> {
     captured
         .iter()
         .flat_map(|rs| rs.scope_spans.iter())
@@ -1775,3 +1775,9 @@ async fn test_otel_aws_bedrock_converse_inference_emits_gen_ai_attributes() {
 // dispatch-level coverage lives in `otel_exact_match.rs` against a real
 // Azure deployment rather than as a canned-mock duplicate of the OpenAI
 // tests above.
+
+// Bedrock ConverseStream end-to-end coverage lives in
+// `otel_exact_match.rs::test_otel_exact_match_aws_bedrock_converse_stream`
+// — it drives the existing Python `aws_bedrock_converse_simple` client
+// with `NANOGATEWAY_STREAM=1` against live Bedrock and asserts on the
+// entire span tree, matching the non-streaming variant's pattern.

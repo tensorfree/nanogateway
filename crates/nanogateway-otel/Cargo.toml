@@ -23,6 +23,11 @@ e2e_tests = [
 [dependencies]
 nanogateway-config = { path = "../nanogateway-config" }
 nanogateway-genai-types = { path = "../nanogateway-genai-types" }
+# Used to decode Bedrock `ConverseStream` binary frames
+# (`application/vnd.amazon.eventstream`). `aws-smithy-types` is needed
+# for the `Message` / `Header` / `HeaderValue` types the decoder yields.
+aws-smithy-eventstream = { workspace = true }
+aws-smithy-types = { workspace = true }
 axum = { workspace = true }
 bytes = { workspace = true }
 futures-util = { workspace = true }

@@ -60,14 +60,21 @@ const AWS_ENV_VARS: &[&str] = &[
 ];
 
 fn start_bedrock_gateway() -> GatewayProcess {
-    let env_vars: Vec<(String, String)> = AWS_ENV_VARS
+    start_bedrock_gateway_with_extra_env(&[])
+}
+
+/// Same as [`start_bedrock_gateway`] but accepts additional env vars
+/// (typically OTLP exporter knobs) appended to the AWS credential set.
+fn start_bedrock_gateway_with_extra_env(extra: &[(&str, &str)]) -> GatewayProcess {
+    let aws_env_vars: Vec<(String, String)> = AWS_ENV_VARS
         .iter()
         .filter_map(|key| std::env::var(key).ok().map(|val| (key.to_string(), val)))
         .collect();
-    let env_refs: Vec<(&str, &str)> = env_vars
+    let mut env_refs: Vec<(&str, &str)> = aws_env_vars
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
+    env_refs.extend(extra.iter().copied());
     start_gateway(None, env_refs)
 }
 
@@ -247,6 +254,107 @@ async fn test_aws_bedrock_sdk_converse_stream_returns_tokyo() {
     assert!(
         buf.to_ascii_lowercase().contains("tokyo"),
         "streamed text did not mention Tokyo: {buf:?}"
+    );
+}
+
+/// Real-AWS coverage for the ConverseStream OTel pipeline.
+///
+/// The sibling [`test_aws_bedrock_sdk_converse_stream_aggregates_into_gen_ai_attributes`]
+/// in `crate::otel` uses hand-rolled binary frames (correct wire
+/// format, controlled by us). This test exercises the same parser
+/// against **frames produced by AWS itself** — catches any drift in
+/// AWS's actual responses (new event types, renamed fields, encoding
+/// quirks the canned frames don't reproduce).
+///
+/// Gated on `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` like the
+/// other provider tests; runs through `provider-proxy`'s cache in CI.
+#[tokio::test]
+async fn test_aws_bedrock_sdk_converse_stream_emits_gen_ai_attributes() {
+    use crate::otel::{collector_env, first_client_span, int_attr, string_attr};
+    use nanogateway_otel::test_collector::OtlpTestCollector;
+    use std::time::Duration;
+
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let env = collector_env(&collector, &traces_url);
+    let gw = start_bedrock_gateway_with_extra_env(&env);
+    let client = fake_creds_client(&gw);
+
+    let mut stream = client
+        .converse_stream()
+        .model_id(BEDROCK_MODEL)
+        .messages(tokyo_user_message())
+        .send()
+        .await
+        .expect("converse_stream should succeed");
+
+    // Drain the stream so the gateway tees every chunk through the
+    // streaming parser before we shut it down. Content is discarded —
+    // we assert on the captured spans, not the client-visible text.
+    while stream
+        .stream
+        .recv()
+        .await
+        .expect("stream event should decode")
+        .is_some()
+    {}
+
+    // Graceful shutdown flushes the OTLP batch exporter.
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(collector.wait_for_spans(1, Duration::from_secs(5)).await);
+    let captured = collector.captured_spans();
+    let client_span = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    // Provider / operation tagging — these come from the default
+    // `[providers.aws_bedrock]` config, no override.
+    assert_eq!(
+        string_attr(&client_span.attributes, "gen_ai.provider.name"),
+        Some("aws.bedrock"),
+        "expected spec-blessed provider name from built-in mapping",
+    );
+    assert_eq!(
+        string_attr(&client_span.attributes, "gen_ai.operation.name"),
+        Some("chat"),
+    );
+
+    // Output message — the streaming aggregator must have stitched
+    // AWS's real `contentBlockDelta` text fragments into one
+    // assistant message. The exact text varies (real model) but it
+    // must mention Tokyo.
+    let output_msgs = string_attr(&client_span.attributes, "gen_ai.output.messages")
+        .unwrap_or_else(|| panic!("no gen_ai.output.messages: {client_span:#?}"));
+    assert!(
+        output_msgs.to_ascii_lowercase().contains("tokyo"),
+        "streamed output messages span attribute did not mention Tokyo: {output_msgs}",
+    );
+
+    // Usage — comes from the `metadata` event AWS emits at end of
+    // stream. Token counts vary by completion but must be positive
+    // and the input prompt is the same every run, so assert > 0.
+    let input_tokens = int_attr(&client_span.attributes, "gen_ai.usage.input_tokens")
+        .unwrap_or_else(|| panic!("no gen_ai.usage.input_tokens on span: {client_span:#?}"));
+    let output_tokens = int_attr(&client_span.attributes, "gen_ai.usage.output_tokens")
+        .unwrap_or_else(|| panic!("no gen_ai.usage.output_tokens on span: {client_span:#?}"));
+    assert!(
+        input_tokens > 0,
+        "expected positive input_tokens, got {input_tokens}"
+    );
+    assert!(
+        output_tokens > 0,
+        "expected positive output_tokens, got {output_tokens}"
+    );
+
+    // Finish reason — should be a normal stop (model finished cleanly,
+    // not max_tokens / content_filter / etc. for a one-word answer).
+    let finish = string_attr(&client_span.attributes, "gen_ai.response.finish_reasons")
+        .unwrap_or_else(|| panic!("no gen_ai.response.finish_reasons: {client_span:#?}"));
+    assert!(
+        finish.contains("stop"),
+        "expected stop finish reason, got: {finish}",
     );
 }
 
