@@ -15,8 +15,8 @@ pub use auth::{AuthCacheConfig, AuthConfig};
 pub use cache::{CacheBackendKind, CacheConfig};
 pub use credential::{
     AwsCred, BearerCred, Credential, CredentialError, CredentialKind, CredentialResolution,
-    CredentialSource, DYNAMIC_HEADER_PREFIX, GcpCredential, HeaderCred, LiteralOrCredentialSource,
-    NoneCred, ResolvedCredentialKind, credential_header,
+    CredentialSource, Credentials, DYNAMIC_HEADER_PREFIX, GcpCredential, HeaderCred,
+    LiteralOrCredentialSource, NoneCred, ResolvedCredentialKind, credential_header,
 };
 pub use env::{EnvKey, EnvSource, StdEnvSource};
 pub use gateway::{DEFAULT_GLOBAL_OUTBOUND_HTTP_TIMEOUT_MS, GatewayConfig};
@@ -120,7 +120,7 @@ impl Default for Config {
 #[serde(deny_unknown_fields)]
 pub struct ProviderConfig {
     #[serde(default)]
-    pub credential: Credential,
+    pub credentials: Credentials,
     pub hostname: String,
     #[serde(default)]
     pub model_allowlist: Option<Vec<LiteralOrRegex>>,
@@ -340,7 +340,7 @@ pub enum SpecialRoute {
         name: Option<String>,
         route: Route,
         #[serde(default)]
-        credential: Option<Credential>,
+        credentials: Option<Credentials>,
         /// Optional name of a regex capture group in `route` whose value is the
         /// region for the request. For AWS Bedrock routes it is reconciled
         /// with the inbound SigV4 `Authorization` header region at request
@@ -357,7 +357,7 @@ pub enum SpecialRoute {
         name: Option<String>,
         route: Route,
         #[serde(default)]
-        credential: Option<Credential>,
+        credentials: Option<Credentials>,
         #[serde(default)]
         region_capture_group: Option<String>,
     },
@@ -366,7 +366,7 @@ pub enum SpecialRoute {
         name: Option<String>,
         route: Route,
         #[serde(default)]
-        credential: Option<Credential>,
+        credentials: Option<Credentials>,
         #[serde(default)]
         region_capture_group: Option<String>,
     },
@@ -375,7 +375,7 @@ pub enum SpecialRoute {
         name: Option<String>,
         route: Route,
         #[serde(default)]
-        credential: Option<Credential>,
+        credentials: Option<Credentials>,
         #[serde(default)]
         region_capture_group: Option<String>,
     },
@@ -384,7 +384,7 @@ pub enum SpecialRoute {
         name: Option<String>,
         route: Route,
         #[serde(default)]
-        credential: Option<Credential>,
+        credentials: Option<Credentials>,
         #[serde(default)]
         region_capture_group: Option<String>,
     },
@@ -393,7 +393,7 @@ pub enum SpecialRoute {
         name: Option<String>,
         route: Route,
         #[serde(default)]
-        credential: Option<Credential>,
+        credentials: Option<Credentials>,
         #[serde(default)]
         region_capture_group: Option<String>,
     },
@@ -402,7 +402,7 @@ pub enum SpecialRoute {
         name: Option<String>,
         route: Route,
         #[serde(default)]
-        credential: Option<Credential>,
+        credentials: Option<Credentials>,
         #[serde(default)]
         region_capture_group: Option<String>,
     },
@@ -411,7 +411,7 @@ pub enum SpecialRoute {
         name: Option<String>,
         route: Route,
         #[serde(default)]
-        credential: Option<Credential>,
+        credentials: Option<Credentials>,
         #[serde(default)]
         region_capture_group: Option<String>,
     },
@@ -420,7 +420,7 @@ pub enum SpecialRoute {
         name: Option<String>,
         route: Route,
         #[serde(default)]
-        credential: Option<Credential>,
+        credentials: Option<Credentials>,
         #[serde(default)]
         region_capture_group: Option<String>,
     },
@@ -429,7 +429,7 @@ pub enum SpecialRoute {
         name: Option<String>,
         route: Route,
         #[serde(default)]
-        credential: Option<Credential>,
+        credentials: Option<Credentials>,
         #[serde(default)]
         region_capture_group: Option<String>,
     },
@@ -438,7 +438,7 @@ pub enum SpecialRoute {
         name: Option<String>,
         route: Route,
         #[serde(default)]
-        credential: Option<Credential>,
+        credentials: Option<Credentials>,
         #[serde(default)]
         region_capture_group: Option<String>,
     },
@@ -447,7 +447,7 @@ pub enum SpecialRoute {
         name: Option<String>,
         route: Route,
         #[serde(default)]
-        credential: Option<Credential>,
+        credentials: Option<Credentials>,
         #[serde(default)]
         region_capture_group: Option<String>,
     },
@@ -507,21 +507,21 @@ impl SpecialRoute {
         }
     }
 
-    /// Returns the credential override for this special route, if configured.
-    pub fn credential(&self) -> Option<&Credential> {
+    /// Returns the credentials override for this special route, if configured.
+    pub fn credentials(&self) -> Option<&Credentials> {
         match self {
-            SpecialRoute::AnthropicV1Messages { credential, .. }
-            | SpecialRoute::AwsBedrockConverse { credential, .. }
-            | SpecialRoute::AwsBedrockConverseStream { credential, .. }
-            | SpecialRoute::AwsBedrockInvokeModel { credential, .. }
-            | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { credential, .. }
-            | SpecialRoute::GcpVertexV1ModelsGenerateContent { credential, .. }
-            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { credential, .. }
-            | SpecialRoute::GoogleV1betaModelsGenerateContent { credential, .. }
-            | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { credential, .. }
-            | SpecialRoute::OpenaiV1ChatCompletions { credential, .. }
-            | SpecialRoute::OpenaiV1Embeddings { credential, .. }
-            | SpecialRoute::OpenaiV1Responses { credential, .. } => credential.as_ref(),
+            SpecialRoute::AnthropicV1Messages { credentials, .. }
+            | SpecialRoute::AwsBedrockConverse { credentials, .. }
+            | SpecialRoute::AwsBedrockConverseStream { credentials, .. }
+            | SpecialRoute::AwsBedrockInvokeModel { credentials, .. }
+            | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { credentials, .. }
+            | SpecialRoute::GcpVertexV1ModelsGenerateContent { credentials, .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { credentials, .. }
+            | SpecialRoute::GoogleV1betaModelsGenerateContent { credentials, .. }
+            | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { credentials, .. }
+            | SpecialRoute::OpenaiV1ChatCompletions { credentials, .. }
+            | SpecialRoute::OpenaiV1Embeddings { credentials, .. }
+            | SpecialRoute::OpenaiV1Responses { credentials, .. } => credentials.as_ref(),
         }
     }
 
@@ -1184,66 +1184,76 @@ mod tests {
     }
 
     #[test]
-    fn test_config_from_file_good_with_credential() {
+    fn test_config_from_file_good_with_credentials() {
         let tmp = write_temp_config(
             r#"
             [providers.openai]
-            credential = { type = "bearer", source = "env::MY_API_KEY" }
+            credentials = [{ type = "bearer", source = "env::MY_API_KEY" }]
             special_routes = [
-              { type = "openai_v1_responses", route = "/v1/responses", credential = { type = "none" } },
+              { type = "openai_v1_responses", route = "/v1/responses", credentials = [{ type = "none" }] },
               { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
             ]
 
             [providers.nocred]
             hostname = "api.example.com"
-            credential = { type = "none" }
+            credentials = [{ type = "none" }]
 
             [providers.custom_header]
             hostname = "api.example.com"
-            credential = { type = "header", source = "env::CUSTOM_KEY", header = "X-Custom-Key" }
+            credentials = [
+                { type = "header", source = "env::CUSTOM_KEY", header = "X-Custom-Key" },
+                { type = "bearer", source = "env::CUSTOM_BEARER" },
+            ]
             "#,
         );
 
         let config = Config::from_file(tmp.path()).expect("parse config").config;
 
-        // OpenAI: bearer credential set
+        // OpenAI: a single bearer credential
         let openai = &config.providers["openai"];
-        match &openai.credential.kind {
-            CredentialKind::Bearer(b) => {
-                assert_eq!(b.source, CredentialSource::Env("MY_API_KEY".into()));
-            }
-            other => panic!("expected Bearer, got {other:?}"),
+        match openai.credentials.0.as_slice() {
+            [c] => match &c.kind {
+                CredentialKind::Bearer(b) => {
+                    assert_eq!(b.source, CredentialSource::Env("MY_API_KEY".into()));
+                }
+                other => panic!("expected Bearer, got {other:?}"),
+            },
+            other => panic!("expected exactly one credential, got {other:?}"),
         }
-        assert!(matches!(
-            openai.special_routes[0].credential().map(|c| &c.kind),
-            Some(CredentialKind::None(_))
-        ));
-        assert!(openai.special_routes[1].credential().is_none());
+        // First special route overrides with a single `none`; second inherits.
+        let route0 = openai.special_routes[0]
+            .credentials()
+            .expect("route 0 has a credentials override");
+        assert!(matches!(route0.0.as_slice(), [c] if matches!(c.kind, CredentialKind::None(_))));
+        assert!(openai.special_routes[1].credentials().is_none());
 
-        // nocred: explicit none
+        // nocred: explicit single none
         assert!(matches!(
-            config.providers["nocred"].credential.kind,
-            CredentialKind::None(_)
+            config.providers["nocred"].credentials.0.as_slice(),
+            [c] if matches!(c.kind, CredentialKind::None(_))
         ));
 
-        // custom_header: header credential
-        match &config.providers["custom_header"].credential.kind {
+        // custom_header: two stacked header-injecting credentials, both applied
+        let custom = &config.providers["custom_header"].credentials.0;
+        assert_eq!(custom.len(), 2);
+        match &custom[0].kind {
             CredentialKind::Header(h) => {
                 assert_eq!(h.source, CredentialSource::Env("CUSTOM_KEY".into()));
                 assert_eq!(h.header, "X-Custom-Key");
             }
             other => panic!("expected Header, got {other:?}"),
         }
+        assert!(matches!(custom[1].kind, CredentialKind::Bearer(_)));
 
-        // Default config: OpenAI has bearer credential from defaults.toml
+        // Default config: OpenAI has a single bearer credential from defaults.toml
         let default_config = Config::default();
         assert!(matches!(
-            default_config.providers["openai"].credential.kind,
-            CredentialKind::Bearer(_)
+            default_config.providers["openai"].credentials.0.as_slice(),
+            [c] if matches!(c.kind, CredentialKind::Bearer(_))
         ));
 
-        // Default config: Anthropic has header credential from defaults.toml
-        match &default_config.providers["anthropic"].credential.kind {
+        // Default config: Anthropic has a header credential from defaults.toml
+        match &default_config.providers["anthropic"].credentials.0[0].kind {
             CredentialKind::Header(h) => {
                 assert_eq!(h.source, CredentialSource::Env("ANTHROPIC_API_KEY".into()));
                 assert_eq!(h.header, "X-API-Key");
@@ -1254,7 +1264,7 @@ mod tests {
         // Default config: Google AI Studio uses header auth by default, but the
         // OpenAI-compatible route overrides to Bearer auth.
         let google = &default_config.providers["google_ai_studio"];
-        match &google.credential.kind {
+        match &google.credentials.0[0].kind {
             CredentialKind::Header(h) => {
                 assert_eq!(h.source, CredentialSource::Env("GEMINI_API_KEY".into()));
                 assert_eq!(h.header, "x-goog-api-key");
@@ -1271,7 +1281,7 @@ mod tests {
                     .matches("/v1beta/openai/chat/completions")
             })
             .expect("google openai-compatible route should exist");
-        match openai_compat_route.credential().map(|c| &c.kind) {
+        match openai_compat_route.credentials().map(|c| &c.0[0].kind) {
             Some(CredentialKind::Bearer(b)) => {
                 assert_eq!(b.source, CredentialSource::Env("GEMINI_API_KEY".into()));
             }
@@ -1351,7 +1361,7 @@ mod tests {
             [providers.custom]
             hostname = "amazonaws.com"
             region_allowlist = ["us-east-1"]
-            credential = { type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime" }
+            credentials = [{ type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime" }]
             special_routes = [
               { type = "aws_bedrock_converse", route = "regex::/model/(?<model>[^/]+)/converse$" },
               { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
@@ -1598,25 +1608,25 @@ mod tests {
         let google = SpecialRoute::GoogleV1betaModelsGenerateContent {
             name: None,
             route: route.clone(),
-            credential: None,
+            credentials: None,
             region_capture_group: None,
         };
         let google_stream = SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
             name: None,
             route,
-            credential: None,
+            credentials: None,
             region_capture_group: None,
         };
         let openai = SpecialRoute::OpenaiV1ChatCompletions {
             name: None,
             route: Route::path_only(LiteralOrRegex::Literal("/v1/chat/completions".into())),
-            credential: None,
+            credentials: None,
             region_capture_group: None,
         };
         let anthropic = SpecialRoute::AnthropicV1Messages {
             name: None,
             route: Route::path_only(LiteralOrRegex::Literal("/v1/messages".into())),
-            credential: None,
+            credentials: None,
             region_capture_group: None,
         };
 
@@ -1635,7 +1645,7 @@ mod tests {
         let special = SpecialRoute::GoogleV1betaModelsGenerateContent {
             name: None,
             route,
-            credential: None,
+            credentials: None,
             region_capture_group: None,
         };
 
@@ -1655,7 +1665,7 @@ mod tests {
         let special = SpecialRoute::GoogleV1betaModelsGenerateContent {
             name: None,
             route,
-            credential: None,
+            credentials: None,
             region_capture_group: None,
         };
 
@@ -1675,7 +1685,7 @@ mod tests {
         let special = SpecialRoute::GcpVertexV1ModelsGenerateContent {
             name: None,
             route,
-            credential: None,
+            credentials: None,
             region_capture_group: None,
         };
 
@@ -1708,7 +1718,7 @@ mod tests {
         let special = SpecialRoute::GcpVertexV1ModelsStreamGenerateContent {
             name: None,
             route,
-            credential: None,
+            credentials: None,
             region_capture_group: None,
         };
         let non_stream = "/v1/projects/p/locations/global/publishers/google/models/gemini-3-flash-preview:generateContent";
@@ -1802,7 +1812,7 @@ mod tests {
             r#"
             [providers.custom]
             hostname = "amazonaws.com"
-            credential = { type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime" }
+            credentials = [{ type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime" }]
             special_routes = [
                 { type = "openai_v1_chat_completions",
                   route = "regex::/regions/(?<region>[^/]+)/v1/chat/completions$",

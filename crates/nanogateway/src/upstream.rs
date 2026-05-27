@@ -270,12 +270,12 @@ impl From<NanogatewayError> for SendError {
 pub async fn send_once(
     state: &Arc<AppState>,
     provider: &ProviderConfig,
-    credential: Option<&ProviderCredential>,
+    credentials: &[ProviderCredential],
     attempt: ResolvedAttempt<'_>,
     parts: &Parts,
 ) -> Result<axum::response::Response, NanogatewayError> {
     let provider_name = attempt.provider_name.to_owned();
-    let outcome = send_attempt(state, provider, credential, attempt, parts)
+    let outcome = send_attempt(state, provider, credentials, attempt, parts)
         .await
         .map_err(|e| match e {
             SendError::Network(msg) => NanogatewayError::UpstreamEnvelope {
@@ -314,7 +314,7 @@ pub fn network_request_entry(provider_name: &str, msg: &str) -> RequestEntry {
 pub async fn send_attempt(
     state: &Arc<AppState>,
     provider: &ProviderConfig,
-    credential: Option<&ProviderCredential>,
+    credentials: &[ProviderCredential],
     attempt: ResolvedAttempt<'_>,
     parts: &Parts,
 ) -> Result<SendOutcome, SendError> {
@@ -378,62 +378,79 @@ pub async fn send_attempt(
     // nothing. Folding the already-validated enum down here means the
     // injection block doesn't have to re-match on dead variants
     // (`MissingDynamic`/`InvalidDynamic` already returned 401/400 below).
-    let simple_inject: Option<(String, String)> = match credential {
-        Some(ProviderCredential::Simple(resolved)) => {
-            match resolve_credential_header(resolved, headers) {
-                CredentialResolution::Inject(name, value) => Some((name, value)),
-                CredentialResolution::None => None,
-                CredentialResolution::MissingDynamic { header_name } => {
-                    tracing::info!(
-                        provider = %provider_name,
-                        expected_header = %header_name,
-                        "rejecting request: missing dynamic-credential header"
-                    );
-                    return Err(SendError::Internal(
-                        NanogatewayError::MissingDynamicCredentialHeader { header_name },
-                    ));
-                }
-                CredentialResolution::InvalidDynamic { header_name } => {
-                    tracing::info!(
-                        provider = %provider_name,
-                        expected_header = %header_name,
-                        "rejecting request: dynamic-credential header has non-ASCII value"
-                    );
-                    return Err(SendError::Internal(
-                        NanogatewayError::InvalidDynamicCredentialHeader { header_name },
-                    ));
-                }
-            }
-        }
-        _ => None,
-    };
-    let pre_resolved_aws: Option<ResolvedAwsCredential> = match credential {
-        Some(ProviderCredential::Aws(aws_credential)) => {
-            match aws_credential.materialize_dynamic(headers) {
-                Ok(maybe) => maybe,
-                Err(nanogateway_aws::MaterializeError::MissingHeader { header_name }) => {
-                    tracing::info!(
-                        provider = %provider_name,
-                        expected_header = %header_name,
-                        "rejecting request: missing dynamic AWS credential header"
-                    );
-                    return Err(SendError::Internal(
-                        NanogatewayError::MissingDynamicCredentialHeader { header_name },
-                    ));
-                }
-                Err(nanogateway_aws::MaterializeError::InvalidHeaderValue { header_name }) => {
-                    tracing::info!(
-                        provider = %provider_name,
-                        expected_header = %header_name,
-                        "rejecting request: dynamic AWS credential header has non-ASCII value"
-                    );
-                    return Err(SendError::Internal(
-                        NanogatewayError::InvalidDynamicCredentialHeader { header_name },
-                    ));
+    // Each header-injecting (`Simple`) credential contributes one
+    // `(name, value)` pair; multiple may be stacked and are all applied.
+    // A `dynamic::` source whose inbound header is missing/invalid rejects
+    // the whole request (401/400) — the first such failure wins.
+    let mut simple_inject: Vec<(String, String)> = Vec::new();
+    for credential in credentials {
+        match credential {
+            ProviderCredential::Simple(resolved) => {
+                match resolve_credential_header(resolved, headers) {
+                    CredentialResolution::Inject(name, value) => simple_inject.push((name, value)),
+                    CredentialResolution::None => {}
+                    CredentialResolution::MissingDynamic { header_name } => {
+                        tracing::info!(
+                            provider = %provider_name,
+                            expected_header = %header_name,
+                            "rejecting request: missing dynamic-credential header"
+                        );
+                        return Err(SendError::Internal(
+                            NanogatewayError::MissingDynamicCredentialHeader { header_name },
+                        ));
+                    }
+                    CredentialResolution::InvalidDynamic { header_name } => {
+                        tracing::info!(
+                            provider = %provider_name,
+                            expected_header = %header_name,
+                            "rejecting request: dynamic-credential header has non-ASCII value"
+                        );
+                        return Err(SendError::Internal(
+                            NanogatewayError::InvalidDynamicCredentialHeader { header_name },
+                        ));
+                    }
                 }
             }
+            // The SDK credentials are materialized and applied in their own
+            // blocks further down (AWS SigV4 signing and GCP ADC header prep),
+            // not in this dynamic-header validation pass. They're matched
+            // explicitly here — rather than skipped via a wildcard or
+            // `let ... else { continue }` — so adding a new `ProviderCredential`
+            // variant forces an explicit decision about how this pass treats it.
+            ProviderCredential::Aws(_) | ProviderCredential::Gcp(_) => {}
         }
+    }
+    // SDK-exclusivity validation guarantees at most one `Aws` credential, and
+    // never alongside any `Simple` entry above.
+    let aws_credential = credentials.iter().find_map(|c| match c {
+        ProviderCredential::Aws(aws) => Some(aws),
         _ => None,
+    });
+    let pre_resolved_aws: Option<ResolvedAwsCredential> = match aws_credential {
+        Some(aws_credential) => match aws_credential.materialize_dynamic(headers) {
+            Ok(maybe) => maybe,
+            Err(nanogateway_aws::MaterializeError::MissingHeader { header_name }) => {
+                tracing::info!(
+                    provider = %provider_name,
+                    expected_header = %header_name,
+                    "rejecting request: missing dynamic AWS credential header"
+                );
+                return Err(SendError::Internal(
+                    NanogatewayError::MissingDynamicCredentialHeader { header_name },
+                ));
+            }
+            Err(nanogateway_aws::MaterializeError::InvalidHeaderValue { header_name }) => {
+                tracing::info!(
+                    provider = %provider_name,
+                    expected_header = %header_name,
+                    "rejecting request: dynamic AWS credential header has non-ASCII value"
+                );
+                return Err(SendError::Internal(
+                    NanogatewayError::InvalidDynamicCredentialHeader { header_name },
+                ));
+            }
+        },
+        None => None,
     };
 
     let method = &parts.method;
@@ -450,7 +467,7 @@ pub async fn send_attempt(
     // (notably Google's) respond with PROTOCOL_ERROR.
     let mut upstream_headers = filter_proxy_headers(
         headers,
-        strip_auth_headers_for(state.config.auth.required, credential),
+        strip_auth_headers_for(state.config.auth.required, credentials),
         FilterDirection::InboundToUpstream,
     );
 
@@ -631,11 +648,12 @@ pub async fn send_attempt(
     // be wasted when the decision is `Skip`.
     let cache_decision = cache::lookup(state.cache.as_ref(), cache_kind, &parts.headers, || {
         let mut key_headers = upstream_headers.clone();
-        if let Some((header_name, header_value)) = simple_inject.as_ref()
-            && let Ok(name) = HeaderName::from_bytes(header_name.as_bytes())
-            && let Ok(value) = header_value.parse()
-        {
-            key_headers.insert(name, value);
+        for (header_name, header_value) in &simple_inject {
+            if let Ok(name) = HeaderName::from_bytes(header_name.as_bytes())
+                && let Ok(value) = header_value.parse()
+            {
+                key_headers.insert(name, value);
+            }
         }
         // `pre_resolved_aws` is `Some` only when `materialize_dynamic`
         // walked at least one `Dynamic` field; the result is an
@@ -702,104 +720,105 @@ pub async fn send_attempt(
     .await
     .map_err(NanogatewayError::from)?;
 
-    // Inject credential (insert overrides any matching downstream header).
-    // For Simple and AWS credentials the dynamic-header validation already
-    // ran *before* `pre_check` above, so missing/invalid dynamic headers
-    // can no longer reach this block — `simple_inject` is the
-    // already-validated `(name, value)` to insert (or `None` for the
+    // Inject credentials (insert overrides any matching downstream header).
+    // The dynamic-header validation for Simple and AWS credentials already ran
+    // *before* `pre_check` above, so missing/invalid dynamic headers can no
+    // longer reach this block — `simple_inject` holds the already-validated
+    // `(name, value)` pairs to insert (empty for a credential-less or
     // `type = "none"` provider), and `pre_resolved_aws` carries the
-    // materialized `Static` credential for `Deferred` AWS configs (or
-    // `None` for `Static`/`Sdk` configs that need no materialization).
-    match credential {
-        Some(ProviderCredential::Simple(_)) => {
-            if let Some((header_name, header_value)) = simple_inject {
-                upstream_headers.insert(
-                    HeaderName::from_bytes(header_name.as_bytes())
-                        .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
-                    header_value
-                        .parse()
-                        .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
-                );
-            }
+    // materialized `Static` credential for `Deferred` AWS configs (or `None`
+    // for `Static`/`Sdk` configs that need no materialization).
+    //
+    // SDK-exclusivity validation guarantees the AWS and GCP arms are mutually
+    // exclusive with each other and with any `simple_inject` entries, so the
+    // order in which the three are applied is immaterial.
+    for (header_name, header_value) in &simple_inject {
+        upstream_headers.insert(
+            HeaderName::from_bytes(header_name.as_bytes())
+                .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
+            header_value
+                .parse()
+                .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
+        );
+    }
+    if let Some(aws_credential) = aws_credential {
+        // `pre_resolved_aws` is `Some` only when the underlying credential was
+        // `Deferred` and was successfully materialized ahead of pre_check. For
+        // `Static`/`Sdk` it's `None` and we use the borrowed reference directly.
+        let aws_credential = pre_resolved_aws.as_ref().unwrap_or(aws_credential);
+
+        let content_type = headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+
+        // Ensure the content-type used for signing is also on the upstream request.
+        // If the client omitted it, the fallback must be inserted so the
+        // signature and the actual request agree.
+        if !upstream_headers.contains_key("content-type") {
+            upstream_headers.insert(
+                CONTENT_TYPE,
+                content_type
+                    .parse()
+                    .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
+            );
         }
-        Some(ProviderCredential::Aws(aws_credential)) => {
-            // `pre_resolved_aws` is `Some` only when the underlying
-            // credential was `Deferred` and was successfully materialized
-            // ahead of pre_check. For `Static`/`Sdk` it's `None` and we
-            // use the borrowed reference directly.
-            let aws_credential = pre_resolved_aws.as_ref().unwrap_or(aws_credential);
 
-            let content_type = headers
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("application/octet-stream")
-                .to_owned();
+        let signing_headers: Vec<(String, String)> = vec![
+            ("host".to_owned(), hostname.clone()),
+            ("content-type".to_owned(), content_type),
+        ];
 
-            // Ensure the content-type used for signing is also on the upstream request.
-            // If the client omitted it, the fallback must be inserted so the
-            // signature and the actual request agree.
-            if !upstream_headers.contains_key("content-type") {
-                upstream_headers.insert(
-                    CONTENT_TYPE,
-                    content_type
-                        .parse()
-                        .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
-                );
-            }
+        // When we have an AWS credential, we either set `aws_region` or bail out before
+        // getting here.
+        let region = aws_region.as_deref().ok_or_else(|| {
+            tracing::error!("aws_region was not set - this should never happen");
+            NanogatewayError::AwsRegionUnresolved
+        })?;
+        let signed = sign_request(
+            aws_credential,
+            region,
+            method.as_str(),
+            &downstream_path,
+            &signing_headers,
+            &body,
+        )
+        .await
+        .map_err(|e| {
+            tracing::error!("AWS signing failed: {e}");
+            NanogatewayError::AwsSigningFailed
+        })?;
 
-            let signing_headers: Vec<(String, String)> = vec![
-                ("host".to_owned(), hostname.clone()),
-                ("content-type".to_owned(), content_type),
-            ];
-
-            // When we have an AWS credential, we either set `aws_region` or bail out before
-            // getting here.
-            let region = aws_region.as_deref().ok_or_else(|| {
-                tracing::error!("aws_region was not set - this should never happen");
-                NanogatewayError::AwsRegionUnresolved
-            })?;
-            let signed = sign_request(
-                aws_credential,
-                region,
-                method.as_str(),
-                &downstream_path,
-                &signing_headers,
-                &body,
-            )
+        for (header_name, header_value) in &signed.headers {
+            upstream_headers.insert(
+                HeaderName::from_bytes(header_name.as_bytes())
+                    .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
+                header_value
+                    .parse()
+                    .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
+            );
+        }
+    }
+    if let Some(gcp_credential) = credentials.iter().find_map(|c| match c {
+        ProviderCredential::Gcp(gcp) => Some(gcp),
+        _ => None,
+    }) {
+        let headers = nanogateway_gcp::prepare_headers(gcp_credential)
             .await
             .map_err(|e| {
-                tracing::error!("AWS signing failed: {e}");
-                NanogatewayError::AwsSigningFailed
+                tracing::error!("GCP auth failed: {e}");
+                NanogatewayError::GcpAuthFailed
             })?;
-
-            for (header_name, header_value) in &signed.headers {
-                upstream_headers.insert(
-                    HeaderName::from_bytes(header_name.as_bytes())
-                        .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
-                    header_value
-                        .parse()
-                        .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
-                );
-            }
+        for (header_name, header_value) in &headers {
+            upstream_headers.insert(
+                HeaderName::from_bytes(header_name.as_bytes())
+                    .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
+                header_value
+                    .parse()
+                    .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
+            );
         }
-        Some(ProviderCredential::Gcp(gcp_credential)) => {
-            let headers = nanogateway_gcp::prepare_headers(gcp_credential)
-                .await
-                .map_err(|e| {
-                    tracing::error!("GCP auth failed: {e}");
-                    NanogatewayError::GcpAuthFailed
-                })?;
-            for (header_name, header_value) in &headers {
-                upstream_headers.insert(
-                    HeaderName::from_bytes(header_name.as_bytes())
-                        .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
-                    header_value
-                        .parse()
-                        .map_err(|_| NanogatewayError::InvalidUpstreamHeader)?,
-                );
-            }
-        }
-        None => {}
     }
 
     // Inject this span's OTel context as the outbound `traceparent`. When
@@ -1555,17 +1574,17 @@ fn record_request_parts(
 /// credential injection happens after the strip and uses `insert()`, so any
 /// inbound copy of an injected header would have been overwritten anyway.
 ///
-/// BYO-key carve-out: when `auth.required = false` AND the provider has no
-/// credential, returns an empty slice so the client's own auth headers pass
-/// through (local LLMs, OpenRouter-style BYO key, etc.).
+/// BYO-key carve-out: when `auth.required = false` AND the provider injects no
+/// credential (empty set, or every entry a `type = "none"` no-op), returns an
+/// empty slice so the client's own auth headers pass through (local LLMs,
+/// OpenRouter-style BYO key, etc.).
 pub(crate) fn strip_auth_headers_for(
     auth_required: bool,
-    credential: Option<&ProviderCredential>,
+    credentials: &[ProviderCredential],
 ) -> &'static [&'static str] {
-    let no_credential = matches!(
-        credential,
-        None | Some(ProviderCredential::Simple(ResolvedCredentialKind::None))
-    );
+    let no_credential = credentials
+        .iter()
+        .all(|c| matches!(c, ProviderCredential::Simple(ResolvedCredentialKind::None)));
     if !auth_required && no_credential {
         &[]
     } else {
@@ -1941,20 +1960,37 @@ mod tests {
 
     #[test]
     fn test_strip_auth_headers_for_byo_key_mode() {
-        assert!(strip_auth_headers_for(false, None).is_empty());
-        let none_cred = ProviderCredential::Simple(ResolvedCredentialKind::None);
-        assert!(strip_auth_headers_for(false, Some(&none_cred)).is_empty());
+        // No credentials configured at all → BYO carve-out.
+        assert!(strip_auth_headers_for(false, &[]).is_empty());
+        // A set of only `none` no-ops → still BYO carve-out.
+        let none_creds = [ProviderCredential::Simple(ResolvedCredentialKind::None)];
+        assert!(strip_auth_headers_for(false, &none_creds).is_empty());
     }
 
     #[test]
     fn test_strip_auth_headers_for_strips_all_when_auth_required() {
-        let cred = ProviderCredential::Simple(ResolvedCredentialKind::Header {
+        let creds = [ProviderCredential::Simple(ResolvedCredentialKind::Header {
             value: SecretString::from("secret"),
             header: "X-API-Key".to_owned(),
-        });
-        assert_eq!(strip_auth_headers_for(true, None), SENSITIVE_AUTH_HEADERS);
+        })];
+        assert_eq!(strip_auth_headers_for(true, &[]), SENSITIVE_AUTH_HEADERS);
+        assert_eq!(strip_auth_headers_for(true, &creds), SENSITIVE_AUTH_HEADERS);
+    }
+
+    #[test]
+    fn test_strip_auth_headers_for_strips_when_any_real_credential() {
+        // BYO carve-out only applies when *every* entry is a no-op; a single
+        // real credential in the set forces the full strip even under
+        // `auth.required = false`.
+        let creds = [
+            ProviderCredential::Simple(ResolvedCredentialKind::None),
+            ProviderCredential::Simple(ResolvedCredentialKind::Header {
+                value: SecretString::from("secret"),
+                header: "X-API-Key".to_owned(),
+            }),
+        ];
         assert_eq!(
-            strip_auth_headers_for(true, Some(&cred)),
+            strip_auth_headers_for(false, &creds),
             SENSITIVE_AUTH_HEADERS
         );
     }

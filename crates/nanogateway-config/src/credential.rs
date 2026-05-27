@@ -21,6 +21,19 @@ pub struct Credential {
     pub fallback: Option<Box<Credential>>,
 }
 
+/// A set of credentials applied together to a provider (or special route).
+///
+/// Deserializes from a TOML array (`credentials = [ { .. }, { .. } ]`). All
+/// header-injecting entries (`bearer` / `header`) are applied to every request;
+/// multiple may be combined. The two "SDK" kinds — `aws` (SigV4 signing) and
+/// `gcp` (ADC) — take over request authentication wholesale, so if either
+/// appears it must be the *only* entry (enforced by [`Credentials::validate`]).
+///
+/// An empty array (or an omitted field) means "no upstream credential".
+#[derive(Debug, Default, Deserialize)]
+#[serde(transparent)]
+pub struct Credentials(pub Vec<Credential>);
+
 /// The variant of a [`Credential`] — i.e. its authentication mechanism.
 ///
 /// Each non-empty variant is a newtype wrapping a per-variant struct with
@@ -241,6 +254,27 @@ impl Credential {
         matches!(self.kind, CredentialKind::Gcp(_))
     }
 
+    /// Returns `true` if this credential takes over request authentication
+    /// wholesale and therefore cannot be combined with any other credential
+    /// (see [`Credentials::validate`]).
+    ///
+    /// Walks the **entire fallback chain**: an entry counts as exclusive if its
+    /// primary kind *or any fallback level* is an exclusive kind. This is
+    /// stricter than inspecting the primary alone — a non-exclusive primary
+    /// with an `aws`/`gcp` fallback could resolve to that exclusive credential
+    /// at startup and then be applied alongside other entries, which is exactly
+    /// what the exclusivity rule must forbid.
+    pub fn is_exclusive(&self) -> bool {
+        let mut current = Some(self);
+        while let Some(level) = current {
+            if level.kind.is_exclusive() {
+                return true;
+            }
+            current = level.fallback.as_deref();
+        }
+        false
+    }
+
     /// Validates every level of the credential chain.
     ///
     /// For AWS credentials, checks that access_key_id and secret_access_key
@@ -255,7 +289,45 @@ impl Credential {
     }
 }
 
+impl Credentials {
+    /// Validates every entry's chain, then enforces SDK-exclusivity: an `aws`
+    /// or `gcp` credential takes over request authentication wholesale, so if
+    /// one is present it must be the only entry. Exclusivity is checked across
+    /// each entry's **entire fallback chain** (via [`Credential::is_exclusive`]),
+    /// so a non-exclusive primary with an `aws`/`gcp` fallback still counts —
+    /// otherwise such a fallback could resolve at startup and be applied
+    /// alongside other entries. Any number of header-injecting (`bearer` /
+    /// `header`) entries may otherwise be combined.
+    pub fn validate(&self) -> Result<(), CredentialError> {
+        for credential in &self.0 {
+            credential.validate()?;
+        }
+        let has_exclusive = self.0.iter().any(Credential::is_exclusive);
+        if has_exclusive && self.0.len() > 1 {
+            return Err(CredentialError::SdkCredentialNotExclusive);
+        }
+        Ok(())
+    }
+}
+
 impl CredentialKind {
+    /// Returns `true` if this kind takes over request authentication wholesale
+    /// (`aws` SigV4 signing / `gcp` ADC) and so cannot be combined with other
+    /// credentials. The header-injecting (`bearer` / `header`) and `none` kinds
+    /// are stackable.
+    ///
+    /// The exhaustive match means adding a new [`CredentialKind`] forces an
+    /// explicit decision here rather than silently defaulting to stackable.
+    /// See [`Credential::is_exclusive`] for chain-aware checking.
+    pub fn is_exclusive(&self) -> bool {
+        match self {
+            CredentialKind::Aws(_) | CredentialKind::Gcp(_) => true,
+            CredentialKind::None(_) | CredentialKind::Bearer(_) | CredentialKind::Header(_) => {
+                false
+            }
+        }
+    }
+
     /// Validates this single credential kind. See [`Credential::validate`] for
     /// chain-aware validation.
     pub fn validate(&self) -> Result<(), CredentialError> {
@@ -385,6 +457,10 @@ pub enum CredentialError {
     InvalidHeaderName { header: String },
     #[error("invalid AWS credential configuration: {0}")]
     AwsPartialKeys(String),
+    #[error(
+        "an `aws` or `gcp` credential (including one reachable via a fallback chain) must be the only entry in `credentials`"
+    )]
+    SdkCredentialNotExclusive,
     #[error("AWS credential resolution error: {0}")]
     AwsResolve(String),
     #[error("GCP credential resolution error: {0}")]
@@ -1432,5 +1508,201 @@ source = "env::FALLBACK"
             .validate()
             .expect_err("fallback validation should fail");
         assert!(matches!(err, CredentialError::AwsPartialKeys(_)));
+    }
+
+    /// Parse a single `Credential` from TOML, for assembling `Credentials`
+    /// arrays in the tests below.
+    fn one(toml_str: &str) -> Credential {
+        toml::from_str(toml_str).expect("deserialize credential")
+    }
+
+    const AWS_CRED: &str = r#"type = "aws"
+service_name = "bedrock"
+service_subdomain = "bedrock-runtime""#;
+
+    #[test]
+    fn test_credential_is_exclusive() {
+        assert!(one(AWS_CRED).is_exclusive());
+        assert!(one(r#"type = "gcp""#).is_exclusive());
+        assert!(!one("type = \"bearer\"\nsource = \"env::A\"").is_exclusive());
+        assert!(!one("type = \"header\"\nsource = \"env::A\"\nheader = \"X-A\"").is_exclusive());
+        assert!(!Credential::default().is_exclusive());
+    }
+
+    #[test]
+    fn test_credential_is_exclusive_walks_fallback_chain() {
+        // Non-exclusive primary, but an exclusive kind reachable via fallback:
+        // counts as exclusive because it could resolve to AWS at startup.
+        let bearer_then_aws = Credential {
+            kind: CredentialKind::Bearer(BearerCred {
+                source: CredentialSource::Env("A".to_owned()),
+            }),
+            fallback: Some(Box::new(one(AWS_CRED))),
+        };
+        assert!(bearer_then_aws.is_exclusive());
+
+        // An all-header chain stays non-exclusive at every level.
+        let header_then_bearer = Credential {
+            kind: CredentialKind::Header(HeaderCred {
+                source: CredentialSource::Env("A".to_owned()),
+                header: "X-A".to_owned(),
+            }),
+            fallback: Some(Box::new(one("type = \"bearer\"\nsource = \"env::B\""))),
+        };
+        assert!(!header_then_bearer.is_exclusive());
+    }
+
+    #[test]
+    fn test_credentials_deserialize_array() {
+        #[derive(Deserialize)]
+        struct Wrap {
+            credentials: Credentials,
+        }
+        let toml_str = r#"
+            credentials = [
+                { type = "header", source = "env::A", header = "X-A" },
+                { type = "bearer", source = "env::B" },
+            ]
+        "#;
+        let wrap: Wrap = toml::from_str(toml_str).expect("deserialize");
+        assert_eq!(wrap.credentials.0.len(), 2);
+        wrap.credentials.validate().expect("two headers stack");
+    }
+
+    #[test]
+    fn test_credentials_empty_is_valid() {
+        let credentials = Credentials::default();
+        assert!(credentials.0.is_empty());
+        credentials.validate().expect("empty is valid (no auth)");
+    }
+
+    #[test]
+    fn test_credentials_multiple_headers_stack() {
+        let credentials = Credentials(vec![
+            one("type = \"header\"\nsource = \"env::A\"\nheader = \"X-A\""),
+            one("type = \"header\"\nsource = \"env::B\"\nheader = \"X-B\""),
+            one("type = \"bearer\"\nsource = \"env::C\""),
+        ]);
+        credentials.validate().expect("header/bearer entries stack");
+    }
+
+    #[test]
+    fn test_credentials_single_aws_ok() {
+        Credentials(vec![one(AWS_CRED)])
+            .validate()
+            .expect("solo aws is valid");
+    }
+
+    #[test]
+    fn test_credentials_single_gcp_ok() {
+        Credentials(vec![one(r#"type = "gcp""#)])
+            .validate()
+            .expect("solo gcp is valid");
+    }
+
+    #[test]
+    fn test_credentials_aws_with_header_rejected() {
+        let credentials = Credentials(vec![
+            one(AWS_CRED),
+            one("type = \"header\"\nsource = \"env::A\"\nheader = \"X-A\""),
+        ]);
+        assert!(matches!(
+            credentials.validate(),
+            Err(CredentialError::SdkCredentialNotExclusive)
+        ));
+    }
+
+    #[test]
+    fn test_credentials_exclusive_via_fallback_with_header_rejected() {
+        // First entry's primary is a (non-exclusive) bearer, but its fallback
+        // is AWS — so it could resolve to an exclusive credential at startup.
+        // Combined with a second header entry, the array must be rejected.
+        let bearer_then_aws = Credential {
+            kind: CredentialKind::Bearer(BearerCred {
+                source: CredentialSource::Env("MAYBE_UNSET".to_owned()),
+            }),
+            fallback: Some(Box::new(one(AWS_CRED))),
+        };
+        let credentials = Credentials(vec![
+            bearer_then_aws,
+            one("type = \"header\"\nsource = \"env::K\"\nheader = \"X-API-Key\""),
+        ]);
+        assert!(matches!(
+            credentials.validate(),
+            Err(CredentialError::SdkCredentialNotExclusive)
+        ));
+    }
+
+    #[test]
+    fn test_credentials_exclusive_via_fallback_solo_is_ok() {
+        // The same bearer→AWS entry is fine on its own (it's the only entry).
+        let bearer_then_aws = Credential {
+            kind: CredentialKind::Bearer(BearerCred {
+                source: CredentialSource::Env("MAYBE_UNSET".to_owned()),
+            }),
+            fallback: Some(Box::new(one(AWS_CRED))),
+        };
+        Credentials(vec![bearer_then_aws])
+            .validate()
+            .expect("a solo entry is valid regardless of its fallback chain");
+    }
+
+    #[test]
+    fn test_credentials_gcp_with_bearer_rejected() {
+        let credentials = Credentials(vec![
+            one(r#"type = "gcp""#),
+            one("type = \"bearer\"\nsource = \"env::A\""),
+        ]);
+        assert!(matches!(
+            credentials.validate(),
+            Err(CredentialError::SdkCredentialNotExclusive)
+        ));
+    }
+
+    #[test]
+    fn test_credentials_two_aws_rejected() {
+        let credentials = Credentials(vec![one(AWS_CRED), one(AWS_CRED)]);
+        assert!(matches!(
+            credentials.validate(),
+            Err(CredentialError::SdkCredentialNotExclusive)
+        ));
+    }
+
+    #[test]
+    fn test_credentials_validate_recurses_into_entry_chain() {
+        // An entry whose AWS fallback has partial keys fails array validation,
+        // confirming per-entry chain validation still runs.
+        let credentials = Credentials(vec![Credential {
+            kind: CredentialKind::Bearer(BearerCred {
+                source: CredentialSource::Env("ANY".to_owned()),
+            }),
+            fallback: Some(Box::new(Credential {
+                kind: CredentialKind::Aws(AwsCred {
+                    access_key_id: Some(CredentialSource::Env("AK".to_owned())),
+                    secret_access_key: None,
+                    session_token: None,
+                    service_name: "bedrock".to_owned(),
+                    service_subdomain: "bedrock-runtime".to_owned(),
+                }),
+                fallback: None,
+            })),
+        }]);
+        assert!(matches!(
+            credentials.validate(),
+            Err(CredentialError::AwsPartialKeys(_))
+        ));
+    }
+
+    #[test]
+    fn test_credentials_dynamic_header_stacks() {
+        // A `dynamic::` header entry is just another non-exclusive
+        // header-injecting credential, so it stacks with a static bearer.
+        let credentials = Credentials(vec![
+            one("type = \"header\"\nsource = \"dynamic::tenant_key\"\nheader = \"X-Tenant-Key\""),
+            one("type = \"bearer\"\nsource = \"env::SERVICE_TOKEN\""),
+        ]);
+        credentials
+            .validate()
+            .expect("dynamic header stacks with bearer");
     }
 }

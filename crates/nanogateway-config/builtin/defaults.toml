@@ -1,6 +1,6 @@
 [providers.anthropic]
 hostname = "api.anthropic.com"
-credential = { type = "header", source = "env::ANTHROPIC_API_KEY", header = "X-API-Key" }
+credentials = [{ type = "header", source = "env::ANTHROPIC_API_KEY", header = "X-API-Key" }]
 special_routes = [
     { type = "anthropic_v1_messages", route = "/v1/messages" },
     { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
@@ -8,14 +8,14 @@ special_routes = [
 
 [providers.baseten]
 hostname = "inference.baseten.co"
-credential = { type = "bearer", source = "env::BASETEN_API_KEY" }
+credentials = [{ type = "bearer", source = "env::BASETEN_API_KEY" }]
 special_routes = [
     { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
 ]
 
 [providers.aws_bedrock]
 hostname = "amazonaws.com"
-credential = { type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime" }
+credentials = [{ type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime" }]
 special_routes = [
     { type = "aws_bedrock_converse", route = "regex::/model/(?<model>[^/]+)/converse$" },
     { type = "aws_bedrock_converse_stream", route = "regex::/model/(?<model>[^/]+)/converse-stream$" },
@@ -25,7 +25,7 @@ special_routes = [
 
 [providers.gcp_vertex]
 hostname = "aiplatform.googleapis.com"
-credential = { type = "gcp" }
+credentials = [{ type = "gcp" }]
 special_routes = [
     { type = "gcp_vertex_v1_models_generate_content", route = "regex::/locations/(?<region>[^/]+)/publishers/[^/]+/models/(?<model>[^/:]+):generateContent", region_capture_group = "region" },
     { type = "gcp_vertex_v1_models_stream_generate_content", route = "regex::/locations/(?<region>[^/]+)/publishers/[^/]+/models/(?<model>[^/:]+):streamGenerateContent", region_capture_group = "region" },
@@ -33,23 +33,23 @@ special_routes = [
 
 [providers.google_ai_studio]
 hostname = "generativelanguage.googleapis.com"
-credential = { type = "header", source = "env::GEMINI_API_KEY", header = "x-goog-api-key" }
+credentials = [{ type = "header", source = "env::GEMINI_API_KEY", header = "x-goog-api-key" }]
 special_routes = [
     { type = "google_v1beta_models_generate_content", route = "regex::/v1beta/models/(?<model>[^/:]+):generateContent" },
     { type = "google_v1beta_models_stream_generate_content", route = "regex::/v1beta/models/(?<model>[^/:]+):streamGenerateContent" },
-    { type = "openai_v1_chat_completions", route = "/v1beta/openai/chat/completions", credential = { type = "bearer", source = "env::GEMINI_API_KEY" } },
+    { type = "openai_v1_chat_completions", route = "/v1beta/openai/chat/completions", credentials = [{ type = "bearer", source = "env::GEMINI_API_KEY" }] },
 ]
 
 [providers.fireworks]
 hostname = "api.fireworks.ai"
-credential = { type = "bearer", source = "env::FIREWORKS_API_KEY" }
+credentials = [{ type = "bearer", source = "env::FIREWORKS_API_KEY" }]
 special_routes = [
     { type = "openai_v1_chat_completions", route = "/inference/v1/chat/completions" },
 ]
 
 [providers.mistral]
 hostname = "api.mistral.ai"
-credential = { type = "bearer", source = "env::MISTRAL_API_KEY" }
+credentials = [{ type = "bearer", source = "env::MISTRAL_API_KEY" }]
 special_routes = [
     { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
     { type = "openai_v1_embeddings", route = "/v1/embeddings" },
@@ -57,7 +57,7 @@ special_routes = [
 
 [providers.openai]
 hostname = "api.openai.com"
-credential = { type = "bearer", source = "env::OPENAI_API_KEY" }
+credentials = [{ type = "bearer", source = "env::OPENAI_API_KEY" }]
 special_routes = [
     { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
     { type = "openai_v1_embeddings", route = "/v1/embeddings" },
@@ -66,14 +66,14 @@ special_routes = [
 
 [providers.openrouter]
 hostname = "openrouter.ai"
-credential = { type = "bearer", source = "env::OPENROUTER_API_KEY" }
+credentials = [{ type = "bearer", source = "env::OPENROUTER_API_KEY" }]
 special_routes = [
     { type = "openai_v1_chat_completions", route = "/api/v1/chat/completions" },
 ]
 
 [providers.together]
 hostname = "api.together.xyz"
-credential = { type = "bearer", source = "env::TOGETHER_API_KEY" }
+credentials = [{ type = "bearer", source = "env::TOGETHER_API_KEY" }]
 special_routes = [
     { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
     { type = "openai_v1_embeddings", route = "/v1/embeddings" },
@@ -81,7 +81,7 @@ special_routes = [
 
 [providers.xai]
 hostname = "api.x.ai"
-credential = { type = "bearer", source = "env::XAI_API_KEY" }
+credentials = [{ type = "bearer", source = "env::XAI_API_KEY" }]
 special_routes = [
     { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
 ]

@@ -379,10 +379,18 @@ async fn dispatch_resolved_inner(
     // upstream path (for `region_capture_group` extraction on Vertex),
     // so we resolve the credential first but defer the hostname/region
     // construction until after `upstream_path` is computed below.
-    let credential = state
+    let credentials = state
         .resolved_credentials
         .get(provider_name)
-        .map(|creds| creds.for_request(Some(matched_special_route_index)));
+        .map(|creds| creds.for_request(Some(matched_special_route_index)))
+        .unwrap_or(&[]);
+
+    // The (at most one) AWS credential in the set. SDK-exclusivity validation
+    // guarantees an `aws` credential is never combined with others.
+    let aws_cred = credentials.iter().find_map(|c| match c {
+        ProviderCredential::Aws(aws) => Some(aws),
+        _ => None,
+    });
 
     // Derive the upstream path from the *matched* `special_route`'s
     // configured `route`, not from blindly stripping `/v1/gateway/<schema>/`.
@@ -443,17 +451,14 @@ async fn dispatch_resolved_inner(
     // regional requests on `/v1/gateway/` hit `aiplatform.googleapis.com`
     // and 404'd. The proxy handler at `proxy.rs` already routed through
     // `upstream_routing`; this mirrors that.
-    let aws_region = match credential {
-        Some(ProviderCredential::Aws(_)) => Some(resolve_gateway_aws_region(
+    let aws_region = match aws_cred {
+        Some(_) => Some(resolve_gateway_aws_region(
             &parts.headers,
             provider.default_region.as_deref(),
         )?),
-        _ => None,
+        None => None,
     };
-    let aws_service_subdomain = match credential {
-        Some(ProviderCredential::Aws(aws_cred)) => Some(aws_cred.service_subdomain()),
-        _ => None,
-    };
+    let aws_service_subdomain = aws_cred.map(|aws_cred| aws_cred.service_subdomain());
     // `provider.upstream_routing` resolves both the rewritten hostname
     // and the per-request region, and applies the provider's region
     // allowlist/denylist to that region — AWS reconciliation feeds in
@@ -497,7 +502,7 @@ async fn dispatch_resolved_inner(
     // (route gate, rate-limit pre-check, AWS signing, etc.) render the
     // typed `NanogatewayError` via `IntoResponse` and commit — those are
     // pre-send errors, not upstream failures.
-    let upstream = match send_attempt(state, provider, credential, attempt, parts).await {
+    let upstream = match send_attempt(state, provider, credentials, attempt, parts).await {
         Ok(SendOutcome::Live(u)) => u,
         // A cache hit is a successful "attempt" from the strategy
         // executor's perspective: the cached response was served, so the

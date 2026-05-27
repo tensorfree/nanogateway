@@ -1376,7 +1376,7 @@ async fn test_otel_exact_match_azure_openai_chat() {
         r#"
         [providers.azure_openai]
         hostname = "{hostname}"
-        credential = {{ type = "header", header = "api-key", source = "env::AZURE_AI_FOUNDRY_API_KEY" }}
+        credentials = [{{ type = "header", header = "api-key", source = "env::AZURE_AI_FOUNDRY_API_KEY" }}]
         special_routes = [
             {{ type = "openai_v1_chat_completions", route = "/openai/v1/chat/completions" }},
         ]

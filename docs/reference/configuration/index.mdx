@@ -277,9 +277,13 @@ TODO: `--config` and so on.
 
         <Expandable title="properties" defaultOpen={true}>
 
-          <ResponseField name="credential" type="object" default='{ type = "none" }'>
+          <ResponseField name="credentials" type="object[]" default="[]">
 
-            Specifies how the gateway authenticates with this provider. The shape depends on the `type` field.
+            Specifies how the gateway authenticates with this provider. Each entry is a credential object whose shape depends on its `type` field.
+
+            The header-injecting types (`bearer` and `header`) can be combined: every entry is applied to each outbound request, so you can attach multiple headers at once. The two SDK types (`aws` and `gcp`) take over request authentication wholesale, so when one is present it must be the **only** entry in the array — any other combination is rejected at startup.
+
+            An empty array (the default) attaches no credential.
 
             | Type     | Summary                                                            |
             | -------- | ------------------------------------------------------------------ |
@@ -302,7 +306,7 @@ TODO: `--config` and so on.
                     ```toml title="nanogateway.toml" icon="wrench"
                     [providers.aws_bedrock]
                     # ...
-                    credential = { type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime", access_key_id = "env::AWS_ACCESS_KEY_ID", secret_access_key = "env::AWS_SECRET_ACCESS_KEY" }
+                    credentials = [{ type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime", access_key_id = "env::AWS_ACCESS_KEY_ID", secret_access_key = "env::AWS_SECRET_ACCESS_KEY" }]
                     # ...
                     ```
 
@@ -319,7 +323,7 @@ TODO: `--config` and so on.
                     ```toml title="nanogateway.toml" icon="wrench"
                     [providers.aws_bedrock]
                     # ...
-                    credential = { type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime", region = "us-east-1" }
+                    credentials = [{ type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime", region = "us-east-1" }]
                     # ...
                     ```
 
@@ -338,7 +342,7 @@ TODO: `--config` and so on.
                     ```toml title="nanogateway.toml" icon="wrench"
                     [providers.aws_bedrock]
                     # ...
-                    credential = { type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime", access_key_id = "env::AWS_ACCESS_KEY_ID", secret_access_key = "env::AWS_SECRET_ACCESS_KEY" }
+                    credentials = [{ type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime", access_key_id = "env::AWS_ACCESS_KEY_ID", secret_access_key = "env::AWS_SECRET_ACCESS_KEY" }]
                     # ...
                     ```
 
@@ -355,7 +359,7 @@ TODO: `--config` and so on.
                     ```toml title="nanogateway.toml" icon="wrench"
                     [providers.aws_bedrock]
                     # ...
-                    credential = { type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime" }
+                    credentials = [{ type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime" }]
                     # ...
                     ```
 
@@ -372,7 +376,7 @@ TODO: `--config` and so on.
                     ```toml title="nanogateway.toml" icon="wrench"
                     [providers.aws_bedrock]
                     # ...
-                    credential = { type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime" }
+                    credentials = [{ type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime" }]
                     # ...
                     ```
 
@@ -391,7 +395,7 @@ TODO: `--config` and so on.
                     ```toml title="nanogateway.toml" icon="wrench"
                     [providers.aws_bedrock]
                     # ...
-                    credential = { type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime", access_key_id = "env::AWS_ACCESS_KEY_ID", secret_access_key = "env::AWS_SECRET_ACCESS_KEY", session_token = "env::AWS_SESSION_TOKEN" }
+                    credentials = [{ type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime", access_key_id = "env::AWS_ACCESS_KEY_ID", secret_access_key = "env::AWS_SECRET_ACCESS_KEY", session_token = "env::AWS_SESSION_TOKEN" }]
                     # ...
                     ```
 
@@ -412,9 +416,9 @@ TODO: `--config` and so on.
                     ```toml title="nanogateway.toml" icon="wrench"
                     [providers.openai]
                     # ...
-                    credential = { type = "bearer", source = "env::OPENAI_API_KEY" }
+                    credentials = [{ type = "bearer", source = "env::OPENAI_API_KEY" }]
                     # ...
-                    credential = { type = "bearer", source = "file::/etc/nanogateway/openai_api_key" }
+                    credentials = [{ type = "bearer", source = "file::/etc/nanogateway/openai_api_key" }]
                     # ...
                     ```
 
@@ -437,7 +441,7 @@ TODO: `--config` and so on.
                     ```toml title="nanogateway.toml" icon="wrench"
                     [providers.gcp_vertex]
                     # ...
-                    credential = { type = "gcp", credentials_file = "/secrets/sa.json" }
+                    credentials = [{ type = "gcp", credentials_file = "/secrets/sa.json" }]
                     # ...
                     ```
 
@@ -456,7 +460,7 @@ TODO: `--config` and so on.
                     ```toml title="nanogateway.toml" icon="wrench"
                     [providers.gcp_vertex]
                     # ...
-                    credential = { type = "gcp", quota_project = "my-billing-project" }
+                    credentials = [{ type = "gcp", quota_project = "my-billing-project" }]
                     # ...
                     ```
 
@@ -473,7 +477,7 @@ TODO: `--config` and so on.
                     ```toml title="nanogateway.toml" icon="wrench"
                     [providers.gcp_vertex]
                     # ...
-                    credential = { type = "gcp", scopes = ["https://www.googleapis.com/auth/cloud-platform"] }
+                    credentials = [{ type = "gcp", scopes = ["https://www.googleapis.com/auth/cloud-platform"] }]
                     # ...
                     ```
 
@@ -494,7 +498,7 @@ TODO: `--config` and so on.
                     ```toml title="nanogateway.toml" icon="wrench"
                     [providers.anthropic]
                     # ...
-                    credential = { type = "header", source = "env::ANTHROPIC_API_KEY", header = "X-API-Key" }
+                    credentials = [{ type = "header", source = "env::ANTHROPIC_API_KEY", header = "X-API-Key" }]
                     # ...
                     ```
 
@@ -511,9 +515,9 @@ TODO: `--config` and so on.
                     ```toml title="nanogateway.toml" icon="wrench"
                     [providers.anthropic]
                     # ...
-                    credential = { type = "header", source = "env::ANTHROPIC_API_KEY", header = "X-API-Key" }
+                    credentials = [{ type = "header", source = "env::ANTHROPIC_API_KEY", header = "X-API-Key" }]
                     # ...
-                    credential = { type = "header", source = "file::/etc/nanogateway/anthropic_api_key", header = "X-API-Key" }
+                    credentials = [{ type = "header", source = "file::/etc/nanogateway/anthropic_api_key", header = "X-API-Key" }]
                     # ...
                     ```
 
@@ -648,11 +652,11 @@ TODO: `--config` and so on.
 
             <Expandable title="properties" defaultOpen={true}>
 
-              <ResponseField name="credential" type="object">
+              <ResponseField name="credentials" type="object[]">
 
-                Specifies an inline credential override that takes effect for requests matching this route. Same shape as the provider-level `credential` field.
+                Specifies an inline credentials override that takes effect for requests matching this route. Same shape and stacking/exclusivity rules as the provider-level `credentials` field.
 
-                If not set, the provider-level `credential` is used.
+                If not set, the provider-level `credentials` are used. Set it to an empty array (`[]`) to attach no credential on this route.
 
                 <Expandable title="example">
 
@@ -660,7 +664,7 @@ TODO: `--config` and so on.
                 [providers.openai]
                 # ...
                 special_routes = [
-                  { type = "openai_v1_responses", route = "/v1/responses", credential = { type = "none" } },
+                  { type = "openai_v1_responses", route = "/v1/responses", credentials = [{ type = "none" }] },
                 ]
                 # ...
                 ```

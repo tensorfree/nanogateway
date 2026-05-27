@@ -217,7 +217,7 @@ async fn dynamic_credential_isolates_tenants_in_cache() {
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
         otel_provider_name = "openai"
-        credential = {{ type = "bearer", source = "dynamic::api_key" }}
+        credentials = [{{ type = "bearer", source = "dynamic::api_key" }}]
         special_routes = [{{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }}]
 
         [cache]

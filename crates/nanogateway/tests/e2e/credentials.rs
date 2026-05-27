@@ -15,7 +15,7 @@ async fn test_credential_bearer_injected() {
             [providers.mock]
             hostname = "127.0.0.1:{mock_port}"
             use_tls = false
-            credential = {{ type = "bearer", source = "env::NANOGATEWAY_TEST_SECRET" }}
+            credentials = [{{ type = "bearer", source = "env::NANOGATEWAY_TEST_SECRET" }}]
             "#
         )
         .as_bytes(),
@@ -49,7 +49,7 @@ async fn test_credential_header_injected() {
             [providers.mock]
             hostname = "127.0.0.1:{mock_port}"
             use_tls = false
-            credential = {{ type = "header", source = "env::NANOGATEWAY_TEST_SECRET", header = "X-API-Key" }}
+            credentials = [{{ type = "header", source = "env::NANOGATEWAY_TEST_SECRET", header = "X-API-Key" }}]
             "#
         )
         .as_bytes(),
@@ -93,7 +93,7 @@ async fn test_credential_bearer_from_file() {
             [providers.mock]
             hostname = "127.0.0.1:{mock_port}"
             use_tls = false
-            credential = {{ type = "bearer", source = "file::{secret_path}" }}
+            credentials = [{{ type = "bearer", source = "file::{secret_path}" }}]
             "#
         )
         .as_bytes(),
@@ -180,7 +180,7 @@ async fn test_credential_header_overrides_client_supplied_same_header() {
             [providers.mock]
             hostname = "127.0.0.1:{mock_port}"
             use_tls = false
-            credential = {{ type = "header", source = "env::NANOGATEWAY_TEST_SECRET", header = "X-API-Key" }}
+            credentials = [{{ type = "header", source = "env::NANOGATEWAY_TEST_SECRET", header = "X-API-Key" }}]
             "#
         )
         .as_bytes(),
@@ -218,9 +218,9 @@ async fn test_special_route_credential_overrides_top_level() {
             [providers.mock]
             hostname = "127.0.0.1:{mock_port}"
             use_tls = false
-            credential = {{ type = "header", source = "env::NANOGATEWAY_TOP_LEVEL_SECRET", header = "X-API-Key" }}
+            credentials = [{{ type = "header", source = "env::NANOGATEWAY_TOP_LEVEL_SECRET", header = "X-API-Key" }}]
             special_routes = [
-                {{ type = "openai_v1_chat_completions", route = "/headers", credential = {{ type = "bearer", source = "env::NANOGATEWAY_ROUTE_SECRET" }} }}
+                {{ type = "openai_v1_chat_completions", route = "/headers", credentials = [{{ type = "bearer", source = "env::NANOGATEWAY_ROUTE_SECRET" }}] }}
             ]
             "#
         )
@@ -264,7 +264,7 @@ async fn test_special_route_without_credential_uses_top_level() {
             [providers.mock]
             hostname = "127.0.0.1:{mock_port}"
             use_tls = false
-            credential = {{ type = "header", source = "env::NANOGATEWAY_TOP_LEVEL_SECRET", header = "X-API-Key" }}
+            credentials = [{{ type = "header", source = "env::NANOGATEWAY_TOP_LEVEL_SECRET", header = "X-API-Key" }}]
             special_routes = [
                 {{ type = "openai_v1_chat_completions", route = "/headers" }}
             ]
@@ -340,7 +340,7 @@ async fn test_user_provider_fails_when_credential_missing() {
         br#"
         [providers.my_provider]
         hostname = "api.example.com"
-        credential = { type = "bearer", source = "env::NONEXISTENT_SECRET_12345" }
+        credentials = [{ type = "bearer", source = "env::NONEXISTENT_SECRET_12345" }]
         "#,
     )
     .expect("write temp file");
@@ -368,7 +368,7 @@ async fn test_invalid_credential_header_name_fails_startup() {
         br#"
         [providers.my_provider]
         hostname = "api.example.com"
-        credential = { type = "header", source = "env::NANOGATEWAY_TEST_SECRET", header = "X API Key" }
+        credentials = [{ type = "header", source = "env::NANOGATEWAY_TEST_SECRET", header = "X API Key" }]
         "#,
     )
     .expect("write temp file");
@@ -407,7 +407,7 @@ async fn test_credential_overrides_client_header() {
             [providers.mock]
             hostname = "127.0.0.1:{mock_port}"
             use_tls = false
-            credential = {{ type = "bearer", source = "env::NANOGATEWAY_TEST_SECRET" }}
+            credentials = [{{ type = "bearer", source = "env::NANOGATEWAY_TEST_SECRET" }}]
             "#
         )
         .as_bytes(),
@@ -457,7 +457,7 @@ async fn test_sensitive_auth_headers_are_stripped() {
             [providers.mock]
             hostname = "127.0.0.1:{mock_port}"
             use_tls = false
-            credential = {{ type = "bearer", source = "env::NANOGATEWAY_TEST_SECRET" }}
+            credentials = [{{ type = "bearer", source = "env::NANOGATEWAY_TEST_SECRET" }}]
             "#
         )
         .as_bytes(),
@@ -511,7 +511,7 @@ async fn test_authorization_stripped_when_credential_is_header() {
             [providers.mock]
             hostname = "127.0.0.1:{mock_port}"
             use_tls = false
-            credential = {{ type = "header", source = "env::NANOGATEWAY_TEST_SECRET", header = "X-API-Key" }}
+            credentials = [{{ type = "header", source = "env::NANOGATEWAY_TEST_SECRET", header = "X-API-Key" }}]
             "#
         )
         .as_bytes(),
@@ -556,7 +556,7 @@ async fn test_credential_fallback_used_when_primary_unset() {
             [providers.mock]
             hostname = "127.0.0.1:{mock_port}"
             use_tls = false
-            credential = {{ type = "bearer", source = "env::NANOGATEWAY_FB_PRIMARY_UNSET", fallback = {{ type = "bearer", source = "env::NANOGATEWAY_FB_FALLBACK_SET" }} }}
+            credentials = [{{ type = "bearer", source = "env::NANOGATEWAY_FB_PRIMARY_UNSET", fallback = {{ type = "bearer", source = "env::NANOGATEWAY_FB_FALLBACK_SET" }} }}]
             "#
         )
         .as_bytes(),
@@ -595,7 +595,7 @@ async fn test_credential_primary_wins_when_both_resolvable() {
             [providers.mock]
             hostname = "127.0.0.1:{mock_port}"
             use_tls = false
-            credential = {{ type = "bearer", source = "env::NANOGATEWAY_FB_PRIMARY_OK", fallback = {{ type = "bearer", source = "env::NANOGATEWAY_FB_FALLBACK_OK" }} }}
+            credentials = [{{ type = "bearer", source = "env::NANOGATEWAY_FB_PRIMARY_OK", fallback = {{ type = "bearer", source = "env::NANOGATEWAY_FB_FALLBACK_OK" }} }}]
             "#
         )
         .as_bytes(),
@@ -677,7 +677,7 @@ async fn test_dynamic_credential_bearer_uses_inbound_header() {
             [providers.mock]
             hostname = "127.0.0.1:{mock_port}"
             use_tls = false
-            credential = {{ type = "bearer", source = "dynamic::api_key" }}
+            credentials = [{{ type = "bearer", source = "dynamic::api_key" }}]
             "#
         )
         .as_bytes(),
@@ -719,7 +719,7 @@ async fn test_dynamic_credential_header_kind_uses_inbound_header() {
             [providers.mock]
             hostname = "127.0.0.1:{mock_port}"
             use_tls = false
-            credential = {{ type = "header", source = "dynamic::tenant_key", header = "X-API-Key" }}
+            credentials = [{{ type = "header", source = "dynamic::tenant_key", header = "X-API-Key" }}]
             "#
         )
         .as_bytes(),
@@ -756,7 +756,7 @@ async fn test_dynamic_credential_missing_inbound_header_returns_401() {
             [providers.mock]
             hostname = "127.0.0.1:{mock_port}"
             use_tls = false
-            credential = {{ type = "bearer", source = "dynamic::api_key" }}
+            credentials = [{{ type = "bearer", source = "dynamic::api_key" }}]
             "#
         )
         .as_bytes(),
@@ -797,7 +797,7 @@ async fn test_dynamic_credential_non_ascii_value_returns_400_not_401() {
             [providers.mock]
             hostname = "127.0.0.1:{mock_port}"
             use_tls = false
-            credential = {{ type = "bearer", source = "dynamic::api_key" }}
+            credentials = [{{ type = "bearer", source = "dynamic::api_key" }}]
             "#
         )
         .as_bytes(),
@@ -852,7 +852,7 @@ async fn test_dynamic_aws_credential_missing_header_returns_401() {
     tmp.write_all(
         r#"
         [providers.aws_bedrock]
-        credential = { type = "aws", access_key_id = "dynamic::aws_ak", secret_access_key = "dynamic::aws_sk", service_name = "bedrock", service_subdomain = "bedrock-runtime" }
+        credentials = [{ type = "aws", access_key_id = "dynamic::aws_ak", secret_access_key = "dynamic::aws_sk", service_name = "bedrock", service_subdomain = "bedrock-runtime" }]
         "#
         .as_bytes(),
     )
@@ -891,7 +891,7 @@ async fn test_dynamic_aws_credential_non_ascii_value_returns_400() {
     tmp.write_all(
         r#"
         [providers.aws_bedrock]
-        credential = { type = "aws", access_key_id = "dynamic::aws_ak", secret_access_key = "dynamic::aws_sk", service_name = "bedrock", service_subdomain = "bedrock-runtime" }
+        credentials = [{ type = "aws", access_key_id = "dynamic::aws_ak", secret_access_key = "dynamic::aws_sk", service_name = "bedrock", service_subdomain = "bedrock-runtime" }]
         "#
         .as_bytes(),
     )
@@ -945,7 +945,7 @@ async fn test_dynamic_header_stripped_even_when_no_credential_references_it() {
             [providers.mock]
             hostname = "127.0.0.1:{mock_port}"
             use_tls = false
-            credential = {{ type = "bearer", source = "env::NANOGATEWAY_TEST_SECRET" }}
+            credentials = [{{ type = "bearer", source = "env::NANOGATEWAY_TEST_SECRET" }}]
             "#
         )
         .as_bytes(),
@@ -972,5 +972,94 @@ async fn test_dynamic_header_stripped_even_when_no_credential_references_it() {
     assert!(
         body.get("nanogateway-dynamic-stray").is_none(),
         "stray nanogateway-dynamic-* header leaked upstream: {body}",
+    );
+}
+
+// =============================================================================
+// Multiple stacked credentials
+// =============================================================================
+
+/// A provider may configure several header-injecting credentials in the
+/// `credentials` array; every one is applied to the outbound request.
+#[tokio::test]
+async fn test_multiple_header_credentials_all_applied() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            credentials = [
+                {{ type = "header", source = "env::NANOGATEWAY_KEY_A", header = "X-Key-A" }},
+                {{ type = "header", source = "env::NANOGATEWAY_KEY_B", header = "X-Key-B" }},
+                {{ type = "bearer", source = "env::NANOGATEWAY_BEARER" }},
+            ]
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(
+        Some(tmp.path()),
+        vec![
+            ("NANOGATEWAY_KEY_A", "value-a"),
+            ("NANOGATEWAY_KEY_B", "value-b"),
+            ("NANOGATEWAY_BEARER", "bearer-token"),
+        ],
+    );
+
+    let resp = crate::helpers::http_client()
+        .get(gw.url("/v1/proxy/mock/headers"))
+        .send()
+        .await
+        .expect("request failed");
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    // All three credentials reached the upstream.
+    assert_eq!(body["x-key-a"], "value-a", "got: {body}");
+    assert_eq!(body["x-key-b"], "value-b", "got: {body}");
+    assert_eq!(body["authorization"], "Bearer bearer-token", "got: {body}");
+}
+
+/// An `aws`/`gcp` ("SDK") credential must be the only entry in `credentials`.
+/// A user-specified provider that combines one with a header credential is a
+/// hard startup error.
+#[tokio::test]
+async fn test_sdk_credential_not_exclusive_fails_startup() {
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        br#"
+        [providers.my_provider]
+        hostname = "api.example.com"
+        credentials = [
+            { type = "aws", service_name = "bedrock", service_subdomain = "bedrock-runtime" },
+            { type = "header", source = "env::SOME_KEY", header = "X-API-Key" },
+        ]
+        "#,
+    )
+    .expect("write temp file");
+
+    let output = nanogateway_bin()
+        .args([
+            "--config",
+            tmp.path().to_str().expect("valid path"),
+            "--bind-address",
+            "127.0.0.1:0",
+        ])
+        .output()
+        .expect("failed to run binary");
+    assert!(
+        !output.status.success(),
+        "expected gateway to reject an aws+header credential set, but it succeeded"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("must be the only entry"),
+        "expected SDK-exclusivity error, got: {stdout}"
     );
 }

@@ -14,7 +14,7 @@
 //!    - [`EnvSource::get`] takes an [`EnvKey`] (registry only). This is what
 //!      every static call site uses.
 //!    - [`EnvSource::get_dynamic`] takes a `&str` and is the explicit escape
-//!      hatch for user-TOML-supplied names (e.g. `credential = "env::OPENAI_API_KEY"`).
+//!      hatch for user-TOML-supplied names (e.g. `source = "env::OPENAI_API_KEY"`).
 //!      `grep get_dynamic` returns the complete dynamic-read surface: today
 //!      that's credential resolution and OTLP-header `env::` indirection.
 //!
@@ -116,7 +116,7 @@ pub mod gcp {
 /// is the compile-time enforcement seam: [`get`](Self::get) takes an
 /// [`EnvKey`] (registry only) and is the default; [`get_dynamic`](Self::get_dynamic)
 /// is the named escape hatch for user-TOML-supplied names (e.g.
-/// `credential = "env::OPENAI_API_KEY"`).
+/// `source = "env::OPENAI_API_KEY"`).
 pub trait EnvSource {
     /// Read a registry-declared env var. The `EnvKey` constructor is private
     /// to `env.rs`, so the only call sites are those passing one of the

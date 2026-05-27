@@ -3,7 +3,7 @@
 # Empty by design: this file is the "no overrides" config. The gateway's
 # built-in defaults at `crates/nanogateway-config/builtin/defaults.toml`
 # already declare every supported provider with
-# `credential = { ..., source = "env::<PROVIDER>_API_KEY" }`, so the
+# `credentials = [{ ..., source = "env::<PROVIDER>_API_KEY" }]`, so the
 # gateway resolves credentials from its own env on each upstream hop and
 # the client sends a placeholder bearer the gateway ignores.
 #

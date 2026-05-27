@@ -769,7 +769,7 @@ async fn dynamic_credential_failure_does_not_debit_requests_bucket() {
         [providers.mock]
         hostname = "127.0.0.1:{mock_port}"
         use_tls = false
-        credential = {{ type = "bearer", source = "dynamic::api_key" }}
+        credentials = [{{ type = "bearer", source = "dynamic::api_key" }}]
 
         [rate_limiting]
         enabled = true

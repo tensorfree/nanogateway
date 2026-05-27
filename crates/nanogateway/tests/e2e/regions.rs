@@ -6,7 +6,7 @@ use super::helpers::{start_gateway, write_config};
 /// `Authorization` header by the gateway.
 const AWS_PROVIDER_BLOCK: &str = r#"
     [providers.aws_bedrock]
-    credential = { type = "aws", access_key_id = "env::AWS_ACCESS_KEY_ID", secret_access_key = "env::AWS_SECRET_ACCESS_KEY", service_name = "bedrock", service_subdomain = "bedrock-runtime" }
+    credentials = [{ type = "aws", access_key_id = "env::AWS_ACCESS_KEY_ID", secret_access_key = "env::AWS_SECRET_ACCESS_KEY", service_name = "bedrock", service_subdomain = "bedrock-runtime" }]
 "#;
 
 const FAKE_AWS_ENV: &[(&str, &str)] = &[

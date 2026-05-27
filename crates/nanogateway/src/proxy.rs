@@ -4,8 +4,9 @@ use http::request::Parts;
 use metrics::counter;
 use nanogateway_aws::{ResolvedAwsCredential, region_from_sigv4_auth_header};
 use nanogateway_config::{
-    Config, Credential, CredentialError, CredentialKind, EnvSource, GatewayConfig, ProviderConfig,
-    ResolvedCredentialKind, ResolvedOtlpTracesConfig, StdEnvSource, UserIdentifier, is_allowed,
+    Config, Credential, CredentialError, CredentialKind, Credentials, EnvSource, GatewayConfig,
+    ProviderConfig, ResolvedCredentialKind, ResolvedOtlpTracesConfig, StdEnvSource, UserIdentifier,
+    is_allowed,
 };
 use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_rate_limiting::{RateLimitManager, backend::valkey::ValkeyBackend};
@@ -60,36 +61,65 @@ pub enum ProviderCredential {
 }
 
 pub struct ResolvedProviderCredentials {
-    default: ProviderCredential,
-    special_routes: Vec<Option<ProviderCredential>>,
+    default: Vec<ProviderCredential>,
+    special_routes: Vec<Option<Vec<ProviderCredential>>>,
 }
 
 impl ResolvedProviderCredentials {
+    /// Returns the credentials to apply for a request: the matched special
+    /// route's override if it configured one, otherwise the provider default.
+    /// All returned credentials are applied to the outbound request.
     pub(crate) fn for_request(
         &self,
         matched_special_route_index: Option<usize>,
-    ) -> &ProviderCredential {
+    ) -> &[ProviderCredential] {
         matched_special_route_index
             .and_then(|idx| self.special_routes.get(idx))
-            .and_then(|credential| credential.as_ref())
+            .and_then(|credentials| credentials.as_deref())
             .unwrap_or(&self.default)
     }
 }
 
-/// Resolve a `Credential` chain at startup.
+/// Resolve a `Credentials` array at startup.
 ///
-/// Validates the entire chain first (every level must be syntactically valid),
-/// then walks the chain trying each level in order. Per-level resolution
-/// dispatches on the `CredentialKind` to either the AWS, GCP, or simple
-/// resolver. The first level that resolves successfully is returned; the rest
-/// of the chain is discarded. If *every* level fails, all collected errors
-/// bubble up.
-async fn resolve_credential(
+/// Validates the array first (every entry's chain must be syntactically valid,
+/// and an `aws`/`gcp` entry must be the only one), then resolves each entry's
+/// fallback chain. Every entry must resolve; if any entry's chain fails
+/// entirely, all collected errors bubble up. The resulting `Vec` is applied
+/// to each request in order.
+async fn resolve_credentials(
+    credentials: &Credentials,
+    env: &(impl EnvSource + Sync),
+) -> Result<Vec<ProviderCredential>, Vec<CredentialError>> {
+    credentials.validate().map_err(|e| vec![e])?;
+
+    let mut resolved = Vec::with_capacity(credentials.0.len());
+    let mut errors = Vec::new();
+    for credential in &credentials.0 {
+        match resolve_credential_chain(credential, env).await {
+            Ok(r) => resolved.push(r),
+            Err(errs) => errors.extend(errs),
+        }
+    }
+    if errors.is_empty() {
+        Ok(resolved)
+    } else {
+        Err(errors)
+    }
+}
+
+/// Resolve a single `Credential`'s fallback chain at startup.
+///
+/// The enclosing [`Credentials`] array is validated by the caller, so this
+/// skips per-entry validation and just walks the chain trying each level in
+/// order. Per-level resolution dispatches on the `CredentialKind` to either
+/// the AWS, GCP, or simple resolver. The first level that resolves
+/// successfully is returned; the rest of the chain is discarded. If *every*
+/// level fails, all collected errors bubble up.
+async fn resolve_credential_chain(
     credential: &Credential,
     env: &(impl EnvSource + Sync),
 ) -> Result<ProviderCredential, Vec<CredentialError>> {
-    credential.validate().map_err(|e| vec![e])?;
-
     let mut errors: Vec<CredentialError> = Vec::new();
     let mut current: Option<&Credential> = Some(credential);
     let mut tried_fallback = false;
@@ -149,15 +179,15 @@ async fn resolve_provider_credentials(
     let mut errors = Vec::new();
     let mut default = None;
 
-    match resolve_credential(&provider.credential, env).await {
+    match resolve_credentials(&provider.credentials, env).await {
         Ok(resolved) => default = Some(resolved),
         Err(errs) => errors.extend(errs),
     }
 
     let mut special_routes = Vec::with_capacity(provider.special_routes.len());
     for special_route in &provider.special_routes {
-        match special_route.credential() {
-            Some(credential) => match resolve_credential(credential, env).await {
+        match special_route.credentials() {
+            Some(credentials) => match resolve_credentials(credentials, env).await {
                 Ok(resolved) => special_routes.push(Some(resolved)),
                 Err(errs) => {
                     errors.extend(errs);
@@ -406,11 +436,22 @@ pub async fn proxy_handler(
         }
     }
 
-    // Resolve the credential for this request (may be a special-route override).
-    let credential = state
+    // Resolve the credentials for this request (may be a special-route
+    // override). Empty when the provider isn't found or configured no
+    // credentials — both mean "inject nothing".
+    let credentials = state
         .resolved_credentials
         .get(provider_name)
-        .map(|creds| creds.for_request(matched_special_route_index));
+        .map(|creds| creds.for_request(matched_special_route_index))
+        .unwrap_or(&[]);
+
+    // The (at most one) AWS credential in the set. SDK-exclusivity validation
+    // guarantees an `aws` credential is never combined with others, so when
+    // present it is the sole credential.
+    let aws_cred = credentials.iter().find_map(|c| match c {
+        ProviderCredential::Aws(aws) => Some(aws),
+        _ => None,
+    });
 
     // For AWS credentials, derive the upstream region from up to three
     // sources, in precedence order:
@@ -422,8 +463,8 @@ pub async fn proxy_handler(
     // If both (1) and (2) produce a region they must match. The default region
     // is used only when neither (1) nor (2) yields one. If none of the three
     // produce a region, AWS providers cannot proceed.
-    let aws_region: Option<String> = match credential {
-        Some(ProviderCredential::Aws(_)) => {
+    let aws_region: Option<String> = match aws_cred {
+        Some(_) => {
             let route_region: Option<&str> = matched_special_route_index.and_then(|idx| {
                 let sr = &provider.special_routes[idx];
                 sr.region_capture_group()
@@ -463,10 +504,7 @@ pub async fn proxy_handler(
     // construction also pulls `service_subdomain` from the credential —
     // only AWS credentials carry it, so a non-AWS credential paired with an
     // AWS route falls back to the bare hostname.
-    let aws_service_subdomain = match credential {
-        Some(ProviderCredential::Aws(aws_cred)) => Some(aws_cred.service_subdomain()),
-        _ => None,
-    };
+    let aws_service_subdomain = aws_cred.map(|aws_cred| aws_cred.service_subdomain());
     // `provider.upstream_routing` returns the rewritten hostname plus
     // the route-resolved region, and applies the provider's
     // `region_allowlist` / `region_denylist` to that region: AWS uses
@@ -507,7 +545,7 @@ pub async fn proxy_handler(
     // route-policy enforcement, rate-limit pre-check, outbound URL/header
     // construction, AWS signing, OTel inner-span work, upstream `.send()`,
     // response-body tee, and post-flight rate-limit debit live in
-    // `crate::upstream::send_once`. `provider` and `credential` are passed
+    // `crate::upstream::send_once`. `provider` and `credentials` are passed
     // through so `send_once` doesn't have to re-look them up.
     let attempt = ResolvedAttempt {
         provider_name,
@@ -521,7 +559,7 @@ pub async fn proxy_handler(
         body,
         parsed_body,
     };
-    send_once(&state, provider, credential, attempt, &parts).await
+    send_once(&state, provider, credentials, attempt, &parts).await
 }
 
 #[cfg(test)]
