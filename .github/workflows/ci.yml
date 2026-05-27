@@ -21,6 +21,11 @@ jobs:
       contents: read
       id-token: write  # OIDC token for Namespace runner auth
 
+  validate-docs:
+    uses: ./.github/workflows/validate-docs.yml
+    permissions:
+      contents: read
+
   build-gateway-container:
     uses: ./.github/workflows/build-gateway-container.yml
     permissions:
@@ -120,6 +125,7 @@ jobs:
     if: always()
     needs:
       - validate-rust
+      - validate-docs
       - build-gateway-container
       - build-test-container
       - test
