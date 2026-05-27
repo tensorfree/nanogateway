@@ -189,6 +189,19 @@ pub fn start_gateway(
     let captured_stdout: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let captured_stderr: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
+    // Spawn the stderr drainer up front (rather than after we've found the
+    // listening-address lines) so that if the gateway exits during startup
+    // we have its stderr available to surface in the failure-dump panic
+    // below. Otherwise stderr stays buffered in the pipe and the operator
+    // sees only `gateway did not log proxy listening address` with no
+    // explanation.
+    let stderr_buf = Arc::clone(&captured_stderr);
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            stderr_buf.lock().unwrap().push(line);
+        }
+    });
+
     let mut port = None;
     let mut admin_port = None;
     let mut lines = reader.lines();
@@ -209,8 +222,24 @@ pub fn start_gateway(
         }
     }
 
-    let port = port.expect("gateway did not log proxy listening address");
-    let admin_port = admin_port.expect("gateway did not log admin listening address");
+    let port = port.unwrap_or_else(|| {
+        panic!(
+            "gateway did not log proxy listening address\n\
+             --- gateway stdout ---\n{}\n\
+             --- gateway stderr ---\n{}",
+            captured_stdout.lock().unwrap().join("\n"),
+            captured_stderr.lock().unwrap().join("\n"),
+        )
+    });
+    let admin_port = admin_port.unwrap_or_else(|| {
+        panic!(
+            "gateway did not log admin listening address\n\
+             --- gateway stdout ---\n{}\n\
+             --- gateway stderr ---\n{}",
+            captured_stdout.lock().unwrap().join("\n"),
+            captured_stderr.lock().unwrap().join("\n"),
+        )
+    });
 
     // Drain remaining stdout in a background thread to prevent the gateway
     // from blocking on stdout writes when the pipe buffer fills up. Capture
@@ -220,12 +249,6 @@ pub fn start_gateway(
     std::thread::spawn(move || {
         for line in lines.map_while(Result::ok) {
             stdout_buf.lock().unwrap().push(line);
-        }
-    });
-    let stderr_buf = Arc::clone(&captured_stderr);
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            stderr_buf.lock().unwrap().push(line);
         }
     });
 
