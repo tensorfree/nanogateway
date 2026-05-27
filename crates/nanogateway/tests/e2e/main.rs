@@ -7,6 +7,7 @@ mod claude_code;
 mod codex_cli;
 mod credentials;
 mod docker_image;
+mod examples;
 mod helpers;
 mod in_process_otel;
 mod metrics;

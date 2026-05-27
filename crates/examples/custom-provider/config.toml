@@ -1,0 +1,48 @@
+# ─────────────────────────────────────────────────────────────────────────
+# Example: a custom, OpenAI-compatible provider
+# ─────────────────────────────────────────────────────────────────────────
+#
+# This config registers a single provider, `local`, served by an
+# OpenAI-compatible HTTP server listening on `localhost:5000` — for example a
+# self-hosted vLLM, Ollama, LM Studio, or LiteLLM endpoint.
+#
+# Because the upstream speaks the OpenAI wire format, we attach the OpenAI
+# "special routes". Special routes let the gateway parse the request, extract
+# the `model`, enforce model/route allow- and deny-lists, and emit
+# spec-compliant `gen_ai.*` telemetry — everything a built-in provider gets.
+#
+# Run it:
+#
+#     nanogateway --config crates/examples/custom-provider/config.toml
+#
+# Then send requests two ways (the gateway listens on :3000 by default):
+#
+#   * Proxy surface — provider chosen by the URL, request passed through:
+#
+#       curl http://localhost:3000/v1/proxy/local/v1/chat/completions \
+#         -H 'content-type: application/json' \
+#         -d '{"model": "my-model", "messages": [{"role": "user", "content": "hi"}]}'
+#
+#   * Gateway surface — provider chosen by the `provider::model` prefix:
+#
+#       curl http://localhost:3000/v1/gateway/openai/v1/chat/completions \
+#         -H 'content-type: application/json' \
+#         -d '{"model": "local::my-model", "messages": [{"role": "user", "content": "hi"}]}'
+
+[providers.local]
+hostname = "localhost:5000"
+
+# The example server speaks plain HTTP, so disable TLS on the upstream hop.
+# (Drop this line, or set it to `true`, for an HTTPS upstream.)
+use_tls = false
+
+# `local` is not a built-in provider name, so tag its spans explicitly as the
+# OpenAI provider for OpenAI-flavored telemetry conventions. Optional.
+otel_provider_name = "openai"
+
+# If your upstream requires an API key, inject one from the environment, e.g.:
+# credentials = [{ type = "bearer", source = "env::LOCAL_API_KEY" }]
+
+special_routes = [
+    { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
+]
