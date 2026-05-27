@@ -49,10 +49,11 @@ pub enum AuthMode {
     Builtin,
     /// Per-request secrets via the `dynamic::` credential source.
     ///
-    /// NOT YET WIRED — this lands once #222 is merged. Reaching this
-    /// arm panics so a forgotten cell registration fails loudly rather
-    /// than silently doing nothing.
-    #[expect(dead_code, reason = "wired by #222 follow-up")]
+    /// The credential source isn't wired into the gateway yet — this
+    /// arm panics rather than silently no-op-ing. Cell tests that
+    /// target this lane should be `#[ignore]`d in the meantime; the
+    /// panic surfaces if the `#[ignore]` is removed before the source
+    /// lands.
     Dynamic,
     /// `auth.required = true`; client sends a gateway-issued bearer
     /// provisioned via `POST /v1/api_keys`.
@@ -76,7 +77,6 @@ impl AuthMode {
 #[derive(Clone, Copy, Debug)]
 pub enum Language {
     Python,
-    #[expect(dead_code, reason = "wired by the TypeScript matrix follow-up")]
     TypeScript,
 }
 

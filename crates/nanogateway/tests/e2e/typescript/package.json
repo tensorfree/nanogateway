@@ -6,6 +6,7 @@
   "type": "module",
   "description": "SDK dependencies for the nanogateway e2e TypeScript test scripts.",
   "dependencies": {
+    "@anthropic-ai/sdk": "^0.98.0",
     "@langchain/core": "^1.1.48",
     "@langchain/openai": "^1.4.7"
   },

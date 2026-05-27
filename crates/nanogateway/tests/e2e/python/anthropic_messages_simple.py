@@ -20,7 +20,18 @@ class Client:
 
     def setup(self, cfg: TestConfig) -> None:
         self._cfg = cfg
-        self._client = Anthropic(base_url=cfg.base_url, api_key=cfg.api_key)
+        # The Anthropic SDK natively authenticates via `x-api-key`. The
+        # gateway strips that header and re-signs upstream with its own
+        # `ANTHROPIC_API_KEY`. The extra `Authorization: Bearer ...`
+        # default header is what the gateway uses for its own
+        # client-side workspace-bearer check (gateway-auth cell). In
+        # builtin mode the gateway ignores it, so this same client
+        # shape works for both lanes.
+        self._client = Anthropic(
+            base_url=cfg.base_url,
+            api_key=cfg.api_key,
+            default_headers={"Authorization": f"Bearer {cfg.api_key}"},
+        )
 
     def send_request(self, prompt: str) -> str:
         response = self._client.messages.create(
