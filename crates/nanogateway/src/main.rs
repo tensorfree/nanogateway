@@ -42,6 +42,9 @@ fn observability_settings(otlp_protocol: OtlpProtocol) -> ObservabilitySettings 
         service_name: "nanogateway",
         tracer_name: "nanogateway",
         overhead_metric_name: metrics::OVERHEAD_HISTOGRAM_NAME,
+        // Rebrand the per-request custom OTLP header families from the upstream
+        // `tensorzero` default, so callers use `nanogateway-otlp-traces-extra-*`.
+        otlp_header_prefix: "nanogateway",
         default_log_directives: "warn,nanogateway=info,nanogateway_otel=info",
         debug_log_directives: "warn,nanogateway=debug,nanogateway_otel=debug",
         register_overhead_layer: true,

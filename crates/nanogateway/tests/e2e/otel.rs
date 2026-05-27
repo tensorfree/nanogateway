@@ -349,10 +349,12 @@ async fn test_otel_traceparent_propagated_to_upstream() {
 // Per-request OTLP customization headers
 // =============================================================================
 //
-// The `tensorzero-otlp-traces-extra-{header,resource,attribute}-*` request
+// The `nanogateway-otlp-traces-extra-{header,resource,attribute}-*` request
 // headers are implemented by the upstream `tensorzero-otel` crate, which the
-// gateway wires in via `apply_top_level_otel_http_trace_layer`. They let a
-// caller customize how *that one request's* trace is exported:
+// gateway wires in via `apply_top_level_otel_http_trace_layer`. The base
+// prefix is rebranded from upstream's `tensorzero` default to `nanogateway`
+// via `ObservabilitySettings::otlp_header_prefix`. They let a caller customize
+// how *that one request's* trace is exported:
 //
 //   - `...-extra-header-<name>: <value>`     → `<name>: <value>` on the OTLP
 //     export request (e.g. an Arize/tenant API key). Observable only on the
@@ -377,7 +379,7 @@ async fn test_otel_extra_header_rides_along_on_export_request() {
     let resp = crate::helpers::http_client()
         .get(gw.url("/v1/proxy/mock/health"))
         .header(
-            "tensorzero-otlp-traces-extra-header-x-tensorzero-e2e",
+            "nanogateway-otlp-traces-extra-header-x-tensorzero-e2e",
             "e2e-header-value",
         )
         .send()
@@ -417,7 +419,7 @@ async fn test_otel_extra_resource_added_to_resource_attributes() {
     let resp = crate::helpers::http_client()
         .get(gw.url("/v1/proxy/mock/health"))
         .header(
-            "tensorzero-otlp-traces-extra-resource-my-custom-resource",
+            "nanogateway-otlp-traces-extra-resource-my-custom-resource",
             "resource-e2e-value",
         )
         .send()
@@ -458,12 +460,12 @@ async fn test_otel_extra_attribute_added_to_span_attributes() {
         .get(gw.url("/v1/proxy/mock/health"))
         // JSON string -> string attribute (note the embedded quotes).
         .header(
-            "tensorzero-otlp-traces-extra-attribute-my-custom-attribute",
+            "nanogateway-otlp-traces-extra-attribute-my-custom-attribute",
             "\"attr-e2e-value\"",
         )
         // JSON bool -> bool attribute.
         .header(
-            "tensorzero-otlp-traces-extra-attribute-my-custom-flag",
+            "nanogateway-otlp-traces-extra-attribute-my-custom-flag",
             "true",
         )
         .send()
@@ -500,7 +502,7 @@ async fn test_otel_extra_attribute_rejects_non_json_value() {
     // The attribute header value must be valid JSON. A bare, unquoted string
     // isn't, so the tensorzero-otel middleware rejects the request with 400
     // *before* creating a span — exercising the validation path of the
-    // `tensorzero-otlp-traces-extra-attribute-*` header.
+    // `nanogateway-otlp-traces-extra-attribute-*` header.
     let collector = OtlpTestCollector::start().await;
     let traces_url = collector.traces_url();
     let mock_port = start_mock_upstream();
@@ -510,7 +512,7 @@ async fn test_otel_extra_attribute_rejects_non_json_value() {
     let resp = crate::helpers::http_client()
         .get(gw.url("/v1/proxy/mock/health"))
         .header(
-            "tensorzero-otlp-traces-extra-attribute-my-custom-attribute",
+            "nanogateway-otlp-traces-extra-attribute-my-custom-attribute",
             "not-json",
         )
         .send()

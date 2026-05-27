@@ -3657,7 +3657,7 @@ dependencies = [
 [[package]]
 name = "reqwest-sse-stream"
 version = "2026.5.2"
-source = "git+https://github.com/tensorzero/tensorzero?rev=3d9c439d4cb6443d2cac93e06989f65fdd2c9421#3d9c439d4cb6443d2cac93e06989f65fdd2c9421"
+source = "git+https://github.com/tensorzero/tensorzero?rev=14463f85c22acab07ee02d214b4a9be4fa1b431e#14463f85c22acab07ee02d214b4a9be4fa1b431e"
 dependencies = [
  "async-stream",
  "futures",
@@ -4584,7 +4584,7 @@ dependencies = [
 [[package]]
 name = "tensorzero-auth"
 version = "2026.5.2"
-source = "git+https://github.com/tensorzero/tensorzero?rev=3d9c439d4cb6443d2cac93e06989f65fdd2c9421#3d9c439d4cb6443d2cac93e06989f65fdd2c9421"
+source = "git+https://github.com/tensorzero/tensorzero?rev=14463f85c22acab07ee02d214b4a9be4fa1b431e#14463f85c22acab07ee02d214b4a9be4fa1b431e"
 dependencies = [
  "axum",
  "chrono",
@@ -4605,7 +4605,7 @@ dependencies = [
 [[package]]
 name = "tensorzero-http"
 version = "2026.5.2"
-source = "git+https://github.com/tensorzero/tensorzero?rev=3d9c439d4cb6443d2cac93e06989f65fdd2c9421#3d9c439d4cb6443d2cac93e06989f65fdd2c9421"
+source = "git+https://github.com/tensorzero/tensorzero?rev=14463f85c22acab07ee02d214b4a9be4fa1b431e#14463f85c22acab07ee02d214b4a9be4fa1b431e"
 dependencies = [
  "bytes",
  "chrono",
@@ -4629,7 +4629,7 @@ dependencies = [
 [[package]]
 name = "tensorzero-otel"
 version = "2026.5.2"
-source = "git+https://github.com/tensorzero/tensorzero?rev=3d9c439d4cb6443d2cac93e06989f65fdd2c9421#3d9c439d4cb6443d2cac93e06989f65fdd2c9421"
+source = "git+https://github.com/tensorzero/tensorzero?rev=14463f85c22acab07ee02d214b4a9be4fa1b431e#14463f85c22acab07ee02d214b4a9be4fa1b431e"
 dependencies = [
  "axum",
  "clap",
@@ -4663,7 +4663,7 @@ dependencies = [
 [[package]]
 name = "tensorzero-overhead"
 version = "2026.5.2"
-source = "git+https://github.com/tensorzero/tensorzero?rev=3d9c439d4cb6443d2cac93e06989f65fdd2c9421#3d9c439d4cb6443d2cac93e06989f65fdd2c9421"
+source = "git+https://github.com/tensorzero/tensorzero?rev=14463f85c22acab07ee02d214b4a9be4fa1b431e#14463f85c22acab07ee02d214b4a9be4fa1b431e"
 dependencies = [
  "http 1.4.0",
  "metrics",

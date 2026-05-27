@@ -79,6 +79,8 @@ const TEST_OBSERVABILITY_SETTINGS: ObservabilitySettings = ObservabilitySettings
     service_name: "nanogateway-leak-detector-e2e",
     tracer_name: "nanogateway",
     overhead_metric_name: "nanogateway_inference_latency_overhead_seconds",
+    // Mirror the binary's rebrand of the custom OTLP header families.
+    otlp_header_prefix: "nanogateway",
     default_log_directives: "warn,nanogateway=info,nanogateway_otel=info",
     debug_log_directives: "warn,nanogateway=debug,nanogateway_otel=debug",
     // Overhead layer requires a Prometheus `metrics` recorder to be installed;

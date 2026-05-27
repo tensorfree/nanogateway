@@ -57,7 +57,7 @@ pub struct OtlpTestCollector {
     endpoint: String,
     captured: Arc<Mutex<Vec<ResourceSpans>>>,
     /// Request headers from every export POST, in arrival order. The OTLP
-    /// exporter is the only place a `tensorzero-otlp-traces-extra-header-*`
+    /// exporter is the only place a `nanogateway-otlp-traces-extra-header-*`
     /// value lands on the wire, so capturing the export request's headers is
     /// the only way an e2e test can observe that feature.
     captured_headers: Arc<Mutex<Vec<HeaderMap>>>,
@@ -142,7 +142,7 @@ impl OtlpTestCollector {
 
     /// Snapshot of the HTTP request headers from every export POST received,
     /// in arrival order. Each entry is one export call's request head. Used to
-    /// assert that a `tensorzero-otlp-traces-extra-header-*` header sent to the
+    /// assert that a `nanogateway-otlp-traces-extra-header-*` header sent to the
     /// gateway rode along on the OTLP export request to this collector.
     pub fn captured_request_headers(&self) -> Vec<HeaderMap> {
         match self.captured_headers.lock() {
