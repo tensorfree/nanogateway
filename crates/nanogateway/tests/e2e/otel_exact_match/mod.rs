@@ -542,12 +542,25 @@ struct ExactMatchCase<'a> {
     expected: &'a str,
 }
 
-/// End-to-end harness: bring up the collector + the gateway (pointed at
-/// the real upstream API via the builtin provider defaults), run the
-/// supplied client script against the gateway, send SIGTERM so the OTLP
+/// Which OTLP transport the gateway uses to ship spans to the collector.
+/// Nearly every per-provider case pins HTTP/protobuf (the transport the
+/// collector first served); [`OtlpExport::Grpc`] exercises the gRPC-over-HTTP/2
+/// path the gateway uses by default in production (no protocol env var set),
+/// covered by exactly one case ([`test_otel_exact_match_openai_chat_grpc`]).
+#[derive(Clone, Copy)]
+enum OtlpExport {
+    HttpProtobuf,
+    Grpc,
+}
+
+/// End-to-end harness for one transport: bring up the collector + the gateway
+/// (pointed at the real upstream API via the builtin provider defaults), run
+/// the supplied client script against the gateway, send SIGTERM so the OTLP
 /// exporter flushes, then assert the canonicalized span tree equals
-/// `expected`.
-async fn run_otel_exact_match(case: ExactMatchCase<'_>) {
+/// `expected`. Most callers go through [`run_otel_exact_match`], which pins
+/// HTTP/protobuf; the `export` knob is here only so the lone gRPC case can
+/// reuse the whole harness unchanged.
+async fn run_otel_exact_match_with_protocol(case: ExactMatchCase<'_>, export: OtlpExport) {
     // The gateway forwards to the upstream using the credential resolved
     // from the provider's env vars (see
     // `nanogateway-config/builtin/defaults.toml`). We forward whatever
@@ -567,14 +580,25 @@ async fn run_otel_exact_match(case: ExactMatchCase<'_>) {
         }
     }
 
-    let collector = OtlpTestCollector::start().await;
-    let traces_url = collector.traces_url();
+    // Start only the collector server for the transport under test (binding
+    // the other would waste a port we'd never dial), then point the gateway at
+    // its endpoint with the matching protocol. The captured span tree is
+    // identical either way; `endpoint` is the full per-signal HTTP URL or the
+    // gRPC base URL.
+    let collector = match export {
+        OtlpExport::HttpProtobuf => OtlpTestCollector::start().await,
+        OtlpExport::Grpc => OtlpTestCollector::start_grpc().await,
+    };
+    let (endpoint, protocol): (String, &str) = match export {
+        OtlpExport::HttpProtobuf => (collector.traces_url(), "http/protobuf"),
+        OtlpExport::Grpc => (collector.grpc_endpoint().to_owned(), "grpc"),
+    };
     // `tempfile::NamedTempFile` must outlive `start_gateway` (the gateway
     // re-reads the path) — bind it here so it isn't dropped early.
     let config_file = case.config_toml.map(write_config);
     let mut env_pairs: Vec<(&str, &str)> = vec![
-        ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", &traces_url),
-        ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+        ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", &endpoint),
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", protocol),
         ("OTEL_SERVICE_NAME", "nanogateway-otel-e2e"),
     ];
     env_pairs.extend(forwarded.iter().map(|(k, v)| (k.as_str(), v.as_str())));
@@ -660,13 +684,18 @@ async fn run_otel_exact_match(case: ExactMatchCase<'_>) {
     );
 }
 
-#[tokio::test]
-async fn test_otel_exact_match_openai_chat() {
-    // The OpenAI SDK appends `/chat/completions` to whatever `base_url`
-    // we hand it, so we point it at `<gateway>/v1/proxy/openai/v1` — the
-    // builtin `openai` provider routes `/v1/proxy/openai/v1/chat/completions`
-    // to `api.openai.com/v1/chat/completions` with the resolved bearer token.
-    let expected = r#"{
+/// HTTP/protobuf shorthand for [`run_otel_exact_match_with_protocol`]. The
+/// per-provider exact-match tests don't vary the transport, so they call this
+/// and never name [`OtlpExport`].
+async fn run_otel_exact_match(case: ExactMatchCase<'_>) {
+    run_otel_exact_match_with_protocol(case, OtlpExport::HttpProtobuf).await;
+}
+
+/// Expected canonical span tree for the OpenAI chat exact-match case. Shared by
+/// the HTTP/protobuf test ([`test_otel_exact_match_openai_chat`]) and its gRPC
+/// twin ([`test_otel_exact_match_openai_chat_grpc`]): span content is identical
+/// across transports, so a single literal keeps the two from drifting.
+const OPENAI_CHAT_EXPECTED_TREE: &str = r#"{
   "resource_spans": [
     {
       "resource": {
@@ -750,6 +779,13 @@ async fn test_otel_exact_match_openai_chat() {
     }
   ]
 }"#;
+
+/// The OpenAI SDK appends `/chat/completions` to whatever `base_url` we hand
+/// it, so we point it at `<gateway>/v1/proxy/openai/v1` — the builtin `openai`
+/// provider routes `/v1/proxy/openai/v1/chat/completions` to
+/// `api.openai.com/v1/chat/completions` with the resolved bearer token.
+#[tokio::test]
+async fn test_otel_exact_match_openai_chat() {
     run_otel_exact_match(ExactMatchCase {
         harness: Harness::Python,
         client_module: "openai_chat_simple",
@@ -759,8 +795,34 @@ async fn test_otel_exact_match_openai_chat() {
         client_extra_env: &[],
         extra_masked_attributes: &[],
         config_toml: None,
-        expected,
+        expected: OPENAI_CHAT_EXPECTED_TREE,
     })
+    .await;
+}
+
+/// gRPC twin of [`test_otel_exact_match_openai_chat`]: same OpenAI chat call
+/// and the same expected span tree, but the gateway ships the batch to the
+/// collector over OTLP/gRPC (`OTEL_EXPORTER_OTLP_PROTOCOL=grpc`) instead of
+/// HTTP/protobuf. This is the suite's only gRPC-transport case — it guards the
+/// `grpc-tonic` exporter wiring and the `resolve_otlp_protocol` `"grpc"` arm,
+/// which the HTTP-pinned rest of these tests never touch. The captured tree is
+/// transport-independent, hence the shared [`OPENAI_CHAT_EXPECTED_TREE`].
+#[tokio::test]
+async fn test_otel_exact_match_openai_chat_grpc() {
+    run_otel_exact_match_with_protocol(
+        ExactMatchCase {
+            harness: Harness::Python,
+            client_module: "openai_chat_simple",
+            required_env_vars: &["OPENAI_API_KEY"],
+            optional_env_vars: &[],
+            gateway_subpath: "/v1/proxy/openai/v1",
+            client_extra_env: &[],
+            extra_masked_attributes: &[],
+            config_toml: None,
+            expected: OPENAI_CHAT_EXPECTED_TREE,
+        },
+        OtlpExport::Grpc,
+    )
     .await;
 }
 

@@ -7,9 +7,18 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# Pulls in `test_collector` (in-process OTLP/HTTP collector) and the wire-
-# format message types it decodes. Production builds skip these deps.
-e2e_tests = ["dep:opentelemetry-proto", "dep:prost"]
+# Pulls in `test_collector` (in-process OTLP collector) and the wire-format
+# message types it decodes. `opentelemetry-proto/gen-tonic` adds the generated
+# `TraceService` gRPC server stub (on top of the workspace baseline's
+# message-only `gen-tonic-messages`), and `tonic` provides the server runtime
+# the collector uses to accept OTLP/gRPC alongside OTLP/HTTP. Production builds
+# skip all of these deps.
+e2e_tests = [
+    "dep:opentelemetry-proto",
+    "opentelemetry-proto/gen-tonic",
+    "dep:prost",
+    "dep:tonic",
+]
 
 [dependencies]
 nanogateway-config = { path = "../nanogateway-config" }
@@ -25,6 +34,7 @@ prost = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+tonic = { workspace = true, optional = true }
 tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 

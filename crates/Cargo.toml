@@ -49,9 +49,11 @@ opentelemetry-otlp = { version = "0.32", default-features = false, features = [
     "reqwest-blocking-client",
 ] }
 # `gen-tonic-messages` gives us the `ExportTraceServiceRequest` / `ResourceSpans`
-# prost-decodable types used by the in-process e2e OTLP/HTTP collector. We
-# never pull in the gRPC server stubs (no `gen-tonic` / `tonic` feature) — the
-# collector is a plain axum handler that decodes protobuf request bodies.
+# prost-decodable types used by the in-process e2e OTLP collector, and this is
+# all production builds pull. The collector's `e2e_tests` feature layers
+# `gen-tonic` on top (the generated `TraceService` gRPC *server* stub) plus a
+# `tonic` server, so the same collector can also receive OTLP/gRPC — see
+# `nanogateway-otel`.
 opentelemetry-proto = { version = "0.32", default-features = false, features = [
     "gen-tonic-messages",
     "trace",
@@ -78,6 +80,17 @@ proptest = "1"
 futures-util = "0.3"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
+# OTLP/gRPC server for the e2e trace collector (`nanogateway-otel`'s
+# `e2e_tests` feature). `transport` pulls the server stack + the `TcpIncoming`
+# listener helper, `router` gives `Server::add_service`, and `codegen` provides
+# the `async_trait` the generated `TraceService` trait expands to. Optional at
+# every call site — never compiled into production builds. Pin to the same 0.14
+# line the `grpc-tonic` exporter client already resolves.
+tonic = { version = "0.14", default-features = false, features = [
+    "transport",
+    "router",
+    "codegen",
+] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tower-http = { version = "0.6", features = ["decompression-full"] }
 thiserror = "2"
