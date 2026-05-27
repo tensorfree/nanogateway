@@ -17,6 +17,12 @@ const VERTEX_MODEL: &str = "gemini-3-flash-preview";
 const VERTEX_ANTHROPIC_MODEL: &str = "claude-haiku-4-5@20251001";
 const VERTEX_ANTHROPIC_REGION: &str = "us-east5";
 
+// OpenAI's open-weights model served via Vertex Model-as-a-Service at
+// the `endpoints/openapi/chat/completions` surface — OpenAI Chat
+// Completions wire format with the model in the body.
+const VERTEX_OPENAI_MODEL: &str = "openai/gpt-oss-120b-maas";
+const VERTEX_OPENAI_REGION: &str = "us-central1";
+
 const GCP_ENV_VARS: &[&str] = &[
     "GOOGLE_APPLICATION_CREDENTIALS",
     "GOOGLE_CLOUD_PROJECT",
@@ -285,6 +291,42 @@ async fn test_gcp_vertex_gateway_anthropic_raw_predict_returns_tokyo() {
         .json(&serde_json::json!({
             "anthropic_version": "vertex-2023-10-16",
             "max_tokens": 64,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "What is the capital of Japan? Reply in one word."
+                }
+            ]
+        }))
+        .send()
+        .await
+        .expect("request failed");
+
+    let status = resp.status();
+    let body = resp.text().await.expect("read body");
+    assert_eq!(status, 200, "body: {body}");
+    assert!(
+        body.to_ascii_lowercase().contains("tokyo"),
+        "body did not mention Tokyo: {body}"
+    );
+}
+
+/// Drives an OpenAI open-weights model through Vertex Model-as-a-Service
+/// via the `endpoints/openapi/chat/completions` surface. Closes #280.
+#[tokio::test]
+async fn test_gcp_vertex_openai_chat_completions_returns_tokyo() {
+    let gw = start_vertex_gateway();
+    let project =
+        std::env::var("GOOGLE_CLOUD_PROJECT").expect("GOOGLE_CLOUD_PROJECT must be set for e2e");
+
+    let path = format!(
+        "/v1/proxy/gcp_vertex/v1beta1/projects/{project}/locations/{VERTEX_OPENAI_REGION}/endpoints/openapi/chat/completions"
+    );
+    let resp = crate::helpers::http_client()
+        .post(gw.url(&path))
+        .header("Content-Type", "application/json")
+        .json(&serde_json::json!({
+            "model": VERTEX_OPENAI_MODEL,
             "messages": [
                 {
                     "role": "user",

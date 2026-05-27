@@ -45,6 +45,15 @@ special_routes = [
     # accept the parser caveat.
     { type = "gcp_vertex_v1_models_raw_predict_anthropic", route = "regex::/locations/(?<region>[^/]+)/publishers/anthropic/models/(?<model>[^/:]+):rawPredict", region_capture_group = "region" },
     { type = "gcp_vertex_v1_models_stream_raw_predict_anthropic", route = "regex::/locations/(?<region>[^/]+)/publishers/anthropic/models/(?<model>[^/:]+):streamRawPredict", region_capture_group = "region" },
+    # Vertex Model-as-a-Service `openapi/chat/completions` surface for
+    # OpenAI's open-weights models (`gpt-oss-*`) and other MaaS partners
+    # served by Google directly (no self-deployment). Same OpenAI Chat
+    # Completions wire format as direct OpenAI: model comes from the
+    # body, not the URL, so this reuses `openai_v1_chat_completions`
+    # rather than introducing a new SpecialRoute variant. The region
+    # capture still drives the per-region hostname rewrite to
+    # `<region>-aiplatform.googleapis.com`.
+    { type = "openai_v1_chat_completions", route = "regex::/v1beta1/projects/[^/]+/locations/(?<region>[^/]+)/endpoints/openapi/chat/completions", region_capture_group = "region" },
 ]
 
 [providers.google_ai_studio]
