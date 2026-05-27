@@ -42,7 +42,7 @@ opentelemetry = "0.32"
 opentelemetry-otlp = { version = "0.32", default-features = false, features = [
     "trace",
     "grpc-tonic",
-    "tls",
+    "tls-aws-lc",
     "tls-roots",
     "http-proto",
     # Blocking reqwest client. `opentelemetry_sdk::trace::BatchSpanProcessor`
@@ -104,7 +104,7 @@ redis = { version = "1.2", default-features = false, features = ["tokio-comp", "
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 sqlx = { version = "0.9.0", default-features = false, features = [
     "runtime-tokio",
-    "tls-rustls",
+    "tls-rustls-aws-lc-rs",
     "postgres",
     "migrate",
     "macros",
