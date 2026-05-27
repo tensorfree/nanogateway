@@ -800,6 +800,128 @@ async fn test_otel_exact_match_openai_chat() {
     .await;
 }
 
+/// Same proxy route as [`test_otel_exact_match_openai_chat`], but driven by
+/// an *audio-output* request to `gpt-audio-1.5` — a text prompt with
+/// `modalities=["text","audio"]` and an `audio` config, mirroring the
+/// audio-output example from
+/// <https://developers.openai.com/api/docs/guides/audio>. The CLIENT-span
+/// `gen_ai.*` attributes are the regression guard for two audio-specific
+/// shapes the chat test can't reach:
+///
+/// - `gen_ai.output.messages` carries an assistant turn with *empty*
+///   `parts`: the audio answer (a base64 WAV plus its transcript) lives on
+///   the response's `message.audio`, and `message.content` is null. The
+///   chat-completions parser reads only `content` + `tool_calls`, so the
+///   spoken payload is intentionally absent from the span — pinning that
+///   keeps the audio bytes out of telemetry and flags any future change
+///   that would start capturing them.
+/// - `gen_ai.usage.output_tokens` is masked: `completion_tokens` folds in
+///   the audio tokens (here ~46 = 6 text + 40 audio), which drift with the
+///   generated waveform's length even at `temperature=0.0` (one run in
+///   several even runs away to the 16384 audio-token ceiling), so the live
+///   API and the CI MITM cache can't pin it. `input_tokens` (the fixed text
+///   prompt) stays deterministic and is asserted exactly.
+#[tokio::test]
+async fn test_otel_exact_match_openai_audio() {
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.name": "nanogateway-otel-e2e",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.32.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/openai",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "<REDACTED>",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "tensorzero_otel",
+                "http.request.method": "POST",
+                "http.response.status_code": 200,
+                "http.route": "/v1/proxy/openai",
+                "idle_ns": "<REDACTED>",
+                "level": "INFO",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/openai/v1/chat/completions",
+                "url.scheme": "",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "<REDACTED>",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Just say the word 'Hello'\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "openai",
+                    "gen_ai.request.model": "gpt-audio-1.5",
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "gpt-audio-1.5",
+                    "gen_ai.usage.cache_read.input_tokens": 0,
+                    "gen_ai.usage.input_tokens": 14,
+                    "gen_ai.usage.output_tokens": "<REDACTED>",
+                    "gen_ai.usage.reasoning.output_tokens": 0,
+                    "http.request.method": "POST",
+                    "http.response.status_code": "200",
+                    "idle_ns": "<REDACTED>",
+                    "level": "INFO",
+                    "server.address": "api.openai.com",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
+        client_module: "openai_audio_simple",
+        required_env_vars: &["OPENAI_API_KEY"],
+        optional_env_vars: &[],
+        gateway_subpath: "/v1/proxy/openai/v1",
+        client_extra_env: &[],
+        // `completion_tokens` includes the audio output tokens, which vary
+        // with the generated waveform run-to-run; mask just that one field.
+        extra_masked_attributes: &["gen_ai.usage.output_tokens"],
+        config_toml: None,
+        expected,
+    })
+    .await;
+}
+
 /// gRPC twin of [`test_otel_exact_match_openai_chat`]: same OpenAI chat call
 /// and the same expected span tree, but the gateway ships the batch to the
 /// collector over OTLP/gRPC (`OTEL_EXPORTER_OTLP_PROTOCOL=grpc`) instead of
