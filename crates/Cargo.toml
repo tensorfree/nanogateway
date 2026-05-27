@@ -8,6 +8,7 @@ members = [
     "nanogateway-genai-types",
     "nanogateway-otel",
     "nanogateway-rate-limiting",
+    "tensorzero-auth",
 ]
 resolver = "2"
 
@@ -65,15 +66,12 @@ opentelemetry_sdk = { version = "0.32", features = ["rt-tokio"] }
 prost = "0.14"
 regex = "1"
 secrecy = "0.10"
-axum = "0.8"
+axum = { version = "0.8", features = ["macros"] }
 reqwest = { version = "0.13", features = ["json", "stream", "gzip", "brotli", "zstd", "deflate"] }
 tensorzero-http = { git = "https://github.com/tensorzero/tensorzero", rev = "d2520b800663d893b0bcd6a428c10a6b2df56d59" }
 tensorzero-overhead = { git = "https://github.com/tensorzero/tensorzero", rev = "d2520b800663d893b0bcd6a428c10a6b2df56d59" }
 tensorzero-otel = { git = "https://github.com/tensorzero/tensorzero", rev = "d2520b800663d893b0bcd6a428c10a6b2df56d59" }
-# Auth — keep `sqlx` feature set + `chrono` / `moka` versions in lockstep with
-# the upstream `tensorzero/tensorzero` workspace, since `tensorzero-auth` is
-# pulled in as a git dep and feature unification crosses workspaces.
-tensorzero-auth = { git = "https://github.com/tensorzero/tensorzero", rev = "d2520b800663d893b0bcd6a428c10a6b2df56d59" }
+tensorzero-auth = { path = "tensorzero-auth" }
 
 serde_json = "1"
 socket2 = { version = "0.5", features = ["all"] }
@@ -109,12 +107,18 @@ sqlx = { version = "0.9.0", default-features = false, features = [
     "tls-rustls",
     "postgres",
     "migrate",
+    "macros",
+    "sqlx-toml",
     "chrono",
 ] }
 chrono = { version = "0.4.43", features = ["serde"] }
 moka = { version = "0.12.15", features = ["sync"] }
 subtle = "2"
 sha2 = "0.11"
+hex = "0.4.3"
+rand = "0.10.1"
+futures = "0.3.32"
+googletest = "0.14.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
