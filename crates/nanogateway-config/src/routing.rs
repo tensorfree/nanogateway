@@ -48,39 +48,12 @@ pub struct RequestStrategy {
     pub retries: usize,
     #[serde(default = "default_max_delay_s")]
     pub max_delay_s: f32,
-    #[serde(default)]
-    pub timeouts: AttemptTimeouts,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FallbackStrategy {
     pub targets: Vec<Strategy>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AttemptTimeouts {
-    #[serde(default)]
-    pub nonstreaming: NonstreamingTimeouts,
-    #[serde(default)]
-    pub streaming: StreamingTimeouts,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NonstreamingTimeouts {
-    #[serde(default)]
-    pub total_ms: Option<u64>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StreamingTimeouts {
-    #[serde(default)]
-    pub ttft_ms: Option<u64>,
-    #[serde(default)]
-    pub total_ms: Option<u64>,
 }
 
 fn default_max_delay_s() -> f32 {

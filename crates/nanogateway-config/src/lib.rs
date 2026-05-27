@@ -31,10 +31,7 @@ pub use rate_limiting::{
     RateLimitingDefaults, RateLimitingRules, Resource, WorkspaceDefaults,
 };
 pub use route::Route;
-pub use routing::{
-    AttemptTimeouts, FallbackStrategy, NonstreamingTimeouts, RequestStrategy, RoutingEntry,
-    Strategy, StreamingTimeouts,
-};
+pub use routing::{FallbackStrategy, RequestStrategy, RoutingEntry, Strategy};
 pub use user_identifier::{RESERVED_SEPARATOR, UserIdentifier, UserIdentifierError};
 
 use serde::Deserialize;
@@ -2473,9 +2470,6 @@ mod tests {
                 assert!(req.special_route.is_none());
                 assert_eq!(req.retries, 0);
                 assert!((req.max_delay_s - 10.0).abs() < f32::EPSILON);
-                assert!(req.timeouts.nonstreaming.total_ms.is_none());
-                assert!(req.timeouts.streaming.ttft_ms.is_none());
-                assert!(req.timeouts.streaming.total_ms.is_none());
             }
             other => panic!("expected Request strategy, got {other:?}"),
         }
@@ -2490,9 +2484,7 @@ mod tests {
             timeout_ms = 30000
             strategy = { type = "fallback", targets = [
               { type = "request", provider = "openai", model = "gpt-5-mini",
-                retries = 2, max_delay_s = 5.0,
-                timeouts = { nonstreaming = { total_ms = 10000 },
-                             streaming = { ttft_ms = 500, total_ms = 60000 } } },
+                retries = 2, max_delay_s = 5.0 },
               { type = "request", provider = "openai", model = "gpt-5-mini" },
             ] }
             "#,
@@ -2509,9 +2501,6 @@ mod tests {
         };
         assert_eq!(first.retries, 2);
         assert!((first.max_delay_s - 5.0).abs() < f32::EPSILON);
-        assert_eq!(first.timeouts.nonstreaming.total_ms, Some(10_000));
-        assert_eq!(first.timeouts.streaming.ttft_ms, Some(500));
-        assert_eq!(first.timeouts.streaming.total_ms, Some(60_000));
     }
 
     #[test]
