@@ -13,7 +13,7 @@ resolver = "2"
 
 [workspace.package]
 version = "0.0.0"
-rust-version = "1.93.0"
+rust-version = "1.94.0"
 license = "UNLICENSED"
 publish = false
 edition = "2024"
@@ -67,13 +67,13 @@ regex = "1"
 secrecy = "0.10"
 axum = "0.8"
 reqwest = { version = "0.13", features = ["json", "stream", "gzip", "brotli", "zstd", "deflate"] }
-tensorzero-http = { git = "https://github.com/tensorzero/tensorzero", rev = "14463f85c22acab07ee02d214b4a9be4fa1b431e" }
-tensorzero-overhead = { git = "https://github.com/tensorzero/tensorzero", rev = "14463f85c22acab07ee02d214b4a9be4fa1b431e" }
-tensorzero-otel = { git = "https://github.com/tensorzero/tensorzero", rev = "14463f85c22acab07ee02d214b4a9be4fa1b431e" }
+tensorzero-http = { git = "https://github.com/tensorzero/tensorzero", rev = "d2520b800663d893b0bcd6a428c10a6b2df56d59" }
+tensorzero-overhead = { git = "https://github.com/tensorzero/tensorzero", rev = "d2520b800663d893b0bcd6a428c10a6b2df56d59" }
+tensorzero-otel = { git = "https://github.com/tensorzero/tensorzero", rev = "d2520b800663d893b0bcd6a428c10a6b2df56d59" }
 # Auth — keep `sqlx` feature set + `chrono` / `moka` versions in lockstep with
 # the upstream `tensorzero/tensorzero` workspace, since `tensorzero-auth` is
 # pulled in as a git dep and feature unification crosses workspaces.
-tensorzero-auth = { git = "https://github.com/tensorzero/tensorzero", rev = "14463f85c22acab07ee02d214b4a9be4fa1b431e" }
+tensorzero-auth = { git = "https://github.com/tensorzero/tensorzero", rev = "d2520b800663d893b0bcd6a428c10a6b2df56d59" }
 
 serde_json = "1"
 socket2 = { version = "0.5", features = ["all"] }
@@ -104,7 +104,7 @@ toml = { version = "1", features = ["preserve_order"] }
 
 redis = { version = "1.2", default-features = false, features = ["tokio-comp", "script", "aio"] }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
-sqlx = { version = "0.9.0-alpha.1", default-features = false, features = [
+sqlx = { version = "0.9.0", default-features = false, features = [
     "runtime-tokio",
     "tls-rustls",
     "postgres",
