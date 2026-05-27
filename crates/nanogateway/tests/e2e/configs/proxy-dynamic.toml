@@ -1,10 +1,20 @@
 # `dynamic` cell of the F1 SDK matrix (#248).
 #
-# Overrides Google AI Studio's credential to `dynamic::gemini_api_key` so the
-# upstream `x-goog-api-key` value is pulled from the inbound
-# `nanogateway-dynamic-gemini_api_key` header per request. The cell client
-# self-provides the real Gemini key on each request; the gateway never reads
-# it from its own env.
+# Each provider exercised by a dynamic cell is overridden here to pull its
+# upstream credential from a per-request `dynamic::<name>` source (header
+# `nanogateway-dynamic-<name>`) instead of the gateway's own env. The cell
+# client self-provides the real provider key on each request; the gateway
+# never reads it from its own env. The dynamic-cell helper also strips that
+# provider's `env::<NAME>` value from the gateway env at startup, so a
+# provider left on its builtin `env::` source would fail to start under this
+# config — every dynamic-cell provider must be overridden below.
+#
+# Providers without a dynamic cell stay on their builtin `env::<NAME>_API_KEY`
+# source so unrelated tests aren't affected if they happen to share this
+# config (they don't today, but the override-rather-than-wipe shape keeps it
+# composable).
+#
+# --- Google AI Studio (`dynamic::gemini_api_key`) ---
 #
 # `special_routes` is redeclared in full because deep-merge replaces arrays
 # wholesale rather than merging element-wise. The third route (the OpenAI-
@@ -13,11 +23,6 @@
 # that route on the env source, which (a) leaks the env path the bot review
 # called out and (b) makes the gateway fail to start when the dynamic-cell
 # helper strips `GEMINI_API_KEY` from the gateway env at startup.
-#
-# Only AI Studio is overridden here; other providers stay on their builtin
-# `env::<NAME>_API_KEY` source so unrelated tests aren't affected if they
-# happen to share this config (they don't today, but the override-rather-
-# than-wipe shape keeps it composable).
 
 [providers.google_ai_studio]
 credentials = [{ type = "header", source = "dynamic::gemini_api_key", header = "x-goog-api-key" }]
@@ -26,3 +31,13 @@ special_routes = [
     { type = "google_v1beta_models_stream_generate_content", route = "regex::/v1beta/models/(?<model>[^/:]+):streamGenerateContent" },
     { type = "openai_v1_chat_completions", route = "/v1beta/openai/chat/completions", credentials = [{ type = "bearer", source = "dynamic::gemini_api_key" }] },
 ]
+
+# --- OpenAI (`dynamic::openai_api_key`) ---
+#
+# Unlike AI Studio, none of OpenAI's `special_routes` carry per-route
+# credentials, so they inherit this provider-level credential. We therefore
+# override only `credentials` and let deep-merge preserve `hostname` and
+# `special_routes` from defaults.toml.
+
+[providers.openai]
+credentials = [{ type = "bearer", source = "dynamic::openai_api_key" }]

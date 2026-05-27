@@ -3,8 +3,9 @@
     reason = "e2e test reads `OPENAI_API_KEY` to drive the real OpenAI API"
 )]
 
-use super::assertions::{assert_openai_error_envelope, assert_openai_sse_stream};
+use super::assertions::assert_openai_error_envelope;
 use crate::helpers::{GatewayProcess, start_gateway};
+use crate::sdk_matrix::{AuthMode, Language, SdkCell, run_sdk_cell};
 
 const CHAT_MODEL: &str = "gpt-5-nano";
 
@@ -21,64 +22,6 @@ fn start_openai_gateway() -> GatewayProcess {
 fn start_openai_gateway_with_bad_key() -> GatewayProcess {
     let _real_key = std::env::var("OPENAI_API_KEY").expect("`OPENAI_API_KEY` must be set");
     start_gateway(None, vec![("OPENAI_API_KEY", "sk-not-a-real-key")])
-}
-
-#[tokio::test]
-async fn test_openai_chat_completions_returns_tokyo() {
-    let gw = start_openai_gateway();
-
-    let resp = crate::helpers::http_client()
-        .post(gw.url("/v1/proxy/openai/v1/chat/completions"))
-        .json(&serde_json::json!({
-            "model": CHAT_MODEL,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": "What is the capital of Japan?"
-                }
-            ]
-        }))
-        .send()
-        .await
-        .expect("request failed");
-
-    assert_eq!(resp.status(), 200);
-    let body = resp.text().await.expect("read body");
-    assert!(
-        body.to_ascii_lowercase().contains("tokyo"),
-        "body did not mention Tokyo: {body}"
-    );
-}
-
-#[tokio::test]
-async fn test_openai_stream_chat_completions_returns_tokyo() {
-    let gw = start_openai_gateway();
-
-    let resp = crate::helpers::http_client()
-        .post(gw.url("/v1/proxy/openai/v1/chat/completions"))
-        .header("Accept", "text/event-stream")
-        .json(&serde_json::json!({
-            "model": CHAT_MODEL,
-            "stream": true,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": "What is the capital of Japan?"
-                }
-            ]
-        }))
-        .send()
-        .await
-        .expect("request failed");
-
-    let status = resp.status();
-    let body = resp.text().await.expect("read body");
-    assert_eq!(status, 200, "body: {body}");
-    assert_openai_sse_stream(&body);
-    assert!(
-        body.to_ascii_lowercase().contains("tokyo"),
-        "streamed body did not mention Tokyo: {body}"
-    );
 }
 
 #[tokio::test]
@@ -160,4 +103,42 @@ async fn test_openai_responses_returns_tokyo() {
         body.to_ascii_lowercase().contains("tokyo"),
         "body did not mention Tokyo: {body}"
     );
+}
+
+fn openai_sdk_cell(auth_mode: AuthMode, stream: bool) -> SdkCell<'static> {
+    SdkCell {
+        language: Language::Python,
+        client_module: "openai_chat_simple",
+        gateway_subpath: "/v1/proxy/openai/v1",
+        auth_mode,
+        stream,
+        required_env_vars: &["OPENAI_API_KEY"],
+        optional_env_vars: &[],
+        client_extra_env: &[(
+            "NANOGATEWAY_PROMPT",
+            "What is the capital of Japan? Reply in one word.",
+        )],
+        dynamic_credential_env: Some("OPENAI_API_KEY"),
+        assert_substring: "Tokyo",
+    }
+}
+
+#[tokio::test]
+async fn test_openai_sdk_matrix_builtin() {
+    run_sdk_cell(openai_sdk_cell(AuthMode::Builtin, false)).await;
+}
+
+#[tokio::test]
+async fn test_openai_sdk_matrix_builtin_stream() {
+    run_sdk_cell(openai_sdk_cell(AuthMode::Builtin, true)).await;
+}
+
+#[tokio::test]
+async fn test_openai_sdk_matrix_gateway_auth() {
+    run_sdk_cell(openai_sdk_cell(AuthMode::GatewayAuth, false)).await;
+}
+
+#[tokio::test]
+async fn test_openai_sdk_matrix_dynamic() {
+    run_sdk_cell(openai_sdk_cell(AuthMode::Dynamic, false)).await;
 }
