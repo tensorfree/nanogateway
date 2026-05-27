@@ -113,6 +113,13 @@ pub enum NanogatewayError {
 
     #[error("invalid upstream header value")]
     InvalidUpstreamHeader,
+    /// Outbound safety net: the final upstream headers carried a TensorZero
+    /// gateway key in a sensitive auth slot. The auth middleware should have
+    /// rejected this at inbound (see `tensorzero-auth::middleware`) and the
+    /// strip/inject logic should have removed it on the way out — hitting
+    /// this means a bug, not a user error.
+    #[error("internal: refused to forward TensorZero gateway key in `{header}` header upstream")]
+    GatewayKeyLeak { header: String },
     #[error("missing dynamic-credential header `{header_name}`")]
     MissingDynamicCredentialHeader { header_name: String },
     #[error("value of dynamic-credential header `{header_name}` is not valid HTTP-visible ASCII")]
@@ -160,6 +167,7 @@ impl NanogatewayError {
             E::UpstreamEnvelope { status, .. } => *status,
             E::RoutingEntryTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,
             E::InvalidUpstreamHeader
+            | E::GatewayKeyLeak { .. }
             | E::AwsSigningFailed
             | E::GcpAuthFailed
             | E::AwsRegionUnresolved
