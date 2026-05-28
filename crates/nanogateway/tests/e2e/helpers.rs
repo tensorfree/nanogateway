@@ -129,9 +129,53 @@ impl GatewayProcess {
 
 impl Drop for GatewayProcess {
     fn drop(&mut self) {
+        mem_marker("gateway_dropped", Some(self.child.id()));
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Emit a `[MEM-MARKER]` line on stderr so nextest's captured output
+/// gives us per-test memory attribution when correlating against the
+/// CI host-side memory sampler. Nextest replays captured stderr for
+/// failed and SLOW tests; for passing tests these lines stay buffered
+/// and don't pollute the success path. RSS comes from
+/// `/proc/<pid>/status` on Linux (where CI runs) and is `None`
+/// elsewhere — local macOS dev runs are silent.
+#[expect(
+    clippy::print_stderr,
+    reason = "diagnostic-only marker for the CI OOM investigation; \
+              captured per-test by nextest"
+)]
+fn mem_marker(event: &str, gateway_pid: Option<u32>) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let test = std::thread::current().name().unwrap_or("?").to_string();
+    let self_rss = read_proc_rss_kb(std::process::id()).unwrap_or(0);
+    let gw_rss = gateway_pid.and_then(read_proc_rss_kb).unwrap_or(0);
+    eprintln!(
+        "[MEM-MARKER] ts={ts} test={test} event={event} \
+         test_rss_kb={self_rss} gateway_pid={gateway_pid:?} \
+         gateway_rss_kb={gw_rss}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_rss_kb(pid: u32) -> Option<u64> {
+    let content = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_proc_rss_kb(_pid: u32) -> Option<u64> {
+    None
 }
 
 /// Send `signal_flag` (e.g. `"-TERM"`, `"-INT"`) to `child` via
@@ -203,6 +247,7 @@ pub fn start_gateway_with_env_removes(
     cmd.stderr(Stdio::piped());
 
     let mut child = cmd.spawn().expect("failed to spawn gateway");
+    mem_marker("gateway_started", Some(child.id()));
     let stdout = child.stdout.take().expect("stdout");
     let stderr = child.stderr.take().expect("stderr");
     let reader = BufReader::new(stdout);

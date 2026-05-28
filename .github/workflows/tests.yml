@@ -167,11 +167,79 @@ jobs:
           project_id=$(jq -r '.project_id' "$GCP_JWT_KEY_PATH")
           echo "GOOGLE_CLOUD_PROJECT=$project_id" >> "$GITHUB_ENV"
 
-      - name: Run tests
-        # Map host UID/GID into provider-proxy so cache files written by the
-        # container are owned by the runner user, keeping the R2 upload step
-        # (which runs on the host) able to read them.
-        run: DOCKER_UID=$(id -u) DOCKER_GID=$(id -g) docker compose --profile tests --profile provider-proxy run --rm -e NEXTEST_TEST_THREADS=16 test
+      - name: Run tests (with inline memory sampler)
+        # The memory sampler is intentionally embedded inside this step's
+        # shell rather than living in its own background step. GitHub
+        # Actions uploads each step's stdout continuously while the step
+        # runs, so anything printed here survives even if the runner
+        # machine is killed mid-test (a previous attempt's runner died
+        # before reaching the failure-dump step, and the on-disk sample
+        # log was stranded on the dead runner).
+        #
+        # Sampler: every 2 s, prints a heartbeat header (so we can tell
+        # how close to runner-death the last sample was) followed by
+        # `free -m` and `docker stats`. A bash trap kills it when the
+        # step exits — pass or fail — so we don't leak.
+        #
+        # `--success-output=immediate-final` is a diagnostic-only flag
+        # for the OOM investigation: by default nextest buffers test
+        # stdout/stderr and only prints it on failure, which loses the
+        # `[MEM-MARKER]` lines emitted by `start_gateway` for tests that
+        # pass before provider-proxy is OOM-killed. With this flag we
+        # see every test's markers both inline as they print and again
+        # in the final summary. Drop this flag once the investigation
+        # is done.
+        #
+        # The Dockerfile `ENTRYPOINT` (see crates/Dockerfile.tests)
+        # appends any trailing args to its fixed nextest invocation, so
+        # the flag is passed positionally after `test`.
+        #
+        # `NEXTEST_TEST_THREADS=16` is left at main's setting on purpose
+        # — this branch repros the OOM off main to determine whether
+        # the behaviour exists at this concurrency without any PR-side
+        # SDK additions.
+        run: |
+          (
+            i=0
+            while true; do
+              i=$((i + 1))
+              ts=$(date -u +%H:%M:%S)
+              echo "===== MEM-SAMPLE #$i $ts UTC ====="
+              free -m | awk 'NR==1 || /^Mem:|^Swap:/'
+              docker stats --no-stream --format \
+                "table {{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.CPUPerc}}" 2>/dev/null \
+                || echo "(docker stats unavailable)"
+              sleep 2
+            done
+          ) &
+          SAMPLER_PID=$!
+          trap 'kill "$SAMPLER_PID" 2>/dev/null || true' EXIT
+
+          DOCKER_UID=$(id -u) DOCKER_GID=$(id -g) docker compose --profile tests --profile provider-proxy run --rm -e NEXTEST_TEST_THREADS=16 test --success-output=immediate-final
+
+      - name: Dump kernel OOM evidence on failure
+        # Best-effort post-mortem when the runner survives the failure.
+        # If the runner machine itself is OOM-killed mid-test (which
+        # has happened — step 14 of run 26586803752 produced no log
+        # at all), this step never runs and the inline sampler in the
+        # `Run tests` step is the only data source.
+        #
+        # Combines:
+        #   - `free -h`: post-failure memory state
+        #   - `docker ps -a`: final state + exit codes of all
+        #     compose services (an OOM victim shows as exited 137)
+        #   - `dmesg | tail -300`: the OOM-killer line names the killed
+        #     PID, process, and total RSS; the per-process memory
+        #     table above it ranks all candidates. 300 lines keeps
+        #     that table from being truncated.
+        if: failure()
+        run: |
+          echo "=== free -h ==="
+          free -h || true
+          echo "=== docker ps -a ==="
+          docker ps -a || true
+          echo "=== dmesg | tail -300 ==="
+          sudo dmesg | tail -300 || dmesg | tail -300 || true
 
       - name: Print docker compose logs on failure
         if: failure()
