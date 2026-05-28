@@ -323,3 +323,79 @@ async fn test_openai_langchain_matrix_typescript_dynamic() {
     ))
     .await;
 }
+
+// =============================================================================
+// Vercel AI SDK matrix cells
+// =============================================================================
+//
+// Drive the `openai_chat_vercel_ai` TypeScript smoke through the shared
+// matrix helper. The Vercel AI SDK's `createOpenAI` factory builds a
+// provider pointed at our gateway base URL; its underlying HTTP client
+// sends `Authorization: Bearer <api_key>` natively, so the gateway-auth
+// cell needs no header injection. In the dynamic cell each smoke
+// additionally injects `nanogateway-dynamic-openai_api_key`, which
+// `proxy-dynamic.toml` substitutes into the upstream `Authorization`
+// header.
+
+fn openai_vercel_ai_cell(
+    language: Language,
+    auth_mode: AuthMode,
+    stream: bool,
+) -> SdkCell<'static> {
+    SdkCell {
+        language,
+        client_module: "openai_chat_vercel_ai",
+        gateway_subpath: "/v1/proxy/openai/v1",
+        auth_mode,
+        stream,
+        required_env_vars: &["OPENAI_API_KEY"],
+        optional_env_vars: &[],
+        client_extra_env: &[(
+            "NANOGATEWAY_PROMPT",
+            "What is the capital of Japan? Reply in one word.",
+        )],
+        dynamic_credential_env: Some("OPENAI_API_KEY"),
+        dynamic_filter_envs: &[],
+        assert_substring: "Tokyo",
+    }
+}
+
+#[tokio::test]
+async fn test_openai_vercel_ai_matrix_typescript_builtin() {
+    run_sdk_cell(openai_vercel_ai_cell(
+        Language::TypeScript,
+        AuthMode::Builtin,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_vercel_ai_matrix_typescript_builtin_stream() {
+    run_sdk_cell(openai_vercel_ai_cell(
+        Language::TypeScript,
+        AuthMode::Builtin,
+        true,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_vercel_ai_matrix_typescript_gateway_auth() {
+    run_sdk_cell(openai_vercel_ai_cell(
+        Language::TypeScript,
+        AuthMode::GatewayAuth,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_vercel_ai_matrix_typescript_dynamic() {
+    run_sdk_cell(openai_vercel_ai_cell(
+        Language::TypeScript,
+        AuthMode::Dynamic,
+        false,
+    ))
+    .await;
+}
