@@ -93,15 +93,19 @@ impl ProviderRegistry {
     }
 }
 
-/// The composition root — the ONE place that lists which provider crates are
-/// linked into this gateway. In production this is `inventory`/`linkme`
-/// self-registration (adding a crate needs no edit here); the spike lists them
-/// explicitly. Crucially this is NOT `main.rs` and NOT config — it's the
-/// provider-wiring seam, so adding a vendor stays additive.
+/// A provider module self-registers by submitting one of these (FINDING F18).
+/// There is NO central list: the registry is assembled from every submission at
+/// link time. Adding a provider = a new file with a `submit!` — nothing else,
+/// nowhere else, ever.
+pub struct ProviderRegistrar(pub fn(&mut ProviderRegistry));
+inventory::collect!(ProviderRegistrar);
+
+/// Assemble the registry from all link-time self-registrations. The core holds
+/// no list of providers; this just folds the submissions together.
 pub fn registry() -> ProviderRegistry {
     let mut r = ProviderRegistry::new();
-    anthropic::register(&mut r);
-    openai::register(&mut r);
-    github::register(&mut r);
+    for registrar in inventory::iter::<ProviderRegistrar> {
+        (registrar.0)(&mut r);
+    }
     r
 }

@@ -107,27 +107,20 @@ impl LayerRegistry {
     }
 }
 
-/// The composition root — the ONE place listing which Layer plugins are linked
-/// in. Like `providers::registry()`, this is plugin-wiring, NOT core: the
-/// `pipeline/` core never changes when a Layer is added. Explicit (over
-/// `inventory` self-registration) on purpose — a security gateway's active
-/// plugin set should be auditable at a glance, in one readable list.
+/// A Layer module self-registers by submitting one of these (FINDING F18).
+/// There is NO central list: the registry is assembled from every submission at
+/// link time. Adding a Layer = a new file with a `submit!` — the `pipeline/`
+/// core and this module never change. The only thing the core fixes is the
+/// `Stage` enum (the invariant middleware path); a plugin declares which Stage
+/// it attaches to via `Middleware::stage()`.
+pub struct LayerRegistrar(pub fn(&mut LayerRegistry));
+inventory::collect!(LayerRegistrar);
+
+/// Assemble the registry from all link-time self-registrations.
 pub fn registry() -> LayerRegistry {
     let mut r = LayerRegistry::new();
-    auth_resolve::register(&mut r);
-    scope_resolve::register(&mut r);
-    authorize::register(&mut r);
-    rate_limit::register(&mut r);
-    routing::register(&mut r);
-    translation::register(&mut r);
-    dispatch_llm::register(&mut r);
-    dispatch_mcp::register(&mut r);
-    extract_usage::register(&mut r);
-    pricing::register(&mut r);
-    audit::register(&mut r);
-    cross_session::register(&mut r);
-    budget::register(&mut r);
-    vcr_replay::register(&mut r);
-    vcr_record::register(&mut r);
+    for registrar in inventory::iter::<LayerRegistrar> {
+        (registrar.0)(&mut r);
+    }
     r
 }

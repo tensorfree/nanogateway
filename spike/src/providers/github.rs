@@ -31,3 +31,6 @@ pub fn build() -> Box<dyn Provider> {
         sdk_paths: vec![RoutePath::new("/mcp")],
     })
 }
+
+// Link-time self-registration (FINDING F18): no central list names this provider.
+inventory::submit! { crate::providers::ProviderRegistrar(register) }

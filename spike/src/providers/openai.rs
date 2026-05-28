@@ -41,3 +41,6 @@ fn deployment(model: &str) -> ModelDeployment {
         wire_format: WireFormatId("openai-chat-completions".to_string()),
     }
 }
+
+// Link-time self-registration (FINDING F18): no central list names this provider.
+inventory::submit! { crate::providers::ProviderRegistrar(register) }

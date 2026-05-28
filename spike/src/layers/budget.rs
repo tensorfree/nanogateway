@@ -159,3 +159,6 @@ pub fn register(r: &mut crate::layers::LayerRegistry) {
         Ok(std::sync::Arc::new(BudgetLayer::new(config, deps.session_registry.clone())) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
     });
 }
+
+// Link-time self-registration (FINDING F18): no central list names this layer.
+inventory::submit! { crate::layers::LayerRegistrar(register) }
