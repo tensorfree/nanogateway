@@ -399,3 +399,76 @@ async fn test_openai_vercel_ai_matrix_typescript_dynamic() {
     ))
     .await;
 }
+
+// =============================================================================
+// Mastra SDK matrix cells
+// =============================================================================
+//
+// Drive the `openai_chat_mastra` TypeScript smoke through the shared
+// matrix helper. Mastra is a TypeScript-only agent framework that
+// wraps the Vercel AI SDK underneath, so the on-the-wire shape is
+// identical to the `openai_chat_vercel_ai` cells — same
+// `Authorization: Bearer` from `@ai-sdk/openai`, same
+// `nanogateway-dynamic-openai_api_key` injection in the dynamic cell.
+// What this exercises beyond the Vercel cells is Mastra's `Agent`
+// wrapper around `provider(model)` and its `agent.generate()` /
+// `agent.stream()` surface.
+
+fn openai_mastra_cell(language: Language, auth_mode: AuthMode, stream: bool) -> SdkCell<'static> {
+    SdkCell {
+        language,
+        client_module: "openai_chat_mastra",
+        gateway_subpath: "/v1/proxy/openai/v1",
+        auth_mode,
+        stream,
+        required_env_vars: &["OPENAI_API_KEY"],
+        optional_env_vars: &[],
+        client_extra_env: &[(
+            "NANOGATEWAY_PROMPT",
+            "What is the capital of Japan? Reply in one word.",
+        )],
+        dynamic_credential_env: Some("OPENAI_API_KEY"),
+        dynamic_filter_envs: &[],
+        assert_substring: "Tokyo",
+    }
+}
+
+#[tokio::test]
+async fn test_openai_mastra_matrix_typescript_builtin() {
+    run_sdk_cell(openai_mastra_cell(
+        Language::TypeScript,
+        AuthMode::Builtin,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_mastra_matrix_typescript_builtin_stream() {
+    run_sdk_cell(openai_mastra_cell(
+        Language::TypeScript,
+        AuthMode::Builtin,
+        true,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_mastra_matrix_typescript_gateway_auth() {
+    run_sdk_cell(openai_mastra_cell(
+        Language::TypeScript,
+        AuthMode::GatewayAuth,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_mastra_matrix_typescript_dynamic() {
+    run_sdk_cell(openai_mastra_cell(
+        Language::TypeScript,
+        AuthMode::Dynamic,
+        false,
+    ))
+    .await;
+}

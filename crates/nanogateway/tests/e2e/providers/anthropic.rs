@@ -638,3 +638,81 @@ async fn test_anthropic_vercel_ai_matrix_typescript_dynamic() {
     ))
     .await;
 }
+
+// =============================================================================
+// Mastra SDK matrix cells
+// =============================================================================
+//
+// Drive the `anthropic_chat_mastra` TypeScript smoke through the
+// shared matrix helper. Mastra is a TypeScript-only agent framework
+// that wraps the Vercel AI SDK underneath, so the on-the-wire shape
+// is identical to the `anthropic_chat_vercel_ai` cells — the
+// Anthropic SDK sends `x-api-key`, the gateway strips and re-signs,
+// and the smoke passes `Authorization: Bearer <api_key>` via the
+// factory's `headers` option for the gateway-auth cell. In the
+// dynamic cell the client additionally injects
+// `nanogateway-dynamic-anthropic_api_key`, which `proxy-dynamic.toml`
+// substitutes into the upstream `x-api-key` header.
+
+fn anthropic_mastra_cell(
+    language: Language,
+    auth_mode: AuthMode,
+    stream: bool,
+) -> SdkCell<'static> {
+    SdkCell {
+        language,
+        client_module: "anthropic_chat_mastra",
+        gateway_subpath: "/v1/proxy/anthropic/v1",
+        auth_mode,
+        stream,
+        required_env_vars: &["ANTHROPIC_API_KEY"],
+        optional_env_vars: &[],
+        client_extra_env: &[(
+            "NANOGATEWAY_PROMPT",
+            "What is the capital of Japan? Reply in one word.",
+        )],
+        dynamic_credential_env: Some("ANTHROPIC_API_KEY"),
+        dynamic_filter_envs: &[],
+        assert_substring: "Tokyo",
+    }
+}
+
+#[tokio::test]
+async fn test_anthropic_mastra_matrix_typescript_builtin() {
+    run_sdk_cell(anthropic_mastra_cell(
+        Language::TypeScript,
+        AuthMode::Builtin,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_anthropic_mastra_matrix_typescript_builtin_stream() {
+    run_sdk_cell(anthropic_mastra_cell(
+        Language::TypeScript,
+        AuthMode::Builtin,
+        true,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_anthropic_mastra_matrix_typescript_gateway_auth() {
+    run_sdk_cell(anthropic_mastra_cell(
+        Language::TypeScript,
+        AuthMode::GatewayAuth,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_anthropic_mastra_matrix_typescript_dynamic() {
+    run_sdk_cell(anthropic_mastra_cell(
+        Language::TypeScript,
+        AuthMode::Dynamic,
+        false,
+    ))
+    .await;
+}
