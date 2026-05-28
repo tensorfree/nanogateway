@@ -227,6 +227,21 @@ Demonstrated for real: `risk-score` (producer) puts a non-core `RiskScore` in th
 
 **What the doc should say.** `behavior.md`: ordering authority is (1) the Capability DAG (hard), (2) effective priority = plugin's Stage default, operator-overridable (soft tie-break), (3) the invariant Stage skeleton. Config declares a *set* + optional priority overrides, never a sequence.
 
+## F23 — per-call composition refinement is CONFIG-driven; the bypassed plugin stays ignorant 🟢 (spike)
+
+**The flow.** A call's middleware chain isn't fixed at the route — it's *refined* once auth/scope resolve. The clean separation (which was the whole point):
+- **CODE**: the configured `auth` plugin **produces roles** on the Identity (a core auth domain value with a pluggable source — OIDC groups, key tier, SPIFFE). The **refine engine** (core `Composer`) is a mechanism. The `rate-limit` plugin is CODE that knows *nothing* about roles or bypass.
+- **CONFIG**: `[[refine]] when_role = "superadmin"  drop = ["rate-limit"]` — pure operator policy. Drops by explicit middleware NAME (never a whole stage — accidentally bypassing `authorize` is how you get owned).
+- **FLOW**: request → provider (from URL) → … → `auth-resolve` produces Identity+roles → refine engine reads roles + config rules → drops the named middlewares for *this* call → the rest run.
+
+**The mistake we avoided.** First cut hardcoded `rate_limit::applies_to_call { !is_superadmin }` — rejected: a blockable plugin must not know roles or bypass. That coupling is exactly the kind of single design mistake that makes future development hell. The bypass is operator policy in config, applied by the core composition engine, sourced from a role the auth plugin provides.
+
+**Two mechanisms, kept distinct.** (1) `Middleware::applies_to_call` — a plugin's *own* intrinsic per-call opt-out (rarely used). (2) config `[[refine]]` rules — *operator* policy keyed on roles. `refine()` honors both. Cheap: if nothing is dropped, the original `Arc<Composition>` is returned (no allocation) — refinement is free on the 99% path.
+
+**Low-level testability (user ask).** Scenarios gained a `chain:` assertion — "this {config + request} → I expect THIS resolved chain" — checked with no HTTP, no socket, by composing + refining and flattening in execution order. `08-superadmin-bypass` asserts the chain has no `rate-limit` and that an over-quota request (would 429 a normal user) returns 200.
+
+**What the doc should say.** `behavior.md`: composition is resolved in two phases — base (per route) then refined (per call, post-auth). Refinement is config-driven operator policy over roles the auth plugin provides; the bypassed plugin is unaware. `auth.md`: roles are a core Identity value with a pluggable (auth-plugin) source.
+
 ## How to use this file
 
 - When the spike forces a concept to bend, add a finding here *before* fixing the code, so the doc-side change isn't lost.

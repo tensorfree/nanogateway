@@ -53,10 +53,11 @@ impl Pipeline {
 
         let mut refined = false;
         for &stage in Stage::ALL {
-            // Phase 2: refine once Tenant + Workspace + Identity are populated.
-            // Per behavior.md: composition refinement happens after Stages 1-2,
-            // before Stage 3 onward runs.
-            if !refined && stage.composition_frozen_after() {
+            // Phase 2: refine once auth + scope have RUN (FINDING F23). The
+            // trigger is the first Stage strictly after ScopeResolve, so
+            // Identity/Tenant/Workspace are populated before we re-evaluate the
+            // chain (e.g. drop rate-limit for a super-admin).
+            if !refined && stage.priority() > Stage::ScopeResolve.priority() {
                 composition = self.composer.refine(composition.clone(), ctx);
                 refined = true;
             }

@@ -171,6 +171,7 @@ async fn budget_exhaustion_cancels_all_sessions() {
         authorship: Authorship::human_root(),
         memberships: vec![WorkspaceId("acme-prod".into())],
         max_scope: Scope { permissions: BTreeSet::from(["*".to_string()]), workspaces: BTreeSet::new() },
+        roles: BTreeSet::new(),
     });
     ctx.tenant = Some(Tenant { id: TenantId("acme".into()), name: TenantName::new("Acme") });
     ctx.workspace = Some(Workspace {

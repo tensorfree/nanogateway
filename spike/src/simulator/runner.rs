@@ -9,8 +9,30 @@ use super::scenario::Scenario;
 use crate::config::provider::ConfigSnapshot;
 use crate::layers::LayerDeps;
 use crate::pipeline::composer::Composer;
+use crate::pipeline::context::ActionContext;
 use crate::pipeline::executor::{Executor, RecordingExecutor};
 use crate::pipeline::pipeline::Pipeline;
+use crate::pipeline::stage::Stage;
+
+/// The exact resolved Middleware chain for a call — base composition for its
+/// route, refined for its context (FINDING F23) — flattened in execution order.
+/// Pure, no HTTP: this is the low-level introspection the scenario `chain`
+/// assertion checks against.
+fn resolved_chain(composer: &Composer, ctx: &ActionContext) -> Vec<String> {
+    let Some(base) = composer.base_composition(&ctx.route) else {
+        return Vec::new();
+    };
+    let refined = composer.refine(base, ctx);
+    Stage::ALL
+        .iter()
+        .flat_map(|stage| {
+            refined
+                .middlewares_at(*stage)
+                .iter()
+                .map(|mw| mw.name().to_string())
+        })
+        .collect()
+}
 
 pub struct ScenarioResult {
     pub name: String,
@@ -74,6 +96,20 @@ impl ScenarioRunner {
             None => self.baseline.clone(),
         };
         let mut ctx = scenario.build_context();
+
+        // Low-level visibility (no HTTP): the EXACT resolved Middleware chain
+        // for this {config, request}, after per-call refinement (FINDING F23).
+        let mut chain_diffs = Vec::new();
+        if let Some(expected_chain) = &scenario.expect.chain {
+            let actual = resolved_chain(&composer, &ctx);
+            if &actual != expected_chain {
+                chain_diffs.push(format!(
+                    "chain: expected {:?}, got {:?}",
+                    expected_chain, actual
+                ));
+            }
+        }
+
         let executor = RecordingExecutor::new();
         let pipeline = Pipeline::new(composer);
 
@@ -88,7 +124,7 @@ impl ScenarioRunner {
             }
         };
 
-        let mut diffs = Vec::new();
+        let mut diffs = chain_diffs;
 
         if outcome.status != scenario.expect.status {
             diffs.push(format!(

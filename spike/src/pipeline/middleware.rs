@@ -48,6 +48,17 @@ pub trait Middleware: Send + Sync {
         &[]
     }
 
+    /// Per-**call** applicability, evaluated once auth + scope are resolved
+    /// (FINDING F23). Returning `false` drops this Middleware from the *refined*
+    /// composition for this call — so the chain can shrink on resolved facts
+    /// (e.g. a super-admin bypasses rate-limit → a shorter path). This is
+    /// composition, not an `if-skip` in `run`: a dropped Middleware never runs.
+    /// Distinct from `Layer::applies_to_route` (route/compile-time); this is
+    /// per-call/runtime. Default: always applies.
+    fn applies_to_call(&self, _ctx: &ActionContext) -> bool {
+        true
+    }
+
     /// The pure function. Reads from `ctx`, returns Actions. No side effects.
     async fn run(&self, ctx: &ActionContext) -> anyhow::Result<Vec<Action>>;
 }

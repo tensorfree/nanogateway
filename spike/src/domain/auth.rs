@@ -179,6 +179,13 @@ pub struct Identity {
     /// The maximum scope this Identity may hold (when acting as Principal).
     /// Per-Actor scopes attenuate from this when the Identity sits in an Actor slot.
     pub max_scope: Scope,
+    /// RBAC roles, **produced by the configured `auth` plugin** (OIDC groups,
+    /// API-key tier, SPIFFE selectors, …). A core auth domain value with a
+    /// pluggable source. Operator policy (config `[[refine]]`) keys on these to
+    /// shape the per-call middleware chain — e.g. role `admin` bypasses
+    /// rate-limit. The plugins being bypassed never see roles (FINDING F23).
+    #[serde(default)]
+    pub roles: std::collections::BTreeSet<String>,
 }
 
 /// A Tenant — the structural root. Hard outer boundary.

@@ -71,6 +71,13 @@ pub struct ConfigSnapshot {
     /// hard constraint, priority only decides among independent, ready plugins.
     #[serde(default)]
     pub priority: HashMap<LayerName, Priority>,
+    /// **Per-call composition refinement rules** (FINDING F23) — OPERATOR
+    /// POLICY, not plugin code. "A super-admin bypasses rate-limit" is a config
+    /// rule here, never a hardcoded check inside the rate-limit plugin. After
+    /// auth/scope resolve, a rule whose condition matches drops the named
+    /// middlewares from this call's chain.
+    #[serde(default)]
+    pub refine: Vec<RefineRule>,
     /// Per-plugin config sections. Each Layer that needs config reads its own
     /// slice by `LayerName`. The value is opaque; each Layer deserializes it
     /// into its typed config struct (`RateLimitConfig`, etc.).
@@ -80,6 +87,21 @@ pub struct ConfigSnapshot {
     /// subkeys; each Layer owns its parser.
     #[serde(default)]
     pub plugins: HashMap<LayerName, serde_yaml::Value>,
+}
+
+/// A per-call composition refinement rule (FINDING F23) — **operator policy in
+/// config, not plugin code**. After auth resolves the Identity's roles, a rule
+/// whose `when_role` is present drops the named middlewares from this call's
+/// chain. The dropped plugins never learn this happened; the rate-limit plugin
+/// has no idea roles or bypass exist. Drops by explicit middleware NAME (never
+/// a whole stage — bypassing `authorize` by accident is a footgun).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RefineRule {
+    /// The role (on the authorizing Identity) that triggers this rule.
+    pub when_role: String,
+    /// Middleware names to drop from the chain when the role is present.
+    #[serde(default)]
+    pub drop: Vec<LayerName>,
 }
 
 /// A **delta** layered on top of a baseline snapshot — what a scenario (or a
@@ -97,6 +119,9 @@ pub struct GatewayDelta {
     /// Priority overrides this delta applies (overlaid on the baseline).
     #[serde(default)]
     pub priority: HashMap<LayerName, Priority>,
+    /// Refinement rules this delta adds (appended to the baseline).
+    #[serde(default)]
+    pub refine: Vec<RefineRule>,
     /// Per-plugin config the delta's plugins need (overlaid on the baseline).
     #[serde(default)]
     pub plugins: HashMap<LayerName, serde_yaml::Value>,
@@ -121,8 +146,10 @@ impl ConfigSnapshot {
         }
         let mut priority = self.priority.clone();
         priority.extend(d.priority.iter().map(|(k, v)| (k.clone(), *v)));
+        let mut refine = self.refine.clone();
+        refine.extend(d.refine.iter().cloned());
         let mut plugins = self.plugins.clone();
         plugins.extend(d.plugins.iter().map(|(k, v)| (k.clone(), v.clone())));
-        ConfigSnapshot { enable, providers, priority, plugins }
+        ConfigSnapshot { enable, providers, priority, refine, plugins }
     }
 }

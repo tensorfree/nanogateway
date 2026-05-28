@@ -34,6 +34,14 @@ enable = [
 # The route surface is a PROJECTION of these (F4); conflicts fail fast (F12).
 providers = ["anthropic", "github"]
 
+# Per-call composition refinement (F23) — OPERATOR POLICY, not plugin code.
+# A super-admin (role resolved by the auth plugin) bypasses rate-limit: this
+# rule drops the `rate-limit` middleware from the chain for such calls. The
+# rate-limit plugin knows nothing about roles or bypass — the policy lives here.
+[[refine]]
+when_role = "superadmin"
+drop = ["rate-limit"]
+
 # Per-plugin config — opaque at the framework layer; each Layer reads its slice.
 [plugins.pricing.deployments."claude-opus-4-7@anthropic"]
 input_per_1k  = 3.0

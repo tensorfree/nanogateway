@@ -61,6 +61,10 @@ pub struct ScenarioIdentity {
     pub memberships: Vec<WorkspaceId>,
     #[serde(default)]
     pub max_scope: ScopeYaml,
+    /// RBAC roles the auth plugin would resolve for this Identity. Operator
+    /// `[[refine]]` rules key on these (FINDING F23).
+    #[serde(default)]
+    pub roles: Vec<String>,
     /// Multi-Actor delegation chain — the spike's RFC 8693 shape carried
     /// through. When present, the `id` field above is the Principal; each
     /// entry in `actors` is an Actor with its own scope (must be narrower
@@ -146,6 +150,13 @@ pub struct Expect {
     /// Optional reason text for short-circuit outcomes.
     #[serde(default)]
     pub reason_contains: Option<String>,
+    /// The EXACT resolved Middleware chain (after per-call refinement), in
+    /// execution order. This is the "*this config + request → I expect THIS
+    /// chain*" assertion — low-level visibility into the per-call composition
+    /// with no HTTP server, no socket. Proves things like super-admin dropping
+    /// rate-limit (FINDING F23).
+    #[serde(default)]
+    pub chain: Option<Vec<String>>,
 }
 
 impl Scenario {
@@ -167,6 +178,7 @@ impl Scenario {
             authorship: Authorship::human_root(),
             memberships: self.given.identity.memberships.clone(),
             max_scope: build_scope(&self.given.identity.max_scope),
+            roles: self.given.identity.roles.iter().cloned().collect(),
         };
         ctx.identity = Some(identity);
 

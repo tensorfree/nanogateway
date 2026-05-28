@@ -60,6 +60,7 @@ pub fn identity(id: &str, tenant: &str) -> Identity {
             permissions: BTreeSet::from(["*".to_string()]),
             workspaces: BTreeSet::new(),
         },
+        roles: BTreeSet::new(),
     }
 }
 

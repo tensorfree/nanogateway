@@ -55,6 +55,9 @@ pub struct Composer {
     /// enablement could add Middlewares post-auth).
     #[allow(dead_code)]
     layers: Arc<Vec<Arc<dyn Layer>>>,
+    /// Operator-configured per-call refinement rules (FINDING F23). Applied in
+    /// `refine()` once the Identity's roles are known.
+    refine_rules: Arc<Vec<crate::config::provider::RefineRule>>,
 }
 
 impl Composer {
@@ -173,6 +176,7 @@ impl Composer {
         Ok(Self {
             routes: Arc::new(routes),
             layers: Arc::new(layer_objs),
+            refine_rules: Arc::new(snapshot.refine.clone()),
         })
     }
 
@@ -186,15 +190,53 @@ impl Composer {
         self.routes.get(route).cloned()
     }
 
-    /// Refine after Stage 2. Spike simplification: identity refinement is a
-    /// no-op — base composition is used as-is. The real implementation would
-    /// add per-Tenant / per-Workspace Layers here.
-    pub fn refine(
-        &self,
-        base: Arc<Composition>,
-        _ctx: &ActionContext,
-    ) -> Arc<Composition> {
-        base
+    /// Refine the composition once auth + scope are resolved (FINDING F23).
+    /// Drops every Middleware whose per-call predicate (`applies_to_call`)
+    /// excludes it given the now-known context — e.g. a super-admin bypasses
+    /// rate-limit, so the chain gets shorter for *this* call. Pure composition:
+    /// a dropped Middleware never runs (no `if-skip` in bodies).
+    ///
+    /// Cheap in the common case: if nothing is dropped, the original `Arc` is
+    /// returned (no allocation), so refinement is free for the 99% path.
+    pub fn refine(&self, base: Arc<Composition>, ctx: &ActionContext) -> Arc<Composition> {
+        // CONFIG policy: middlewares dropped because an operator `[[refine]]`
+        // rule matches one of the authorizing Identity's roles. The role source
+        // is the auth plugin; the policy is config; the dropped plugin is
+        // ignorant (FINDING F23). Resolve the drop-set once.
+        let roles = ctx.identity.as_ref().map(|i| &i.roles);
+        let mut dropped_by_config: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        if let Some(roles) = roles {
+            for rule in self.refine_rules.iter() {
+                if roles.contains(&rule.when_role) {
+                    for name in &rule.drop {
+                        dropped_by_config.insert(name.as_str());
+                    }
+                }
+            }
+        }
+
+        let mut changed = false;
+        let mut by_stage: BTreeMap<Stage, Vec<Arc<dyn Middleware>>> = BTreeMap::new();
+        for (stage, mws) in &base.by_stage {
+            let kept: Vec<Arc<dyn Middleware>> = mws
+                .iter()
+                .filter(|mw| {
+                    // Drop if a config rule drops it (operator policy) OR its own
+                    // intrinsic per-call predicate excludes it (plugin's choice).
+                    let keep = !dropped_by_config.contains(mw.name()) && mw.applies_to_call(ctx);
+                    changed |= !keep;
+                    keep
+                })
+                .cloned()
+                .collect();
+            if !kept.is_empty() {
+                by_stage.insert(*stage, kept);
+            }
+        }
+        if !changed {
+            return base;
+        }
+        Arc::new(Composition { route: base.route.clone(), by_stage })
     }
 }
 

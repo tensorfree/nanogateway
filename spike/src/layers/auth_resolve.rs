@@ -55,6 +55,8 @@ impl Middleware for AuthResolveMiddleware {
             authorship: Authorship::human_root(),
             memberships: vec![],
             max_scope: Scope::empty(),
+            // Roles are produced by the auth plugin (here: none for anonymous).
+            roles: std::collections::BTreeSet::new(),
         };
 
         Ok(vec![Action {
