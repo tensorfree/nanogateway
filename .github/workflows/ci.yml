@@ -133,8 +133,7 @@ jobs:
             "nscr.io/igvf4asmf8kri/nanogateway-test:sha-${GITHUB_SHA}" \
             --run-ignored all -E 'test(docker_image)'
 
-  check-all-jobs-passed:
-    name: Check all jobs passed
+  check-all-general-jobs-passed:
     permissions: {}
     if: always()
     needs:
