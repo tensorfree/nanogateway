@@ -1,0 +1,190 @@
+# Findings — what building the spike forced us to fix in the docs
+
+The spike is a **falsification engine for the v3 design docs**. Building it forces concepts to bend; every bend is a doc bug found by construction. This file is the running changelist: each finding records *what the doc says now → what the spike revealed → what the doc should say*.
+
+The loop: read doc → build it in the spike → hit a wall → the wall is a concept error → fix doc + spike together. This file is the audit trail of that loop, and the source list for the eventual v3 doc revisions.
+
+Status legend: 🔴 doc not yet updated · 🟡 doc update drafted · 🟢 doc updated.
+
+---
+
+## F1 — `UnifiedCall` is the *translation intermediate*, not the universal call object 🔴
+
+**What `targets.md` implies.** The doc centers the four nouns (Model/Provider/WireFormat/Deployment) and treats "what the caller asked for" as if it's always a structured, parsed thing. The spike's first cut made `UnifiedCall` the object every middleware operates on.
+
+**What the spike revealed.** A passthrough gateway never needs a parsed call — it forwards bytes. Forcing every call into `UnifiedCall` made the passthrough *fabricate* one (`model: None`, raw bytes stuffed into `messages[0].content`) — a lie shaped like data. `UnifiedCall` only earns existence at a *translation boundary* (format A→B or model A→B).
+
+**What the doc should say.** `UnifiedCall` is the **translation intermediate** — the canonical pivot that exists only when the gateway crosses the wire-format/model bridge. The default path is **native bytes + enrichment**, not transformation-to-unified. Add this framing to `targets.md` → Translation, and stop implying the pipeline operates on a universal parsed call.
+
+---
+
+## F2 — Wire Format conflates THREE orthogonal axes 🔴
+
+**What `targets.md` says.** *"Wire Format is the bridge between network primitives (what the gateway sees on the wire) and business-domain concepts (Model, Session, Tool, etc.)."* And it gives Wire Format a `kind` (`LLM-call | Tool-call | Agent-API | A2A-message`).
+
+**What the spike revealed.** "Wire Format" is doing *three* jobs that vary independently:
+
+| Axis | Question | Examples | Who needs it |
+|---|---|---|---|
+| **Transport** | how do bytes physically move? | HTTP unary, HTTP+SSE, gRPC unary/server-stream/bidi, stdio | the proxy — **always** |
+| **Wire Format (encoding)** | how is the call encoded in the body? | Anthropic Messages, OpenAI Chat Completions, Bedrock Converse, MCP JSON-RPC | only to decode/translate — opt-in |
+| **Domain** | what *is* the call? | LLM inference, tool call, MCP, A2A | the governance axis (→ `Target`) |
+
+The doc's `WireFormatKind` is really **Domain**; "Anthropic Messages" is really **encoding**; and **Transport is missing entirely** (the doc smuggles streaming-vs-unary into the encoding). A passthrough needs only **Transport + Provider** — it never touches encoding or domain. Streaming is a *Transport* fact, not a property of the response type.
+
+**What the doc should say.** Split Wire Format into three named axes in `targets.md`. Transport is first-class (and owns the streaming question). Encoding is the bridge (opt-in). Domain rides on the encoding adapter and surfaces into `Target`. The forcing case is gRPC bidi: it proves Transport must be `(client_side, server_side)` shape, not "optional response stream."
+
+---
+
+## F3 — Provider is a *kind*, not LLM-specific 🔴
+
+**What `targets.md` says.** *"A Provider is a hosted upstream service that exposes some Models over some Wire Formats. Has a hostname, credential mechanism, region…"* — entirely LLM-framed.
+
+**What the spike revealed.** MCP servers, toolboxes, A2A peers, vendor agent runtimes are all *backends the gateway attaches to*. They're **kinds of Provider**. Each advertises a different unit (LLM advertises Deployments; MCP advertises Tools; A2A advertises Skills) but the mechanism — *advertise what you serve → mount routes* — is uniform. This is the dual of the `Target` enum (which unified the *addressing* side); `Provider` unifies the *backend* side.
+
+**What the doc should say.** `targets.md` should define Provider as a **kind-polymorphic concept**: `LlmProvider | McpServer | Toolbox | A2aPeer | VendorAgentRuntime`. Note that "MCP as a Layer not a parallel runtime" (from `behavior.md` / `tool-governance.md`) falls out automatically — an MCP server is a Provider kind that mounts tool routes through the same pipeline.
+
+---
+
+## F4 — Routes are a *projection of Providers*; no Provider → no route 🔴
+
+**What `targets.md` says.** *"Ingress is not a concept… how a call reaches the gateway is transport-layer, deliberately outside the model."* The spike's first cut had a standalone `routes:` config list.
+
+**What the spike revealed.** A gateway with no Providers does nothing — there's nowhere to send bytes. The route surface is *derived from* the configured Providers: configure a Provider → it advertises Deployments/Tools → each mounts a route. Remove the Provider → its routes vanish. Routes are a projection, not an independent config axis.
+
+Further: **Layers (plugins) can also mount routes** — a control-plane REST API is a Layer that mounts `/admin/...` routes whose middleware emits config events. So *route-mounting* (`MountsRoutes`) is the universal extension seam, shared by Providers (data-plane routes) and Layers (control-plane routes).
+
+**What the doc should say.** `targets.md` (or `behavior.md`) should state: the gateway's route surface = projection of (Providers ∪ route-mounting Layers). "Ingress is not a concept" is *almost* right but understates it — ingress routes aren't just transport-layer, they're *generated* by what's attached. Add `MountsRoutes` as the seam.
+
+---
+
+## F5 — `Deployment.model` should be `Option` 🟢 (doc already supports)
+
+**What `targets.md` says.** Model Deployment is the named `(Model, Provider, Wire Format)` triple — reads as if Model is always present. BUT the doc also says (Model Deployment, "Open"): *"the inner Model may be hidden… the Model is a visibility property, possibly resolved later."*
+
+**What the spike revealed.** The passthrough Deployment has no known model. The spike's `Deployment.model: ModelId` (required) couldn't represent it. Needs `model: Option<ModelId>`.
+
+**What the doc should say.** Already supported by the "visibility property" language — but the *type-level* consequence (`Option`) should be stated explicitly so implementations don't make Model mandatory. Minor clarification, not a concept change.
+
+---
+
+## F6 — Within-Stage middleware ordering is DAG-driven, not name-sorted 🔴
+
+**What `behavior.md` says.** *"Within a Stage, Middleware ordering is strictly determined by the topological sort of Capability dependencies. (Any remaining tie-breaks use a deterministic hash of the Middleware name)."*
+
+**What the spike revealed.** The spike's first composer *sorted within-stage by name*, which destroyed DAG order — `extract-usage` ran before `pricing` only by alphabetical luck. The real dependency (`pricing requires USAGE_EXTRACTED`, provided by `extract-usage`) must drive ordering even within a single Stage. Fixed in the spike.
+
+**What the doc should say.** The doc is *correct* — this is a spike implementation bug, not a doc bug. BUT it's worth a stronger statement: a middleware that consumes another's output must declare a Capability dependency on it; the framework should *verify the data-flow is satisfiable at compose time* (see F7), not rely on Stage + name.
+
+---
+
+## F7 — Middlewares should advertise `produces()`, not just `reads()` (compose-time data-flow check) 🔴
+
+**What `behavior.md` says.** Middlewares declare what Information Sources they *read*; the framework verifies a source is populated *before invocation* (per-call, runtime).
+
+**What the spike revealed.** Declaring only `reads()` leaves the producer side to hand-maintained Capability strings (`USAGE_EXTRACTED`) loosely coupled to the actual `SourceKind` produced. Consistency between "I require USAGE_EXTRACTED" and "I read SourceKind::Usage" is convention, not checked. If a middleware advertises **`produces() -> [SourceKind]`** too, the Composer can do a **compose-time data-flow consistency pass**: every `reads()` must be satisfied by an upstream `produces()` (or ingress-seeded). A route that wires `pricing` without `extract-usage` fails *at boot*, not per-call.
+
+**What the doc should say.** Add `produces()` to the Middleware contract in `behavior.md`. Strengthen the runtime `verify_reads` (per-call) into a *compose-time* data-flow validation (per-route, at boot). This is strictly stronger and matches the "fail-fast at boot" determinism property.
+
+---
+
+## F8 — Direct vs Indirect control = customizable Action *delivery*, not two Action types 🟡
+
+**What the docs say.** `behavior.md` has Reactive vs Imperative Actions (transport split). `product.md` / `indirect-landscape.md` have direct vs indirect *control mechanisms* (in-path vs vendor-API). These are described separately.
+
+**What the spike is revealing (in progress).** The same control *decision* ("stop this work") should be deliverable through different *mechanisms* depending on what the surface admits: direct (in-path: return 429 — Reactive) or indirect (vendor cancel-session API — Imperative). The Action is the decision; the *delivery mechanism* is a property of the surface, chosen by the Executor. This is "Control plane expresses control; Actions deliver it" made concrete — and it means Reactive/Imperative isn't a fixed property of the Action, it's the *mechanism selected for delivery*.
+
+**What the doc should say.** Unify the two framings: an `Action` carries a control *intent*; the *mechanism* (direct/indirect) is selected at delivery based on surface affordances. Pending spike confirmation.
+
+---
+
+## F9 — `WireFormatKind` and `TrafficShape` are the same axis (Domain), duplicated 🟡
+
+**What the spike had.** Two enums with identical variants: `WireFormatKind { LlmCall, ToolCall, AgentApi, A2aMessage }` (on Wire Format, 2 uses) and `TrafficShape { LlmCall, ToolCall, AgentApi, A2aMessage }` (on routes, 15 uses). Same concept, two names — drift waiting to happen.
+
+**What the spike revealed.** Both are the **Domain** axis from F2 (*what is the call?*). One rode on Wire Format (the doc's `WireFormatKind`), the other on routing config (`TrafficShape`). Consolidating them into a single `Domain` removed the dup and made F2's third axis concrete.
+
+**What the doc should say.** `targets.md` names this `WireFormatKind`; `behavior.md`/routing discussion implies a traffic-shape axis. They're one concept: **Domain**. Name it once, in one place.
+
+## F10 — the spike's `Provider` was vestigial; the gateway never modeled its backends 🟡
+
+**What the spike had.** A `Provider` struct (hostname, region, speaks) that was **defined and never used** — zero constructions, zero field reads. The pipeline addressed deployments by bare `DeploymentId` strings; the backend serving them was never a real object.
+
+**What the spike revealed.** Because Provider was vestigial, the load-bearing insight *"the gateway's route surface is a projection of its configured Providers"* (F4) was structurally invisible — there was nothing to project from. Making Provider real (a kind-polymorphic trait that mounts routes) is what makes "no Provider, no route" expressible and the route surface derivable.
+
+**What the doc should say.** Reinforces F3 + F4: Provider isn't a passive descriptor, it's the **construction unit** of the gateway — it actively mounts routes. A gateway with no Providers has no routes. `targets.md` should frame Provider as load-bearing, not a lookup record.
+
+## F11 — route *existence* (Provider) is separate from route *policy* (config) 🔴
+
+**What the spike had.** `RouteConfig { path, domain, vcr_mode }` — a single config object mixing the route's *existence* with its *policy* (which VCR mode applies).
+
+**What the spike revealed (building F4).** If routes are *projected* from Providers (F4), then a Provider mounts route *existence* (`RouteMount { path, domain }`) — but it has no business deciding the route's VCR mode, which Layers apply, etc. That's *policy*, and it's the operator's call, keyed by path. So the two must split: Providers project existence; a separate `route_policy: { <path>: {...} }` config carries per-route policy overlaid at compose time.
+
+**What the doc should say.** `targets.md`/`behavior.md` should distinguish **route existence** (a projection of Providers, F4) from **route policy** (operator config keyed by path). The spike currently still carries `vcr_mode` on the route config; full split is the next slow step (the Composer rewire to derive routes from Providers). Flagged, not yet resolved in code.
+
+## F12 — route mounts need conflict detection at config time (not silent clobber) 🟡
+
+**What the spike had.** The Composer projected routes with `providers.flat_map(routes).collect::<HashMap>()` — **silent last-write-wins**. Two providers mounting the same path (or a provider and a control-plane Layer colliding) would silently clobber, and the gateway would boot with one of them mysteriously missing.
+
+**What the spike revealed.** Route projection (F4) + route-mounting Layers (F4/control-plane) means *multiple independent sources mount onto one surface*. Collisions are inevitable (misconfig, two providers claiming `/v1/llm`). A gateway must **detect mount conflicts at config-processing time and fail-fast** — same discipline as the Capability DAG (F6). This needs a dedicated **`RouteTable` resolver**: a pure struct that takes `Vec<RouteMount>` (with their source), resolves them, and returns either a conflict-free table or a precise conflict error — *testable independently of the real HTTP router*.
+
+**What the doc should say.** `behavior.md`/`targets.md`: route resolution is a distinct, fail-fast compose-time step. Mounting is many-to-one onto the surface; conflicts are config errors caught at boot, with the conflicting sources named. The resolver is separable from the router (you can unit-test "these providers conflict" without standing up HTTP).
+
+## VCR-as-baseline (process note, not a finding)
+
+VCR is a *plugin* (a Layer) and must be completely separate from Provider/route definitions — and it must NOT appear in the foundational/baseline config. Baseline gateway = passthrough + core governance + enrichment. VCR is turned on per-scenario when CI recording is wanted. Reorganizing so each scenario declares its own extra layers (rather than one kitchen-sink `config.yaml`) is the fix.
+
+## F13 — vendor identity is CODE, not config (a customer must not know how Anthropic works) 🟢
+
+**What the spike had.** Config defined each provider from scratch: `kind: llm, id: anthropic, transport: http-sse, hostname: api.anthropic.com, deployments: [{id, model, wire_format}]`. The operator had to *re-state the vendor's protocol* — transport, host, per-deployment wire format — in every gateway config.
+
+**What the spike revealed.** A Provider's transport, hostname, wire format, and model catalog are **facts about the vendor**, fixed and known. Forcing the operator to type them is both error-prone and an encapsulation break: config should not encode "how Anthropic speaks." Config's job is **selection + placement**, nothing more: `use = "anthropic", at = "/v1/llm"`. The vendor facts live in code, owned by the provider unit (`providers/anthropic.rs`), built by a `ProviderRegistry`.
+
+**What the doc should say.** `targets.md`/`product.md`: a Provider is a *code-defined capability* the operator *references*, not *defines*. Config carries a `ProviderMount` (`use` + `at`); the provider's protocol/catalog is intrinsic. "No vendor knowledge in config" becomes an explicit property.
+
+## F14 — a provider is an orthogonal, additive unit (a crate) 🟢
+
+**What the spike revealed (building F13).** Once vendor facts are code, the natural unit is **one crate per provider** (`nanogateway-provider-anthropic`, `-openai`, `-github-mcp`). Adding OpenAI = adding a crate that *registers itself*; the core, the pipeline, `main.rs`, and existing providers are untouched. This is "orthogonal feature → orthogonal code change" made literal. The spike models it as a module per vendor under `providers/` with a `register(&mut ProviderRegistry)` hook and a single composition root `registry()` that lists them — the one seam that, across real crates, is `inventory`-style self-registration.
+
+**What the doc should say.** `properties.md` (Additivity/Pluggability) + `product.md`: providers are a plugin surface, parallel to Layers. The provider registry (or `inventory`) is the extension point; the vendor crate is the unit of distribution. Document the registry seam alongside the Layer-plugin seam.
+
+## F15 — the core must not name a plugin: per-route policy is OPAQUE 🔴
+
+**What the spike has (the break).** `RoutePolicy { vcr_mode: VcrMode }` (core config) and `RouteContext { vcr_mode }` (core pipeline type) **hardcode a specific plugin's concept (VCR)** into framework structs. Worse, `dispatch-llm`/`dispatch-mcp` — baseline layers — read `route.vcr_mode != Replay` to decide whether to skip themselves. A core dispatch layer *knows VCR exists and defers to it*. That's an abomination: the framework names a plugin.
+
+**What the spike revealed.** Per-route policy must be **opaque per-plugin**, exactly like the top-level `plugins:` block: `route_policy[path]` is a map `LayerName → opaque value`, and each Layer reads *its own* slice in `applies_to_route`. The core knows only "this route has some per-plugin policy"; it never spells `vcr_mode`. No baseline layer references VCR.
+
+**What the doc should say.** `behavior.md`/`properties.md`: route policy is opaque/per-plugin; the framework provides the *mechanism* (per-route plugin config + composition), never a plugin's *vocabulary*. The "no core knowledge of any specific plugin" property should be stated and testable (grep the core for plugin names → none).
+
+## F16 — VCR is a Cache: the right primitive is a generic "serve-and-halt" short-circuit 🔴
+
+**What the spike has.** Replay is wired by *exclusion*: the Composer drops `dispatch-llm` from a `replay`-mode route so `vcr-replay` can stand in. This is why dispatch must know about replay (F15) — the two are coupled by the compose-time swap.
+
+**What the spike revealed.** **VCR replay ≈ a cache hit.** Record ≈ cache write (dispatch runs, response is stored). Replay ≈ cache hit (a stored response is served, dispatch is skipped). Today's short-circuit is *deny-only* (`ShortCircuit { status, reason }` → `Halt`) — there's no "serve **this response** and halt." The correct primitive is a **generic fulfilled-response short-circuit**: a pre-dispatch Layer (cache, vcr-replay, canned-mock) that, on a hit, produces the response and halts the pipeline before dispatch. Then dispatch needs *no* knowledge of replay — it simply never runs on a hit — and VCR, cache, and mock all share one mechanism.
+
+**What the doc should say.** `behavior.md`: the pipeline's short-circuit has *two* shapes — **deny** (status+reason) and **fulfill** (serve a response). Cache/replay/mock are pre-dispatch fulfillers. `cost-and-usage.md`/`product.md`: VCR and response-cache are the same architectural shape (record/replay = write/hit). This unifies F15's fix: opaque route policy + fulfilled-short-circuit removes all VCR knowledge from the core.
+
+## F17 — the integration contract is "change base_url, nothing else"; ingress paths are SDK-native and owned by the provider 🔴
+
+**What the spike has (the break).** `ProviderMount { use, at }` lets the operator pick an arbitrary path (`at = "/v1/llm"`) and bind a provider to it. To use this gateway, a customer would have to point their SDK at a bespoke path — which defeats the entire purpose.
+
+**What the REAL nanogateway does (the ground truth, `crates/nanogateway/src/proxy.rs`).** The provider is identified by the **URL path prefix**, not the model field. Public namespace `/v1/proxy/`; the **first segment after it is the provider name**:
+`parse_provider_from_path("/v1/proxy/openai/v1/chat/completions") → ("openai", "/v1/chat/completions")` (`proxy.rs:248`). That name keys `config.providers` (`proxy.rs:288`); the remainder is the **SDK-native path**, matched against the provider's allowed routes / `special_routes` (`proxy.rs:313`). Docs (`docs/reference/configuration/index.mdx:266`) state the contract: *"the first path segment after `/v1/proxy/` selects the provider."*
+
+So the customer's one change is **`base_url = https://gateway/v1/proxy/openai`** — the SDK then appends `/v1/chat/completions` unchanged. **The base_url encodes the provider** (a prefix segment); the SDK path is preserved after it.
+
+**What this corrects in the spike (two errors).**
+1. `ProviderMount.at = "/v1/llm"` (operator-chosen arbitrary path) is wrong. The provider's surface is `/v1/proxy/{name}/…`; the **prefix is the provider name** and the suffix is the SDK-native path the provider permits.
+2. "Select the provider per-request from the `model` field" (my earlier theory) is **also wrong** for current nanogateway — the provider is explicit in the URL prefix. (Model-based routing among *deployments of one provider* is a separate, later concern.)
+
+**What IS "part of the provider config" (the requirement).** The provider's **allowed SDK paths** (`special_routes` / path allowlist) — e.g. anthropic permits `/v1/messages`, openai permits `/v1/chat/completions`. These live with the provider definition, not as an operator `at`. The route surface is then `/v1/proxy/{provider}` × {that provider's allowed SDK paths}.
+
+**What the doc should say.** `targets.md`/`product.md`: state the integration contract explicitly — "change `base_url` to `…/v1/proxy/{provider}`, nothing else." The route surface is a projection of configured providers (refines F4): each provider contributes `/v1/proxy/{name}/{allowed-sdk-paths}`. Provider identity is the URL prefix; the SDK path is preserved and validated against the provider's allowed-routes config. Config *names* providers; it does not assign arbitrary paths.
+
+**Knock-on for F15/F16 (VCR mode).** Since the SDK path is fixed by the SDK, VCR record/replay can't be a distinct *route*. It must be per-call policy — a header / workspace / key setting — not a path. The opaque-policy mechanism (F15) stays; its *key* moves from path to call-policy. (Deferred until the ingress model is aligned.)
+
+## How to use this file
+
+- When the spike forces a concept to bend, add a finding here *before* fixing the code, so the doc-side change isn't lost.
+- When a v3 doc gets revised to match a finding, flip its status to 🟢 and note the commit/PR.
+- This file is the agenda for the next `design/abstractions-v3/` revision pass.

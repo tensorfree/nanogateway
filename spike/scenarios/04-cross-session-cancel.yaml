@@ -1,0 +1,49 @@
+name: cross-session-cancel
+description: |
+  Demonstrates cross-call control via Imperative Actions. The inbound call
+  carries a `cancel-session` tag; the cross-session-cancel-on-tag Middleware
+  produces an Imperative::CancelSession Action targeting a different
+  in-flight call's Session ID. The Imperative Action outlives the current
+  call — that's why Imperatives are the natural primitive for cross-call control.
+
+# This scenario needs the `cross-session` plugin — NOT in the baseline. It
+# declares a gateway DELTA: just turn that plugin on. The baseline (config.toml)
+# already serves /v1/proxy/anthropic/v1/messages, so we add no providers here.
+# We never re-list the baseline chain.
+gateway:
+  enable:
+    - cross-session
+
+given:
+  route: /v1/proxy/anthropic/v1/messages
+  identity:
+    id: alice@bigcorp
+    account_type: user
+    tenant: bigcorp
+    memberships: [foo-dev]
+    max_scope:
+      permissions: ["*"]
+  tenant:
+    id: bigcorp
+    name: BigCorp
+  workspace:
+    id: foo-dev
+    kind: project
+  target:
+    kind: llm
+    deployment: claude-opus-4-7@anthropic
+  call:
+    kind: llm-inference
+    model: claude-opus-4-7
+    messages:
+      - role: user
+        content: "ping"
+  tags:
+    cancel-session: session-7c2a
+
+expect:
+  status: 200
+  middlewares_fired:
+    - cross-session-cancel-on-tag
+    - dispatch-llm
+    - audit-emit

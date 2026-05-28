@@ -1,0 +1,61 @@
+//! Translation Layer — bidirectional UnifiedCall ↔ WireFormat.
+//!
+//! Per the user's spike request: *"one 'unified' type that support the
+//! translation layer (we need bidirectional Model <-> Unified)"*.
+//!
+//! Inbound: parse vendor Wire Format into UnifiedCall. Outbound: serialize
+//! UnifiedCall into the picked Deployment's Wire Format. Symmetrically for
+//! UnifiedResponse on the response path.
+//!
+//! Per targets.md → Translation: produces a `TranslationVerdict` (proceed /
+//! proceed-with-degradation / reject-and-fall-back) recorded in audit. The
+//! spike emits a trivial `Proceed` verdict; real impl would diff source +
+//! target `CapabilityMatrix`es and surface fidelity gaps.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+use crate::domain::targets::TranslationVerdict;
+use crate::pipeline::action::{Action, ActionKind, ContextUpdate, DelegationSource};
+use crate::pipeline::context::{ActionContext, SourceKind};
+use crate::pipeline::layer::{Capability, Layer};
+use crate::pipeline::middleware::{Middleware, Surface};
+use crate::pipeline::stage::Stage;
+
+pub struct TranslationLayer;
+
+impl Layer for TranslationLayer {
+    fn name(&self) -> &'static str { "translation" }
+    fn provides(&self) -> Vec<Capability> { vec![Capability::UNIFIED_CALL_READY] }
+    fn requires(&self) -> Vec<Capability> { vec![Capability::TARGET_RESOLVED] }
+    fn middlewares(&self) -> Vec<Arc<dyn Middleware>> {
+        vec![Arc::new(TranslationMiddleware)]
+    }
+}
+
+struct TranslationMiddleware;
+
+#[async_trait]
+impl Middleware for TranslationMiddleware {
+    fn name(&self) -> &'static str { "translation" }
+    fn stage(&self) -> Stage { Stage::Translate }
+    fn surface(&self) -> Surface { Surface::Action }
+    fn reads(&self) -> &'static [SourceKind] {
+        &[SourceKind::Target, SourceKind::UnifiedCall]
+    }
+
+    async fn run(&self, _ctx: &ActionContext) -> anyhow::Result<Vec<Action>> {
+        // Spike: assume the inbound parser (in `wire/`) already produced a
+        // UnifiedCall before Stage 0; the Translate Stage just records the
+        // TranslationVerdict shape. Real impl would diff capability matrices
+        // and produce ProceedWithDegradation { gaps } where applicable.
+        let verdict = TranslationVerdict::Proceed;
+
+        Ok(vec![Action {
+            kind: ActionKind::Context(ContextUpdate::TranslationVerdict(verdict)),
+            delegation_source: DelegationSource::gateway_default("translation.proceed"),
+            middleware: "translation",
+        }])
+    }
+}

@@ -1,0 +1,56 @@
+//! Routing Layer — picks a Deployment for the call (Choice Policy).
+//!
+//! Per behavior.md Stage 6 (routing): a Choice Policy picks a `DispatchTarget`
+//! (Model Deployment). Spike: trivial — if `Target::Llm`, pick the deployment
+//! from `target.deployment`. Real impl would consult Workspace + Data Boundary
+//! + Deployment.health + fallback ordering.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+use crate::domain::targets::Target;
+use crate::pipeline::action::{Action, ActionKind, ContextUpdate, DelegationSource};
+use crate::pipeline::context::{ActionContext, SourceKind};
+use crate::pipeline::layer::{Capability, Layer, RouteContext};
+use crate::pipeline::middleware::{Middleware, Surface};
+use crate::pipeline::stage::Stage;
+
+pub struct RoutingLayer;
+
+impl Layer for RoutingLayer {
+    fn name(&self) -> &'static str { "routing" }
+    fn provides(&self) -> Vec<Capability> { vec![Capability::DISPATCH_TARGET_RESOLVED] }
+    fn requires(&self) -> Vec<Capability> { vec![Capability::TARGET_RESOLVED] }
+    fn middlewares(&self) -> Vec<Arc<dyn Middleware>> {
+        vec![Arc::new(RoutingMiddleware)]
+    }
+    fn applies_to_route(&self, route: &RouteContext<'_>) -> bool {
+        // Routing picks a Deployment — applies only to LLM traffic. MCP
+        // dispatch goes direct to upstream without a routing decision.
+        route.domain == crate::domain::targets::Domain::LlmCall
+    }
+}
+
+struct RoutingMiddleware;
+
+#[async_trait]
+impl Middleware for RoutingMiddleware {
+    fn name(&self) -> &'static str { "routing" }
+    fn stage(&self) -> Stage { Stage::Routing }
+    fn surface(&self) -> Surface { Surface::Action }
+    fn reads(&self) -> &'static [SourceKind] { &[SourceKind::Target] }
+
+    async fn run(&self, ctx: &ActionContext) -> anyhow::Result<Vec<Action>> {
+        let target = ctx.target.as_ref().unwrap();
+        match target {
+            Target::Llm { deployment } => Ok(vec![Action {
+                kind: ActionKind::Context(ContextUpdate::DispatchTarget(deployment.clone())),
+                delegation_source: DelegationSource::gateway_default("routing.direct"),
+                middleware: "routing",
+            }]),
+            // MCP traffic skips the routing Stage; dispatch is direct to upstream.
+            Target::McpTool { .. } => Ok(vec![]),
+        }
+    }
+}

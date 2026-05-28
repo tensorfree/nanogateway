@@ -1,0 +1,50 @@
+name: vcr-replay
+description: |
+  Cache HIT (F16: VCR is a cache). The store was warmed by scenario 05, so
+  vcr-replay finds the cassette and emits `Fulfill { response }`. The Pipeline
+  then SKIPS Dispatch generically (a response already exists) — dispatch-llm
+  never fires and never learns this happened. Same SDK-native route as 05;
+  "replay" is simply which plugin is enabled. dispatch-llm is NOT excluded from
+  the composition (F15/F16) — it's present but the stage is skipped.
+
+# Gateway DELTA: turn on the vcr-replay (cache-read) plugin. No providers, no
+# route policy, no mode flag. (Depends on scenario 05 having run first to warm
+# the shared in-memory store — the cache story end-to-end.)
+gateway:
+  enable:
+    - vcr-replay
+
+given:
+  route: /v1/proxy/anthropic/v1/messages
+  identity:
+    id: alice@bigcorp
+    account_type: user
+    tenant: bigcorp
+    memberships: [foo-dev]
+    max_scope:
+      permissions: ["*"]
+  tenant:
+    id: bigcorp
+    name: BigCorp
+  workspace:
+    id: foo-dev
+    kind: project
+  target:
+    kind: llm
+    deployment: claude-opus-4-7@anthropic
+  call:
+    kind: llm-inference
+    model: claude-opus-4-7
+    messages:
+      - role: user
+        content: "summarize this design doc"
+  tags:
+    vcr-cassette: alice-summarize-design-doc
+
+expect:
+  status: 200
+  middlewares_fired:
+    - rate-limit
+    - authorize
+    - vcr-replay             # replaces real dispatch
+    - audit-emit

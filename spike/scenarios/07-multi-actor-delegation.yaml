@@ -1,0 +1,53 @@
+name: multi-actor-delegation
+description: |
+  S3 — the multi-Actor RFC 8693 delegation chain. Alice (Principal, full
+  scope) → Claude Code (Actor, narrower scope) → research sub-agent (Actor,
+  narrowest scope). Authorization must read Alice's memberships (commitment
+  #4); the Actors' scopes are recorded in audit but never used to expand
+  authority. The DelegationChain construction enforces monotonic narrowing
+  — broader-scoped Actors are rejected at scenario build time.
+
+  This is the architectural test that authority *shrinks* monotonically
+  along the chain — the structural answer to the confused-deputy attack.
+
+given:
+  route: /v1/proxy/anthropic/v1/messages
+  identity:
+    id: alice@bigcorp                # the Principal
+    account_type: user
+    tenant: bigcorp
+    memberships: [foo-dev]
+    max_scope:
+      permissions: ["*"]             # universal scope (humans / admins)
+    actors:                          # the RFC 8693 chain
+      - id: claude-code-instance-7f3a
+        account_type: agent
+        scope:
+          permissions: [read, write] # narrower than universal
+      - id: research-subagent-9c2e
+        account_type: agent
+        scope:
+          permissions: [read]        # narrower again — monotonic
+  tenant:
+    id: bigcorp
+    name: BigCorp
+  workspace:
+    id: foo-dev
+    kind: project
+  target:
+    kind: llm
+    deployment: claude-opus-4-7@anthropic
+  call:
+    kind: llm-inference
+    model: claude-opus-4-7
+    messages:
+      - role: user
+        content: "summarize this paper for the research team"
+
+expect:
+  status: 200                        # Alice (Principal) is authorized; chain doesn't matter for the verdict
+  middlewares_fired:
+    - rate-limit
+    - authorize                      # reads Principal (alice@bigcorp), allows
+    - dispatch-llm
+    - audit-emit                     # records ALL THREE Identities in the chain

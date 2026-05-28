@@ -1,0 +1,49 @@
+name: vcr-record
+description: |
+  Cache WRITE (F16: VCR is a cache). The store is cold, so vcr-replay (if any)
+  misses; real dispatch runs (dispatch-llm fires) and vcr-record persists the
+  response to the store under the `vcr-cassette` tag. The call uses the normal
+  SDK-native route — no special path. This warms the cache for scenario 06.
+
+# Gateway DELTA: just turn on the vcr-record plugin. No providers (the baseline
+# already serves /v1/proxy/anthropic/v1/messages), no per-route policy, no mode
+# flag — "record" is simply which plugin is enabled (F15/F16).
+gateway:
+  enable:
+    - vcr-record
+
+given:
+  route: /v1/proxy/anthropic/v1/messages
+  identity:
+    id: alice@bigcorp
+    account_type: user
+    tenant: bigcorp
+    memberships: [foo-dev]
+    max_scope:
+      permissions: ["*"]
+  tenant:
+    id: bigcorp
+    name: BigCorp
+  workspace:
+    id: foo-dev
+    kind: project
+  target:
+    kind: llm
+    deployment: claude-opus-4-7@anthropic
+  call:
+    kind: llm-inference
+    model: claude-opus-4-7
+    messages:
+      - role: user
+        content: "summarize this design doc"
+  tags:
+    vcr-cassette: alice-summarize-design-doc
+
+expect:
+  status: 200
+  middlewares_fired:
+    - rate-limit
+    - authorize
+    - dispatch-llm           # real dispatch runs
+    - vcr-record             # records the response
+    - audit-emit

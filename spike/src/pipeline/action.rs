@@ -1,0 +1,193 @@
+//! Action — what Middlewares produce.
+//!
+//! Per behavior.md → Action: two kinds, distinguished by transport, not by
+//! semantics.
+//!
+//!   * **Reactive**  — in-Pipeline; shape what the gateway returns for the
+//!     current call. Examples: reject, modify, pick downstream, return 429.
+//!   * **Imperative** — out-of-band; change external state. Examples: write
+//!     audit, cancel session, mint a token, persist a Session.
+//!
+//! The spike adds **ContextUpdate** as a third variant — populates the
+//! ActionContext for downstream Middlewares. Keeps Middlewares pure (they
+//! return values, never mutate `ctx`); the Executor applies updates.
+//!
+//! **Every Action records its DelegationSource** — which customer Policy
+//! authorized it, when authored, by whom. This is the load-bearing audit
+//! property from properties.md → Auditability.
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use std::collections::HashMap;
+
+use crate::domain::auth::{Identity, IdentityId, Workspace};
+use crate::domain::names::{
+    AnnotationKey, CallId, DimensionKey, DimensionValue, PolicyName, Reason,
+};
+use crate::domain::targets::{DeploymentId, Target, TranslationVerdict};
+use crate::domain::unified::{UnifiedCall, UnifiedResponse};
+use crate::domain::work::{Session, SessionId, Task};
+use crate::pipeline::policy::AuthorizationDecision;
+
+/// Per-Action provenance: who authorized this Action to fire. Without this
+/// field, the gateway can't claim "delegated control with audit replay" — see
+/// properties.md and tool-governance.md.
+///
+/// Two variants make the customer-Policy vs gateway-default split structural:
+/// the audit envelope can pattern-match on the variant rather than parsing a
+/// `default:` string prefix.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum DelegationSource {
+    /// A customer-authored Policy authorized this Action. The audit envelope
+    /// will carry these fields verbatim — they ARE the audit-replay anchor.
+    CustomerPolicy {
+        policy_name: PolicyName,
+        authored_by: IdentityId,
+        authored_at: DateTime<Utc>,
+    },
+    /// No customer Policy applied; a gateway-shipped default fired. Still
+    /// recorded — "no silent decisions."
+    GatewayDefault { rule: &'static str },
+}
+
+impl DelegationSource {
+    pub fn gateway_default(rule: &'static str) -> Self {
+        Self::GatewayDefault { rule }
+    }
+
+    pub fn customer(name: PolicyName, by: IdentityId, at: DateTime<Utc>) -> Self {
+        Self::CustomerPolicy {
+            policy_name: name,
+            authored_by: by,
+            authored_at: at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Action {
+    pub kind: ActionKind,
+    pub delegation_source: DelegationSource,
+    /// The Middleware that produced this Action. `&'static str` because every
+    /// Middleware's name is a string literal (per `Middleware::name()`); no
+    /// per-Action allocation. `Action` is serialize-only (audit emits JSON;
+    /// nothing reads Actions back into Rust).
+    pub middleware: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum ActionKind {
+    /// Populate the ActionContext for downstream Middlewares. Pure-value
+    /// alternative to mutable `ctx`. The Executor applies these between
+    /// Middleware invocations.
+    Context(ContextUpdate),
+    /// Affect the current call: reject, modify, pick a downstream, etc.
+    Reactive(ReactiveAction),
+    /// Affect external state. Outlives the call; carries authority.
+    Imperative(ImperativeAction),
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "set", rename_all = "kebab-case")]
+pub enum ContextUpdate {
+    /// Carries the *whole* Identity — fixes the latent bug where ID-only
+    /// updates would no-op against an empty Option slot.
+    Identity(Identity),
+    Workspace(Workspace),
+    Target(Target),
+    DispatchTarget(DeploymentId),
+    Task(Task),
+    Session(Session),
+    TranslationVerdict(TranslationVerdict),
+    /// The per-action authorization decision, recorded as an Information
+    /// Source for downstream Middlewares (audit consumes it). Per
+    /// tool-governance.md Phase 1 deliverable: `(Identity chain, Target, Args)
+    /// → Verdict` is a typed shape, not a side effect.
+    AuthorizationDecision(AuthorizationDecision),
+    UnifiedCall(UnifiedCall),
+    UnifiedResponse(UnifiedResponse),
+    /// Enrichment: token usage extracted from the response. Produced by
+    /// `extract-usage`; consumed by `pricing` + `audit`.
+    Usage(crate::domain::cost::Usage),
+    /// Free-form annotations from Annotation Policies (pricing, tagging, etc.).
+    Annotation { key: AnnotationKey, value: serde_json::Value },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum ReactiveAction {
+    /// Short-circuit with a **deny** verdict — halts the call (rate-limit, ACL).
+    ShortCircuit { status: u16, reason: Reason },
+    /// Short-circuit by **serving a response** — a cache hit, a VCR replay, a
+    /// canned mock. Sets `ctx.unified_response`; the call then *continues*
+    /// (audit, usage, response-stream still run), but the Dispatch Stage is
+    /// skipped because a response already exists. This is the second shape of
+    /// short-circuit (fulfill), distinct from deny. No core knowledge of any
+    /// specific plugin — cache / replay / mock all produce this one Action.
+    Fulfill { response: UnifiedResponse },
+    /// Modify the in-flight UnifiedCall (translation, header injection, etc.).
+    RewriteCall(UnifiedCall),
+    /// Forward downstream; consumed by Dispatch Middlewares.
+    Dispatch { target: Target },
+    /// Continue without changing the call.
+    Continue,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "op", rename_all = "kebab-case")]
+pub enum ImperativeAction {
+    EmitAudit(AuditRecord),
+    /// Cancel another in-flight Session — the cross-session control corner.
+    /// The target Session may belong to a different call still executing.
+    CancelSession { session_id: SessionId, reason: Reason },
+    /// Persist a Session for later resumption / replay.
+    PersistSession(Session),
+}
+
+/// Typed audit envelope. Per properties.md → Auditability: "every Action
+/// traceable to a delegation source." This is the shape an audit-replay
+/// consumer reads — no `serde_json::Value` escape hatches at this layer.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditRecord {
+    pub call_id: CallId,
+    pub delegation_chain: DelegationChainAudit,
+    pub authorship_chain: AuthorshipChainAudit,
+    /// Every Action that fired, with its DelegationSource — replayable.
+    pub policies_fired: Vec<PolicyFired>,
+    /// Bounded-cardinality dimensions only (per properties.md → Observability).
+    pub dimensions: HashMap<DimensionKey, DimensionValue>,
+    /// Per-action authorization decision, typed (per tool-governance.md Phase 1).
+    pub authorization: Option<AuthorizationDecision>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DelegationChainAudit {
+    pub principal: IdentityId,
+    pub actors: Vec<IdentityId>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AuthorshipChainAudit {
+    pub identity: IdentityId,
+    pub created_by: Option<IdentityId>,
+}
+
+/// One Policy outcome on a call. The outcome enum is typed — no string-tag
+/// pattern-matching at consumers.
+#[derive(Debug, Clone, Serialize)]
+pub struct PolicyFired {
+    pub policy: PolicyName,
+    pub outcome: PolicyOutcome,
+    pub delegation_source: DelegationSource,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "outcome", rename_all = "kebab-case")]
+pub enum PolicyOutcome {
+    Passed,
+    Denied { reason: Reason },
+    Picked { dispatch_target: DeploymentId },
+    Annotated { key: AnnotationKey },
+}

@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "key": "bigcorp/alice-summarize-design-doc",
+  "recorded_at": "2026-05-28T19:50:40.377408Z",
+  "request": {
+    "kind": "llm-inference",
+    "model": "claude-opus-4-7",
+    "messages": [
+      {
+        "role": "user",
+        "content": "summarize this design doc"
+      }
+    ],
+    "tool": null,
+    "max_tokens": null
+  },
+  "response": {
+    "Stream": [
+      {
+        "content": "[mock-stream] processed 25 chars"
+      },
+      {
+        "content": " — response chunk 1 — "
+      },
+      {
+        "content": "response chunk 2"
+      }
+    ]
+  },
+  "metadata": {
+    "target": "llm:claude-opus-4-7@anthropic",
+    "dimensions": {
+      "target": "llm:claude-opus-4-7@anthropic",
+      "tenant": "bigcorp"
+    }
+  }
+}

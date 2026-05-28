@@ -1,0 +1,114 @@
+//! ConfigProvider — the dependency-injection seam for config.
+//!
+//! Per properties.md → Hot reload + abstracted config provider: the gateway
+//! consumes config through a *pluggable* `ConfigProvider`. The provider emits
+//! `ConfigSnapshot` events on a stream; `main.rs` loops over them and rebuilds
+//! the Composer per event. **`main.rs` does not know or care where config
+//! comes from.**
+//!
+//! Any source that can produce snapshots plugs in behind this one trait:
+//!
+//! | Provider | Stream shape | Emits on |
+//! |---|---|---|
+//! | `FileConfigProvider` | length-1, then close | boot |
+//! | `WatchedFileConfigProvider` | N events | file mtime change |
+//! | *(future)* `GithubConfigProvider` | N events | repo poll / webhook |
+//! | *(future)* `DbConfigProvider` | N events | DB change-feed / LISTEN-NOTIFY |
+//! | *(future)* `ControlPlaneProvider` | N events | REST/gRPC push from the control plane |
+//!
+//! The static-config case (file) is just *the degenerate stream of length 1*.
+//! There is no special "static vs dynamic" code path in `main.rs` — fewer
+//! events, same loop. Adding a new config source = a new `impl ConfigProvider`;
+//! zero changes to the gateway loop.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::domain::names::LayerName;
+use crate::providers::ProviderKey;
+
+/// The pluggable config source. `Send` so it can be boxed and injected into
+/// the async gateway loop.
+pub trait ConfigProvider: Send {
+    /// Returns a receiver yielding `ConfigSnapshot`s over the gateway's
+    /// lifetime. Closing the channel ends the gateway's config loop (the
+    /// file provider closes after one event; a control-plane provider stays
+    /// open indefinitely).
+    fn subscribe(&self) -> tokio::sync::mpsc::Receiver<ConfigSnapshot>;
+}
+
+/// A snapshot of the gateway's config as a value. New snapshots produce new
+/// `Composition`s downstream; old snapshots are released when no in-flight
+/// calls reference them (MVCC, per properties.md → Hot reload).
+///
+/// **Config structure:** the top level declares the *set* of enabled plugins
+/// (`enable`) and the *set* of mounted providers (`providers`). Ordering is NOT
+/// here — Stage priority + the Capability DAG own it (see `pipeline::stage`).
+/// The `plugins` map carries *per-plugin* config — each Layer reads its own
+/// slice via `LayerName` lookup, mirroring `vcr-plugin.md`'s `[plugins.vcr]`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConfigSnapshot {
+    /// The **set** of enabled plugins (matching `layers::instantiate`). FINDING
+    /// F6/F-stage: this is a SET, not an ordered chain — list order is
+    /// meaningless. Each plugin declares its Stage; Stage priority orders it,
+    /// the Capability DAG breaks ties. Config never sequences middlewares.
+    #[serde(default)]
+    pub enable: Vec<LayerName>,
+    /// **Provider names** — just `["anthropic", "github"]`. The route surface is
+    /// a PROJECTION of these (FINDING F4): each provider contributes
+    /// `/v1/proxy/{name}/{its-sdk-paths}`; no provider, no route. The vendor's
+    /// transport/host/wire-format/catalog/SDK-paths are CODE, not config
+    /// (FINDING F13/F17) — config names only WHICH provider, never where or how.
+    #[serde(default)]
+    pub providers: Vec<ProviderKey>,
+    /// Per-plugin config sections. Each Layer that needs config reads its own
+    /// slice by `LayerName`. The value is opaque; each Layer deserializes it
+    /// into its typed config struct (`RateLimitConfig`, etc.).
+    ///
+    /// Why opaque-then-typed: lets new plugins ship with no edit to this file
+    /// (additivity property). The `[plugins.*]` block accepts arbitrary
+    /// subkeys; each Layer owns its parser.
+    #[serde(default)]
+    pub plugins: HashMap<LayerName, serde_yaml::Value>,
+}
+
+/// A **delta** layered on top of a baseline snapshot — what a scenario (or a
+/// per-Tenant override) ADDS. The point of F-delta: never re-list the baseline.
+/// A scenario that wants VCR says `enable = ["vcr-record"]`, not the whole
+/// chain. Ordering is absent here too — Stage priority owns it.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GatewayDelta {
+    /// Extra plugins to turn on (union with the baseline set).
+    #[serde(default)]
+    pub enable: Vec<LayerName>,
+    /// Extra provider names to add (appended to the baseline).
+    #[serde(default)]
+    pub providers: Vec<ProviderKey>,
+    /// Per-plugin config the delta's plugins need (overlaid on the baseline).
+    #[serde(default)]
+    pub plugins: HashMap<LayerName, serde_yaml::Value>,
+}
+
+impl ConfigSnapshot {
+    /// Merge a [`GatewayDelta`] onto this baseline → a full snapshot. `enable`
+    /// is a SET union (dedup); providers append (deduped); plugins overlay. No
+    /// ordering is computed — that's the pipeline's job from Stage priority.
+    pub fn with_delta(&self, d: &GatewayDelta) -> ConfigSnapshot {
+        let mut enable = self.enable.clone();
+        for l in &d.enable {
+            if !enable.contains(l) {
+                enable.push(l.clone());
+            }
+        }
+        let mut providers = self.providers.clone();
+        for p in &d.providers {
+            if !providers.contains(p) {
+                providers.push(p.clone());
+            }
+        }
+        let mut plugins = self.plugins.clone();
+        plugins.extend(d.plugins.iter().map(|(k, v)| (k.clone(), v.clone())));
+        ConfigSnapshot { enable, providers, plugins }
+    }
+}

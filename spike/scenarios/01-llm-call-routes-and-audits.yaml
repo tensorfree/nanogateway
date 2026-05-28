@@ -1,0 +1,38 @@
+name: llm-call-routes-and-audits
+description: |
+  Alice@bigcorp issues a plain LLM call. authorize allows; rate-limit allows
+  (default state); routing picks the requested Deployment; dispatch-llm
+  produces a streaming response; audit-emit fires.
+
+given:
+  route: /v1/proxy/anthropic/v1/messages
+  identity:
+    id: alice@bigcorp
+    account_type: user
+    tenant: bigcorp
+    memberships: [foo-dev]
+    max_scope:
+      permissions: ["*"]
+  tenant:
+    id: bigcorp
+    name: BigCorp
+  workspace:
+    id: foo-dev
+    kind: project
+  target:
+    kind: llm
+    deployment: claude-opus-4-7@anthropic
+  call:
+    kind: llm-inference
+    model: claude-opus-4-7
+    messages:
+      - role: user
+        content: "summarize this design doc"
+
+expect:
+  status: 200
+  middlewares_fired:
+    - rate-limit
+    - authorize
+    - dispatch-llm
+    - audit-emit

@@ -1,0 +1,77 @@
+//! Extract-Usage Layer — the first link in the enrichment chain.
+//!
+//! Reads the response (wire-format-aware in real impl) and produces the
+//! canonical `Usage { tokens_in, tokens_out, tokens_cached }`. Pure
+//! observability — it doesn't change the call; it *attaches a fact* the
+//! downstream `pricing` + `audit` Middlewares consume.
+//!
+//! This is the heart of the corrected abstraction: the pipeline's job is
+//! **enrichment** (observe → attach metadata), not transformation. The
+//! response body flows on unchanged; `Usage` is metadata alongside it.
+//!
+//! Ordering: this Layer *provides* `USAGE_EXTRACTED`, which `pricing`
+//! *requires*. The Capability DAG therefore guarantees extract-usage runs
+//! before pricing — even though both attach at the same Stage. Ordering by
+//! dependency, not by name.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+use crate::domain::cost::Usage;
+use crate::domain::unified::UnifiedResponse;
+use crate::pipeline::action::{Action, ActionKind, ContextUpdate, DelegationSource};
+use crate::pipeline::context::{ActionContext, SourceKind};
+use crate::pipeline::layer::{Capability, Layer};
+use crate::pipeline::middleware::{Middleware, Surface};
+use crate::pipeline::stage::Stage;
+
+pub struct ExtractUsageLayer;
+
+impl Layer for ExtractUsageLayer {
+    fn name(&self) -> &'static str { "extract-usage" }
+    fn provides(&self) -> Vec<Capability> { vec![Capability::USAGE_EXTRACTED] }
+    fn requires(&self) -> Vec<Capability> { vec![] }
+    fn middlewares(&self) -> Vec<Arc<dyn Middleware>> {
+        vec![Arc::new(ExtractUsageMiddleware)]
+    }
+}
+
+struct ExtractUsageMiddleware;
+
+#[async_trait]
+impl Middleware for ExtractUsageMiddleware {
+    fn name(&self) -> &'static str { "extract-usage" }
+    fn stage(&self) -> Stage { Stage::ResponseStream }
+    fn surface(&self) -> Surface { Surface::Observability }
+    fn reads(&self) -> &'static [SourceKind] { &[SourceKind::UnifiedResponse] }
+
+    async fn run(&self, ctx: &ActionContext) -> anyhow::Result<Vec<Action>> {
+        // Wire-format-aware extraction. Real impl: each adapter knows where
+        // its vendor reports token counts. Spike: read the Single's fields,
+        // or estimate from stream length.
+        let usage = match ctx.unified_response.as_ref() {
+            Some(UnifiedResponse::Single(s)) => Usage {
+                tokens_in: s.tokens_in,
+                tokens_out: s.tokens_out,
+                tokens_cached: 0,
+            },
+            Some(UnifiedResponse::Stream(deltas)) => {
+                // Spike estimate: ~1 token per 4 chars of streamed content.
+                let chars: usize = deltas.iter().map(|d| d.content.len()).sum();
+                Usage {
+                    tokens_in: 0,
+                    tokens_out: (chars / 4) as u32,
+                    tokens_cached: 0,
+                }
+            }
+            None => Usage::default(),
+        };
+
+        Ok(vec![Action {
+            kind: ActionKind::Context(ContextUpdate::Usage(usage)),
+            delegation_source: DelegationSource::gateway_default("extract-usage.observe"),
+            middleware: "extract-usage",
+        }])
+    }
+}
