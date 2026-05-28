@@ -13,6 +13,13 @@
 // (`gen_ai.input.messages`, `gen_ai.output.messages`, token counts,
 // finish reasons) should match what the OpenAI Python SDK produces for
 // the same prompt at the same temperature.
+//
+// For the dynamic cell the client self-supplies the real OpenAI key
+// via the `nanogateway-dynamic-openai_api_key` header and intentionally
+// passes a fake `apiKey` to the SDK so the outbound
+// `Authorization: Bearer` is a known-bad value — if the gateway's
+// dynamic override regresses and the gateway falls back to the SDK
+// auth header, the test fails loudly instead of silently passing.
 
 import { ChatOpenAI } from "@langchain/openai";
 
@@ -27,13 +34,20 @@ export class Client implements GatewayClientTest {
 
   setup(cfg: TestConfig): void {
     this.cfg = cfg;
+    const defaultHeaders: Record<string, string> = {};
+    let sdkApiKey = cfg.apiKey;
+    if (cfg.authMode === "dynamic") {
+      defaultHeaders["nanogateway-dynamic-openai_api_key"] = cfg.apiKey;
+      sdkApiKey = "fake-not-a-real-openai-key";
+    }
     this.chat = new ChatOpenAI({
-      apiKey: cfg.apiKey,
+      apiKey: sdkApiKey,
       model: cfg.model,
       temperature: 0,
       maxTokens: 64,
       configuration: {
         baseURL: cfg.baseUrl,
+        defaultHeaders,
       },
     });
   }

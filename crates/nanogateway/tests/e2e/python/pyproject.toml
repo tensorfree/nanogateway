@@ -30,6 +30,8 @@ dependencies = [
     # to disable reasoning on Gemini 2.5 / 3 so the response shape stays
     # a plain chat completion (no `usage.reasoning.output_tokens`).
     "google-genai>=2.0,<3",
+    "langchain-openai>=1.0,<2",
+    "langchain-anthropic>=1.0,<2",
 ]
 
 [build-system]
