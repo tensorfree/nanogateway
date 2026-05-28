@@ -11,6 +11,7 @@ mod google_ai_studio;
 mod mistral;
 mod openai;
 mod openrouter;
+mod sglang;
 mod together;
 mod vllm;
 mod xai;

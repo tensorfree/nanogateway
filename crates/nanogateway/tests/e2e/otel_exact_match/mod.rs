@@ -3271,6 +3271,153 @@ async fn test_otel_exact_match_vllm_chat() {
     .await;
 }
 
+/// SGLang Chat Completions — pins the OTel span tree for the
+/// TensorZero-hosted SGLang Qwen3 deployment on Modal. Wire format is
+/// OpenAI Chat Completions, so the parser dispatch reuses
+/// `openai_chat::parse_response`; this test guards the
+/// `sglang` → fallthrough OTel attribute mapping against regressions
+/// (no built-in `provider_name_for` entry, so `gen_ai.provider.name`
+/// resolves to the bare TOML key `"sglang"`).
+///
+/// The `expected` span tree below was captured from a real run against
+/// the Modal SGLang deployment, the same bootstrapping flow used for
+/// the `azure_oss_chat` / `azure_anthropic_messages` Python smoke tests.
+#[tokio::test]
+async fn test_otel_exact_match_sglang_chat() {
+    fn required_env(name: &str) -> String {
+        let val = std::env::var(name)
+            .unwrap_or_else(|_| panic!("{name} must be set for the SGLang otel exact-match test"));
+        assert!(
+            !val.is_empty(),
+            "{name} must be non-empty for the SGLang otel exact-match test",
+        );
+        val
+    }
+    let _api_key = required_env("SGLANG_API_KEY");
+    let _modal_key = required_env("MODAL_KEY");
+    let _modal_secret = required_env("MODAL_SECRET");
+
+    // Modal-hosted TensorZero SGLang deployment + Qwen3 model id.
+    // Hardcoded because they're part of the test's deployment contract
+    // (matching `providers/sglang.rs` and `configs/proxy-sglang.toml`);
+    // the `sglang` provider is intentionally not a builtin to avoid the
+    // collision risk with self-hosted user `[providers.sglang]` configs.
+    const HOSTNAME: &str = "tensorzero--sglang-qwen3-inference-sglang-inference.modal.run";
+
+    let config = format!(
+        r#"
+        [providers.sglang]
+        hostname = "{HOSTNAME}"
+        credentials = [
+            {{ type = "bearer", source = "env::SGLANG_API_KEY" }},
+            {{ type = "header", header = "Modal-Key", source = "env::MODAL_KEY" }},
+            {{ type = "header", header = "Modal-Secret", source = "env::MODAL_SECRET" }},
+        ]
+        special_routes = [
+            {{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }},
+        ]
+    "#
+    );
+
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.name": "nanogateway-otel-e2e",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.32.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/sglang",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "<REDACTED>",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "tensorzero_otel",
+                "http.request.method": "POST",
+                "http.response.status_code": 200,
+                "http.route": "/v1/proxy/sglang",
+                "idle_ns": "<REDACTED>",
+                "level": "INFO",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/sglang/v1/chat/completions",
+                "url.scheme": "",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "<REDACTED>",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello from the exact-match test.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello! I'm ready to help you with your questions. How can I assist you today?\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "sglang",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "Qwen/Qwen3-1.7B",
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "Qwen/Qwen3-1.7B",
+                    "gen_ai.usage.input_tokens": 19,
+                    "gen_ai.usage.output_tokens": 20,
+                    "http.request.method": "POST",
+                    "http.response.status_code": "200",
+                    "idle_ns": "<REDACTED>",
+                    "level": "INFO",
+                    "server.address": "tensorzero--sglang-qwen3-inference-sglang-inference.modal.run",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
+        client_module: "sglang_chat_simple",
+        required_env_vars: &["SGLANG_API_KEY", "MODAL_KEY", "MODAL_SECRET"],
+        optional_env_vars: &[],
+        // The OpenAI SDK appends `/chat/completions` to its `base_url`,
+        // so anchor the subpath at the provider's `/v1` root under
+        // `/v1/proxy/`.
+        gateway_subpath: "/v1/proxy/sglang/v1",
+        client_extra_env: &[],
+        extra_masked_attributes: &[],
+        config_toml: Some(&config),
+        expected,
+    })
+    .await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,26 @@
+# Test-only SGLang provider config.
+#
+# Not shipped as a builtin in `defaults.toml` because the `sglang`
+# provider key is the natural choice for users running their own
+# self-hosted SGLang endpoint. A builtin would deep-merge into any
+# user-supplied `[providers.sglang]`, inheriting `SGLANG_API_KEY` /
+# `MODAL_KEY` / `MODAL_SECRET` and either failing startup with missing
+# env or injecting Modal proxy auth into a wrong endpoint. The e2e
+# test loads this config via `--config` so the Modal-specific provider
+# exists only for the duration of the test gateway.
+#
+# Targets the TensorZero-hosted SGLang Qwen3 deployment on Modal.
+# Modal fronts the endpoint with proxy auth, so the gateway stacks
+# the app's bearer (`SGLANG_API_KEY`) with the workspace `Modal-Key` /
+# `Modal-Secret` pair on each upstream hop.
+
+[providers.sglang]
+hostname = "tensorzero--sglang-qwen3-inference-sglang-inference.modal.run"
+credentials = [
+    { type = "bearer", source = "env::SGLANG_API_KEY" },
+    { type = "header", header = "Modal-Key", source = "env::MODAL_KEY" },
+    { type = "header", header = "Modal-Secret", source = "env::MODAL_SECRET" },
+]
+special_routes = [
+    { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
+]
