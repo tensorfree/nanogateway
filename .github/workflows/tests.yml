@@ -66,7 +66,7 @@ env:
 jobs:
   test:
     name: Tests
-    runs-on: namespace-profile-tensorzero-1x2
+    runs-on: namespace-profile-tensorzero-2x4
     timeout-minutes: 30
     environment: e2e-tests
     permissions:
@@ -181,6 +181,22 @@ jobs:
         # container are owned by the runner user, keeping the R2 upload step
         # (which runs on the host) able to read them.
         run: DOCKER_UID=$(id -u) DOCKER_GID=$(id -g) docker compose --profile tests --profile provider-proxy run --rm -e NEXTEST_TEST_THREADS=16 test
+
+      - name: Dump kernel OOM evidence on failure
+        # Captures memory + container state at the moment of failure:
+        #   - `free -h`: host memory state
+        #   - `docker ps -a`: container exit codes
+        #   - `dmesg | tail -300`: the OOM-killer's record, if any —
+        #     names the killed PID, process, total RSS, and the
+        #     per-process candidate table preceding the kill line
+        if: failure()
+        run: |
+          echo "=== free -h ==="
+          free -h || true
+          echo "=== docker ps -a ==="
+          docker ps -a || true
+          echo "=== dmesg | tail -300 ==="
+          sudo dmesg | tail -300 || dmesg | tail -300 || true
 
       - name: Print docker compose logs on failure
         if: failure()
