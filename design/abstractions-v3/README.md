@@ -2,7 +2,18 @@
 
 *Earlier draft: [v2](../abstractions.md) — focused on the request-based subset.*
 
-This directory holds the v3 conceptual model. This file is a short index: a one-screen summary of each major section, linking out to the full subdocs.
+This directory holds the v3 conceptual model for **AI Mission Control** — the platform that governs every surface where a customer's AI traffic flows. **Scope:**
+
+- **Direct LLM calls** — OpenAI, Anthropic, Bedrock, Vertex, vLLM, self-hosted
+- **Customer-orchestrated agent loops** — LangChain, CrewAI, custom harnesses
+- **Vendor-managed agent runtimes** — OpenAI Responses, Anthropic Claude Managed Agents, Bedrock AgentCore, Microsoft Foundry Agent Service, Google Agent Engine
+- **MCP tool calls, resource reads, prompts** — customer-hosted MCP servers (direct mechanisms recovered) and vendor-internal MCP (named honestly when not directly governable)
+- **A2A agent-to-agent messages** on our wire
+- **Vendor event streams** — Cowork OTel, AgentCore tracing, Foundry telemetry — for traffic that doesn't cross us directly
+
+**One conceptual model covers all of these uniformly** — same five domains, same Pipeline shape, same audit envelope. The differences across surfaces are in *which mechanisms (direct + indirect) are available* and *which Middlewares compose at each Stage*, not in the architectural model itself. The classic "proxy" and "LLM gateway" framings cover only the upper-left cell of this surface set; the rest of the doc set is about breaking out of that frame.
+
+This file is the short index: a one-screen summary of each major section, linking out to the full subdocs. The [competition folder](../competition/) holds the categorized landscape of vendors across MCP, LLM gateway, identity / authorization, and adjacent categories.
 
 ## Contents
 
@@ -15,6 +26,7 @@ This directory holds the v3 conceptual model. This file is a short index: a one-
   - [Behavior](behavior.md) — how the gateway decides (the middleware-pipeline domain)
 - [**Request lifecycle**](lifecycle.md) — how all five domains compose for a single call (sessioned LLM-call traffic, with a vendor-managed-runtime contrast)
 - [**Architectural properties**](properties.md) — what the new architecture must satisfy by design (auditability, change locality, orthogonality, additivity, hot reload, multi-tenancy, blast radius, …)
+- [**Tool-call governance**](tool-governance.md) — why tool/MCP governance is a first-class priority equal to LLM governance, and how it lands in the choice between adopting standards (RFC 8693 + Cedar + SPIFFE) and differentiating on architectural commitments
 - [**What's narrow**](whats-narrow.md) — where the current implementation's shape is the constraint, and what the v3 framing addresses
 - [**Sequencing**](sequencing.md) — directional roadmap of what ships when, mapped to the three phases
 - [**Indirect landscape**](indirect-landscape.md) — research survey of the Indirect AI market (cloud agent platforms, frontier-vendor agent products, SDKs, A2A/MCP protocols, enterprise demand, CISO pain)
@@ -75,7 +87,7 @@ Note on naming: this doc reserves "Routing" and "Attribution" for *verbs* — wh
 
 ### [Targets — what's being addressed](targets.md)
 
-**Four transport-independent concepts** that name a downstream LLM call, plus **Translation** as the cross-cutting structural mechanism:
+**Four transport-independent concepts** that name a downstream call (LLM, MCP tool, A2A message, vendor agent submission — uniformly), plus **Translation** as the cross-cutting structural mechanism:
 
 - **Model** — capability identity (Claude Opus 4.7, gpt-5, etc.). Intrinsic capabilities + the **capability matrix** (tool-call surface, vision, structured output, thinking, context) live here as typed data.
 - **Provider** — hosted upstream service (Anthropic, AWS Bedrock per region, GCP Vertex, self-hosted). Region is a Provider attribute, not a separate dimension.
@@ -140,6 +152,8 @@ The docs are at different depths — read them depending on what you're trying t
 | See why the current implementation needs a rewrite | [What's narrow](whats-narrow.md). |
 | See what ships when, mapped to the phases | [Sequencing](sequencing.md). |
 | Understand the Indirect-AI market — who's shipping what, who's buying, where the governance gap is | [Indirect landscape](indirect-landscape.md). |
+| Understand why tool-call governance is a first-class priority, and how that lands in standards-vs-architecture positioning | [Tool-call governance](tool-governance.md). RFC 8693 + Cedar + SPIFFE as the standards layer; delegated-control + per-Action audit replay as the architectural moat. |
+| Look at specific competitors (MCP gateways, LLM gateways, identity & authz vendors) | [Competition folder](../competition/). Categorized by category, with per-vendor entries. |
 
 ## Where the docs stand
 
@@ -164,6 +178,7 @@ These are interface commitments — implementation behind them is open, but the 
 - **Two architectural planes:** Control plane / Data plane. **Per-surface attachment with two scores: observability + control flavors admitted.** Mission control composes governance across every surface the customer's AI stack exposes ([Indirect landscape](indirect-landscape.md) has the surface matrix).
 - **Delegated control:** the gateway exercises control *on the customer's behalf*; every Action records its delegation source (which customer Policy authorized it); no silent decisions. This is what separates us from universal routers (control without explicit delegation) and from cloud Indirect runtimes (control but vendor-retained).
 - **Per-surface honesty:** for every surface, the platform surfaces to the customer what's observable, what's controllable, and what's vendor-retained. Honesty is structural, not a footnote.
+- **Tool-call governance is first-class** — equal-or-greater priority than LLM-call governance. The five domains apply uniformly across LLM, MCP, agent, A2A surfaces; the differences are in Middleware composition per surface, not in the model. Authorization density (100-1000× more authorization moments per agent session vs. per LLM call) and blast radius (tool calls mutate external systems; LLM calls leak data into responses) make tool-call traffic the CISO-priority surface. See [tool-governance.md](tool-governance.md).
 
 ## What's genuinely open
 

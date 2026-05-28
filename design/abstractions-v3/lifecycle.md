@@ -245,6 +245,23 @@ This is the deep claim from Product: **same chain machinery throughout; differen
 
 ---
 
+## What changes in the MCP tool-call case (brief)
+
+Same Alice, same BigCorp Tenant, same Workspace. But now Claude Code (still customer-orchestrated) makes a tool call: `github::list_issues` against the customer-hosted GitHub MCP server. The call goes Alice's Claude Code → gateway → upstream GitHub MCP server, with full direct mechanisms on both axes since the customer hosts the MCP server we proxy to.
+
+The structural shifts vs. the Direct LLM-call path:
+
+- **The "call" the gateway intercepts is an MCP tool invocation, not an LLM call.** The Targets domain resolves a Model Deployment whose Wire Format kind is `Tool-call:MCP-over-streamable-http` (not `LLM-call`); whose Provider is the customer's GitHub MCP server; whose Model field is the MCP-server-as-capability identity (or `unresolved` if the customer's MCP server doesn't advertise a stable capability matrix yet).
+- **The authorization moment is per-tool-call, not per-LLM-call.** The same Stage 5 (pre-dispatch policy) fires, but the Middlewares evaluate *"does Alice's delegation chain authorize `github::list_issues` against this Workspace?"* — read from the customer's authorization Policy (see [tool-governance.md](tool-governance.md) for the RFC 8693 + Cedar substrate). The per-Action delegation-source recording captures *which customer Policy authorized this specific tool call*, by name.
+- **The cost dimensions shift.** No tokens, no model pricing — instead, request count, response-size budget, possibly tool-cost-weighting (future `Resource::McpToolWeight`). The Cost & Usage domain admits this without change — the attribution row still carries Deployment, Identity, Workspace, Tags; the *resource consumed* is different.
+- **The audit envelope is structurally identical.** Same delegation chain, same authorship chain, same Workspace scope, same delegation-source-per-Action recording. The only difference is which Wire Format kind appears in the `dispatch` block (`Tool-call:MCP-over-streamable-http`) and which `Target` variant the audit row carries (`Target::McpTool { upstream: github, tool: list_issues }`).
+
+Everything else is **the same**: same auth context resolution, same Identity chain, same Workspace memberships, same Pipeline, same audit envelope shape. The Middlewares at the dispatch + response-stream Stages are MCP-specific (frame parsing, notification fan-in, progress remap), but they read from the same `ActionContext` and produce the same shape of Actions as the LLM-call path. A rate-limit Middleware that handles LLM calls handles MCP tool calls *unchanged* — it reads `(Identity, Target, Resource, Quota)` and decides; whether the Target is `Llm` or `McpTool` is data, not code.
+
+This is the same deep claim: one Pipeline, route-resolved Middleware composition, uniform `ActionContext` across surfaces. MCP isn't a parallel runtime; it's a Middleware composition over the shared Pipeline.
+
+---
+
 ## What this lifecycle tests
 
 Every concept in the five domains has an obvious home above. Nothing was special-cased to make the example work:

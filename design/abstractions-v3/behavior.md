@@ -148,6 +148,9 @@ A **Layer** is a bundle of Middlewares that ship together. Examples:
 - A "Compliance Layer" provides `compliance-tree-enforce` + `audit-route-by-compliance` Middlewares.
 - A "Wire-format conversion Layer" provides `wire-format-convert` Middlewares for the recognized Wire Format pairs.
 - A "Vendor Anthropic Layer" provides `dispatch-to-anthropic` and `parse-anthropic-event-stream`.
+- An "MCP Layer" provides `parse-mcp-frame`, `mcp-notification-fanout`, `mcp-progress-token-remap`, `mcp-subscription-state`, `mcp-cancellation` Middlewares + Wire Format Registry entries for the MCP-over-stdio / SSE / Streamable HTTP transports.
+
+**MCP support is a Layer, not a parallel runtime.** Concretely: an MCP tool call flows through the *same* Stage sequence as an LLM call (auth-resolve, scope-resolve, work-setup, pre-dispatch policy, routing, dispatch, response-stream, attribution, audit-emit). The Middlewares that fire at each Stage differ — at dispatch, `dispatch-to-mcp-server` runs instead of `dispatch-to-anthropic`; at response-stream, `mcp-notification-fanout` runs instead of `parse-llm-sse-stream`. The cross-cutting Middlewares (rate-limit, ACL, audit-emit, attribution, compliance-tree-enforce) are *identical code*, reading the same `ActionContext`, producing the same shape of Actions — only the `Target` value differs (`Target::McpTool` vs. `Target::Llm`). This is the test from [tool-governance.md](tool-governance.md): if an LLM rate-limit Middleware can't be used directly on MCP tool calls without modification, transport and domain are still conflated somewhere.
 
 A **Capability** is a declared dependency a Layer needs to function. Capabilities are how Layers compose without hardcoding dependencies on each other:
 

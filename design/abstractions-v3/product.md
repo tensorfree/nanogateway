@@ -17,13 +17,15 @@ Within a few years, AI traffic will be as load-bearing as electricity. Products 
 
 ## Where AI is going
 
-Two market trends shape what mission control has to handle.
+Three market trends shape what mission control has to handle.
 
 **AI is moving into vendor-managed runtimes.** Anthropic Managed Agents, OpenAI Responses with server-side tools, AWS Bedrock AgentCore, Microsoft Foundry Agent Service, Google Agent Engine — every major vendor now ships a managed agent runtime where the LLM call happens inside their infrastructure. The customer's gateway no longer sits in the LLM call path. *This is the trend that breaks the proxy framing.*
 
 **AI is moving into sessioned, multi-call interactions.** Managed agent sessions, multi-turn customer-orchestrated agent loops, long-running task runs — the unit of work that matters increasingly carries shared state across many calls. Cost, latency, audit, attribution roll up at the session level, not the per-call level. *This is the trend that breaks the single-call governance model.*
 
-Both trends compound. *Vendor-managed sessioned agents* are where strategic budget is going, and where the proxy + per-call governance pattern has zero purchase. The conceptual model has to admit all of this from day one. (Session and Task as first-class units of work live in [Work](work.md); they're a lower-level concept the gateway tracks. The architectural answer to vendor-managed runtimes is the **observability/control** framing introduced below — that's the axis that actually drives the architecture.)
+**AI is moving into tool-rich agent workloads — MCP, A2A, customer-hosted tool servers.** Agents don't just call LLMs; they call dozens of tools per session, often more tool calls than LLM calls. MCP adoption hit 78% production by Q1 2026 (up from 31% YoY); A2A is at 150+ orgs with v1.0 stable. Every public agent incident in 2025-26 ([Meta Sev-1](https://www.kiteworks.com/cybersecurity-risk-management/meta-rogue-ai-agent-data-exposure-governance/), [PocketOS](https://thenewstack.io/ai-agents-credential-crisis/), [Vercel breach](https://www.darkreading.com/cloud-security/microsoft-salesforce-patch-ai-agent-data-leak-flaws)) was a *tool-call* failure, not an LLM-call failure — tools mutate external systems, so the failure mode is *data leaked / records deleted / messages sent*, not just *bad output returned*. *This is the trend that makes tool-call governance equal-or-greater priority than LLM-call governance for everything a CISO actually asks.* See [tool-governance.md](tool-governance.md) for the full framing.
+
+All three trends compound. *Vendor-managed sessioned agents with rich tool inventories* are where strategic budget is going, and where the proxy + per-call + LLM-only governance pattern has zero purchase. The conceptual model has to admit all of this from day one. (Session and Task as first-class units of work live in [Work](work.md); they're a lower-level concept the gateway tracks. The architectural answer to vendor-managed runtimes is the **observability/control** framing introduced below — that's the axis that actually drives the architecture. Tool-call governance reuses the same five domains as LLM-call governance — same Pipeline, same audit envelope, different Middleware composition.)
 
 ## Beyond a proxy: mission control for enterprise AI
 
@@ -205,10 +207,12 @@ Mission control isn't shipped all at once. The phasing below is the **value narr
 What the buyer signs the PO for. The customer still owns every Model and routing choice; what they delegate to us is *observation, attribution, and gating within their stated choices*. **Three personas, one control point** — they share nothing day-to-day but all need it:
 
 - **Operational.** The platform engineer / SRE keeping the gateway alive. Success is invisibility — AI flowed without anyone noticing the gateway exists.
-- **Governance.** Security / CISO, Compliance, Finance, Legal. Every call traceable, every dollar attributable, every regulated workload demonstrably scoped.
-- **Observability.** Product, engineering leadership, ML / data engineers, compliance. **One coherent answer across all your vendor traffic** instead of four vendor dashboards stitched together.
+- **Governance.** Security / CISO, Compliance, Finance, Legal. Every call traceable, every dollar attributable, every regulated workload demonstrably scoped — *for LLM calls and for tool calls equally.*
+- **Observability.** Product, engineering leadership, ML / data engineers, compliance. **One coherent answer across all your vendor traffic and all your tool/MCP traffic** instead of four vendor dashboards stitched together.
 
 The third bullet is sharper than it sounds, and it's why universal translation in the box matters even for the governance pitch. Without it, "governance" means *one vendor's traffic at a time* — install audit middleware on your OpenAI gateway, install another on your Anthropic gateway, reconcile two cost reports. With it, **governance is consolidated across every vendor by construction**, even though the customer still chooses the Model. The unified data plane underneath is what makes the governance promise materially different from a per-vendor proxy.
+
+**Tool-call governance ships with Phase 1, not after.** Per [tool-governance.md](tool-governance.md), tool-call traffic is where authorization-density is highest, where blast radius is largest (tools mutate external state), and where CISO procurement checklists are most active in 2026. The five concept domains apply uniformly across LLM calls and tool calls — same Identity chain, same Workspace memberships, same delegation source recording, same audit envelope, different Middleware composition per surface. Standards alignment (RFC 8693 for delegation, Cedar for policy) is Phase 1 because the customer's IdP already speaks it and procurement requires it. *We don't ship "LLM governance now, tool governance later" — we ship "AI governance, all surfaces, day one."*
 
 ### Phase 2 — Honest translation: the expansion *(delegation: mechanical)*
 
