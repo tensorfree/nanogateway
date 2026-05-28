@@ -334,6 +334,7 @@ mod tests {
         RequestContext {
             auth: auth.map(
                 |(workspace, api_key_public_id)| crate::scope::Authenticated {
+                    organization: "test_org",
                     workspace,
                     api_key_public_id,
                 },

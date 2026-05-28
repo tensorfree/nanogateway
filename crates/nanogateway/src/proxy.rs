@@ -531,6 +531,7 @@ pub async fn proxy_handler(
     let rl_auth = request_api_key
         .as_ref()
         .map(|ext| nanogateway_rate_limiting::Authenticated {
+            organization: ext.key_info.organization.as_str(),
             workspace: ext.key_info.workspace.as_str(),
             api_key_public_id: ext.key_info.public_id.as_str(),
         });

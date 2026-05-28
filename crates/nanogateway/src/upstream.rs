@@ -552,9 +552,21 @@ pub async fn send_attempt(
         http.request.method = %method,
         http.response.status_code = field::Empty,
         error.type = field::Empty,
+        key.organization = field::Empty,
+        key.workspace = field::Empty,
+        key.public_id = field::Empty,
     );
     if let Some(model) = url_extracted_model {
         inner_span.record("gen_ai.request.model", model);
+    }
+    // Caller identity for authenticated requests. `auth` is `None` when
+    // `auth.required = false` (BYO mode); we leave the fields empty in that
+    // case so trace consumers can distinguish authenticated vs BYO traffic
+    // via `has(key.public_id)`.
+    if let Some(auth) = auth.as_ref() {
+        inner_span.record("key.organization", auth.organization);
+        inner_span.record("key.workspace", auth.workspace);
+        inner_span.record("key.public_id", auth.api_key_public_id);
     }
 
     // ---- Request-body parsing (§6, §13) -----------------------------------

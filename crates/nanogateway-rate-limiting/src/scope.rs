@@ -30,11 +30,15 @@ pub struct RequestContext<'a> {
     pub model: Option<&'a str>,
 }
 
-/// Identity bundle for an authenticated request. Workspace and api-key
-/// always travel together: the api key is what resolves the workspace, so
-/// either both are known or neither is.
+/// Identity bundle for an authenticated request. Organization, workspace,
+/// and api-key always travel together: the api key is what resolves the
+/// other two, so either all three are known or none are. Only `workspace`
+/// and `api_key_public_id` participate in rate-limit tree walking;
+/// `organization` rides along so downstream code (e.g. OTel span recording)
+/// can attribute the request without an extra plumbing path.
 #[derive(Debug, Clone)]
 pub struct Authenticated<'a> {
+    pub organization: &'a str,
     pub workspace: &'a str,
     pub api_key_public_id: &'a str,
 }
@@ -178,6 +182,7 @@ mod tests {
     ) -> RequestContext<'a> {
         RequestContext {
             auth: auth.map(|(workspace, api_key_public_id)| Authenticated {
+                organization: "test_org",
                 workspace,
                 api_key_public_id,
             }),
