@@ -44,8 +44,6 @@ pub enum NanogatewayError {
     MissingModelInBody,
     #[error("`model` field in body must be a string")]
     ModelFieldNotString,
-    #[error("empty request body")]
-    EmptyRequestBody,
     #[error("invalid request body: {0}")]
     InvalidRequestBody(String),
     #[error("invalid model token: {0}")]
@@ -145,7 +143,6 @@ impl NanogatewayError {
             | E::InvalidJsonBody
             | E::MissingModelInBody
             | E::ModelFieldNotString
-            | E::EmptyRequestBody
             | E::InvalidRequestBody(_)
             | E::InvalidModelToken(_)
             | E::UnknownProviderInToken(_)

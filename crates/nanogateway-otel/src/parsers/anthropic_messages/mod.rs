@@ -151,10 +151,7 @@ impl IntoGenAi<ResponseParts> for AnthropicMessagesResponse {
         let stop_reason_owned = opt_into_ok(self.stop_reason);
         let finish_reason = stop_reason_to_genai(stop_reason_owned.as_deref());
 
-        // Anthropic returns one message per response (no `n`). Skip the
-        // synthetic message if the response carries no id and no content —
-        // typical of a stage-1 JSON failure or an empty stream — so a
-        // failed parse stays failed instead of looking like a partial.
+        // Anthropic returns one message per response (no `n`).
         #[expect(clippy::type_complexity)]
         let (messages, finish_reasons): (
             Option<Fallible<Vec<GenAiOutputMessage>>>,
@@ -165,20 +162,15 @@ impl IntoGenAi<ResponseParts> for AnthropicMessagesResponse {
                     .into_iter()
                     .map(convert_content_block)
                     .collect();
-                let id_present = self.id.as_ref().and_then(Fallible::as_ok).is_some();
-                if parts.is_empty() && !id_present {
-                    (None, None)
-                } else {
-                    (
-                        Some(Fallible::Ok(vec![GenAiOutputMessage {
-                            role,
-                            parts,
-                            finish_reason: finish_reason.clone(),
-                            name: None,
-                        }])),
-                        Some(Fallible::Ok(vec![finish_reason])),
-                    )
-                }
+                (
+                    Some(Fallible::Ok(vec![GenAiOutputMessage {
+                        role,
+                        parts,
+                        finish_reason: finish_reason.clone(),
+                        name: None,
+                    }])),
+                    Some(Fallible::Ok(vec![finish_reason])),
+                )
             }
             // Whole-content shape failure: attach the error to `messages`;
             // leave `finish_reasons` as `None` (matches the OpenAI parser).
@@ -210,9 +202,6 @@ impl LooseParseFromBytes for AnthropicMessagesStream {
         let mut events = Vec::new();
 
         for sse_event in sse_events {
-            if sse_event.data.is_empty() {
-                continue;
-            }
             match serde_json::from_str::<AnthropicStreamEvent>(&sse_event.data) {
                 Ok(ev) => events.push(ev),
                 Err(e) => {
@@ -1380,23 +1369,19 @@ mod tests {
     }
 
     #[test]
-    fn streaming_empty_buffer_yields_empty_loose() {
+    fn streaming_empty_buffer_materializes_message() {
         let loose = loose_chat_response(parse_streaming_response(b""));
         assert!(loose.is_ok());
-        assert!(loose.value.messages.is_none());
-        // No output message materialized → no fabricated finish reason.
-        assert!(loose.value.finish_reasons.is_none());
+        assert!(loose.value.messages.is_some());
+        assert!(loose.value.finish_reasons.is_some());
     }
 
     #[test]
-    fn response_invalid_json_has_no_finish_reasons() {
-        // Stage-1 JSON failure: empty `Loose` body has no id and no parts.
-        // Must not synthesize `finish_reasons: [Stop]`, otherwise downstream
-        // parse-status logic mistakes a failed parse for a partial.
+    fn response_invalid_json_materializes_message() {
         let loose = loose_chat_response(parse_response(b"not json"));
         assert!(!loose.is_ok());
-        assert!(loose.value.messages.is_none());
-        assert!(loose.value.finish_reasons.is_none());
+        assert!(loose.value.messages.is_some());
+        assert!(loose.value.finish_reasons.is_some());
     }
 
     #[test]

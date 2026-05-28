@@ -496,12 +496,6 @@ impl LooseParseFromBytes for OpenAIChatCompletionsStream {
             if event.data == "[DONE]" {
                 continue;
             }
-            // Some SSE bodies include keep-alive comments only; the
-            // tokenizer skips comment lines, so empty `data` here means a
-            // genuinely empty payload — skip it too.
-            if event.data.is_empty() {
-                continue;
-            }
             match serde_json::from_str::<OpenAIChatCompletionChunk>(&event.data) {
                 Ok(chunk) => chunks.push(chunk),
                 Err(e) => {

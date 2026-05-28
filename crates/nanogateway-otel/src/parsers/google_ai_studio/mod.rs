@@ -587,9 +587,6 @@ fn first_nonws_byte(bytes: &[u8]) -> Option<u8> {
 
 impl IntoGenAi<ResponseParts> for GeminiStreamAggregator {
     fn into_gen_ai(self, scope: &ParseErrorScope) -> ResponseParts {
-        if self.events.is_empty() {
-            return ResponseParts::default();
-        }
         let mut acc = StreamAcc::default();
         for partial in self.events {
             acc.merge(partial);
@@ -713,14 +710,10 @@ impl CandidateAcc {
 
     fn into_candidate(self, idx: i64) -> GeminiCandidate {
         let parts: Vec<GeminiPart> = self.parts.into_values().map(PartAcc::into_part).collect();
-        let content = if parts.is_empty() && self.role.is_none() {
-            None
-        } else {
-            Some(Fallible::Ok(GeminiContent {
-                role: wrap_ok(self.role),
-                parts: Fallible::Ok(parts),
-            }))
-        };
+        let content = Some(Fallible::Ok(GeminiContent {
+            role: wrap_ok(self.role),
+            parts: Fallible::Ok(parts),
+        }));
         GeminiCandidate {
             content,
             finish_reason: wrap_ok(self.finish_reason),

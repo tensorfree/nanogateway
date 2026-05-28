@@ -278,9 +278,6 @@ pub async fn gateway_handler(
     // need it to read `model`; URL-based schemas read `model` from the URL
     // but the body is still expected to be JSON so `dispatch_direct` and
     // OTel's request parser can rely on a non-optional `Value`.
-    if body.is_empty() {
-        return Err(NanogatewayError::EmptyRequestBody);
-    }
     let parsed_body: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|e| NanogatewayError::InvalidRequestBody(e.to_string()))?;
 

@@ -290,14 +290,6 @@ pub fn parse_response(bytes: &[u8]) -> Loose<ResponseParts> {
 pub fn parse_streaming_response(bytes: &[u8]) -> Loose<ResponseParts> {
     with_scope(|scope| {
         let (frames, decoder_err) = decode_all(bytes);
-        // Fully-empty input (zero bytes, zero frames, no decode error)
-        // is treated as "no response to map" — emitting a synthetic
-        // missing-stopReason error here would mischaracterize the
-        // upstream. Anything else (frames decoded OR decode error)
-        // goes through the aggregator + the non-streaming IntoGenAi.
-        if frames.is_empty() && decoder_err.is_none() {
-            return ResponseParts::default();
-        }
         let had_decoder_err = decoder_err.is_some();
         if let Some(e) = decoder_err {
             // Surface frame-decoding failures (CRC, truncation, ...)
@@ -620,20 +612,12 @@ fn aggregate_stream(frames: Vec<EventStreamFrame>) -> BedrockConverseResponse {
     let content_blocks: Vec<BedrockContentBlock> =
         blocks.into_values().map(materialize_block_acc).collect();
 
-    // Suppress an empty message envelope when nothing came through —
-    // the non-streaming IntoGenAi will yield `messages: None` and
-    // `finish_reasons` will fall back to the `has_stop_reason` path,
-    // which correctly produces an empty span for a fully-failed stream.
-    let output = if content_blocks.is_empty() && role.is_none() && stop_reason.is_none() {
-        None
-    } else {
-        Some(Fallible::Ok(BedrockConverseOutput {
-            message: Some(Fallible::Ok(BedrockMessage {
-                role: wrap_ok(role),
-                content: Some(Fallible::Ok(content_blocks)),
-            })),
-        }))
-    };
+    let output = Some(Fallible::Ok(BedrockConverseOutput {
+        message: Some(Fallible::Ok(BedrockMessage {
+            role: wrap_ok(role),
+            content: Some(Fallible::Ok(content_blocks)),
+        })),
+    }));
 
     BedrockConverseResponse {
         output,
@@ -2049,13 +2033,9 @@ mod tests {
     }
 
     #[test]
-    fn streaming_empty_input_yields_no_messages_no_error() {
-        // No frames at all. The aggregator should produce an empty
-        // response with no spurious errors — useful for not-yet-flushed
-        // streams that get cut off cleanly at byte zero.
+    fn streaming_empty_input_materializes_message() {
         let loose = loose_chat_response(parse_streaming_response(&[]));
-        assert!(loose.is_ok(), "errors: {:?}", loose.errors);
-        assert!(loose.value.messages.is_none());
+        assert!(loose.value.messages.is_some());
     }
 
     #[test]

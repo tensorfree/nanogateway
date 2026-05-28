@@ -364,18 +364,13 @@ pub async fn proxy_handler(
 
     // Parse the request body once, up front, so downstream consumers
     // (model extraction, OTel request-side parsing, etc.) share a single
-    // `serde_json::Value`. Empty bodies (e.g. GETs) yield `None`; a
-    // non-empty body that isn't valid JSON is a hard 400 — the gateway only
-    // proxies JSON LLM APIs, and we want the failure to surface here rather
-    // than as a confusing downstream error.
-    let parsed_body: Option<serde_json::Value> = if body.is_empty() {
-        None
-    } else {
-        match serde_json::from_slice(&body) {
-            Ok(v) => Some(v),
-            Err(_) => {
-                return Err(NanogatewayError::InvalidJsonBody);
-            }
+    // `serde_json::Value`. A body that isn't valid JSON is a hard 400 — the
+    // gateway only proxies JSON LLM APIs, and we want the failure to surface
+    // here rather than as a confusing downstream error.
+    let parsed_body: Option<serde_json::Value> = match serde_json::from_slice(&body) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            return Err(NanogatewayError::InvalidJsonBody);
         }
     };
 
