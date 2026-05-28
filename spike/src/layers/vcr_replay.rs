@@ -183,3 +183,10 @@ mod tests {
         assert!(err.to_string().contains("drift"));
     }
 }
+
+/// Self-registration (FINDING F18): the cache-read plugin owns its store wiring.
+pub fn register(r: &mut crate::layers::LayerRegistry) {
+    r.register("vcr-replay", |deps| {
+        Ok(std::sync::Arc::new(VcrReplayLayer { store: deps.fixture_store.clone() }) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+    });
+}

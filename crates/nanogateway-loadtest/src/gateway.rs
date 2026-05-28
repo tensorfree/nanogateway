@@ -91,16 +91,30 @@ impl Drop for GatewayHandle {
 pub async fn spawn(
     mock_addr: SocketAddr,
     reqwest_cert: reqwest::Certificate,
+    enable_special_routes: bool,
 ) -> Result<GatewayHandle, Error> {
+    // With `enable_special_routes = false`, the gateway forwards requests
+    // without parsing the OpenAI chat-completions body or running the
+    // response-tee pipeline. Provides an A/B against the
+    // special_routes-enabled config to isolate the cost of the tee +
+    // body-parse machinery (which runs unconditionally when configured,
+    // regardless of whether an OTel subscriber is installed).
+    let special_routes_block = if enable_special_routes {
+        r#"
+        special_routes = [
+            { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
+        ]
+        "#
+    } else {
+        ""
+    };
     let config_toml = format!(
         r#"
         [providers.mock]
         hostname = "127.0.0.1:{port}"
         use_tls = true
         otel_provider_name = "openai"
-        special_routes = [
-            {{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }},
-        ]
+        {special_routes_block}
         "#,
         port = mock_addr.port(),
     );

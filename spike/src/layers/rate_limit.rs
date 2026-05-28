@@ -139,3 +139,11 @@ mod tests {
         }
     }
 }
+
+/// Self-registration (FINDING F18): this plugin owns its own construction; the
+/// core never names it. Listed once in `layers::registry()`.
+pub fn register(r: &mut crate::layers::LayerRegistry) {
+    r.register("rate-limit", |_deps| {
+        Ok(std::sync::Arc::new(RateLimitLayer) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+    });
+}

@@ -101,3 +101,11 @@ impl Middleware for AuditMiddleware {
     }
 }
 
+
+/// Self-registration (FINDING F18): this plugin owns its own construction; the
+/// core never names it. Listed once in `layers::registry()`.
+pub fn register(r: &mut crate::layers::LayerRegistry) {
+    r.register("audit", |_deps| {
+        Ok(std::sync::Arc::new(AuditLayer) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+    });
+}

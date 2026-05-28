@@ -63,10 +63,15 @@ impl Composer {
     pub fn build(snapshot: &ConfigSnapshot, deps: &LayerDeps) -> Result<Self> {
         // Instantiate Layers from the config. In real code each Layer would
         // come from a plugin registry; the spike hardcodes them.
+        // Layers self-register (FINDING F18): no god-`match`. The registry is
+        // the dual of `providers::registry()`; the Composer just builds the
+        // enabled set by name. Construction logic lives WITH each plugin.
+        let layer_registry = layers::registry();
         let mut layer_objs: Vec<Arc<dyn Layer>> = Vec::new();
         for layer_name in &snapshot.enable {
-            let layer = layers::instantiate(layer_name.as_str(), deps)
-                .with_context(|| format!("unknown layer in config: {}", layer_name))?;
+            let layer = layer_registry
+                .build(layer_name, deps)
+                .with_context(|| format!("building layer '{}'", layer_name))?;
             layer_objs.push(layer);
         }
 

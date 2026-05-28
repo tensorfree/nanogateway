@@ -28,9 +28,13 @@ async fn main() {
         mock::MockConfig::new(tls_material.cert_pem.clone(), tls_material.key_pem.clone());
     mock_config.sleep = profile.mock_sleep;
     let mock_h = mock::spawn(mock_config).await.unwrap();
-    let gateway_h = gateway::spawn(mock_h.addr(), tls_material.reqwest_cert.clone())
-        .await
-        .unwrap();
+    let gateway_h = gateway::spawn(
+        mock_h.addr(),
+        tls_material.reqwest_cert.clone(),
+        profile.special_routes,
+    )
+    .await
+    .unwrap();
 
     println!("profile : {n}", n = profile.name);
     println!("          {d}", d = profile.description);

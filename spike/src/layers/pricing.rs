@@ -206,3 +206,12 @@ mod tests {
         assert_eq!(p["tenant_multiplier"].as_f64().unwrap(), 0.85);
     }
 }
+
+/// Self-registration (FINDING F18): the plugin reads its OWN config slice here;
+/// the core no longer knows pricing needs config.
+pub fn register(r: &mut crate::layers::LayerRegistry) {
+    r.register("pricing", |deps| {
+        let config: PricingConfig = deps.plugin_config("pricing")?.unwrap_or_default();
+        Ok(std::sync::Arc::new(PricingLayer::new(config)) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+    });
+}

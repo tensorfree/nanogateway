@@ -66,43 +66,68 @@ impl LayerDeps {
     }
 }
 
-/// Look up a Layer by name. New Layer = new arm here. Real plugin model would
-/// dynamic-discover; spike hardcodes the wiring.
-pub fn instantiate(name: &str, deps: &LayerDeps) -> Result<Arc<dyn Layer>> {
-    match name {
-        "auth-resolve" => Ok(Arc::new(auth_resolve::AuthResolveLayer)),
-        "scope-resolve" => Ok(Arc::new(scope_resolve::ScopeResolveLayer)),
-        "authorize" => Ok(Arc::new(authorize::AuthorizeLayer)),
-        "rate-limit" => Ok(Arc::new(rate_limit::RateLimitLayer)),
-        "routing" => Ok(Arc::new(routing::RoutingLayer)),
-        "translation" => Ok(Arc::new(translation::TranslationLayer)),
-        "dispatch-llm" => Ok(Arc::new(dispatch_llm::DispatchLlmLayer)),
-        "dispatch-mcp" => Ok(Arc::new(dispatch_mcp::DispatchMcpLayer)),
-        "extract-usage" => Ok(Arc::new(extract_usage::ExtractUsageLayer)),
-        "pricing" => {
-            let config: pricing::PricingConfig =
-                deps.plugin_config("pricing")?.unwrap_or_default();
-            Ok(Arc::new(pricing::PricingLayer::new(config)))
-        }
-        "audit" => Ok(Arc::new(audit::AuditLayer)),
-        "cross-session" => Ok(Arc::new(cross_session::CrossSessionLayer {
-            registry: deps.session_registry.clone(),
-        })),
-        "budget" => {
-            let config: budget::BudgetConfig = deps
-                .plugin_config("budget")?
-                .unwrap_or_default();
-            Ok(Arc::new(budget::BudgetLayer::new(
-                config,
-                deps.session_registry.clone(),
-            )))
-        }
-        "vcr-replay" => Ok(Arc::new(vcr_replay::VcrReplayLayer {
-            store: deps.fixture_store.clone(),
-        })),
-        "vcr-record" => Ok(Arc::new(vcr_record::VcrRecordLayer {
-            store: deps.fixture_store.clone(),
-        })),
-        _ => Err(anyhow!("unknown layer: {}", name)),
+/// How a Layer builds itself from runtime deps + its own config slice. A plugin
+/// owns this; the core never sees the construction logic. Non-capturing, so a
+/// plain `fn` — a layer module hands one to the registry in its `register()`.
+pub type LayerBuilder = fn(&LayerDeps) -> Result<Arc<dyn Layer>>;
+
+/// Name → builder. The dual of `providers::ProviderRegistry` (FINDING F18):
+/// adding a Layer is a new file + one `register` call in [`registry`] — never a
+/// `match` arm, never a core edit. Each Layer owns its own construction.
+#[derive(Default)]
+pub struct LayerRegistry {
+    builders: HashMap<LayerName, LayerBuilder>,
+}
+
+impl LayerRegistry {
+    pub fn new() -> Self {
+        Self::default()
     }
+
+    /// A Layer plugin registers itself under its name. Called from the module's
+    /// own `register()` — construction logic lives WITH the plugin, not here.
+    pub fn register(&mut self, name: &str, builder: LayerBuilder) {
+        self.builders.insert(LayerName::new(name), builder);
+    }
+
+    /// Build the Layer config enabled by name. Fails — by NAME, listing what IS
+    /// known — if config enables a Layer no plugin registered.
+    pub fn build(&self, name: &LayerName, deps: &LayerDeps) -> Result<Arc<dyn Layer>> {
+        let builder = self.builders.get(name).ok_or_else(|| {
+            let mut known: Vec<&str> = self.builders.keys().map(|k| k.as_str()).collect();
+            known.sort();
+            anyhow!(
+                "config enables unknown layer '{}' — no such Layer plugin is registered. \
+                 Known layers: {:?}",
+                name,
+                known
+            )
+        })?;
+        builder(deps)
+    }
+}
+
+/// The composition root — the ONE place listing which Layer plugins are linked
+/// in. Like `providers::registry()`, this is plugin-wiring, NOT core: the
+/// `pipeline/` core never changes when a Layer is added. Explicit (over
+/// `inventory` self-registration) on purpose — a security gateway's active
+/// plugin set should be auditable at a glance, in one readable list.
+pub fn registry() -> LayerRegistry {
+    let mut r = LayerRegistry::new();
+    auth_resolve::register(&mut r);
+    scope_resolve::register(&mut r);
+    authorize::register(&mut r);
+    rate_limit::register(&mut r);
+    routing::register(&mut r);
+    translation::register(&mut r);
+    dispatch_llm::register(&mut r);
+    dispatch_mcp::register(&mut r);
+    extract_usage::register(&mut r);
+    pricing::register(&mut r);
+    audit::register(&mut r);
+    cross_session::register(&mut r);
+    budget::register(&mut r);
+    vcr_replay::register(&mut r);
+    vcr_record::register(&mut r);
+    r
 }

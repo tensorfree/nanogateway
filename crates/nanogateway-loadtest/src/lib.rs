@@ -16,6 +16,7 @@
 //! See [`profiles`] for the catalog of named scenarios the bench drives.
 //! The entry point is `src/bin/bench.rs`.
 
+pub mod bare_proxy;
 pub mod gateway;
 pub mod hammer;
 pub mod mock;

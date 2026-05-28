@@ -183,6 +183,32 @@ So the customer's one change is **`base_url = https://gateway/v1/proxy/openai`**
 
 **Knock-on for F15/F16 (VCR mode).** Since the SDK path is fixed by the SDK, VCR record/replay can't be a distinct *route*. It must be per-call policy — a header / workspace / key setting — not a path. The opaque-policy mechanism (F15) stays; its *key* moves from path to call-policy. (Deferred until the ingress model is aligned.)
 
+## Purity audit — the three core seams that still enumerate plugins
+
+> Goal (the user's bar): **no core file names a plugin, and adding a plugin never edits a shared file.** The real nanogateway extends by editing a god `proxy_handler` + config structs; the spike already beats that with a Layer/Capability pipeline, but three seams still leak. These are the "10x" targets.
+
+## F18 — `layers::instantiate` is a god-match that names every plugin 🔴
+
+**The break.** `src/layers/mod.rs::instantiate(name, deps)` is a `match name { "auth-resolve" => …, "pricing" => { parse config … }, "vcr-replay" => …, … }`. **Adding any plugin edits this shared function**, and it embeds per-plugin construction/config logic. It is the exact analog of the provider problem already solved by `providers::registry()` — but unsolved for Layers.
+
+**The fix.** A `LayerRegistry` with self-registration: each layer module exposes `register(&mut LayerRegistry)` owning *its own* construction (including reading its config slice); a single composition root `layers::registry()` lists them. Adding a layer = a new file + one `register` line in the root — never a shared `match`, never core. (Explicit list over `inventory` magic, deliberately: a security gateway should make its active plugin set *auditable at a glance*.)
+
+## F19 — `LayerDeps` names specific plugins' state 🔴
+
+**The break.** `struct LayerDeps { fixture_store: Arc<dyn FixtureStore>, session_registry: SessionRegistry, plugins: … }`. `fixture_store` is the VCR/cache plugin's service; `session_registry` is cross-session/budget's. **The core dependency struct hardcodes specific plugins' services** — a new plugin needing shared state edits this struct.
+
+**The fix.** A typed **service registry** (a `TypeId`-keyed map): plugins register and fetch shared services by type. `LayerDeps` then carries only generic things (config + the service map). A new plugin's service is registered by the plugin, never added to a core struct.
+
+## F20 — the cross-middleware state types are closed enums naming plugin concepts 🔴 (deepest)
+
+**The break.** `ActionContext` has fields `usage`, `translation_verdict`, `authorization_decision`, `session`, `task` — all plugin-produced. `ContextUpdate` and `SourceKind` *enumerate each one*. A plugin that introduces a new piece of cross-middleware state must edit **three** core types (the context struct, the update enum, the source enum). This is the hardest seam.
+
+**The fix (the art).** A **typed context map**: `ctx.get::<T>()` / a `ContextUpdate::Set(Box<dyn Any>)`-style typed put, keyed by `TypeId`. `reads()` declares dependencies by type, and the framework verifies population by type. The core enumerates nothing; `Usage`, `TranslationVerdict`, etc. become types *owned by the plugins that produce them*. Domain-core types (Identity, Tenant, Target) may stay first-class; plugin-enrichment types move into the map.
+
+## F21 — plugin-provided Capability constants live in core `layer.rs` 🔴 (minor)
+
+`Capability::USAGE_EXTRACTED` (and peers) are defined on the core `Capability` type, but they're *provided by specific plugins* (extract-usage). `Capability` is a `&'static str` newtype, so a plugin can define its own const — the consts should live with the plugin that provides them, not in core.
+
 ## How to use this file
 
 - When the spike forces a concept to bend, add a finding here *before* fixing the code, so the doc-side change isn't lost.

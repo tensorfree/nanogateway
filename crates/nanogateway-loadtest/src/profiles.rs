@@ -30,6 +30,10 @@ pub struct Profile {
     /// unary JSON. SSE is the default mode for production LLM chat traffic
     /// so we want at least one streaming profile in the catalog.
     pub streaming: bool,
+    /// Configure the gateway with `special_routes = [openai_v1_chat_completions]`
+    /// so the response-tee + body-parse pipeline runs. Disable to A/B-test
+    /// how much overhead that pipeline contributes vs blind-proxy.
+    pub special_routes: bool,
     /// Measurement window per profile.
     pub duration: Duration,
     /// Warmup window per profile (samples discarded).
@@ -44,6 +48,7 @@ pub const FLOOR_OVERHEAD: Profile = Profile {
     think_time: None,
     mock_sleep: None,
     streaming: false,
+    special_routes: true,
     duration: Duration::from_secs(10),
     warmup: Duration::from_secs(2),
 };
@@ -56,6 +61,7 @@ pub const THROUGHPUT_CEILING: Profile = Profile {
     think_time: None,
     mock_sleep: None,
     streaming: false,
+    special_routes: true,
     duration: Duration::from_secs(10),
     warmup: Duration::from_secs(2),
 };
@@ -72,6 +78,24 @@ pub const BURST_5K: Profile = Profile {
     think_time: None,
     mock_sleep: Some(Duration::from_millis(500)),
     streaming: false,
+    special_routes: true,
+    duration: Duration::from_secs(15),
+    warmup: Duration::from_secs(3),
+};
+
+/// Same shape as [`BURST_5K`] but with `special_routes` disabled, so the
+/// gateway's response-tee + body-parse pipeline does NOT run. A/B-pair with
+/// `BURST_5K` to isolate how much of the burst-load overhead comes from
+/// the OTel-extraction pipeline (which currently runs even without an OTel
+/// subscriber installed, as long as the route is configured).
+pub const PASSTHROUGH_BURST_5K: Profile = Profile {
+    name: "passthrough_burst_5k",
+    description: "5K closed-loop, no think time, 500 ms upstream, no special_routes — blind-proxy A/B vs burst_5k.",
+    concurrency: 5_000,
+    think_time: None,
+    mock_sleep: Some(Duration::from_millis(500)),
+    streaming: false,
+    special_routes: false,
     duration: Duration::from_secs(15),
     warmup: Duration::from_secs(3),
 };
@@ -90,6 +114,7 @@ pub const STREAMING_USERS: Profile = Profile {
     think_time: Some(Duration::from_secs(1)),
     mock_sleep: Some(Duration::from_millis(500)),
     streaming: true,
+    special_routes: true,
     duration: Duration::from_secs(15),
     warmup: Duration::from_secs(3),
 };
@@ -103,6 +128,7 @@ pub const MANY_USERS_FEW_RPS: Profile = Profile {
     think_time: Some(Duration::from_secs(1)),
     mock_sleep: Some(Duration::from_millis(500)),
     streaming: false,
+    special_routes: true,
     duration: Duration::from_secs(15),
     warmup: Duration::from_secs(3),
 };
@@ -113,6 +139,7 @@ pub const ALL: &[&Profile] = &[
     &FLOOR_OVERHEAD,
     &THROUGHPUT_CEILING,
     &BURST_5K,
+    &PASSTHROUGH_BURST_5K,
     &STREAMING_USERS,
     &MANY_USERS_FEW_RPS,
 ];

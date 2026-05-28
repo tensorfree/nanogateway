@@ -321,6 +321,7 @@ pub async fn proxy_handler(
     // non-empty body that isn't valid JSON is a hard 400 — the gateway only
     // proxies JSON LLM APIs, and we want the failure to surface here rather
     // than as a confusing downstream error.
+    //
     let parsed_body: Option<serde_json::Value> = if body.is_empty() {
         None
     } else {

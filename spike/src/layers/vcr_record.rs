@@ -109,3 +109,10 @@ impl Middleware for VcrRecordMiddleware {
         }])
     }
 }
+
+/// Self-registration (FINDING F18): the cache-write plugin owns its store wiring.
+pub fn register(r: &mut crate::layers::LayerRegistry) {
+    r.register("vcr-record", |deps| {
+        Ok(std::sync::Arc::new(VcrRecordLayer { store: deps.fixture_store.clone() }) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+    });
+}

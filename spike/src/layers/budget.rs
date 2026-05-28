@@ -151,3 +151,11 @@ impl SessionRegistry {
             .collect()
     }
 }
+
+/// Self-registration (FINDING F18): owns its config parse + service wiring.
+pub fn register(r: &mut crate::layers::LayerRegistry) {
+    r.register("budget", |deps| {
+        let config: BudgetConfig = deps.plugin_config("budget")?.unwrap_or_default();
+        Ok(std::sync::Arc::new(BudgetLayer::new(config, deps.session_registry.clone())) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+    });
+}
