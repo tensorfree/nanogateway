@@ -18,8 +18,19 @@ use spike::layers::LayerDeps;
 use spike::pipeline::composer::Composer;
 use spike::pipeline::executor::{Executor, LiveExecutor};
 use spike::pipeline::pipeline::Pipeline;
+use spike::pipeline::services::Services;
 use spike::simulator::scenario::Scenario;
-use spike::vcr::store::{FixtureStore, MemoryFixtureStore};
+use spike::vcr::store::{FixtureStore, FixtureStoreHandle, MemoryFixtureStore};
+
+/// Build a `Services` registry with the shared infra a test needs — the same
+/// two services the real composition root provides (FINDING F19).
+fn test_services(registry: SessionRegistry) -> Services {
+    let store: Arc<dyn FixtureStore> = Arc::new(MemoryFixtureStore::default());
+    let mut services = Services::new();
+    services.insert(Arc::new(registry));
+    services.insert(Arc::new(FixtureStoreHandle(store)));
+    services
+}
 
 /// Parse the baseline `config.toml` snapshot.
 async fn baseline_snapshot() -> ConfigSnapshot {
@@ -32,10 +43,8 @@ async fn baseline_snapshot() -> ConfigSnapshot {
 async fn boot() -> (ConfigSnapshot, Composer, LayerDeps, SessionRegistry) {
     let snapshot = baseline_snapshot().await;
     let registry = SessionRegistry::default();
-    let fixture_store: Arc<dyn FixtureStore> = Arc::new(MemoryFixtureStore::default());
     let deps = LayerDeps {
-        fixture_store,
-        session_registry: registry.clone(),
+        services: test_services(registry.clone()),
         plugins: snapshot.plugins.clone(),
     };
     let composer = Composer::build(&snapshot, &deps).expect("composer builds");
@@ -61,10 +70,8 @@ async fn live_executor_applies_cancel_session() {
     // seeded registry, so the cross-session Layer and the executor share one.
     let delta = scenario.gateway.as_ref().expect("scenario 04 declares a gateway delta");
     let merged = baseline_snapshot().await.with_delta(delta);
-    let fixture_store: Arc<dyn FixtureStore> = Arc::new(MemoryFixtureStore::default());
     let deps = LayerDeps {
-        fixture_store,
-        session_registry: registry.clone(),
+        services: test_services(registry.clone()),
         plugins: merged.plugins.clone(),
     };
     let composer = Composer::build(&merged, &deps).unwrap();

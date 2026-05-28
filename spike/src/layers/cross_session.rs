@@ -115,7 +115,10 @@ impl Middleware for CrossSessionMiddleware {
 /// Self-registration (FINDING F18).
 pub fn register(r: &mut crate::layers::LayerRegistry) {
     r.register("cross-session", |deps| {
-        Ok(std::sync::Arc::new(CrossSessionLayer { registry: deps.session_registry.clone() }) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+        // Fetch the shared SessionRegistry by type (FINDING F19) — the core
+        // deps no longer name it.
+        let registry = deps.services.require::<SessionRegistry>()?;
+        Ok(std::sync::Arc::new(CrossSessionLayer { registry: (*registry).clone() }) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
     });
 }
 

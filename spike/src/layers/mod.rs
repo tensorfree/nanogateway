@@ -12,9 +12,7 @@ use serde::de::DeserializeOwned;
 
 use crate::domain::names::LayerName;
 use crate::pipeline::layer::Layer;
-use crate::vcr::store::FixtureStore;
-
-use crate::layers::cross_session::SessionRegistry;
+use crate::pipeline::services::Services;
 
 pub mod audit;
 pub mod auth_resolve;
@@ -39,14 +37,15 @@ pub mod vcr_replay;
 /// Per-plugin config lives in `plugins`; each Layer calls
 /// `deps.plugin_config::<MyLayerConfig>("my-layer")` to read its slice with
 /// type safety. Layers that don't need config ignore the field.
+/// Runtime dependencies a Layer may need — but the core names NONE of them
+/// (FINDING F19). Shared services (session registry, cassette store, …) live in
+/// the typed `services` registry; a plugin fetches what it needs by type. Only
+/// generic, plugin-agnostic things appear as fields here.
 #[derive(Clone)]
 pub struct LayerDeps {
-    pub fixture_store: Arc<dyn FixtureStore>,
-    /// Shared cross-call SessionRegistry. Multiple Layers participate
-    /// (`cross-session-cancel-on-tag` writes; `budget` reads + writes via
-    /// CancelSession). Lifting it to `LayerDeps` ensures all Layers see
-    /// the SAME registry — not separate per-Layer instances.
-    pub session_registry: SessionRegistry,
+    /// Type-keyed shared services. The composition root inserts the concrete
+    /// ones; plugins fetch via `deps.services.require::<T>()`.
+    pub services: Services,
     pub plugins: HashMap<LayerName, serde_yaml::Value>,
 }
 

@@ -34,8 +34,9 @@ use spike::config::provider::ConfigProvider;
 use spike::layers::cross_session::SessionRegistry;
 use spike::layers::LayerDeps;
 use spike::pipeline::composer::Composer;
+use spike::pipeline::services::Services;
 use spike::simulator::runner::ScenarioRunner;
-use spike::vcr::store::{FixtureStore, MemoryFixtureStore};
+use spike::vcr::store::{FixtureStore, FixtureStoreHandle, MemoryFixtureStore};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
@@ -47,10 +48,14 @@ async fn main() -> Result<()> {
     let mut events = provider.subscribe();
 
     // ── Runtime singletons: built ONCE, survive every config reload ───────
+    // The composition root constructs the concrete shared services and registers
+    // them by type (FINDING F19). Plugins fetch them via `deps.services`; the
+    // core deps struct names none of them.
     let session_registry = SessionRegistry::default();
-    // The cassette/cache store is shared infra — a singleton so a cache warmed
-    // under one config generation is still warm after a hot reload.
     let fixture_store: Arc<dyn FixtureStore> = Arc::new(MemoryFixtureStore::default());
+    let mut services = Services::new();
+    services.insert(Arc::new(session_registry)); // shared cross-call session state
+    services.insert(Arc::new(FixtureStoreHandle(fixture_store))); // cassette/cache store
 
     // ── The config-event loop ─────────────────────────────────────────────
     let mut generation = 0usize;
@@ -62,8 +67,7 @@ async fn main() -> Result<()> {
         // The cassette/cache store is shared infra (in-memory for the spike);
         // its backend is not a core-config concern — the core names no plugin.
         let deps = LayerDeps {
-            fixture_store: fixture_store.clone(),
-            session_registry: session_registry.clone(),
+            services: services.clone(),
             plugins: snapshot.plugins.clone(),
         };
 

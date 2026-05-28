@@ -197,7 +197,9 @@ So the customer's one change is **`base_url = https://gateway/v1/proxy/openai`**
 
 **The break.** `struct LayerDeps { fixture_store: Arc<dyn FixtureStore>, session_registry: SessionRegistry, plugins: … }`. `fixture_store` is the VCR/cache plugin's service; `session_registry` is cross-session/budget's. **The core dependency struct hardcodes specific plugins' services** — a new plugin needing shared state edits this struct.
 
-**The fix.** A typed **service registry** (a `TypeId`-keyed map): plugins register and fetch shared services by type. `LayerDeps` then carries only generic things (config + the service map). A new plugin's service is registered by the plugin, never added to a core struct.
+**The fix.** A typed **service registry** (a `TypeId`-keyed map): plugins register and fetch shared services by type. `LayerDeps` then carries only generic things (config + the service map). A new plugin's service is registered by the plugin, never added to a core struct. 🟢 (spike) — `LayerDeps { services, plugins }`; the composition root inserts `SessionRegistry` + `FixtureStoreHandle`; plugins fetch via `deps.services.require::<T>()`. Trait-object services ride behind a tiny concrete newtype since `dyn Trait` isn't `Any`.
+
+*Residual → F20:* `LiveExecutor` (core) still names `SessionRegistry` to apply `ImperativeAction::CancelSession`. That's the closed-action-enum + executor-knows-each-variant coupling — addressed under F20.
 
 ## F20 — the cross-middleware state types are closed enums naming plugin concepts 🔴 (deepest)
 

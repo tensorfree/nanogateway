@@ -156,7 +156,8 @@ impl SessionRegistry {
 pub fn register(r: &mut crate::layers::LayerRegistry) {
     r.register("budget", |deps| {
         let config: BudgetConfig = deps.plugin_config("budget")?.unwrap_or_default();
-        Ok(std::sync::Arc::new(BudgetLayer::new(config, deps.session_registry.clone())) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+        let registry = deps.services.require::<SessionRegistry>()?;
+        Ok(std::sync::Arc::new(BudgetLayer::new(config, (*registry).clone())) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
     });
 }
 

@@ -13,6 +13,7 @@ pub mod middleware;
 pub mod pipeline;
 pub mod policy;
 pub mod route_table;
+pub mod services;
 pub mod stage;
 
 #[cfg(test)]

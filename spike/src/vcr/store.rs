@@ -23,6 +23,12 @@ pub trait FixtureStore: Send + Sync {
     async fn get(&self, key: &CassetteKey) -> Result<Option<Cassette>>;
 }
 
+/// A concrete, `Any`-able handle to the shared cassette/cache store, so it can
+/// live in the typed `Services` registry (FINDING F19) — `dyn FixtureStore`
+/// isn't `Any`, but this newtype is. The VCR/cache plugins fetch it by type.
+#[derive(Clone)]
+pub struct FixtureStoreHandle(pub Arc<dyn FixtureStore>);
+
 /// In-memory store — for tests, ephemeral runs, default when no FS root is
 /// configured.
 #[derive(Default, Clone)]

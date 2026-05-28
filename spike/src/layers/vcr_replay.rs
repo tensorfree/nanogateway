@@ -187,7 +187,8 @@ mod tests {
 /// Self-registration (FINDING F18): the cache-read plugin owns its store wiring.
 pub fn register(r: &mut crate::layers::LayerRegistry) {
     r.register("vcr-replay", |deps| {
-        Ok(std::sync::Arc::new(VcrReplayLayer { store: deps.fixture_store.clone() }) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+        let store = deps.services.require::<crate::vcr::store::FixtureStoreHandle>()?;
+        Ok(std::sync::Arc::new(VcrReplayLayer { store: store.0.clone() }) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
     });
 }
 
