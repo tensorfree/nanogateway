@@ -62,15 +62,26 @@ use opentelemetry::Value;
 use opentelemetry::trace::SpanKind;
 use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::trace::{SpanData, SpanExporter};
+use secrecy::SecretString;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tensorzero_auth::key::TensorZeroApiKey;
+use tensorzero_auth::middleware::RequestApiKeyExtension;
+use tensorzero_auth::postgres::KeyInfo;
 use tensorzero_otel::{
     LogFormat, ObservabilityHandle, ObservabilitySettings, OtelEnabledRoutes, OtlpProtocol,
     RouterExt, TracerWrapper, default_response_error_extractor,
     setup_observability_with_exporter_override,
 };
 use tower_http::decompression::RequestDecompressionLayer;
+
+/// Synthetic caller identity attached to every request by
+/// [`inject_synthetic_auth`]. Pins the values the test asserts on the
+/// emitted CLIENT span — see the `key.*` expectations on each `Case`.
+const TEST_ORGANIZATION: &str = "test_org";
+const TEST_WORKSPACE: &str = "test_workspace";
+const TEST_PUBLIC_ID: &str = "testpubid001";
 
 /// `ObservabilitySettings` for the test. Mirrors the gateway binary's
 /// constants in `main.rs` so the same scope name / metric name / log
@@ -169,6 +180,7 @@ fn build_app(state: Arc<proxy::AppState>, tracer: Option<Arc<TracerWrapper>>) ->
     Router::new()
         .route("/v1/proxy/", any(proxy::proxy_handler))
         .route("/v1/proxy/{*path}", any(proxy::proxy_handler))
+        .layer(axum::middleware::from_fn(inject_synthetic_auth))
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
         .layer(RequestDecompressionLayer::new())
         .apply_top_level_otel_http_trace_layer(
@@ -177,6 +189,36 @@ fn build_app(state: Arc<proxy::AppState>, tracer: Option<Arc<TracerWrapper>>) ->
             default_response_error_extractor,
         )
         .with_state(state)
+}
+
+/// Stand-in for `tensorzero_auth::tensorzero_auth_middleware`: attaches a
+/// fixed `RequestApiKeyExtension` to every request so `proxy_handler` and
+/// `send_attempt` see a populated caller identity without needing a live
+/// Postgres pool. The fixed organization/workspace/public-id values are
+/// asserted on the emitted CLIENT span below — they pin the new `key.*`
+/// recording in `upstream.rs`.
+async fn inject_synthetic_auth(
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let api_key = TensorZeroApiKey {
+        public_id: TEST_PUBLIC_ID.to_owned(),
+        hashed_long_key: SecretString::from("test_hash"),
+    };
+    let key_info = KeyInfo {
+        public_id: TEST_PUBLIC_ID.to_owned(),
+        organization: TEST_ORGANIZATION.to_owned(),
+        workspace: TEST_WORKSPACE.to_owned(),
+        description: None,
+        created_at: chrono::Utc::now(),
+        disabled_at: None,
+        expires_at: None,
+    };
+    req.extensions_mut().insert(RequestApiKeyExtension {
+        api_key: Arc::new(api_key),
+        key_info,
+    });
+    next.run(req).await
 }
 
 /// Pull a string-typed attribute off a `SpanData.attributes` list. The
@@ -322,6 +364,9 @@ async fn test_in_process_no_span_leak_after_clean_shutdown() {
                     StrMatch::Contains("Hi from the canned mock."),
                 ),
                 ("gen_ai.response.finish_reasons", StrMatch::Contains("stop")),
+                ("key.organization", StrMatch::Eq(TEST_ORGANIZATION)),
+                ("key.workspace", StrMatch::Eq(TEST_WORKSPACE)),
+                ("key.public_id", StrMatch::Eq(TEST_PUBLIC_ID)),
             ],
             expected_int_attrs: &[
                 ("gen_ai.request.max_tokens", 64),
@@ -350,6 +395,9 @@ async fn test_in_process_no_span_leak_after_clean_shutdown() {
                     StrMatch::Contains("Hi from the canned mock."),
                 ),
                 ("gen_ai.response.finish_reasons", StrMatch::Contains("stop")),
+                ("key.organization", StrMatch::Eq(TEST_ORGANIZATION)),
+                ("key.workspace", StrMatch::Eq(TEST_WORKSPACE)),
+                ("key.public_id", StrMatch::Eq(TEST_PUBLIC_ID)),
             ],
             expected_int_attrs: &[
                 ("gen_ai.request.max_tokens", 64),
