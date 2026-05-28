@@ -46,6 +46,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 ///    | `gcp_vertex` | `gcp.vertex_ai` |
 ///    | `aws_bedrock` | `aws.bedrock` |
 ///    | `azure_openai` | `azure.ai.openai` |
+///    | `azure_oss` | `azure.ai.inference` |
 ///    | `mistral` | `mistral_ai` |
 ///
 /// 3. The TOML key itself.
@@ -56,6 +57,7 @@ pub fn provider_name_for<'a>(toml_key: &'a str, override_value: Option<&'a str>)
     match toml_key {
         "openai" => "openai",
         "anthropic" => "anthropic",
+        "azure_oss" => "azure.ai.inference",
         "google_ai_studio" => "gcp.gemini",
         "gcp_vertex" => "gcp.vertex_ai",
         "aws_bedrock" => "aws.bedrock",
@@ -195,6 +197,7 @@ mod tests {
         assert_eq!(provider_name_for("gcp_vertex", None), "gcp.vertex_ai");
         assert_eq!(provider_name_for("aws_bedrock", None), "aws.bedrock");
         assert_eq!(provider_name_for("azure_openai", None), "azure.ai.openai");
+        assert_eq!(provider_name_for("azure_oss", None), "azure.ai.inference");
         assert_eq!(provider_name_for("mistral", None), "mistral_ai");
     }
 

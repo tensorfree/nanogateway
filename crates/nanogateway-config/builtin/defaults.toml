@@ -85,3 +85,22 @@ credentials = [{ type = "bearer", source = "env::XAI_API_KEY" }]
 special_routes = [
     { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
 ]
+
+# `azure_oss` — OSS / serverless models deployed on Microsoft Foundry
+# (Llama, Mistral, Phi, Kimi, etc.). No builtin block because the
+# hostname is the user's per-resource Foundry domain
+# (`<resource-name>.services.ai.azure.com`); add a user-supplied
+# override in your own config:
+#
+#     [providers.azure_oss]
+#     hostname = "<resource-name>.services.ai.azure.com"
+#     credentials = [{ type = "header", source = "env::<YOUR_API_KEY_ENV>", header = "api-key" }]
+#     special_routes = [
+#         { type = "openai_v1_chat_completions", route = "/models/chat/completions" },
+#     ]
+#
+# Use the provider key `azure_oss` so OTel mapping resolves
+# `gen_ai.provider.name = "azure.ai.inference"`. Foundry's `/models`
+# surface uses the OpenAI Chat Completions wire format with `model`
+# selection in the request body, and requires a dated `api-version`
+# query parameter (e.g. `?api-version=2024-05-01-preview`).

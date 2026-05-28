@@ -2,6 +2,7 @@ mod anthropic;
 mod assertions;
 mod aws_bedrock;
 mod azure_openai;
+mod azure_oss;
 mod baseten;
 mod fireworks;
 mod gcp_vertex;

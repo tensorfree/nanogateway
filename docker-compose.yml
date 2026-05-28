@@ -32,6 +32,9 @@ services:
       AZURE_AI_FOUNDRY_HOSTNAME: ${AZURE_AI_FOUNDRY_HOSTNAME:-}
       AZURE_AI_FOUNDRY_DEPLOYMENT: ${AZURE_AI_FOUNDRY_DEPLOYMENT:-}
       AZURE_AI_FOUNDRY_API_VERSION: ${AZURE_AI_FOUNDRY_API_VERSION:-}
+      # Per-resource api-key for the `t0-dev-eastus2-resource` Foundry
+      # resource that hosts the Kimi-K2.5 OSS deployment.
+      AZURE_EAST2_API_KEY: ${AZURE_EAST2_API_KEY:-}
       # When set, the gateway's reqwest client routes outbound provider calls
       # through the MITM cache (gated by the `e2e_tests` feature, which is on
       # for nextest archive builds). Default empty so `docker compose
