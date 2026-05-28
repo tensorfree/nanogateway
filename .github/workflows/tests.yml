@@ -88,10 +88,10 @@ jobs:
       AZURE_AI_FOUNDRY_API_KEY: ${{ secrets.AZURE_AI_FOUNDRY_API_KEY }}
       AZURE_AI_FOUNDRY_HOSTNAME: ${{ vars.AZURE_AI_FOUNDRY_HOSTNAME }}
       AZURE_AI_FOUNDRY_DEPLOYMENT: ${{ vars.AZURE_AI_FOUNDRY_DEPLOYMENT }}
-      # Separate Foundry resource (`t0-dev-eastus2-resource`) for the
-      # Kimi-K2.5 OSS deployment; gets its own per-resource api-key
-      # rather than reusing AZURE_AI_FOUNDRY_API_KEY above (which belongs
-      # to the `t0-azure-openai-east` resource).
+      # Separate Foundry resource (`t0-dev-eastus2-resource`) hosting the
+      # Anthropic Claude and Kimi-K2.5 OSS deployments; gets its own
+      # per-resource api-key rather than reusing AZURE_AI_FOUNDRY_API_KEY
+      # above (which belongs to the `t0-azure-openai-east` resource).
       AZURE_EAST2_API_KEY: ${{ secrets.AZURE_EAST2_API_KEY }}
       # Host path to the GCP service-account JSON; mounted into the test container.
       # Project ID is extracted from the JSON below into GOOGLE_CLOUD_PROJECT.

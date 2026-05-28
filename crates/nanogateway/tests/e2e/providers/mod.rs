@@ -1,6 +1,7 @@
 mod anthropic;
 mod assertions;
 mod aws_bedrock;
+mod azure_anthropic;
 mod azure_openai;
 mod azure_oss;
 mod baseten;

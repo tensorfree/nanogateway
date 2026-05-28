@@ -1492,6 +1492,167 @@ async fn test_otel_exact_match_azure_oss_chat() {
     .await;
 }
 
+/// Azure Anthropic (Microsoft Foundry) Messages — native Anthropic wire
+/// format served from Foundry's `/anthropic/v1/messages` surface, behind
+/// an `x-api-key` header. Targets the `t0-dev-eastus2-resource` Foundry
+/// resource where Claude is deployed alongside Kimi-K2.5 (see
+/// `azure_oss`); both providers share the same per-resource
+/// `AZURE_EAST2_API_KEY`, distinct from the `t0-azure-openai-east`
+/// resource that hosts the Azure OpenAI deployment.
+///
+/// Currently `#[ignore]`d — the expected span tree below is a placeholder
+/// that has to be replaced with a real capture from running this test
+/// against the live Foundry Claude deployment. Run with
+/// `cargo nextest run -E 'test(test_otel_exact_match_azure_anthropic_messages)' --run-ignored only`,
+/// paste the actual tree the comparator dumps into `expected` below, then
+/// drop the `#[ignore]`. Mirrors the bootstrapping pattern for the
+/// `azure_openai_chat` test below.
+#[tokio::test]
+async fn test_otel_exact_match_azure_anthropic_messages() {
+    fn required_env(name: &str) -> String {
+        let val = std::env::var(name).unwrap_or_else(|_| {
+            panic!("{name} must be set for the Azure Anthropic otel exact-match test")
+        });
+        assert!(
+            !val.is_empty(),
+            "{name} must be non-empty for the Azure Anthropic otel exact-match test",
+        );
+        val
+    }
+    let _api_key = required_env("AZURE_EAST2_API_KEY");
+
+    // Foundry resource + model id. Hardcoded rather than env-driven
+    // because they're part of the test's deployment contract — the
+    // Anthropic deployment lives only on this resource, so the test
+    // isn't meant to work across tenants (unlike `azure_openai`, where
+    // the resource/deployment names are per-tenant).
+    const HOSTNAME: &str = "t0-dev-eastus2-resource.services.ai.azure.com";
+    const MODEL: &str = "claude-haiku-4-5";
+
+    let config = format!(
+        r#"
+        [providers.azure_anthropic]
+        hostname = "{HOSTNAME}"
+        credentials = [{{ type = "header", header = "x-api-key", source = "env::AZURE_EAST2_API_KEY" }}]
+        special_routes = [
+            {{ type = "anthropic_v1_messages", route = "/anthropic/v1/messages" }},
+        ]
+    "#
+    );
+
+    // Captured against the live Foundry `t0-dev-eastus2-resource` Claude
+    // deployment; the response is stable across reruns because the
+    // provider-proxy caches it (4-token reply to "Please respond with
+    // only the word 'Hello'.").
+    //
+    // `__HOSTNAME__` / `__MODEL__` are interpolated from the consts
+    // above so a hostname or model-id repoint only requires updating
+    // them once. `gen_ai.response.model` (the underlying snapshot
+    // Foundry returns) stays pinned to the specific Anthropic snapshot
+    // — change here if Foundry starts serving a newer claude-haiku-4-5
+    // snapshot.
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.name": "nanogateway-otel-e2e",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.32.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/azure_anthropic",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "<REDACTED>",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "tensorzero_otel",
+                "http.request.method": "POST",
+                "http.response.status_code": 200,
+                "http.route": "/v1/proxy/azure_anthropic",
+                "idle_ns": "<REDACTED>",
+                "level": "INFO",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/azure_anthropic/anthropic/v1/messages",
+                "url.scheme": "",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "<REDACTED>",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "azure.ai.inference",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "__MODEL__",
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "claude-haiku-4-5-20251001",
+                    "gen_ai.usage.cache_creation.input_tokens": 0,
+                    "gen_ai.usage.cache_read.input_tokens": 0,
+                    "gen_ai.usage.input_tokens": 17,
+                    "gen_ai.usage.output_tokens": 4,
+                    "http.request.method": "POST",
+                    "http.response.status_code": "200",
+                    "idle_ns": "<REDACTED>",
+                    "level": "INFO",
+                    "server.address": "__HOSTNAME__",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#
+    .replace("__HOSTNAME__", HOSTNAME)
+    .replace("__MODEL__", MODEL);
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
+        client_module: "azure_anthropic_messages_simple",
+        required_env_vars: &["AZURE_EAST2_API_KEY"],
+        optional_env_vars: &[],
+        // The Anthropic SDK appends `/v1/messages` to its `base_url`, so
+        // anchor the subpath at the provider's `/anthropic` root under
+        // `/v1/proxy/`.
+        gateway_subpath: "/v1/proxy/azure_anthropic/anthropic",
+        client_extra_env: &[],
+        extra_masked_attributes: &[],
+        config_toml: Some(&config),
+        expected: &expected,
+    })
+    .await;
+}
+
 /// Azure OpenAI Chat Completions — same wire format as OpenAI but the
 /// resource hostname / deployment name vary per tenant, so the test reads
 /// them from the environment and synthesizes a config rather than relying

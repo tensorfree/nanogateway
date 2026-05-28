@@ -47,6 +47,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 ///    | `aws_bedrock` | `aws.bedrock` |
 ///    | `azure_openai` | `azure.ai.openai` |
 ///    | `azure_oss` | `azure.ai.inference` |
+///    | `azure_anthropic` | `azure.ai.inference` |
 ///    | `mistral` | `mistral_ai` |
 ///
 /// 3. The TOML key itself.
@@ -58,6 +59,14 @@ pub fn provider_name_for<'a>(toml_key: &'a str, override_value: Option<&'a str>)
         "openai" => "openai",
         "anthropic" => "anthropic",
         "azure_oss" => "azure.ai.inference",
+        // Anthropic Claude on Microsoft Foundry surfaces under the
+        // partner-models program (deployed alongside Llama / Mistral /
+        // Phi etc.); the OpenTelemetry GenAI semconv groups the whole
+        // Foundry catalog under `azure.ai.inference` — `azure.ai.openai`
+        // is reserved for Azure OpenAI Service specifically. Downstream
+        // consumers differentiate Anthropic-via-Foundry from
+        // OSS-via-Foundry through `gen_ai.request.model`.
+        "azure_anthropic" => "azure.ai.inference",
         "google_ai_studio" => "gcp.gemini",
         "gcp_vertex" => "gcp.vertex_ai",
         "aws_bedrock" => "aws.bedrock",
@@ -198,6 +207,10 @@ mod tests {
         assert_eq!(provider_name_for("aws_bedrock", None), "aws.bedrock");
         assert_eq!(provider_name_for("azure_openai", None), "azure.ai.openai");
         assert_eq!(provider_name_for("azure_oss", None), "azure.ai.inference");
+        assert_eq!(
+            provider_name_for("azure_anthropic", None),
+            "azure.ai.inference"
+        );
         assert_eq!(provider_name_for("mistral", None), "mistral_ai");
     }
 

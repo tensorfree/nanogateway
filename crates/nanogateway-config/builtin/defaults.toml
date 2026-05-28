@@ -86,6 +86,23 @@ special_routes = [
     { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
 ]
 
+# `azure_anthropic` — Anthropic Claude on Microsoft Foundry. No builtin
+# block because the hostname is the user's per-resource Foundry domain
+# (`<resource-name>.services.ai.azure.com`); add a user-supplied
+# override in your own config:
+#
+#     [providers.azure_anthropic]
+#     hostname = "<resource-name>.services.ai.azure.com"
+#     credentials = [{ type = "header", source = "env::<YOUR_API_KEY_ENV>", header = "x-api-key" }]
+#     special_routes = [
+#         { type = "anthropic_v1_messages", route = "/anthropic/v1/messages" },
+#     ]
+#
+# Use the provider key `azure_anthropic` so OTel mapping resolves
+# `gen_ai.provider.name = "azure.ai.inference"`. Requests use the
+# native Anthropic Messages wire format (same body shape as direct
+# Anthropic).
+
 # `azure_oss` — OSS / serverless models deployed on Microsoft Foundry
 # (Llama, Mistral, Phi, Kimi, etc.). No builtin block because the
 # hostname is the user's per-resource Foundry domain
