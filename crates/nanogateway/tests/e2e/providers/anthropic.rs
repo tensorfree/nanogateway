@@ -464,3 +464,97 @@ async fn test_anthropic_langchain_matrix_typescript_dynamic() {
     ))
     .await;
 }
+
+// =============================================================================
+// Claude Agent SDK matrix cells
+// =============================================================================
+//
+// Drive the `claude_agent_messages_simple` Python and TypeScript
+// smokes through the shared matrix helper. The Claude Agent SDK is a
+// control plane that spawns the Claude Code CLI as a subprocess and
+// communicates with it via JSON over stdin/stdout —
+// `ANTHROPIC_BASE_URL` and the disable-* CLI env vars are forwarded to
+// the subprocess via the SDK's `env` option so the CLI routes its API
+// calls through the gateway.
+//
+// Only the `builtin` cells are wired. Two other lanes are intentionally
+// not registered:
+//
+// - `gateway-auth`: omitted because Claude Code authenticates upstream
+//   via `x-api-key` (its native scheme), but the gateway's
+//   `auth.required = true` mode validates `Authorization: Bearer`
+//   headers specifically.
+// - `dynamic`: omitted because the Claude Code CLI is opaque to the
+//   test harness — there is no supported way to inject the
+//   `nanogateway-dynamic-anthropic_api_key` header into the requests
+//   the CLI makes.
+
+fn claude_agent_sdk_cell(
+    language: Language,
+    auth_mode: AuthMode,
+    stream: bool,
+) -> SdkCell<'static> {
+    SdkCell {
+        language,
+        client_module: "claude_agent_messages_simple",
+        gateway_subpath: "/v1/proxy/anthropic",
+        auth_mode,
+        stream,
+        required_env_vars: &["ANTHROPIC_API_KEY"],
+        optional_env_vars: &[],
+        // Override the smoke's `Hello`-only default prompt so the response
+        // contains the `assert_substring` below.
+        client_extra_env: &[(
+            "NANOGATEWAY_PROMPT",
+            "What is the capital of Japan? Reply in one word.",
+        )],
+        // Claude Agent SDK spawns the Claude Code CLI; the CLI sends
+        // `x-api-key` natively and there's no SDK knob to inject a
+        // `nanogateway-dynamic-*` header. Dynamic isn't exercised by
+        // this cell — the registered tests are `builtin` /
+        // `builtin+stream` only.
+        dynamic_credential_env: None,
+        dynamic_filter_envs: &[],
+        assert_substring: "Tokyo",
+    }
+}
+
+#[tokio::test]
+async fn test_claude_agent_sdk_matrix_python_builtin() {
+    run_sdk_cell(claude_agent_sdk_cell(
+        Language::Python,
+        AuthMode::Builtin,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_claude_agent_sdk_matrix_python_builtin_stream() {
+    run_sdk_cell(claude_agent_sdk_cell(
+        Language::Python,
+        AuthMode::Builtin,
+        true,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_claude_agent_sdk_matrix_typescript_builtin() {
+    run_sdk_cell(claude_agent_sdk_cell(
+        Language::TypeScript,
+        AuthMode::Builtin,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_claude_agent_sdk_matrix_typescript_builtin_stream() {
+    run_sdk_cell(claude_agent_sdk_cell(
+        Language::TypeScript,
+        AuthMode::Builtin,
+        true,
+    ))
+    .await;
+}
