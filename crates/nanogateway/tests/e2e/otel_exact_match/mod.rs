@@ -3112,6 +3112,165 @@ async fn test_otel_exact_match_xai_chat() {
     .await;
 }
 
+/// vLLM Chat Completions — pins the OTel span tree for the
+/// TensorZero-hosted vLLM Qwen3 deployment on Modal. Wire format is
+/// OpenAI Chat Completions, so the parser dispatch reuses
+/// `openai_chat::parse_response`; this test guards the
+/// `vllm` → fallthrough OTel attribute mapping against regressions
+/// (no built-in `provider_name_for` entry, so `gen_ai.provider.name`
+/// resolves to the bare TOML key `"vllm"`).
+///
+/// The `expected` span tree below is a placeholder, so this test will
+/// fail its first CI run on real infra. That's intentional: the
+/// comparator dumps the actual tree on mismatch, so we capture it from
+/// the CI logs (or the provider proxy cache) and paste it into
+/// `expected`. Mirrors the bootstrapping pattern we used for the
+/// `azure_oss_chat` / `azure_anthropic_messages` Python smoke tests.
+#[tokio::test]
+async fn test_otel_exact_match_vllm_chat() {
+    fn required_env(name: &str) -> String {
+        let val = std::env::var(name)
+            .unwrap_or_else(|_| panic!("{name} must be set for the vLLM otel exact-match test"));
+        assert!(
+            !val.is_empty(),
+            "{name} must be non-empty for the vLLM otel exact-match test",
+        );
+        val
+    }
+    let _api_key = required_env("VLLM_API_KEY");
+    let _modal_key = required_env("MODAL_KEY");
+    let _modal_secret = required_env("MODAL_SECRET");
+
+    // Modal-hosted TensorZero vLLM deployment + Qwen3 model id.
+    // Hardcoded because they're part of the test's deployment contract
+    // (matching `providers/vllm.rs` and `configs/proxy-vllm.toml`); the
+    // `vllm` provider is intentionally not a builtin to avoid the
+    // collision risk with self-hosted user `[providers.vllm]` configs.
+    const HOSTNAME: &str = "tensorzero--vllm-qwen3-inference-vllm-inference.modal.run";
+    const MODEL: &str = "Qwen/Qwen3-1.7B";
+
+    let config = format!(
+        r#"
+        [providers.vllm]
+        hostname = "{HOSTNAME}"
+        credentials = [
+            {{ type = "bearer", source = "env::VLLM_API_KEY" }},
+            {{ type = "header", header = "Modal-Key", source = "env::MODAL_KEY" }},
+            {{ type = "header", header = "Modal-Secret", source = "env::MODAL_SECRET" }},
+        ]
+        special_routes = [
+            {{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }},
+        ]
+    "#
+    );
+
+    // Captured against the live Modal vLLM Qwen3 deployment; stable
+    // across reruns via the provider-proxy cache (`temperature = 0`).
+    // `__HOSTNAME__` / `__MODEL__` are interpolated from the consts
+    // above. `gen_ai.provider.name` is the bare `vllm` TOML key (no
+    // builtin `provider_name_for` mapping) — pinning it guards the
+    // fallthrough path.
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.name": "nanogateway-otel-e2e",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.32.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/vllm",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "<REDACTED>",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "tensorzero_otel",
+                "http.request.method": "POST",
+                "http.response.status_code": 200,
+                "http.route": "/v1/proxy/vllm",
+                "idle_ns": "<REDACTED>",
+                "level": "INFO",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/vllm/v1/chat/completions",
+                "url.scheme": "",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "<REDACTED>",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello from the exact-match test.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello! I'm ready to help you with your questions. How can I assist you today?\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "vllm",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "__MODEL__",
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "__MODEL__",
+                    "gen_ai.usage.input_tokens": 19,
+                    "gen_ai.usage.output_tokens": 20,
+                    "http.request.method": "POST",
+                    "http.response.status_code": "200",
+                    "idle_ns": "<REDACTED>",
+                    "level": "INFO",
+                    "server.address": "__HOSTNAME__",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#
+    .replace("__HOSTNAME__", HOSTNAME)
+    .replace("__MODEL__", MODEL);
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
+        client_module: "vllm_chat_simple",
+        required_env_vars: &["VLLM_API_KEY", "MODAL_KEY", "MODAL_SECRET"],
+        optional_env_vars: &[],
+        // The OpenAI SDK appends `/chat/completions` to its `base_url`,
+        // so anchor the subpath at the provider's `/v1` root under
+        // `/v1/proxy/`.
+        gateway_subpath: "/v1/proxy/vllm/v1",
+        client_extra_env: &[],
+        extra_masked_attributes: &[],
+        config_toml: Some(&config),
+        expected: &expected,
+    })
+    .await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

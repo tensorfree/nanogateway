@@ -12,4 +12,5 @@ mod mistral;
 mod openai;
 mod openrouter;
 mod together;
+mod vllm;
 mod xai;
