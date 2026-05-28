@@ -1337,13 +1337,13 @@ async fn test_otel_exact_match_anthropic_messages() {
 /// `AZURE_EAST2_API_KEY`, distinct from the `t0-azure-openai-east`
 /// resource that hosts the Azure OpenAI deployment above.
 ///
-/// Currently `#[ignore]`d — the expected span tree below is a placeholder
-/// that has to be replaced with a real capture from running this test
-/// against the live Foundry deployment. Run with
-/// `cargo nextest run -E 'test(test_otel_exact_match_azure_oss)' --run-ignored only`,
-/// paste the actual tree the comparator dumps into `expected` below, then
-/// drop the `#[ignore]`. Mirrors the bootstrapping pattern for the
-/// `azure_openai_chat` test below.
+/// The expected span tree below was captured against the live Foundry
+/// deployment. `output_tokens` is masked (see `extra_masked_attributes`):
+/// Kimi-K2.5 is a reasoning model whose hidden reasoning tokens make
+/// `completion_tokens` vary run-to-run, and this request hits a live
+/// upstream call whenever the provider-proxy cache doesn't already hold
+/// it (see the note at `extra_masked_attributes` for why it often
+/// didn't).
 #[tokio::test]
 async fn test_otel_exact_match_azure_oss_chat() {
     fn required_env(name: &str) -> String {
@@ -1379,9 +1379,11 @@ async fn test_otel_exact_match_azure_oss_chat() {
     );
 
     // Captured against the live Foundry `t0-dev-eastus2-resource`
-    // Kimi-K2.5 deployment; the response is stable across reruns
-    // because the provider-proxy caches it (Kimi is a reasoning model,
-    // so output_tokens accounts for the reasoning + visible "Hello").
+    // Kimi-K2.5 deployment. When the provider-proxy cache holds this
+    // request the recorded response replays verbatim; on a cache miss
+    // the call goes live and `output_tokens` varies (Kimi folds hidden
+    // reasoning tokens into `completion_tokens`), which is why that
+    // field is masked below.
     //
     // `__HOSTNAME__` / `__MODEL__` are interpolated from the consts
     // above so a hostname or model-id repoint only requires updating
@@ -1449,9 +1451,9 @@ async fn test_otel_exact_match_azure_oss_chat() {
                     "gen_ai.response.finish_reasons": "[\"stop\"]",
                     "gen_ai.response.id": "<REDACTED>",
                     "gen_ai.response.model": "__MODEL__",
-                    "gen_ai.usage.cache_read.input_tokens": 2,
+                    "gen_ai.usage.cache_read.input_tokens": "<REDACTED>",
                     "gen_ai.usage.input_tokens": 17,
-                    "gen_ai.usage.output_tokens": 94,
+                    "gen_ai.usage.output_tokens": "<REDACTED>",
                     "http.request.method": "POST",
                     "http.response.status_code": "200",
                     "idle_ns": "<REDACTED>",
@@ -1485,7 +1487,29 @@ async fn test_otel_exact_match_azure_oss_chat() {
         // `/v1/proxy/azure_oss` provider root.
         gateway_subpath: "/v1/proxy/azure_oss",
         client_extra_env: &[],
-        extra_masked_attributes: &[],
+        // This request was never seeded into the provider-proxy cache, so
+        // every CI run goes live (CI logs show `Cache miss ... file_mtime
+        // =None` for this request hash): cache uploads run only on
+        // merge_group/daily jobs and only on `success()`, so the flaky
+        // assertion failed the very runs that would have recorded it — a
+        // self-perpetuating miss. Two usage fields are therefore
+        // nondeterministic across those live calls and are masked:
+        //   - `output_tokens`: Kimi-K2.5 is a reasoning model, so
+        //     `completion_tokens` fold in a variable number of hidden
+        //     reasoning tokens (observed 94 vs 108) even at
+        //     `temperature = 0`.
+        //   - `cache_read.input_tokens`: reflects Foundry's server-side
+        //     prompt-cache warmth, which varies run-to-run (observed 2 vs
+        //     15) independent of our request.
+        // Masking them lets the merge_group/daily run reach `success()` and
+        // seed the cache, and keeps the always-live daily refresh
+        // (`use_provider_proxy_cache: false`) green. `input_tokens` (fixed
+        // prompt) and the visible "Hello" output stay asserted exactly.
+        // Mirrors the `openai_audio` exact-match test.
+        extra_masked_attributes: &[
+            "gen_ai.usage.output_tokens",
+            "gen_ai.usage.cache_read.input_tokens",
+        ],
         config_toml: Some(&config),
         expected: &expected,
     })
@@ -1500,13 +1524,8 @@ async fn test_otel_exact_match_azure_oss_chat() {
 /// `AZURE_EAST2_API_KEY`, distinct from the `t0-azure-openai-east`
 /// resource that hosts the Azure OpenAI deployment.
 ///
-/// Currently `#[ignore]`d — the expected span tree below is a placeholder
-/// that has to be replaced with a real capture from running this test
-/// against the live Foundry Claude deployment. Run with
-/// `cargo nextest run -E 'test(test_otel_exact_match_azure_anthropic_messages)' --run-ignored only`,
-/// paste the actual tree the comparator dumps into `expected` below, then
-/// drop the `#[ignore]`. Mirrors the bootstrapping pattern for the
-/// `azure_openai_chat` test below.
+/// The expected span tree below was captured against the live Foundry
+/// Claude deployment and is pinned by the provider-proxy cache.
 #[tokio::test]
 async fn test_otel_exact_match_azure_anthropic_messages() {
     fn required_env(name: &str) -> String {
