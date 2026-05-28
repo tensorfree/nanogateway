@@ -247,6 +247,56 @@ async fn hot_reload_swaps_composition_arc() {
     let _ = tokio::fs::remove_file(&tmp).await;
 }
 
+// ── F20: two non-core plugins share a typed value via Extensions ────────────
+
+#[tokio::test]
+async fn extension_shared_across_plugins_and_validated() {
+    use spike::config::provider::ConfigSnapshot;
+    use spike::domain::names::{CallId, LayerName, TagKey, TagValue};
+    use spike::pipeline::context::ActionContext;
+    use spike::pipeline::executor::RecordingExecutor;
+    use spike::providers::ProviderKey;
+
+    let deps = LayerDeps {
+        services: test_services(SessionRegistry::default()),
+        plugins: Default::default(),
+    };
+    let route = RoutePath::new("/v1/proxy/anthropic/v1/messages");
+
+    // (1) risk-score (producer) puts a non-canonical `RiskScore` in the typed
+    // Extensions map; risk-gate (consumer) reads it BY TYPE and denies. Neither
+    // value nor handoff touches any core type.
+    let snap = ConfigSnapshot {
+        enable: vec![LayerName::new("risk-score"), LayerName::new("risk-gate")],
+        providers: vec![ProviderKey("anthropic".into())],
+        ..Default::default()
+    };
+    let composer = Composer::build(&snap, &deps).expect("both plugins → valid config");
+    let mut ctx = ActionContext::new(CallId::new("risk-call"), route.clone());
+    ctx.tags.insert(TagKey::new("risk-signal"), TagValue::new("high"));
+    let outcome = Pipeline::new(composer)
+        .run(&mut ctx, &RecordingExecutor::new())
+        .await
+        .unwrap();
+    assert_eq!(outcome.status, 403, "risk-gate denied on the producer's RiskScore");
+
+    // (2) Config validation: enable the consumer WITHOUT the producer → the
+    // boot-time capability check rejects it, naming the missing capability.
+    let broken = ConfigSnapshot {
+        enable: vec![LayerName::new("risk-gate")],
+        providers: vec![ProviderKey("anthropic".into())],
+        ..Default::default()
+    };
+    let err = match Composer::build(&broken, &deps) {
+        Ok(_) => panic!("config validation must reject risk-gate without risk-score"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("risk-scored"),
+        "config validation must name the unproduced capability, got: {err}"
+    );
+}
+
 // ── Priority override reorders independent layers, but the DAG dominates ────
 
 #[tokio::test]

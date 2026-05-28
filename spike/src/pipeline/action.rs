@@ -20,6 +20,8 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::collections::HashMap;
 
+use std::sync::Arc;
+
 use crate::domain::auth::{Identity, IdentityId, Workspace};
 use crate::domain::names::{
     AnnotationKey, CallId, DimensionKey, DimensionValue, PolicyName, Reason,
@@ -27,6 +29,7 @@ use crate::domain::names::{
 use crate::domain::targets::{DeploymentId, Target, TranslationVerdict};
 use crate::domain::unified::{UnifiedCall, UnifiedResponse};
 use crate::domain::work::{Session, SessionId, Task};
+use crate::pipeline::context::ContextValue;
 use crate::pipeline::policy::AuthorizationDecision;
 
 /// Per-Action provenance: who authorized this Action to fire. Without this
@@ -113,6 +116,22 @@ pub enum ContextUpdate {
     Usage(crate::domain::cost::Usage),
     /// Free-form annotations from Annotation Policies (pricing, tagging, etc.).
     Annotation { key: AnnotationKey, value: serde_json::Value },
+    /// Set a **typed, non-core plugin value** in the context's Extensions map
+    /// (FINDING F20). The core enumerates none of these — any plugin defines its
+    /// own type, produces it here, and another reads it by type. Serialized for
+    /// audit as `{ kind, value }` via the value's own JSON projection.
+    Extension(#[serde(serialize_with = "serialize_extension")] Arc<dyn ContextValue>),
+}
+
+fn serialize_extension<S>(value: &Arc<dyn ContextValue>, s: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeMap;
+    let mut m = s.serialize_map(Some(2))?;
+    m.serialize_entry("kind", value.kind())?;
+    m.serialize_entry("value", &value.to_json())?;
+    m.end()
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -9,7 +9,9 @@
 //! Middlewares read this read-only. The Executor applies `ContextUpdate`
 //! Actions between Middleware invocations.
 
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::domain::auth::{DelegationChain, Identity, IdentityId, Tenant, Workspace, WorkspaceId};
 use crate::domain::cost::Tags;
@@ -22,6 +24,13 @@ use crate::pipeline::policy::AuthorizationDecision;
 /// Identifies which Source kinds a Middleware reads — declared as Capability
 /// requires. The Composer verifies a Source is populated (by an earlier
 /// Middleware's ContextUpdate Action) before invoking the reader.
+///
+/// These are the **gateway's core domain primitives** — the strong, typed
+/// foundation every call shares (Identity, Usage, Target, …). They are
+/// deliberately first-class, NOT loose map entries: making `Usage` or an IP an
+/// arbitrary field would be absurd. *Plugin-specific* state that isn't a core
+/// primitive goes in the open [`Extensions`] map instead (FINDING F20) — strong
+/// foundation, with room to extend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SourceKind {
     Identity,
@@ -38,6 +47,46 @@ pub enum SourceKind {
     AuthorizationDecision,
     Tags,
     Annotations,
+}
+
+/// A plugin-produced value carried in the typed [`Extensions`] map (FINDING
+/// F20). The core never enumerates these: any plugin defines its own type, puts
+/// it via `ContextUpdate::Extension`, and another fetches it by type. Requires a
+/// JSON projection (for the audit envelope) and a stable kind name.
+pub trait ContextValue: Any + Send + Sync + std::fmt::Debug {
+    fn kind(&self) -> &'static str;
+    fn to_json(&self) -> serde_json::Value;
+    fn as_any(&self) -> &dyn Any;
+}
+
+/// Typed, plugin-extensible context state, keyed by `TypeId`. Producers `set`
+/// their value; consumers `get::<T>()`. The core enumerates nothing — this is
+/// how a new plugin carries cross-middleware state without editing any core
+/// type (the F20 fix). Core domain values stay first-class fields below.
+#[derive(Debug, Clone, Default)]
+pub struct Extensions {
+    map: HashMap<TypeId, Arc<dyn ContextValue>>,
+}
+
+impl Extensions {
+    pub fn set(&mut self, value: Arc<dyn ContextValue>) {
+        self.map.insert(value.as_any().type_id(), value);
+    }
+
+    pub fn get<T: ContextValue>(&self) -> Option<&T> {
+        self.map
+            .get(&TypeId::of::<T>())
+            .and_then(|v| v.as_any().downcast_ref::<T>())
+    }
+
+    pub fn contains<T: ContextValue>(&self) -> bool {
+        self.map.contains_key(&TypeId::of::<T>())
+    }
+
+    /// For audit: every plugin value present, as (kind, json).
+    pub fn iter_json(&self) -> impl Iterator<Item = (&'static str, serde_json::Value)> + '_ {
+        self.map.values().map(|v| (v.kind(), v.to_json()))
+    }
 }
 
 /// The per-call carrier. Read-only inside Middlewares; the Executor applies
@@ -67,6 +116,10 @@ pub struct ActionContext {
     pub authorization_decision: Option<AuthorizationDecision>,
     pub tags: Tags,
     pub annotations: HashMap<AnnotationKey, serde_json::Value>,
+    /// Open, typed, plugin-extensible state (FINDING F20). Core domain
+    /// primitives are the fields above; anything a *custom* plugin needs to
+    /// carry across middlewares lives here, keyed by type — no core edit.
+    pub extensions: Extensions,
 }
 
 impl ActionContext {

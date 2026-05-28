@@ -24,6 +24,8 @@ pub mod dispatch_mcp;
 pub mod extract_usage;
 pub mod pricing;
 pub mod rate_limit;
+pub mod risk_gate;
+pub mod risk_score;
 pub mod routing;
 pub mod scope_resolve;
 pub mod translation;

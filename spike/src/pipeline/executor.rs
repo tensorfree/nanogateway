@@ -201,6 +201,9 @@ fn apply_context_update_inplace(ctx: &mut ActionContext, kind: &ActionKind) {
             ContextUpdate::Annotation { key, value } => {
                 ctx.annotations.insert(key.clone(), value.clone());
             }
+            // Typed, non-core plugin state → the open Extensions map (F20). The
+            // executor doesn't know the concrete type; it just stores the Arc.
+            ContextUpdate::Extension(value) => ctx.extensions.set(value.clone()),
         }
     }
 }
