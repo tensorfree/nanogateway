@@ -24,9 +24,9 @@ use anyhow::{anyhow, Context as _, Result};
 use super::context::ActionContext;
 use super::layer::{Capability, Layer, RouteContext};
 use super::middleware::Middleware;
-use super::stage::Stage;
+use super::stage::{Priority, Stage};
 use crate::config::provider::ConfigSnapshot;
-use crate::domain::names::RoutePath;
+use crate::domain::names::{LayerName, RoutePath};
 use crate::layers::{self, LayerDeps};
 
 /// A resolved Middleware composition for one route. Ordered per Stage; within
@@ -96,8 +96,18 @@ impl Composer {
             }
         }
 
-        // Topological sort over Layer dependencies. Detect cycles.
-        let order = topo_sort_layers(&layer_objs, &providers)?;
+        // Each Layer's effective priority: its plugin-declared Stage priority,
+        // unless config overrides it (`priority = { "rate-limit" = 450 }`). A
+        // Layer's priority is the min over its middlewares (its earliest point).
+        let layer_prio: Vec<Priority> = layer_objs
+            .iter()
+            .map(|l| layer_priority(l.as_ref(), &snapshot.priority))
+            .collect();
+
+        // Priority-ordered topological sort. The Capability DAG is the HARD
+        // constraint (a consumer never precedes its provider); effective
+        // priority only decides among independent, ready Layers (FINDING F22).
+        let order = topo_sort_layers(&layer_objs, &providers, &layer_prio)?;
 
         // FINDING F4: the route surface is a PROJECTION of configured Providers.
         // Instantiate each Provider, then resolve the routes it mounts through
@@ -188,11 +198,33 @@ impl Composer {
     }
 }
 
+/// A Layer's effective priority: the min over its middlewares of (config
+/// override for that middleware's name, else the middleware's `stage()`
+/// priority). The min is its earliest point in the pipeline. Lower runs first.
+fn layer_priority(layer: &dyn Layer, overrides: &HashMap<LayerName, Priority>) -> Priority {
+    layer
+        .middlewares()
+        .iter()
+        .map(|mw| {
+            overrides
+                .get(&LayerName::new(mw.name()))
+                .copied()
+                .unwrap_or_else(|| mw.stage().priority())
+        })
+        .min()
+        .unwrap_or(Stage::Ingress.priority())
+}
+
 fn topo_sort_layers(
     layers: &[Arc<dyn Layer>],
     providers: &HashMap<Capability, Vec<usize>>,
+    prio: &[Priority],
 ) -> Result<Vec<usize>> {
-    // Kahn's algorithm. Stable: ties broken by Layer name for determinism.
+    // Kahn's algorithm. The DAG is the hard constraint; among Layers that are
+    // simultaneously ready (in-degree 0), the one with the lowest effective
+    // priority runs first (ties broken by name for determinism). So a config
+    // priority override reorders *independent* Layers but can NEVER place a
+    // consumer before its provider (FINDING F22).
     let n = layers.len();
     let mut in_degree: HashMap<usize, usize> = (0..n).map(|i| (i, 0)).collect();
     let mut edges: HashMap<usize, HashSet<usize>> = HashMap::new();
@@ -206,8 +238,13 @@ fn topo_sort_layers(
             }
         }
     }
+    // Keep the frontier sorted DESCENDING by (priority, name) so `pop()` (from
+    // the end) always yields the smallest (priority, name) — the next to run.
+    let sort_desc = |f: &mut Vec<usize>| {
+        f.sort_by(|&a, &b| (prio[b], layers[b].name()).cmp(&(prio[a], layers[a].name())));
+    };
     let mut frontier: Vec<usize> = (0..n).filter(|i| in_degree[i] == 0).collect();
-    frontier.sort_by_key(|&i| layers[i].name());
+    sort_desc(&mut frontier);
     let mut out = Vec::new();
     while let Some(idx) = frontier.pop() {
         out.push(idx);
@@ -217,7 +254,7 @@ fn topo_sort_layers(
                 *cur -= 1;
                 if *cur == 0 {
                     frontier.push(d);
-                    frontier.sort_by_key(|&i| layers[i].name());
+                    sort_desc(&mut frontier);
                 }
             }
         }

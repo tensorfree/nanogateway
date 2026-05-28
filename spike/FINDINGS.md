@@ -209,6 +209,16 @@ So the customer's one change is **`base_url = https://gateway/v1/proxy/openai`**
 
 `Capability::USAGE_EXTRACTED` (and peers) are defined on the core `Capability` type, but they're *provided by specific plugins* (extract-usage). `Capability` is a `&'static str` newtype, so a plugin can define its own const — the consts should live with the plugin that provides them, not in core.
 
+## F22 — a plugin declares its default Stage; config overrides priority, but the DAG dominates 🟢 (spike)
+
+**The shape.** A plugin declares *where* it runs via `Middleware::stage()` (rate-limit → `PreDispatchPolicy`). The operator may override its effective priority in config (`priority = { "rate-limit" = 450 }`) to reorder it among peers — without a code change, and without config ever spelling a full ordered chain.
+
+**The hard constraint.** The override is **subordinate to the Capability DAG**. Ordering is a *priority-ordered topological sort*: the DAG decides what's even eligible to run next (a consumer never precedes its provider), and effective priority only breaks ties among independent, *ready* plugins. Forcing `pricing` to priority 0 still runs it after `extract-usage`, because pricing requires the `USAGE_EXTRACTED` capability extract-usage provides. (Proven by `priority_override_respects_capability_dag`.) The `Stage` sequence itself stays invariant (behavior.md) — override reorders *within* the freedom the DAG leaves, it doesn't let a plugin jump the skeleton.
+
+**Type discipline.** Priority is a newtype `Priority(u32)`, never a bare integer — and every signature is on `Priority`, so the representation can change without rippling. (No naked primitives anywhere in the domain.)
+
+**What the doc should say.** `behavior.md`: ordering authority is (1) the Capability DAG (hard), (2) effective priority = plugin's Stage default, operator-overridable (soft tie-break), (3) the invariant Stage skeleton. Config declares a *set* + optional priority overrides, never a sequence.
+
 ## How to use this file
 
 - When the spike forces a concept to bend, add a finding here *before* fixing the code, so the doc-side change isn't lost.

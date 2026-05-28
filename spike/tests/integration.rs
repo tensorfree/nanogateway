@@ -240,6 +240,59 @@ async fn hot_reload_swaps_composition_arc() {
     let _ = tokio::fs::remove_file(&tmp).await;
 }
 
+// ── Priority override reorders independent layers, but the DAG dominates ────
+
+#[tokio::test]
+async fn priority_override_respects_capability_dag() {
+    use spike::config::provider::ConfigSnapshot;
+    use spike::domain::names::LayerName;
+    use spike::pipeline::stage::{Priority, Stage};
+
+    let (snap, _c, deps, _) = boot().await;
+    let route = RoutePath::new("/v1/proxy/anthropic/v1/messages");
+
+    let names_at = |snapshot: &ConfigSnapshot, stage: Stage| -> Vec<String> {
+        Composer::build(snapshot, &deps)
+            .unwrap()
+            .base_composition(&route)
+            .unwrap()
+            .middlewares_at(stage)
+            .iter()
+            .map(|m| m.name().to_string())
+            .collect()
+    };
+    let idx = |v: &[String], n: &str| v.iter().position(|x| x == n);
+
+    // (1) Independent same-stage layers reorder under a priority override.
+    // authorize + rate-limit both sit at PreDispatchPolicy with no capability
+    // edge between them, so priority decides their order.
+    let default_order = names_at(&snap, Stage::PreDispatchPolicy);
+    assert!(idx(&default_order, "authorize").is_some());
+    assert!(idx(&default_order, "rate-limit").is_some());
+
+    let mut bumped = snap.clone();
+    bumped.priority.insert(LayerName::new("rate-limit"), Priority(350));
+    let new_order = names_at(&bumped, Stage::PreDispatchPolicy);
+    assert!(
+        idx(&new_order, "rate-limit") < idx(&new_order, "authorize"),
+        "priority override must move rate-limit before authorize (independent peers)"
+    );
+
+    // (2) The DAG is the HARD constraint. Even forcing pricing to the lowest
+    // possible priority, it stays after extract-usage (pricing requires the
+    // USAGE_EXTRACTED capability extract-usage provides). Priority never wins
+    // over a dependency.
+    let mut pricing_first = snap.clone();
+    pricing_first.priority.insert(LayerName::new("pricing"), Priority(0));
+    let rs = names_at(&pricing_first, Stage::ResponseStream);
+    if idx(&rs, "pricing").is_some() && idx(&rs, "extract-usage").is_some() {
+        assert!(
+            idx(&rs, "extract-usage") < idx(&rs, "pricing"),
+            "capability DAG must dominate a priority override (consumer never precedes provider)"
+        );
+    }
+}
+
 // ── Wire round-trip: parse → serialize → reparse equality ──────────────────
 
 #[test]

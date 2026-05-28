@@ -11,6 +11,25 @@
 
 use serde::{Deserialize, Serialize};
 
+/// A pipeline ordering priority — *lower runs first*. A newtype over a uint, not
+/// a bare integer: the domain carries no naked primitives. Wide-spaced (Stages
+/// step by 100) so values can be inserted between without renumbering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Priority(pub u32);
+
+impl Priority {
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for Priority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Stage {
@@ -70,8 +89,8 @@ impl Stage {
     /// Gaps of 100 leave room to insert a new Stage between two existing ones
     /// (e.g. a `spawn-authority` Stage at -200, or a stage at 450) without
     /// renumbering anything — the init.d / BASIC-line-number trick.
-    pub fn priority(self) -> i32 {
-        match self {
+    pub fn priority(self) -> Priority {
+        Priority(match self {
             Stage::Ingress => 0,
             Stage::AuthResolve => 100,
             Stage::ScopeResolve => 200,
@@ -83,7 +102,7 @@ impl Stage {
             Stage::Dispatch => 700,
             Stage::ResponseStream => 800,
             Stage::AuditEmit => 900,
-        }
+        })
     }
 
     /// True once the auth context + scope are settled. Per-call composition

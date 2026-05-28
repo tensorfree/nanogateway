@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::names::LayerName;
+use crate::pipeline::stage::Priority;
 use crate::providers::ProviderKey;
 
 /// The pluggable config source. `Send` so it can be boxed and injected into
@@ -62,6 +63,14 @@ pub struct ConfigSnapshot {
     /// (FINDING F13/F17) — config names only WHICH provider, never where or how.
     #[serde(default)]
     pub providers: Vec<ProviderKey>,
+    /// **Priority overrides** — `{ "rate-limit" = 450 }`. A plugin declares its
+    /// DEFAULT position via `Middleware::stage()` (rate-limit → PreDispatchPolicy
+    /// = 400); the operator may override the effective priority here to reorder
+    /// it among its peers. This is *subordinate to the Capability DAG*: an
+    /// override can never place a consumer before its provider — the DAG is the
+    /// hard constraint, priority only decides among independent, ready plugins.
+    #[serde(default)]
+    pub priority: HashMap<LayerName, Priority>,
     /// Per-plugin config sections. Each Layer that needs config reads its own
     /// slice by `LayerName`. The value is opaque; each Layer deserializes it
     /// into its typed config struct (`RateLimitConfig`, etc.).
@@ -85,6 +94,9 @@ pub struct GatewayDelta {
     /// Extra provider names to add (appended to the baseline).
     #[serde(default)]
     pub providers: Vec<ProviderKey>,
+    /// Priority overrides this delta applies (overlaid on the baseline).
+    #[serde(default)]
+    pub priority: HashMap<LayerName, Priority>,
     /// Per-plugin config the delta's plugins need (overlaid on the baseline).
     #[serde(default)]
     pub plugins: HashMap<LayerName, serde_yaml::Value>,
@@ -107,8 +119,10 @@ impl ConfigSnapshot {
                 providers.push(p.clone());
             }
         }
+        let mut priority = self.priority.clone();
+        priority.extend(d.priority.iter().map(|(k, v)| (k.clone(), *v)));
         let mut plugins = self.plugins.clone();
         plugins.extend(d.plugins.iter().map(|(k, v)| (k.clone(), v.clone())));
-        ConfigSnapshot { enable, providers, plugins }
+        ConfigSnapshot { enable, providers, priority, plugins }
     }
 }
