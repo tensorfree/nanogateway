@@ -113,22 +113,16 @@ and relays bytes to the Provider.
 
 ## The configuration
 
-The operator's config for this chapter is one line of intent — *which Providers
-to expose* — and **no plugins**:
+Setting up a NoOp for a provider is **one line**:
 
 ```toml
-# config.toml — a pure NoOp reverse proxy. This is the WHOLE config.
-
-# Expose these (code-defined) providers. Each projects /v1/proxy/{name}/… onto
-# the gateway surface. No provider, no route. The vendor's host/transport/
-# catalog are NOT here — config references, code defines (F13).
+# config.toml
 providers = ["anthropic"]
 ```
 
-One line. There's no `enable` because the middleware chain is **empty by
-default** — nothing observes or governs the call yet. Everything the rest of the
-tour adds shows up as **a name in `enable`** (a plugin) or **a name in
-`providers`** (a backend) — the core never changes.
+That's it. You name the provider; the code already knows the rest (its host, how
+to reach it). Listing it is what makes `/v1/proxy/anthropic/…` exist — no
+provider, no route.
 
 ## The code
 
