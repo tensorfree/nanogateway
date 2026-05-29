@@ -315,6 +315,49 @@ tracking needed (the statefulness wrinkle dissolves).
 
 Legend note: 🔵 = planned/captured, not yet built (distinct from 🔴 doc-not-updated).
 
+## F26 — typed plugin KINDS: not all plugins are equal (Pricing as the exemplar) 🔵 (planned)
+
+**The insight (resolves the F25 override-surface battle).** The override surface
+— how pricing *config* is loaded (data / DSL / code) — matters far less than the
+**type** of pricing. Since `Price` is load-bearing (like `TokenUsage`), **Pricing
+is a first-class plugin *kind* with a narrow typed contract**, not a generic
+middleware:
+
+```rust
+trait PricingModel { fn price(&self, usage: &TokenUsage, ctx: &PricingContext) -> Price; }
+// PricingContext = { deployment, tenant, billing_mode: Api | Subscription, … }
+```
+
+"Custom pricing" = **an override of this one trait** — the customer implements
+`price()`, nothing else; the framework owns the middleware shell (runs at
+ResponseStream, emits the `Cost`).
+
+**The narrow type IS the safety boundary.** Earlier worry ("custom code is
+dangerous → prefer data/DSL") was wrong-framed: a `PricingModel` can ONLY compute
+a price — it can't deny a call, mutate pipeline state, or see other middlewares.
+Blast radius = the return type. So "it's code" is fine, *because the kind
+constrains it*. (Contrast a generic `Middleware`, which can do anything — hence
+F24's bypass-safety concern lives there, not here.)
+
+**It unifies the override surface.** Built-in API-metered pricing, subscription
+pricing, a `FormulaPricingModel` evaluating a config expression, and a customer's
+crate impl — **all just implement `PricingModel`**. The config formula is one
+more impl. So HOW config arrives is irrelevant; WHAT the type is, is everything.
+Built-in defaults ship in the provider crate (F25), each a `PricingModel`.
+
+**The general principle — not all plugins are created equal.** The framework
+offers **typed plugin kinds** for the common, load-bearing concerns — a small,
+ergonomic, *safe* trait per kind (Cost → `PricingModel`; Policy → an accept/deny
+verdict; …) — AND a generic `Middleware` as the open escape hatch for the long
+tail. This is where we want to be Open: the *easy + impossible-to-get-wrong* path
+for known kinds, the unconstrained path for everything else. F24's `Category`
+(policy, cost, …) is the *tag*; the kind's trait is its *contract* — complementary
+(a pricing plugin has `Category::Cost` AND implements `PricingModel`).
+
+**Open question for chapter 2/3:** which kinds earn a typed trait (Pricing,
+Policy, Routing/choice, …) vs stay generic? Each typed kind is ergonomics+safety
+bought with a bit of core surface — add them only when load-bearing.
+
 ## How to use this file
 
 - When the spike forces a concept to bend, add a finding here *before* fixing the code, so the doc-side change isn't lost.
