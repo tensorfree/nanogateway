@@ -13,7 +13,7 @@ const RELOADED: &str = "scenarios/chapter-1/passthrough-reloaded.yaml";
 /// Inside / logical: assert the DECISION (Action) — no client, no socket.
 #[tokio::test]
 async fn decisions() {
-    let gw = Gateway::with_providers(&["anthropic", "openai"]);
+    let gw = Gateway::with_providers(&["anthropic"]);
     run(&gw, SCENARIOS, Mode::Internal).await;
 }
 
@@ -21,7 +21,7 @@ async fn decisions() {
 /// assert the response and the upstream actually dialed. No network.
 #[tokio::test]
 async fn served() {
-    let gw = Gateway::with_providers(&["anthropic", "openai"]);
+    let gw = Gateway::with_providers(&["anthropic"]);
     run(&gw, SCENARIOS, Mode::External).await;
 }
 
@@ -30,7 +30,7 @@ async fn served() {
 #[tokio::test]
 async fn hot_reload_moves_the_upstream() {
     // Generation 1: default config — anthropic forwards to its public host.
-    let gen1 = Gateway::with_providers(&["anthropic", "openai"]);
+    let gen1 = Gateway::with_providers(&["anthropic"]);
     run(&gen1, SCENARIOS, Mode::Internal).await;
     run(&gen1, SCENARIOS, Mode::External).await;
 
@@ -38,7 +38,6 @@ async fn hot_reload_moves_the_upstream() {
     let reloaded = ConfigSnapshot {
         providers: ProviderMounts::from([
             ("anthropic", ProviderMount::re_hosted("my-proxy.internal")),
-            ("openai", ProviderMount::defaults()),
         ]),
         ..Default::default()
     };
