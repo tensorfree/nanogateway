@@ -186,11 +186,13 @@ async fn test_gcp_vertex_stream_generate_content_returns_tokyo() {
 /// `gemini-2.5-flash` so the matched
 /// `gcp_vertex_v1_models_generate_content` route exercises the
 /// `region_capture_group` hostname rewrite rather than the `global`
-/// shortcut. Three of the four cells are wired here (`builtin`,
-/// `builtin+stream`, `dynamic`). `gateway-auth` is still a follow-up:
-/// the `google-genai` Vertex client signs every request with an ADC
-/// bearer in `Authorization`, which collides with the workspace bearer
-/// the gateway-auth middleware expects.
+/// shortcut. All four cells are wired (`builtin`, `builtin+stream`,
+/// `dynamic`, `gateway-auth`). The `gateway-auth` cell works around the
+/// Vertex SDK's request-time `Authorization` rewrite by handing the
+/// client a static bearer credential whose token is the gateway-issued
+/// workspace key (see `gcp_vertex_generate_simple.py`), so the gateway's
+/// auth middleware sees the workspace bearer and re-signs upstream with
+/// its own ADC.
 fn vertex_sdk_cell(auth_mode: AuthMode, stream: bool) -> SdkCell<'static> {
     SdkCell {
         language: Language::Python,
@@ -241,4 +243,9 @@ async fn test_gcp_vertex_sdk_matrix_builtin_stream() {
 #[tokio::test]
 async fn test_gcp_vertex_sdk_matrix_dynamic() {
     run_sdk_cell(vertex_sdk_cell(AuthMode::Dynamic, false)).await;
+}
+
+#[tokio::test]
+async fn test_gcp_vertex_sdk_matrix_gateway_auth() {
+    run_sdk_cell(vertex_sdk_cell(AuthMode::GatewayAuth, false)).await;
 }
