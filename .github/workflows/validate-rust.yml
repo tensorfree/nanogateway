@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
-          toolchain: "1.93.0"
+          toolchain: "1.94.0"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
@@ -39,3 +39,5 @@ jobs:
         working-directory: crates
       - run: ./ci/check-tensorzero-deps.sh
         timeout-minutes: 3
+      - run: ./ci/check-rust-toolchain.sh
+        timeout-minutes: 1
