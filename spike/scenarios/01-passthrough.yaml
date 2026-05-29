@@ -5,7 +5,7 @@
 # DECISION (Reject / Forward), with no server and no upstream — see
 # tests/passthrough.rs.
 
-providers: ["anthropic"]
+providers: ["anthropic", "openai"]
 
 scenarios:
   - name: wrong provider in the URL → 404
@@ -27,3 +27,14 @@ scenarios:
       headers: { x-api-key: "sk-ant-test" }
     expect:
       forward: { host: api.anthropic.com, path: /v1/messages }   # asserted
+
+  - name: change the URL → forwards to a DIFFERENT provider
+    # Same gateway, same client change (just base_url) — point it at openai and
+    # the upstream the gateway dials changes accordingly. The URL picks the
+    # provider; the gateway rewrites /v1/proxy/openai/… → api.openai.com/….
+    request:
+      method: POST
+      path: /v1/proxy/openai/v1/chat/completions
+      headers: { authorization: "Bearer sk-oai-test" }
+    expect:
+      forward: { host: api.openai.com, path: /v1/chat/completions }
