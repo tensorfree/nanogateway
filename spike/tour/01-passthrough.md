@@ -193,17 +193,13 @@ async fn proxy(req: Request, provider: &LlmProvider) -> Response {
 
 ## How do we test this?
 
-Two layers — and you almost never need the second.
-
-**Inside / logical — assert the *decision*.** A request is just data; the
-gateway's job is to decide *what to do* with it. So we hand it a request and
-read the **Action** it produces — `Reject(404)`, `Reject(401)`, `Forward(…)` —
-with **no client, no socket, no upstream.** A scenario is `{request} → expected
-Action`, and the whole test file is one line; the expectations live in YAML
-([`scenarios/01-passthrough.yaml`](../scenarios/01-passthrough.yaml)):
+We gave the gateway a **way to validate its own configuration** — a suite of
+scenarios you run on every config change. A scenario is `{request} → expected
+Action`, and you run it against a **gateway you pass in**, in either of two
+layers, over the same YAML
+([`scenarios/chapter-1/passthrough.yaml`](../scenarios/chapter-1/passthrough.yaml)):
 
 ```yaml
-providers: ["anthropic", "openai"]
 scenarios:
   - name: wrong provider → 404
     request: { method: POST, path: /v1/proxy/nope/v1/messages }
@@ -221,41 +217,67 @@ scenarios:
     expect:  { forward: { host: api.openai.com, path: /v1/chat/completions } }
 ```
 
-```rust
-#[test]
-fn decisions() { passthrough::check("scenarios/01-passthrough.yaml"); }
-```
+> **A capability no other gateway ships.** Envoy's route-check tool tests
+> *routes*; OPA/Cedar test *policy decisions*; KrakenD has integration specs —
+> but none let a customer write a scenario suite that validates the **whole
+> gateway's decision** (routing *and* governance) on config change, with no
+> server. That's the point of treating the decision as a value.
 
-This is the gateway's `opa test`: test the *config's behavior* without running
-it. (Envoy's route-check tool tests routes; OPA/Cedar test policy decisions; we
-test the gateway's whole decision — routing *and* governance — the same way.)
-It works because **producing an Action is separate from executing it** — the
-decision is a value you can assert.
+**Inside / logical — assert the *decision*.** Hand the gateway a request, read
+the **Action** it produces — `Reject(404)`, `Reject(401)`, `Forward(…)` — with
+no client, no socket, no upstream. It works because **producing an Action is
+separate from executing it**: the decision is a value you can assert.
+
+```rust
+#[tokio::test]
+async fn decisions() {
+    let gw = Gateway::with_providers(&["anthropic", "openai"]);   // the subject under test
+    run(&gw, SCENARIOS, Mode::Internal).await;
+}
+```
 
 **Outside / real — assert the *execution*.** Executing a `Forward` means relaying
 to the upstream. That relay sits behind a trait — a **`Forwarder`** — because
-*how* it relays (connection pools, TLS, reqwest/hyper, retries) will change and
-the gateway shouldn't care:
+*how* it relays (connection pools, TLS, retries) will change and the gateway
+shouldn't care:
 
 ```rust
 #[async_trait]
 trait Forwarder { async fn forward(&self, req: &Request, upstream: &Upstream) -> Response; }
 ```
 
-Production ships an `HttpForwarder`. Tests swap a **`RecordingForwarder`** — the
-[`httptest.NewRecorder`](https://pkg.go.dev/net/http/httptest#NewRecorder) analog:
-it records what the gateway dialed and returns a canned response, **no network**.
-The *same* YAML drives it — now asserting the real response status and that the
-gateway dialed exactly the right upstream (and a rejected request dials *nothing*):
+Production ships an `HttpForwarder`; tests pass a **`RecordingForwarder`** — it
+records what the gateway dialed and returns a canned response, **no network**.
+The *same* scenarios now assert the real response status and that the gateway
+dialed exactly the right upstream (and a rejected request dials *nothing*):
 
 ```rust
 #[tokio::test]
-async fn served() { passthrough::check_served("scenarios/01-passthrough.yaml").await; }
+async fn served() {
+    let gw = Gateway::with_providers(&["anthropic", "openai"]);
+    run(&gw, SCENARIOS, Mode::External).await;   // same YAML, different lens
+}
 ```
 
-The split mirrors the architecture: the **decision** (Action) is tested logically
-from the inside; the **execution** (the Forwarder) is tested through a recorder
-from the outside. Most chapters only ever touch the inside layer.
+Because the **gateway is the input**, the same scenarios validate any config —
+which is exactly what makes the next part work.
+
+**Hot reload — validate the *new* config.** A gateway is built **from config**
+(`Gateway::from_config`), so "send a new config" is just building the next
+generation. Override anthropic's `base_url` and the *same request* forwards
+somewhere new — proven inside and outside:
+
+```rust
+let gen1 = Gateway::with_providers(&["anthropic", "openai"]);          // → api.anthropic.com
+let gen2 = Gateway::from_config(&reloaded);   // anthropic base_url = my-proxy.internal
+run(&gen2, RELOADED, Mode::Internal).await;   // → my-proxy.internal
+run(&gen2, RELOADED, Mode::External).await;   // and the recorder confirms the dial moved
+```
+
+The split mirrors the architecture: the **decision** is tested logically from
+the inside; the **execution** through a recorder from the outside; and a config
+change is just a new gateway you re-run the suite against. Most chapters only
+ever touch the inside layer.
 
 ## What this admits — use cases + tests possible now
 

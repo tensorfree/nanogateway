@@ -378,7 +378,7 @@ bought with a bit of core surface — add them only when load-bearing.
 
 **What the doc should say.** `targets.md`/`behavior.md`: `Protocol` (connect) ≠ streaming shape (per-request) ≠ streaming capability (per-deployment). The F2 `Transport` type conflated them; the protocol is the provider-level part. *(One for tomorrow's critique — touches the F2 axis model.)*
 
-## F30 — a Provider is KIND + INSTANCE: code ships defaults (incl. public host), config overrides 🔵 (planned)
+## F30 — a Provider is KIND + INSTANCE: code ships defaults (incl. public host), config overrides 🟢 (spike)
 
 **Surfaced writing Chapter 1.** The doc claimed `anthropic`'s host is fixed in code — "the operator never types it." Too absolute: real customers need a **corporate proxy / PrivateLink**, a **regional endpoint**, a **self-hosted Anthropic-compatible backend** (vLLM, a Claude-API shim), or a **CI mock**. Public-only is rigid and *inconsistent* with the "defaults + override" pattern used for pricing (F25/F26).
 
@@ -388,7 +388,18 @@ bought with a bit of core surface — add them only when load-bearing.
 
 **Trade-off noted.** Public-only is simplest + secure-by-default (the name guarantees real Anthropic); defaults+override is consistent + flexible but means the name no longer *guarantees* the real vendor. Mitigation: the default stays public; any override is explicit and visible in config. Defaults+override wins (it's the same rule as code-shipped-pricing-with-override).
 
-**What the doc should say.** `targets.md`: Provider = a code-defined *kind* (vendor facts + defaults) referenced by config *instances* that may override operational bits. The spike currently only models the kind with a fixed host — instance-level override is the chapter-2/3 addition.
+**What the doc should say.** `targets.md`: Provider = a code-defined *kind* (vendor facts + defaults) referenced by config *instances* that may override operational bits. 🟢 **Built**: config `providers` is `Vec<ProviderMount>` (`"anthropic"` *or* `{ use, base_url }`); `ProviderRegistry::build_mount` is the **factory** that returns a fully-configured provider, applying a `base_url` override through a transparent `HostOverride` wrapper (the provider crate never knows). The gateway holds no override bookkeeping.
+
+## F31 — the gateway validates its OWN config via a scenario suite (no other gateway ships this) 🟢 (spike)
+
+**The capability.** Because *producing an Action is separate from executing it*, the gateway's decision for a `{config, request}` is a **value you can assert** — so a customer can write a **scenario suite** and run it on every config change. A scenario is `{request} → expected Action`, run against a **gateway passed in**, in two layers over the **same YAML**: `Mode::Internal` (assert the decision, no socket) and `Mode::External` (serve through a `RecordingForwarder`, assert the response + the upstream dialed, no network). Hot reload is just a new gateway from a new config, re-run against the suite — proven by the `base_url`-override test (forward target moves, inside and outside).
+
+**The differentiator.** Surveyed (F-research): **Envoy** `router_check` tests *routes* only; **OPA/Cedar** test *policy decisions* only; **KrakenD** has integration specs. None ships **customer-facing validation of the whole gateway decision** (routing *and* governance) on config change, server-less. This is a product differentiator, enabled directly by the Action-vs-execution split and the typed scenario harness.
+
+**The Forwarder seam.** Execution hides behind a `Forwarder` trait (connection pools / TLS / retries are the impl's business). Production = `HttpForwarder`; tests = `RecordingForwarder`. Same DI discipline as `ConfigProvider` and the service registry.
+
+**What the doc should say.** `properties.md` (Simulation/Testability) + `product.md`: "validate your config before you ship it" is a first-class, server-less capability; the two-layer (decision/execution) harness over one scenario file is the mechanism; it's unique among gateways.
+
 
 ## How to use this file
 
