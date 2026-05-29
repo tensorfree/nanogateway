@@ -128,7 +128,14 @@ pub async fn run(gateway: &Gateway, path: &str, mode: Mode) {
     for s in &file.scenarios {
         let req = s.request.build();
         let result = match mode {
-            Mode::Internal => s.expect.matches_action(&gateway.decide(&req)),
+            Mode::Internal => {
+                // Inside = run the SAME chain evaluation the HTTP server runs,
+                // minus execution. Log the resolved plugin chain (the DAG
+                // traversal), then assert the terminal Action.
+                let decision = gateway.evaluate(&req).await;
+                println!("  inside · {} · chain [{}]", s.name, decision.chain.join(" → "));
+                s.expect.matches_action(&decision.action)
+            }
             Mode::External => {
                 // Fresh recorder per scenario so `dialed` is unambiguous.
                 let fwd = RecordingForwarder::returning(StatusCode(200), "canned-upstream-response");

@@ -27,9 +27,9 @@ use std::collections::HashMap;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::domain::names::Hostname;
+use crate::domain::names::{Hostname, RoutePath};
 use crate::domain::provider::{MountsRoutes, Provider, RouteMount};
-use crate::domain::targets::ProviderId;
+use crate::domain::targets::{ProviderId, Upstream};
 use crate::domain::transport::Transport;
 
 pub mod anthropic;
@@ -216,6 +216,41 @@ impl Provider for HostOverride {
     fn hostname(&self) -> &Hostname {
         &self.host
     }
+}
+
+/// Resolves an inbound route → the upstream to relay to: which mounted provider
+/// serves the path, its host, and the SDK-native path (the `/v1/proxy/<name>`
+/// prefix stripped). Built from the mounted providers and injected as a service
+/// the `relay` plugin reads — so route→upstream is data the plugin looks up, not
+/// logic the core knows.
+pub struct ProviderResolver {
+    providers: Vec<Box<dyn Provider>>,
+}
+
+impl ProviderResolver {
+    /// Build the resolver from config — each mount becomes a fully-formed
+    /// Provider (override applied), exactly as the gateway serves it.
+    pub fn from_mounts(mounts: &ProviderMounts) -> Result<Self> {
+        let reg = registry();
+        let providers = mounts.iter().map(|(k, m)| reg.build_mount(k, m)).collect::<Result<_>>()?;
+        Ok(Self { providers })
+    }
+
+    /// The upstream for a route, or `None` if no mounted provider serves it.
+    pub fn resolve(&self, route: &RoutePath) -> Option<Upstream> {
+        let provider = self.providers.iter().find(|p| p.routes().iter().any(|r| r.path == *route))?;
+        Some(Upstream {
+            provider: provider.id().clone(),
+            host: provider.hostname().clone(),
+            path: strip_proxy_prefix(route, provider.id().0.as_str()),
+        })
+    }
+}
+
+/// `/v1/proxy/anthropic/v1/messages` + provider `anthropic` → `/v1/messages`.
+fn strip_proxy_prefix(path: &RoutePath, provider: &str) -> RoutePath {
+    let prefix = format!("/v1/proxy/{provider}");
+    RoutePath::new(path.as_str().strip_prefix(&prefix).unwrap_or(path.as_str()))
 }
 
 /// A provider module self-registers by submitting one of these (FINDING F18).

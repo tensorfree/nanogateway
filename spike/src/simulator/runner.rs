@@ -38,6 +38,10 @@ pub struct ScenarioResult {
     pub name: String,
     pub passed: bool,
     pub diffs: Vec<String>,
+    /// The resolved middleware chain (the composer's DAG traversal, refined per
+    /// call) — the INSIDE view: exactly which middlewares ran, no server. Logged
+    /// for every scenario.
+    pub chain: Vec<String>,
 }
 
 pub struct ScenarioRunner {
@@ -95,6 +99,7 @@ impl ScenarioRunner {
                             name: scenario.name.clone(),
                             passed: false,
                             diffs: vec![format!("scenario gateway delta failed to build: {}", e)],
+                            chain: vec![],
                         };
                     }
                 }
@@ -105,13 +110,13 @@ impl ScenarioRunner {
 
         // Low-level visibility (no HTTP): the EXACT resolved Middleware chain
         // for this {config, request}, after per-call refinement (FINDING F23).
+        let chain = resolved_chain(&composer, &ctx);
         let mut chain_diffs = Vec::new();
         if let Some(expected_chain) = &scenario.expect.chain {
-            let actual = resolved_chain(&composer, &ctx);
-            if &actual != expected_chain {
+            if &chain != expected_chain {
                 chain_diffs.push(format!(
                     "chain: expected {:?}, got {:?}",
-                    expected_chain, actual
+                    expected_chain, chain
                 ));
             }
         }
@@ -126,6 +131,7 @@ impl ScenarioRunner {
                     name: scenario.name.clone(),
                     passed: false,
                     diffs: vec![format!("pipeline error: {}", e)],
+                    chain,
                 };
             }
         };
@@ -178,6 +184,7 @@ impl ScenarioRunner {
             name: scenario.name.clone(),
             passed: diffs.is_empty(),
             diffs,
+            chain,
         }
     }
 }
