@@ -370,6 +370,14 @@ bought with a bit of core surface — add them only when load-bearing.
 
 **The fix.** Wire format is fixed by the **(Model × Provider) binding = the Deployment** — Claude is Anthropic-Messages@anthropic *or* Converse@bedrock; a Model alone doesn't fix it, and a Provider (Bedrock) genuinely speaks several. So `wire_format` lives on `ModelDeployment` (the spike already does this); the set a Provider "speaks" is **derivable** from its Deployments, never a stored primary field. Storing `speaks` on the Provider is the smell. (For a *passthrough*, no wire format is needed at all — it never parses.)
 
+## F29 — streaming (SSE vs unary) is a per-REQUEST property, not a provider-level Transport constant 🔴
+
+**The break (surfaced writing Chapter 1).** The spike's `Transport { protocol, client, server }` (F2) bakes `server_streams()` as a **provider-level constant** (e.g. `Transport::HTTP_SSE`). But whether a given call streams is the **caller's per-request choice** (`stream: true` / `Accept: text/event-stream`) — the *same* Anthropic deployment serves both unary and SSE depending on the request. So streaming can't be a fixed property of the Provider/Transport.
+
+**The fix.** Split: a Provider has a **`Protocol`** (HTTP / gRPC / stdio — how we *connect*, genuinely provider-level). The **streaming shape** of a call is detected from the **request** and drives how the relay pipes the response. Whether a deployment *supports* streaming is a separate **capability** (later). The NoOp reverse proxy reads exactly one transport-shape bit — "did the caller ask to stream?" — from the request, never from provider config, and never the call's semantics.
+
+**What the doc should say.** `targets.md`/`behavior.md`: `Protocol` (connect) ≠ streaming shape (per-request) ≠ streaming capability (per-deployment). The F2 `Transport` type conflated them; the protocol is the provider-level part. *(One for tomorrow's critique — touches the F2 axis model.)*
+
 ## How to use this file
 
 - When the spike forces a concept to bend, add a finding here *before* fixing the code, so the doc-side change isn't lost.

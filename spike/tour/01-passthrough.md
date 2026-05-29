@@ -92,8 +92,10 @@ A handful of nouns carry the whole tour. The Haiku example already contains them
   Defined in **code** (host, transport, catalog are vendor facts); config only
   references it by name. *Used this chapter.*
 - **Transport** — *how the bytes move*: HTTP request/response (unary) vs SSE
-  (streamed), and (later) gRPC, stdio. The NoOp reads exactly one bit of this —
-  *does the response stream?* — and nothing else. *Used this chapter.*
+  (streamed), and (later) gRPC, stdio. The NoOp reads exactly one bit — *did the
+  caller ask to stream?* — **from the request** (the client's per-call choice),
+  and pipes the response to match. (Not a Provider fact; whether a deployment
+  *supports* streaming is a capability for later.) *Used this chapter.*
 - **Model** — what the caller asked for (`claude-haiku-4-5`). A *capability*
   name. The NoOp never reads it. *Later.*
 - **Wire Format** — the *body encoding* (Anthropic Messages, OpenAI Chat
@@ -145,7 +147,8 @@ by name (`providers = ["anthropic"]`), and the route surface
 pub struct LlmProvider {
     pub id: ProviderId,        // "anthropic" — the URL segment that selects it
     pub hostname: Hostname,    // api.anthropic.com
-    pub transport: Transport,  // how bytes travel: HTTP+SSE
+    pub protocol: Protocol,    // how we connect: HTTP (gRPC / stdio later).
+                               // NOTE: streaming (SSE) is per-REQUEST, not here.
     // ...Deployments (Model × WireFormat) come later; a passthrough needs none.
 }
 ```
@@ -162,23 +165,21 @@ as doc bugs):
   Provider) pair, not a list on the Provider. And a NoOp needs no wire format at
   all: it never parses.
 
-The relay never parses the body — no `UnifiedCall`, no wire format, no model.
-The **one** thing it must know about the call is its **Transport shape**: does
-the response come back as a single body (**HTTP request/response**) or as a
-**stream** (**SSE**)? That decides whether we relay one buffer or relay chunks as
-they arrive — and it's a fact about the *Transport*, not about what's inside the
-bytes.
-
-→ [`src/domain/transport.rs`](../src/domain/transport.rs)
+The relay never parses the call's *semantics* — no `UnifiedCall`, no wire
+format, no model. The **one** thing it reads is the **transport shape: did the
+caller ask to stream?** That's the client's per-call choice, signaled in the
+**request** (`stream: true` / `Accept: text/event-stream`) — so we detect it
+*there*, not from Provider config (streaming isn't a Provider property; some
+deployments support it, some don't — a capability concern for later). Knowing
+the shape, the relay pipes the response back the matching way: one body, or SSE
+chunks as they arrive.
 
 ```rust
-async fn proxy(req: Bytes, provider: &LlmProvider) -> Response {
-    // The ONLY call-fact we read: does the response stream? Nothing else.
-    if provider.transport.server_streams() {
-        relay_stream(req, provider).await   // SSE — forward chunks as they arrive
-    } else {
-        relay_unary(req, provider).await    // HTTP req/response — forward one body
-    }
+async fn proxy(req: Request, provider: &LlmProvider) -> Response {
+    // The ONE transport-shape fact, read from the REQUEST (the caller opts into
+    // streaming). NOT from provider config; NOT the call's semantics.
+    let streaming = req.wants_streaming();   // `stream: true` / Accept header
+    relay(req, provider, streaming).await    // SSE pipe if streaming, else unary
 }
 ```
 
