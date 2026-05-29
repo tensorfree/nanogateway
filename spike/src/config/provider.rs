@@ -1,7 +1,7 @@
-//! ConfigProvider — the dependency-injection seam for config.
+//! ConfigManager — the dependency-injection seam for config.
 //!
 //! Per properties.md → Hot reload + abstracted config provider: the gateway
-//! consumes config through a *pluggable* `ConfigProvider`. The provider emits
+//! consumes config through a *pluggable* `ConfigManager`. The provider emits
 //! `ConfigSnapshot` events on a stream; `main.rs` loops over them and rebuilds
 //! the Composer per event. **`main.rs` does not know or care where config
 //! comes from.**
@@ -10,15 +10,15 @@
 //!
 //! | Provider | Stream shape | Emits on |
 //! |---|---|---|
-//! | `FileConfigProvider` | length-1, then close | boot |
-//! | `WatchedFileConfigProvider` | N events | file mtime change |
-//! | *(future)* `GithubConfigProvider` | N events | repo poll / webhook |
-//! | *(future)* `DbConfigProvider` | N events | DB change-feed / LISTEN-NOTIFY |
+//! | `FileConfigManager` | length-1, then close | boot |
+//! | `WatchedFileConfigManager` | N events | file mtime change |
+//! | *(future)* `GithubConfigManager` | N events | repo poll / webhook |
+//! | *(future)* `DbConfigManager` | N events | DB change-feed / LISTEN-NOTIFY |
 //! | *(future)* `ControlPlaneProvider` | N events | REST/gRPC push from the control plane |
 //!
 //! The static-config case (file) is just *the degenerate stream of length 1*.
 //! There is no special "static vs dynamic" code path in `main.rs` — fewer
-//! events, same loop. Adding a new config source = a new `impl ConfigProvider`;
+//! events, same loop. Adding a new config source = a new `impl ConfigManager`;
 //! zero changes to the gateway loop.
 
 use std::collections::HashMap;
@@ -31,7 +31,7 @@ use crate::providers::ProviderMounts;
 
 /// The pluggable config source. `Send` so it can be boxed and injected into
 /// the async gateway loop.
-pub trait ConfigProvider: Send {
+pub trait ConfigManager: Send {
     /// Returns a receiver yielding `ConfigSnapshot`s over the gateway's
     /// lifetime. Closing the channel ends the gateway's config loop (the
     /// file provider closes after one event; a control-plane provider stays

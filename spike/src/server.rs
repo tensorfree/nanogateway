@@ -17,7 +17,8 @@ use axum::routing::any;
 use axum::Router;
 use futures::StreamExt;
 
-use crate::core::transport::forward::{Forwarder, Response};
+use crate::config::provider::ConfigManager;
+use crate::core::transport::forward::{Forwarder, HttpForwarder, Response};
 use crate::domain::names::RoutePath;
 use crate::domain::request::{Body as ReqBody, Headers, Method, Request};
 use crate::gateway::Gateway;
@@ -51,6 +52,48 @@ pub async fn serve(
     println!("gateway listening on {}", listener.local_addr()?);
     axum::serve(listener, app(gateway, forwarder)).await?;
     Ok(())
+}
+
+/// The running gateway: created from a `ConfigManager` (DI), it builds the
+/// gateway via the factory, hot-reloads itself on every config event, and
+/// serves. This is what `main` wires up in three lines.
+pub struct GatewayServer {
+    gateway: LiveGateway,
+    forwarder: Arc<dyn Forwarder>,
+}
+
+impl GatewayServer {
+    /// Build the initial gateway from the first config event, then wire
+    /// hot-reload: each later event rebuilds via the factory and hot-swaps the
+    /// live gateway (a bad config is rejected; the previous generation stays).
+    pub async fn create(config: Box<dyn ConfigManager>) -> anyhow::Result<Self> {
+        let mut events = config.subscribe();
+        let first = events
+            .recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("config manager produced no config"))?;
+        let gateway: LiveGateway = Arc::new(ArcSwap::from_pointee(Gateway::from_config(&first)?));
+
+        let live = gateway.clone();
+        tokio::spawn(async move {
+            while let Some(snapshot) = events.recv().await {
+                match Gateway::from_config(&snapshot) {
+                    Ok(g) => {
+                        live.store(Arc::new(g));
+                        println!("config reloaded — gateway hot-swapped");
+                    }
+                    Err(e) => eprintln!("config REJECTED (previous gateway stays live): {e}"),
+                }
+            }
+        });
+
+        Ok(Self { gateway, forwarder: Arc::new(HttpForwarder::new()) })
+    }
+
+    /// Serve over HTTP, forever. (Graceful drain on reload is a later refinement.)
+    pub async fn start(self, addr: &str) -> anyhow::Result<()> {
+        serve(self.gateway, self.forwarder, addr).await
+    }
 }
 
 async fn handle(State(app): State<AppState>, req: AxumRequest) -> AxumResponse {

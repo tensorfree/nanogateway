@@ -10,8 +10,8 @@
 
 use std::sync::Arc;
 
-use spike::config::file::{FileConfigProvider, WatchedFileConfigProvider};
-use spike::config::provider::{ConfigProvider, ConfigSnapshot};
+use spike::config::file::{FileConfigManager, WatchedFileConfigManager};
+use spike::config::provider::{ConfigManager, ConfigSnapshot};
 use spike::domain::names::{RoutePath, StatusCode};
 use spike::layers::cross_session::SessionRegistry;
 use spike::layers::LayerDeps;
@@ -34,7 +34,7 @@ fn test_services(registry: SessionRegistry) -> Services {
 
 /// Parse the baseline `config.toml` snapshot.
 async fn baseline_snapshot() -> ConfigSnapshot {
-    let provider = FileConfigProvider::new("config-governance.toml");
+    let provider = FileConfigManager::new("config-governance.toml");
     let mut rx = provider.subscribe();
     rx.recv().await.expect("config event")
 }
@@ -224,7 +224,7 @@ async fn hot_reload_swaps_composition_arc() {
     );
     tokio::fs::write(&tmp, &v1).await.unwrap();
 
-    let provider = WatchedFileConfigProvider::new(&tmp, Duration::from_millis(40));
+    let provider = WatchedFileConfigManager::new(&tmp, Duration::from_millis(40));
     let mut rx = provider.subscribe();
     let snap1 = rx.recv().await.unwrap();
     let comp1 = Composer::build(&snap1, &deps).unwrap()
