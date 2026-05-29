@@ -429,6 +429,14 @@ bought with a bit of core surface — add them only when load-bearing.
 
 **The recorder, concretely (this is what we build):** ONE plugin, mode-selected — **replay** = a Shortcut (`Fulfill` mapped *from* the cassette, miss = loud); **record** = observe-and-write (pass through, persist the response). Operates on `UnifiedResponse`, so **req/response (`Single`) and SSE (`Stream`)** are the same code. Keyed by **(identity, run)**: identity = `unique_key` override else `hash(normalized request)`; the **`run`** lets the same call be recorded many times and replayed deterministically (F32). Backend is the shared `Store`/cache seam. Collapses `vcr_record` + `vcr_replay` into one. 🟡 building.
 
+## F34 — a passthrough never originates a 401; only the backend (or a configured auth plugin) can 🟢 (spike)
+
+**Invariant.** For a provider with **no auth/credentials plugin configured**, the gateway is a pure relay: it resolves the route (→ `404` if no provider serves the path — that *is* its business, it owns the proxy surface) and forwards. It **does not inspect credentials and does not originate a `401`.** A keyless request is relayed; the **backend** returns the `401`. Re-implementing the upstream's `401` in the gateway is wrong — it duplicates a concern that isn't the passthrough's.
+
+**Corrects the earlier Chapter-1 draft**, which had a `has_api_key()` check emitting `401` — and worse, a *generic* one (`x-api-key` OR `authorization`), baking one vendor's header convention into a vendor-agnostic relay.
+
+**Where the 401 *does* come from (Chapter 2).** The credential header is a **provider fact** (Anthropic needs `x-api-key`, OpenAI needs `Authorization`). Auth + credentials is a **plugin that injects that provider-specific header into the request based on the caller's identity** — a request-mutating `func(req)→Action`. So the caller authenticates to the *gateway* and never sends the provider key; the plugin supplies it. A gateway-originated `401` exists only once that plugin is in the chain (caller failed gateway auth). Until then: not our business.
+
 ## How to use this file
 
 - When the spike forces a concept to bend, add a finding here *before* fixing the code, so the doc-side change isn't lost.
