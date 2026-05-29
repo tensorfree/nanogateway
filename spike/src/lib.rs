@@ -9,6 +9,7 @@
 pub mod config;
 pub mod domain;
 pub mod layers;
+pub mod passthrough;
 pub mod pipeline;
 pub mod providers;
 pub mod simulator;

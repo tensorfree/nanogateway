@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::domain::names::Reason;
+use crate::domain::names::{Reason, StatusCode};
 use crate::layers::risk_score::{RiskScore, RISK_SCORED};
 use crate::pipeline::action::{Action, ActionKind, DelegationSource, ReactiveAction};
 use crate::pipeline::context::{ActionContext, SourceKind};
@@ -65,7 +65,7 @@ impl Middleware for RiskGateMiddleware {
         if score > THRESHOLD {
             return Ok(vec![Action {
                 kind: ActionKind::Reactive(ReactiveAction::Reject {
-                    status: 403,
+                    status: StatusCode(403),
                     reason: Reason::new(format!("risk score {} exceeds threshold {}", score, THRESHOLD)),
                 }),
                 delegation_source: DelegationSource::gateway_default("risk-gate.deny"),

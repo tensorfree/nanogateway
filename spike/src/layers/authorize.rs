@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 
 use crate::domain::auth::IdentityId;
-use crate::domain::names::{PolicyName, Reason, ToolName};
+use crate::domain::names::{PolicyName, Reason, StatusCode, ToolName};
 use crate::domain::targets::Target;
 use crate::pipeline::action::{Action, ActionKind, ContextUpdate, DelegationSource, ReactiveAction};
 use crate::pipeline::context::{ActionContext, SourceKind};
@@ -94,7 +94,7 @@ impl Middleware for AuthorizeMiddleware {
                     },
                     Verdict::Deny { reason } => Action {
                         kind: ActionKind::Reactive(ReactiveAction::Reject {
-                            status: 403,
+                            status: StatusCode(403),
                             reason: reason.clone(),
                         }),
                         delegation_source: source,
@@ -121,7 +121,7 @@ impl Middleware for AuthorizeMiddleware {
             },
             Action {
                 kind: ActionKind::Reactive(ReactiveAction::Reject {
-                    status: 403,
+                    status: StatusCode(403),
                     reason: no_match,
                 }),
                 delegation_source: source,
@@ -217,7 +217,7 @@ mod tests {
         assert_eq!(actions.len(), 2);
         match &actions[1].kind {
             ActionKind::Reactive(ReactiveAction::Reject { status, reason }) => {
-                assert_eq!(*status, 403);
+                assert_eq!(*status, StatusCode(403));
                 assert!(reason.as_str().contains("no matching policy"));
             }
             other => panic!("expected Reject, got {:?}", other),

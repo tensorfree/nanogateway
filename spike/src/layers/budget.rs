@@ -24,7 +24,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use crate::domain::auth::TenantId;
-use crate::domain::names::{Reason, TagKey};
+use crate::domain::names::{Reason, StatusCode, TagKey};
 use crate::domain::work::{SessionId, SessionLifecycle};
 use crate::layers::cross_session::SessionRegistry;
 use crate::pipeline::action::{Action, ActionKind, DelegationSource, ImperativeAction, ReactiveAction};
@@ -128,7 +128,7 @@ impl Middleware for BudgetMiddleware {
         // Short-circuit *this* call too — it's the call that tripped the budget.
         actions.push(Action {
             kind: ActionKind::Reactive(ReactiveAction::Reject {
-                status: 402, // Payment Required
+                status: StatusCode(402), // Payment Required
                 reason,
             }),
             delegation_source: DelegationSource::gateway_default("budget.over-threshold"),

@@ -14,7 +14,7 @@ use crate::domain::auth::{
     TenantId, Workspace, WorkspaceId, WorkspaceKind, WorkspaceState,
 };
 use crate::domain::cost::Tags;
-use crate::domain::names::{CallId, RoutePath, TenantName, ToolName};
+use crate::domain::names::{CallId, RoutePath, StatusCode, TenantName, ToolName};
 use crate::domain::targets::{DeploymentId, ModelId, Target, UpstreamId};
 use crate::domain::unified::{CallKind, Message, ToolInvocation, UnifiedCall};
 
@@ -142,7 +142,7 @@ pub struct ScenarioTool {
 #[derive(Debug, Deserialize)]
 pub struct Expect {
     /// Exact-equality match on the Pipeline outcome status (200, 403, 429, …).
-    pub status: u16,
+    pub status: StatusCode,
     /// Optional list of Middleware names that must appear in the recorded
     /// Action stream — exact-equality membership, order-insensitive.
     #[serde(default)]

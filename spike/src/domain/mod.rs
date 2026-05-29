@@ -12,6 +12,7 @@ pub mod auth;
 pub mod cost;
 pub mod names;
 pub mod provider;
+pub mod request;
 pub mod targets;
 pub mod transport;
 pub mod unified;

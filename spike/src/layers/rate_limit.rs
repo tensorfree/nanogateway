@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::domain::names::{Reason, TagKey};
+use crate::domain::names::{Reason, StatusCode, TagKey};
 use crate::pipeline::action::{Action, ActionKind, DelegationSource, ReactiveAction};
 use crate::pipeline::context::{ActionContext, SourceKind};
 use crate::pipeline::layer::{Capability, Layer};
@@ -62,7 +62,7 @@ impl Middleware for RateLimitMiddleware {
         if over {
             Ok(vec![Action {
                 kind: ActionKind::Reactive(ReactiveAction::Reject {
-                    status: 429,
+                    status: StatusCode(429),
                     reason: Reason::new(format!("rate limit exceeded for {}", key)),
                 }),
                 delegation_source: DelegationSource::gateway_default("rate-limit.tenant-default"),
@@ -87,7 +87,7 @@ mod tests {
     use super::*;
     use crate::pipeline::test_fixtures::{llm_target, mcp_target, synthetic_context};
 
-    fn assert_short_circuit(actions: &[Action], expected_status: u16) {
+    fn assert_short_circuit(actions: &[Action], expected_status: StatusCode) {
         match &actions[0].kind {
             ActionKind::Reactive(ReactiveAction::Reject { status, .. }) => {
                 assert_eq!(*status, expected_status);
@@ -118,7 +118,7 @@ mod tests {
         let mut ctx = synthetic_context(llm_target("claude@anthropic"));
         ctx.tags.insert(TagKey::new("rate-limit-state"), crate::domain::names::TagValue::new("over-quota"));
         let actions = mw.run(&ctx).await.unwrap();
-        assert_short_circuit(&actions, 429);
+        assert_short_circuit(&actions, StatusCode(429));
     }
 
     #[tokio::test]
@@ -129,7 +129,7 @@ mod tests {
         let mut ctx = synthetic_context(mcp_target("github", "list_issues"));
         ctx.tags.insert(TagKey::new("rate-limit-state"), crate::domain::names::TagValue::new("over-quota"));
         let actions = mw.run(&ctx).await.unwrap();
-        assert_short_circuit(&actions, 429);
+        assert_short_circuit(&actions, StatusCode(429));
         // Verify the reason carries the typed Target key — proves the Middleware
         // read the cross-cutting key, not a special-cased branch.
         match &actions[0].kind {

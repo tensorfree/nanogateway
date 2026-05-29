@@ -35,6 +35,23 @@ pub struct DeploymentId(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct UpstreamId(pub String);
 
+/// Where a `Forward` relays to — the resolved upstream destination of a
+/// passthrough. The provider it belongs to, the host to dial, and the
+/// SDK-native path (the request path with the `/v1/proxy/{provider}` prefix
+/// stripped). Renders as `host/path` for assertions and logs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Upstream {
+    pub provider: ProviderId,
+    pub host: super::names::Hostname,
+    pub path: super::names::RoutePath,
+}
+
+impl std::fmt::Display for Upstream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", self.host, self.path)
+    }
+}
+
 /// **Domain** — what the call *is*. The third of F2's three axes (Transport /
 /// Encoding / Domain), and the governance axis the pipeline keys on (→ `Target`).
 ///

@@ -24,9 +24,9 @@ use std::sync::Arc;
 
 use crate::domain::auth::{Identity, IdentityId, Workspace};
 use crate::domain::names::{
-    AnnotationKey, CallId, DimensionKey, DimensionValue, PolicyName, Reason,
+    AnnotationKey, CallId, DimensionKey, DimensionValue, PolicyName, Reason, StatusCode,
 };
-use crate::domain::targets::{DeploymentId, Target, TranslationVerdict};
+use crate::domain::targets::{DeploymentId, Target, TranslationVerdict, Upstream};
 use crate::domain::unified::{UnifiedCall, UnifiedResponse};
 use crate::domain::work::{Session, SessionId, Task};
 use crate::pipeline::context::ContextValue;
@@ -139,7 +139,7 @@ where
 pub enum ReactiveAction {
     /// **Reject** the call with an error status — terminates it (404 unknown
     /// provider, 401 no key, 403 denied, 429 rate-limited). The deny outcome.
-    Reject { status: u16, reason: Reason },
+    Reject { status: StatusCode, reason: Reason },
     /// **Fulfill** — terminate by *serving a response* (a cache hit, a VCR
     /// replay, a canned mock). Sets `ctx.unified_response`; the call continues
     /// (audit, usage still run) but the Dispatch Stage is skipped — a response
@@ -149,8 +149,9 @@ pub enum ReactiveAction {
     /// Modify the in-flight UnifiedCall (translation, header injection, etc.).
     RewriteCall(UnifiedCall),
     /// **Forward** the call to an upstream Provider — the happy path (this is
-    /// what a passthrough produces). The relay; consumed by the Dispatch Stage.
-    Forward { target: Target },
+    /// what a passthrough produces). Carries the resolved `Upstream` (provider +
+    /// host + SDK path) to relay to.
+    Forward { upstream: Upstream },
     /// Continue without changing the call.
     Continue,
 }

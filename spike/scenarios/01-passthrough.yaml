@@ -1,0 +1,29 @@
+# Chapter 1 — passthrough reverse proxy.
+# config under test:  providers = ["anthropic"]
+#
+# Each scenario is { request } → expected Action. We assert the gateway's
+# DECISION (Reject / Forward), with no server and no upstream — see
+# tests/passthrough.rs.
+
+providers: ["anthropic"]
+
+scenarios:
+  - name: wrong provider in the URL → 404
+    request:
+      method: POST
+      path: /v1/proxy/nope/v1/messages
+    expect: { reject: 404 }            # no such provider, no route
+
+  - name: right URL but no API key → 401
+    request:
+      method: POST
+      path: /v1/proxy/anthropic/v1/messages
+    expect: { reject: 401 }            # nothing to forward with
+
+  - name: valid request → forward, unchanged
+    request:
+      method: POST
+      path: /v1/proxy/anthropic/v1/messages
+      headers: { x-api-key: "sk-ant-test" }
+    expect:
+      forward: { host: api.anthropic.com, path: /v1/messages }   # asserted

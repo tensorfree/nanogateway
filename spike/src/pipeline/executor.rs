@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use super::action::{Action, ActionKind, ContextUpdate, ImperativeAction, ReactiveAction};
 use super::context::ActionContext;
 use super::middleware::Surface;
-use crate::domain::names::Reason;
+use crate::domain::names::{Reason, StatusCode};
 use crate::layers::cross_session::SessionRegistry;
 
 #[derive(Debug, Clone)]
@@ -32,7 +32,7 @@ pub enum ExecOutcome {
     Continue,
     /// Halt the call. Set by Reject reactive Action or by a failing
     /// action-surface Middleware. Carries the status + reason for audit.
-    Halt { status: u16, reason: Reason },
+    Halt { status: StatusCode, reason: Reason },
 }
 
 #[async_trait]
@@ -56,7 +56,7 @@ pub trait Executor: Send + Sync {
                 ExecOutcome::Continue
             }
             Surface::Action | Surface::Both => ExecOutcome::Halt {
-                status: 500,
+                status: StatusCode(500),
                 reason: Reason::new(format!("{} failed: {}", mw_name, err)),
             },
         }
@@ -90,8 +90,10 @@ impl Executor for LiveExecutor {
                     ctx.unified_call = Some(call.clone());
                     ExecOutcome::Continue
                 }
-                ReactiveAction::Forward { target } => {
-                    ctx.target = Some(target.clone());
+                ReactiveAction::Forward { upstream: _ } => {
+                    // Terminal relay decision. Chapter 1's passthrough produces
+                    // this directly (see `passthrough::decide`); wiring the live
+                    // relay through the executor is a later chapter.
                     ExecOutcome::Continue
                 }
                 ReactiveAction::Continue => ExecOutcome::Continue,
@@ -167,8 +169,10 @@ impl Executor for RecordingExecutor {
                     ctx.unified_call = Some(call.clone());
                     ExecOutcome::Continue
                 }
-                ReactiveAction::Forward { target } => {
-                    ctx.target = Some(target.clone());
+                ReactiveAction::Forward { upstream: _ } => {
+                    // Terminal relay decision. Chapter 1's passthrough produces
+                    // this directly (see `passthrough::decide`); wiring the live
+                    // relay through the executor is a later chapter.
                     ExecOutcome::Continue
                 }
                 ReactiveAction::Continue => ExecOutcome::Continue,

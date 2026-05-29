@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use spike::config::file::{FileConfigProvider, WatchedFileConfigProvider};
 use spike::config::provider::{ConfigProvider, ConfigSnapshot};
-use spike::domain::names::RoutePath;
+use spike::domain::names::{RoutePath, StatusCode};
 use spike::layers::cross_session::SessionRegistry;
 use spike::layers::LayerDeps;
 use spike::pipeline::composer::Composer;
@@ -79,7 +79,7 @@ async fn live_executor_applies_cancel_session() {
     let mut ctx = scenario.build_context();
     let executor = LiveExecutor::new(registry.clone());
     let outcome = Pipeline::new(composer).run(&mut ctx, &executor).await.unwrap();
-    assert_eq!(outcome.status, 200);
+    assert_eq!(outcome.status, StatusCode(200));
 
     // The postcondition that RecordingExecutor would NOT satisfy:
     assert_eq!(
@@ -108,7 +108,7 @@ async fn multi_actor_chain_authorizes_on_principal() {
     let mut ctx = ctx;
     let executor = LiveExecutor::new(SessionRegistry::default());
     let outcome = Pipeline::new(composer).run(&mut ctx, &executor).await.unwrap();
-    assert_eq!(outcome.status, 200, "Principal alice is authorized");
+    assert_eq!(outcome.status, StatusCode(200), "Principal alice is authorized");
 }
 
 // ── S1: cross-format dispatch — OpenAI in, Anthropic on the wire, OpenAI out ─
@@ -279,7 +279,7 @@ async fn extension_shared_across_plugins_and_validated() {
         .run(&mut ctx, &RecordingExecutor::new())
         .await
         .unwrap();
-    assert_eq!(outcome.status, 403, "risk-gate denied on the producer's RiskScore");
+    assert_eq!(outcome.status, StatusCode(403), "risk-gate denied on the producer's RiskScore");
 
     // (2) Config validation: enable the consumer WITHOUT the producer → the
     // boot-time capability check rejects it, naming the missing capability.

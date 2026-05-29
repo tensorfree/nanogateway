@@ -43,6 +43,8 @@ pub trait MountsRoutes {
 pub trait Provider: MountsRoutes + Send + Sync {
     fn id(&self) -> &ProviderId;
     fn transport(&self) -> Transport;
+    /// The host to relay to (the default, or a config override — F30).
+    fn hostname(&self) -> &Hostname;
 }
 
 // ── Kind 1: LLM API backend ─────────────────────────────────────────────────
@@ -76,6 +78,7 @@ impl MountsRoutes for LlmProvider {
 impl Provider for LlmProvider {
     fn id(&self) -> &ProviderId { &self.id }
     fn transport(&self) -> Transport { self.transport }
+    fn hostname(&self) -> &Hostname { &self.hostname }
 }
 
 // ── Kind 2: MCP server backend (the forcing second kind) ────────────────────
@@ -115,6 +118,7 @@ fn proxy_route(id: &ProviderId, sdk_path: &RoutePath) -> RoutePath {
 impl Provider for McpServer {
     fn id(&self) -> &ProviderId { &self.id }
     fn transport(&self) -> Transport { self.transport }
+    fn hostname(&self) -> &Hostname { &self.hostname }
 }
 
 // ── Construction note (F13/F14) ──────────────────────────────────────────────

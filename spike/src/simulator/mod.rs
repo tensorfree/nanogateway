@@ -10,5 +10,6 @@
 //! Action production separate from execution — the load-bearing commitment
 //! that makes this work.
 
+pub mod passthrough;
 pub mod runner;
 pub mod scenario;

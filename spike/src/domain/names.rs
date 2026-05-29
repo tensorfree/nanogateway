@@ -111,3 +111,21 @@ newtype_string! {
     /// (Project / Environment / Compliance / Criticality).
     WorkspaceKindName
 }
+
+/// An HTTP status code — a domain value, not a naked `u16`. Keeping signatures
+/// on this type means the representation can change without rippling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StatusCode(pub u16);
+
+impl StatusCode {
+    pub fn get(self) -> u16 {
+        self.0
+    }
+}
+
+impl fmt::Display for StatusCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}

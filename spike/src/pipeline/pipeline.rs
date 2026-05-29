@@ -16,7 +16,7 @@ use super::composer::{Composer, Composition};
 use super::context::ActionContext;
 use super::executor::{ExecOutcome, Executor};
 use super::stage::Stage;
-use crate::domain::names::Reason;
+use crate::domain::names::{Reason, StatusCode};
 
 pub struct Pipeline {
     composer: Composer,
@@ -24,7 +24,7 @@ pub struct Pipeline {
 
 #[derive(Debug, Clone)]
 pub struct PipelineOutcome {
-    pub status: u16,
+    pub status: StatusCode,
     pub reason: Option<Reason>,
 }
 
@@ -107,7 +107,7 @@ impl Pipeline {
             }
         }
 
-        Ok(PipelineOutcome { status: 200, reason: None })
+        Ok(PipelineOutcome { status: StatusCode(200), reason: None })
     }
 }
 
