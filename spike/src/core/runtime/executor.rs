@@ -2,8 +2,7 @@
 //!
 //! Per properties.md → Simulation: **Action production is separate from
 //! Action execution.** Middlewares produce Actions as values; an Executor
-//! interprets them. The simulator is just an Executor that records instead
-//! of executing.
+//! interprets them — the `RecordingExecutor` just records instead of executing.
 //!
 //! Two implementations:
 //!   * `LiveExecutor` — applies ContextUpdate to the call's `ActionContext`,
@@ -11,8 +10,8 @@
 //!     Actions for real (audit write, session cancel, etc.).
 //!   * `RecordingExecutor` — applies ContextUpdate (so downstream Middlewares
 //!     run correctly), but records would-be Reactive + Imperative Actions
-//!     without executing them. This is what the simulator (and `audit-replay`)
-//!     drives.
+//!     without executing them. This is what a scenario run (and `audit-replay`)
+//!     drives — assert the Actions with no execution, no server.
 //!
 //! Per properties.md → Limited blast radius: failure-mode discipline differs
 //! by Surface. Observability Middleware panic → logged, call continues. Action
@@ -132,7 +131,7 @@ impl LiveExecutor {
 
 /// Recording executor: applies ContextUpdate (so downstream Middlewares can
 /// run), but records all Reactive + Imperative Actions without executing them.
-/// Used by the simulator + audit-replay.
+/// Used by scenario runs + audit-replay.
 pub struct RecordingExecutor {
     recorded: tokio::sync::Mutex<Vec<Action>>,
 }

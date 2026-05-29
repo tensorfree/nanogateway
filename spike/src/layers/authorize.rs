@@ -73,7 +73,7 @@ impl Middleware for AuthorizeMiddleware {
                 // Record the typed AuthorizationDecision as an Information
                 // Source. Audit consumes it downstream. Per
                 // tool-governance.md → "AuthorizationDecision is a typed
-                // shape consumed by audit + simulator."
+                // shape consumed by audit + scenarios."
                 let decision = AuthorizationDecision {
                     verdict: rule.verdict.clone(),
                     policy: rule.name.clone(),

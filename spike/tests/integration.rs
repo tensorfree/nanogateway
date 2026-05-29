@@ -19,7 +19,7 @@ use spike::core::runtime::composer::Composer;
 use spike::core::runtime::executor::{Executor, LiveExecutor};
 use spike::core::runtime::pipeline::Pipeline;
 use spike::core::runtime::services::Services;
-use spike::simulator::scenario::Scenario;
+use spike::scenarios::scenario::Scenario;
 use spike::vcr::store::{FixtureStore, FixtureStoreHandle, MemoryFixtureStore};
 
 /// Build a `Services` registry with the shared infra a test needs — the same

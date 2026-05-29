@@ -5,7 +5,7 @@
 use spike::config::provider::ConfigSnapshot;
 use spike::passthrough::Gateway;
 use spike::providers::{ProviderMount, ProviderMounts};
-use spike::simulator::passthrough::{run, Mode};
+use spike::scenarios::passthrough::{run, Mode};
 
 const SCENARIOS: &str = "scenarios/chapter-1/passthrough.yaml";
 const RELOADED: &str = "scenarios/chapter-1/passthrough-reloaded.yaml";

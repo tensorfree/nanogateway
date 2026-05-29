@@ -14,6 +14,6 @@ pub mod core;
 pub mod recorder;
 pub mod providers;
 pub mod samples;
-pub mod simulator;
+pub mod scenarios;
 pub mod vcr;
 pub mod wire;

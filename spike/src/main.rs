@@ -35,7 +35,7 @@ use spike::layers::cross_session::SessionRegistry;
 use spike::layers::LayerDeps;
 use spike::core::runtime::composer::Composer;
 use spike::core::runtime::services::Services;
-use spike::simulator::runner::ScenarioRunner;
+use spike::scenarios::runner::ScenarioRunner;
 use spike::vcr::store::{FixtureStore, FixtureStoreHandle, MemoryFixtureStore};
 
 #[tokio::main(flavor = "current_thread")]

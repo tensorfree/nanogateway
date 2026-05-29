@@ -3,7 +3,7 @@
 //! Per properties.md → Simulation: one harness, two audiences. The gateway
 //! team writes scenarios to test the gateway; customers write scenarios
 //! alongside their config to validate it. *Same artifact shape, same harness,
-//! same simulator.* The Recording Executor records would-be Reactive +
+//! same scenarios.* The Recording Executor records would-be Reactive +
 //! Imperative Actions; the Runner diffs them against the scenario's expected
 //! outcome.
 //!
