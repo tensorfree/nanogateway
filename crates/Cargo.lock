@@ -2537,6 +2537,7 @@ dependencies = [
  "nanogateway-aws",
  "nanogateway-cache",
  "nanogateway-config",
+ "nanogateway-core",
  "nanogateway-gcp",
  "nanogateway-otel",
  "nanogateway-rate-limiting",
@@ -2609,6 +2610,7 @@ name = "nanogateway-config"
 version = "0.0.0"
 dependencies = [
  "http 1.4.1",
+ "nanogateway-core",
  "regex",
  "secrecy",
  "serde",
@@ -2618,6 +2620,13 @@ dependencies = [
  "toml 1.1.2+spec-1.1.0",
  "tracing",
  "tracing-test",
+]
+
+[[package]]
+name = "nanogateway-core"
+version = "0.0.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -2675,6 +2684,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "nanogateway-config",
+ "nanogateway-core",
  "redis",
  "serde",
  "serde_json",

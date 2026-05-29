@@ -9,7 +9,8 @@ use crate::align::{retry_after_secs, window_index};
 use crate::backend::{BackendError, BucketParams, ConsumeLabel, ConsumeRequest, RateLimitBackend};
 use crate::error::{Exceeded, RateLimitError};
 use crate::scope::{MatchedBucket, RequestContext, applicable_buckets};
-use nanogateway_config::{Interval, RateLimitingConfig, Resource};
+use nanogateway_config::{Interval, RateLimitingConfig};
+use nanogateway_core::Resource;
 use std::sync::Arc;
 
 /// Pre-check pass + post-consume hook.
@@ -47,7 +48,7 @@ impl<B: RateLimitBackend> RateLimitManager<B> {
 
         for bucket in matched {
             let req = build_consume_request(&bucket, now_micros)?;
-            if bucket.resource == Resource::Tokens {
+            if bucket.resource == Resource::LlmTokens {
                 token_borrows.push(TokenBorrow {
                     key: req.key.clone(),
                     path: bucket.path.clone(),
@@ -113,7 +114,7 @@ impl<B: RateLimitBackend> RateLimitManager<B> {
                     },
                     label: ConsumeLabel {
                         path: b.path.clone(),
-                        resource: Resource::Tokens,
+                        resource: Resource::LlmTokens,
                         interval: b.interval,
                     },
                 })
@@ -124,12 +125,15 @@ impl<B: RateLimitBackend> RateLimitManager<B> {
     }
 
     /// Returns `true` if the configured tree has any per-model leaf
-    /// (`providers.<p>.models.<m>.inference.*`). The proxy uses this to
-    /// decide whether to pay the JSON-body parse for body-extracted-model
-    /// routes when no provider `model_allowlist` / `model_denylist` is set.
+    /// (`llm.providers.<p>.models.<m>.*`). The proxy uses this to decide
+    /// whether to pay the JSON-body parse for body-extracted-model routes
+    /// when no provider `model_allowlist` / `model_denylist` is set.
     pub fn has_model_scoped_rule(&self) -> bool {
         fn check_set(set: &nanogateway_config::BucketSet) -> bool {
-            set.providers.values().any(|p| !p.models.is_empty())
+            set.inference
+                .providers
+                .values()
+                .any(|p| !p.models.is_empty())
         }
         let cfg = &self.config;
         check_set(&cfg.rules.global)
@@ -195,7 +199,7 @@ fn build_consume_request(
         Resource::Requests => 1,
         // `requested = 0` is the Lua sentinel for "check balance > 0 but do
         // not debit" — token usage is consumed *after* the upstream call.
-        Resource::Tokens => 0,
+        Resource::LlmTokens => 0,
     };
     Ok(ConsumeRequest {
         key: bucket.storage_key(),
@@ -326,10 +330,16 @@ mod tests {
         toml::from_str(toml_str).expect("parse")
     }
 
+    fn llm(provider: &str, model: Option<&str>) -> nanogateway_core::Target {
+        nanogateway_core::Target::Llm {
+            provider: provider.to_owned(),
+            model: model.map(str::to_owned),
+        }
+    }
+
     fn ctx<'a>(
         auth: Option<(&'a str, &'a str)>,
-        provider: &'a str,
-        model: Option<&'a str>,
+        target: &'a nanogateway_core::Target,
     ) -> RequestContext<'a> {
         RequestContext {
             auth: auth.map(
@@ -339,8 +349,7 @@ mod tests {
                     api_key_public_id,
                 },
             ),
-            provider,
-            model,
+            target,
         }
     }
 
@@ -350,10 +359,8 @@ mod tests {
         let cfg = RateLimitingConfig::default();
         let mgr = RateLimitManager::new(backend, &cfg);
 
-        let ticket = mgr
-            .pre_check(&ctx(None, "openai", None), 0)
-            .await
-            .expect("ok");
+        let t = llm("openai", None);
+        let ticket = mgr.pre_check(&ctx(None, &t), 0).await.expect("ok");
         assert!(ticket.is_empty());
         assert!(mgr.backend.consume_log.lock().unwrap().is_empty());
     }
@@ -363,16 +370,15 @@ mod tests {
         let cfg = cfg_from(
             r#"
             enabled = true
-            [rules.global]
-            inference.requests_per_minute = 10
+            [rules.global.inference]
+            requests_per_minute = 10
             "#,
         );
         let backend = SpyBackend::new();
         let mgr = RateLimitManager::new(backend, &cfg);
 
-        mgr.pre_check(&ctx(None, "openai", None), 0)
-            .await
-            .expect("ok");
+        let t = llm("openai", None);
+        mgr.pre_check(&ctx(None, &t), 0).await.expect("ok");
 
         let log = mgr.backend.consume_log.lock().unwrap();
         assert_eq!(log.len(), 1);
@@ -389,17 +395,15 @@ mod tests {
         let cfg = cfg_from(
             r#"
             enabled = true
-            [rules.global]
-            inference.tokens_per_minute = 1000
+            [rules.global.inference]
+            tokens_per_minute = 1000
             "#,
         );
         let backend = SpyBackend::new();
         let mgr = RateLimitManager::new(backend, &cfg);
 
-        let ticket = mgr
-            .pre_check(&ctx(None, "openai", None), 0)
-            .await
-            .expect("ok");
+        let t = llm("openai", None);
+        let ticket = mgr.pre_check(&ctx(None, &t), 0).await.expect("ok");
         assert!(!ticket.is_empty());
         let log = mgr.backend.consume_log.lock().unwrap();
         assert_eq!(log[0][0].requested, 0);
@@ -410,8 +414,8 @@ mod tests {
         let cfg = cfg_from(
             r#"
             enabled = true
-            [rules.global]
-            inference.requests_per_minute = { capacity = 100, refill_rate = 10 }
+            [rules.global.inference]
+            requests_per_minute = { capacity = 100, refill_rate = 10 }
             "#,
         );
         let backend = SpyBackend::new();
@@ -428,10 +432,8 @@ mod tests {
         }]);
         let mgr = RateLimitManager::new(backend, &cfg);
 
-        let err = mgr
-            .pre_check(&ctx(None, "openai", None), 0)
-            .await
-            .unwrap_err();
+        let t = llm("openai", None);
+        let err = mgr.pre_check(&ctx(None, &t), 0).await.unwrap_err();
         match err {
             RateLimitError::Exceeded(e) => {
                 assert_eq!(e.path, "rules.global.inference.requests_per_minute");
@@ -450,18 +452,16 @@ mod tests {
         let cfg = cfg_from(
             r#"
             enabled = true
-            [rules.global]
-            inference.requests_per_minute = 10
+            [rules.global.inference]
+            requests_per_minute = 10
             "#,
         );
         let backend = SpyBackend::new();
         backend.queue_consume_err(BackendError::Unavailable("conn refused".into()));
         let mgr = RateLimitManager::new(backend, &cfg);
 
-        let err = mgr
-            .pre_check(&ctx(None, "openai", None), 0)
-            .await
-            .unwrap_err();
+        let t = llm("openai", None);
+        let err = mgr.pre_check(&ctx(None, &t), 0).await.unwrap_err();
         assert!(matches!(err, RateLimitError::BackendUnavailable(_)));
     }
 
@@ -470,14 +470,15 @@ mod tests {
         let cfg = cfg_from(
             r#"
             enabled = true
-            [defaults.workspaces]
-            inference.requests_per_minute = 50
+            [defaults.workspaces.inference]
+            requests_per_minute = 50
             "#,
         );
         let backend = SpyBackend::new();
         let mgr = RateLimitManager::new(backend, &cfg);
 
-        mgr.pre_check(&ctx(Some(("acme", "pk_test")), "openai", None), 0)
+        let t = llm("openai", None);
+        mgr.pre_check(&ctx(Some(("acme", "pk_test")), &t), 0)
             .await
             .expect("ok");
 
@@ -494,18 +495,16 @@ mod tests {
         let cfg = cfg_from(
             r#"
             enabled = true
-            [rules.global]
-            inference.tokens_per_minute = 1000
+            [rules.global.inference]
+            tokens_per_minute = 1000
             "#,
         );
         let backend = SpyBackend::new();
         backend.queue_force_ok(vec![]);
         let mgr = RateLimitManager::new(backend, &cfg);
 
-        let ticket = mgr
-            .pre_check(&ctx(None, "openai", None), 0)
-            .await
-            .expect("ok");
+        let t = llm("openai", None);
+        let ticket = mgr.pre_check(&ctx(None, &t), 0).await.expect("ok");
         mgr.post_consume(&ticket, ResponseTokenUsage { total_tokens: 250 }, 0)
             .await
             .expect("ok");
@@ -520,17 +519,15 @@ mod tests {
         let cfg = cfg_from(
             r#"
             enabled = true
-            [rules.global]
-            inference.requests_per_minute = 10
+            [rules.global.inference]
+            requests_per_minute = 10
             "#,
         );
         let backend = SpyBackend::new();
         let mgr = RateLimitManager::new(backend, &cfg);
 
-        let ticket = mgr
-            .pre_check(&ctx(None, "openai", None), 0)
-            .await
-            .expect("ok");
+        let t = llm("openai", None);
+        let ticket = mgr.pre_check(&ctx(None, &t), 0).await.expect("ok");
         mgr.post_consume(
             &ticket,
             ResponseTokenUsage {
@@ -549,9 +546,9 @@ mod tests {
         let cfg = cfg_from(
             r#"
             enabled = true
-            [rules.global]
-            inference.requests_per_minute = 1
-            providers."openai".inference.requests_per_minute = 1000
+            [rules.global.inference]
+            requests_per_minute = 1
+            providers."openai".requests_per_minute = 1000
             "#,
         );
         let backend = SpyBackend::new();
@@ -573,7 +570,7 @@ mod tests {
                 remaining: 500,
                 stale_clock: false,
                 label: ConsumeLabel {
-                    path: "rules.global.providers.openai.inference.requests_per_minute".into(),
+                    path: "rules.global.inference.providers.openai.requests_per_minute".into(),
                     resource: Resource::Requests,
                     interval: Interval::Minute,
                 },
@@ -581,10 +578,8 @@ mod tests {
         ]);
         let mgr = RateLimitManager::new(backend, &cfg);
 
-        let err = mgr
-            .pre_check(&ctx(None, "openai", None), 0)
-            .await
-            .unwrap_err();
+        let t = llm("openai", None);
+        let err = mgr.pre_check(&ctx(None, &t), 0).await.unwrap_err();
         match err {
             RateLimitError::Exceeded(e) => {
                 assert_eq!(e.path, "rules.global.inference.requests_per_minute")
@@ -598,8 +593,8 @@ mod tests {
         let no_model = cfg_from(
             r#"
             enabled = true
-            [rules.global]
-            providers."openai".inference.requests_per_minute = 10
+            [rules.global.inference]
+            providers."openai".requests_per_minute = 10
             "#,
         );
         assert!(!RateLimitManager::new(SpyBackend::new(), &no_model).has_model_scoped_rule());
@@ -607,8 +602,8 @@ mod tests {
         let with_model = cfg_from(
             r#"
             enabled = true
-            [rules.global]
-            providers."openai".models."gpt-5".inference.requests_per_minute = 10
+            [rules.global.inference]
+            providers."openai".models."gpt-5".requests_per_minute = 10
             "#,
         );
         assert!(RateLimitManager::new(SpyBackend::new(), &with_model).has_model_scoped_rule());
@@ -623,33 +618,33 @@ mod tests {
         let sources = [
             (
                 "rules.global",
-                r#"[rules.global]
-                   providers."openai".models."gpt-5".inference.requests_per_minute = 1"#,
+                r#"[rules.global.inference]
+                   providers."openai".models."gpt-5".requests_per_minute = 1"#,
             ),
             (
                 "rules.workspaces",
-                r#"[rules.workspaces."acme"]
-                   providers."openai".models."gpt-5".inference.requests_per_minute = 1"#,
+                r#"[rules.workspaces."acme".inference]
+                   providers."openai".models."gpt-5".requests_per_minute = 1"#,
             ),
             (
                 "rules.api_keys",
-                r#"[rules.api_keys."pk_abc"]
-                   providers."openai".models."gpt-5".inference.requests_per_minute = 1"#,
+                r#"[rules.api_keys."pk_abc".inference]
+                   providers."openai".models."gpt-5".requests_per_minute = 1"#,
             ),
             (
                 "defaults.workspaces (bucket_set)",
-                r#"[defaults.workspaces]
-                   providers."openai".models."gpt-5".inference.requests_per_minute = 1"#,
+                r#"[defaults.workspaces.inference]
+                   providers."openai".models."gpt-5".requests_per_minute = 1"#,
             ),
             (
                 "defaults.workspaces.<ws>.api_keys",
-                r#"[defaults.workspaces."acme".api_keys]
-                   providers."openai".models."gpt-5".inference.requests_per_minute = 1"#,
+                r#"[defaults.workspaces."acme".api_keys.inference]
+                   providers."openai".models."gpt-5".requests_per_minute = 1"#,
             ),
             (
                 "defaults.api_keys",
-                r#"[defaults.api_keys]
-                   providers."openai".models."gpt-5".inference.requests_per_minute = 1"#,
+                r#"[defaults.api_keys.inference]
+                   providers."openai".models."gpt-5".requests_per_minute = 1"#,
             ),
         ];
         for (source_name, fragment) in sources {
@@ -671,18 +666,18 @@ mod tests {
         let cfg = cfg_from(
             r#"
             enabled = true
-            [rules.global]
-            providers."openai".inference.requests_per_minute = 1
-            [rules.workspaces."acme"]
-            providers."openai".inference.requests_per_minute = 1
-            [rules.api_keys."pk_abc"]
-            providers."openai".inference.requests_per_minute = 1
-            [defaults.workspaces]
-            providers."openai".inference.requests_per_minute = 1
-            [defaults.workspaces."acme".api_keys]
-            providers."openai".inference.requests_per_minute = 1
-            [defaults.api_keys]
-            providers."openai".inference.requests_per_minute = 1
+            [rules.global.inference]
+            providers."openai".requests_per_minute = 1
+            [rules.workspaces."acme".inference]
+            providers."openai".requests_per_minute = 1
+            [rules.api_keys."pk_abc".inference]
+            providers."openai".requests_per_minute = 1
+            [defaults.workspaces.inference]
+            providers."openai".requests_per_minute = 1
+            [defaults.workspaces."acme".api_keys.inference]
+            providers."openai".requests_per_minute = 1
+            [defaults.api_keys.inference]
+            providers."openai".requests_per_minute = 1
             "#,
         );
         let mgr = RateLimitManager::new(SpyBackend::new(), &cfg);
@@ -699,12 +694,12 @@ mod tests {
         let cfg = cfg_from(
             r#"
             enabled = true
-            [rules.global]
-            inference.requests_per_minute = 1000
-            [rules.workspaces."acme"]
-            inference.requests_per_minute = 100
-            [rules.api_keys."pk_abc"]
-            inference.requests_per_minute = 10
+            [rules.global.inference]
+            requests_per_minute = 1000
+            [rules.workspaces."acme".inference]
+            requests_per_minute = 100
+            [rules.api_keys."pk_abc".inference]
+            requests_per_minute = 10
             "#,
         );
         let backend = SpyBackend::new();
@@ -745,8 +740,9 @@ mod tests {
         ]);
         let mgr = RateLimitManager::new(backend, &cfg);
 
+        let t = llm("openai", None);
         let err = mgr
-            .pre_check(&ctx(Some(("acme", "pk_abc")), "openai", None), 0)
+            .pre_check(&ctx(Some(("acme", "pk_abc")), &t), 0)
             .await
             .unwrap_err();
         match err {
@@ -771,8 +767,8 @@ mod tests {
         let cfg = cfg_from(
             r#"
             enabled = true
-            [rules.global]
-            inference.requests_per_minute = 100
+            [rules.global.inference]
+            requests_per_minute = 100
             "#,
         );
         let backend = SpyBackend::new();
@@ -791,10 +787,8 @@ mod tests {
         }]);
         let mgr = RateLimitManager::new(backend, &cfg);
 
-        let err = mgr
-            .pre_check(&ctx(None, "openai", None), 0)
-            .await
-            .unwrap_err();
+        let t = llm("openai", None);
+        let err = mgr.pre_check(&ctx(None, &t), 0).await.unwrap_err();
         match err {
             RateLimitError::Exceeded(e) => {
                 assert_eq!(

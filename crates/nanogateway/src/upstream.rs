@@ -48,6 +48,7 @@ use nanogateway_config::{
     CredentialResolution, DYNAMIC_HEADER_PREFIX, ProviderConfig, ResolvedCredentialKind,
     credential_header as resolve_credential_header, is_route_allowed,
 };
+use nanogateway_core::Target;
 use nanogateway_otel::{
     CapturedBody, Fallible, ParseSide, ResponseParser, UNKNOWN_OPERATION, finish_parse_errors,
     has_request_parser, inject_traceparent, inner_span_name, is_content_suppressed_in,
@@ -722,15 +723,17 @@ pub async fn send_attempt(
     // Centralizing this here (rather than in each handler) means each
     // leg of a future fallback/routing chain naturally gets its own
     // pre-check when the strategy executor calls `send_attempt` per
-    // attempt.
-    let rate_limit_ticket = rate_limiting::pre_check(
-        state.rate_limit.clone(),
-        auth,
-        provider_name,
-        model.as_deref(),
-    )
-    .await
-    .map_err(NanogatewayError::from)?;
+    // attempt. Each kind of request constructs its own `Target` here so
+    // future kinds (MCP tools, embeddings) drop in without re-plumbing
+    // `pre_check`'s signature.
+    let rate_limit_target = Target::Llm {
+        provider: provider_name.to_owned(),
+        model: model.clone(),
+    };
+    let rate_limit_ticket =
+        rate_limiting::pre_check(state.rate_limit.clone(), auth, &rate_limit_target)
+            .await
+            .map_err(NanogatewayError::from)?;
 
     // Inject credentials (insert overrides any matching downstream header).
     // The dynamic-header validation for Simple and AWS credentials already ran

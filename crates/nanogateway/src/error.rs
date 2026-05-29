@@ -249,7 +249,8 @@ fn json_response(status: StatusCode, body: serde_json::Value) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nanogateway_config::{Interval, Resource};
+    use nanogateway_config::Interval;
+    use nanogateway_core::Resource;
     use nanogateway_rate_limiting::Exceeded;
 
     #[test]

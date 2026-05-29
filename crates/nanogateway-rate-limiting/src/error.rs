@@ -7,7 +7,8 @@
 
 use crate::align::AlignError;
 use crate::backend::BackendError;
-use nanogateway_config::{Interval, Resource};
+use nanogateway_config::Interval;
+use nanogateway_core::Resource;
 
 /// What went wrong with a `pre_check` call. Non-`Exceeded` variants
 /// translate to 503 (fail-closed) per the design decision in the plan.
@@ -40,7 +41,7 @@ pub enum RateLimitError {
 #[derive(Debug, Clone)]
 pub struct Exceeded {
     /// Tree path of the bucket that tripped (e.g.
-    /// `"rules.workspaces.acme.providers.openai.inference.requests_per_minute"`).
+    /// `"rules.workspaces.acme.inference.providers.openai.requests_per_minute"`).
     pub path: String,
     pub resource: Resource,
     pub interval: Interval,
@@ -176,7 +177,7 @@ mod tests {
     fn tokens_resource_serializes_correctly() {
         let err = RateLimitError::Exceeded(Box::new(Exceeded {
             path: "rules.global.inference.tokens_per_hour".into(),
-            resource: Resource::Tokens,
+            resource: Resource::LlmTokens,
             interval: Interval::Hour,
             limit: 10,
             remaining: 0,

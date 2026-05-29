@@ -26,9 +26,9 @@ pub use observability::{
     OtlpTracesConfig, ResolvedOtlpTracesConfig,
 };
 pub use rate_limiting::{
-    Bucket, BucketSet, BucketSpec, ExpandedBucket, InferenceBuckets, Interval, ModelBucketSet,
-    PerWorkspaceDefaults, ProviderBucketSet, RESERVED_SUB_KEYS, RateLimitingConfig,
-    RateLimitingDefaults, RateLimitingRules, Resource, WorkspaceDefaults,
+    Bucket, BucketLeavesRef, BucketSet, BucketSpec, ExpandedBucket, Interval, LlmBuckets,
+    LlmModelBuckets, LlmProviderBuckets, PerWorkspaceDefaults, RESERVED_SUB_KEYS,
+    RateLimitingConfig, RateLimitingDefaults, RateLimitingRules, WorkspaceDefaults,
 };
 pub use route::Route;
 pub use routing::{FallbackStrategy, RequestStrategy, RoutingEntry, Strategy};

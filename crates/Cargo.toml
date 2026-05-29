@@ -4,6 +4,7 @@ members = [
     "nanogateway-aws",
     "nanogateway-cache",
     "nanogateway-config",
+    "nanogateway-core",
     "nanogateway-gcp",
     "nanogateway-genai-types",
     "nanogateway-otel",
