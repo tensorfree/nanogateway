@@ -260,13 +260,23 @@ Captured here so the design is pinned before building.
 
 **1. Usage extraction is WIRE-FORMAT-owned.** Each response schema reports usage
 differently, so extraction belongs to the wire-format adapter:
-`WireFormat::extract_usage(&response) -> Usage`. The `extract-usage` Middleware
-delegates to the deployment's adapter and normalizes. The spike's `Usage`
-(`tokens_in/out/cached`) is too coarse — split it to match real billing:
-`input`, `output`, **`cache_read`** (cheap) vs **`cache_write`** (premium — e.g.
-Anthropic prompt-cache *creation* costs MORE than fresh input, reads cost LESS).
-Pricing can't be right without that split. (Wire-format level is the right home,
-per the user — the encoding defines the usage shape.)
+`WireFormat::extract_usage(&response) -> TokenUsage`. The `extract-usage`
+Middleware delegates to the deployment's adapter and normalizes. The spike's
+`Usage { tokens_in/out/cached }` is too coarse. The **common shape for every
+provider** is a symmetric 2×2 — *input and output, each split into regular +
+cached*:
+
+```rust
+struct TokenCount { regular: u32, cached: u32 }   // a newtype'd pair (no naked u32s)
+struct TokenUsage { input: TokenCount, output: TokenCount }
+```
+
+This is the canonical `TokenUsage`, identical across providers. Embeddings →
+`output = {0,0}`. Provider nuances map onto it: Anthropic's cache-*creation*
+premium (+) vs cache-*read* discount (−) is a **pricing-level** detail (regular
+input written-to-cache is still ~regular; cache reads are `input.cached`), not a
+new usage field — so we don't pollute the common shape. (Wire-format level is
+the right home, per the user — the encoding defines the usage shape.)
 
 **2. Embeddings = the orthogonality smoke test.** Add `openai-embeddings` as a
 new wire format + provider `sdk_path` (`/v1/embeddings`). Usage = input tokens
@@ -298,8 +308,10 @@ tracking needed (the statefulness wrinkle dissolves).
 - **Pricing inputs**: `fn(Usage, Deployment, Tenant?) -> Cost`. Tenant enters for
   negotiated/volume rates — confirm that's the override dimension, not a separate
   axis.
-- **`Usage` as a core domain primitive** stays first-class (F20, user's call), now
-  with the 4-field cache split.
+- **`TokenUsage` stays a core domain primitive** (F20, user's call) — the
+  symmetric `{input, output} × {regular, cached}` shape, common to all providers.
+- **Pricing defaults in the provider crate** — confirmed: the `anthropic` crate
+  ships Claude's public rates beside its catalog; customer overrides in config.
 
 Legend note: 🔵 = planned/captured, not yet built (distinct from 🔴 doc-not-updated).
 
