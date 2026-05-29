@@ -12,6 +12,7 @@ pub mod forward;
 pub mod layers;
 pub mod passthrough;
 pub mod pipeline;
+pub mod recorder;
 pub mod providers;
 pub mod simulator;
 pub mod vcr;

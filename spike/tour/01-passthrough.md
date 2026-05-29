@@ -259,6 +259,15 @@ async fn served() {
 }
 ```
 
+**External, with real calls — record & replay by *run*.** When you *do* call a
+real upstream, the `Forwarder` is also where you **record**: `Recorder` wraps the
+real forwarder, times it (latency, free), and persists the response; `Replayer`
+serves it back later — `Fulfill` with no network. And because LLM responses are
+non-deterministic, recordings are keyed by **run**: record the *same* call many
+times (`TENSORZERO_CASSETTE_RUN_ID = a, b, …`), then replay any run
+deterministically — the rung between "one live call (might get lucky)" and a
+full eval. (See `tests/recorder.rs`, FINDING F32.)
+
 Because the **gateway is the input**, the same scenarios validate any config —
 which is exactly what makes the next part work.
 

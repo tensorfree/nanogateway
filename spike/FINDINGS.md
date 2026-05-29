@@ -401,6 +401,16 @@ bought with a bit of core surface — add them only when load-bearing.
 **What the doc should say.** `properties.md` (Simulation/Testability) + `product.md`: "validate your config before you ship it" is a first-class, server-less capability; the two-layer (decision/execution) harness over one scenario file is the mechanism; it's unique among gateways.
 
 
+## F32 — the `run` concept: record a call many times, replay deterministically 🟢 (spike)
+
+**The gap.** A single recorded LLM call (one sample) can get lucky or unlucky — testing against it is fragile. A full eval / runtime evaluation is the other extreme. Between them: a **run**. The *same* logical call is recorded multiple times (`run = "a"`, `"b"`, …), capturing a distribution of real, non-deterministic responses; then **any run replays deterministically**. The run is selected per request by `TENSORZERO_CASSETTE_RUN_ID` (+ `TENSORZERO_CASSETTE` for the label).
+
+**The mechanism — at the `Forwarder` seam (F31's outside layer).** Two `Forwarder` wrappers: `Recorder` forwards via an inner forwarder, **times** it (latency, captured for free), and persists the response under `(label, run)`; `Replayer` serves the **baked answer** for `(label, run)` with no inner call, no network — i.e. `Fulfill` at the forward layer (F16). A missing recording is a loud 404, never a silent upstream hit. This completes the testing trilogy: **internal** (decision), **external no-call** (recording forwarder, canned), **external with calls** (record → replay, by run).
+
+**Latency is a forward-layer fact.** The recorder measures the real call's duration — confirming `latency` is captured at the execution boundary (a core domain primitive, alongside Usage; cf. F25/F29), and replay can return it deterministically.
+
+**What the doc should say.** `properties.md` (Simulation): cassettes are keyed by `(call, run)`, not just `(call)`; the run is the unit that makes record/replay span a *distribution* of responses — the rung between one-shot testing and eval. `behavior.md`: replay is `Fulfill`; latency is observed at the Forwarder.
+
 ## How to use this file
 
 - When the spike forces a concept to bend, add a finding here *before* fixing the code, so the doc-side change isn't lost.
