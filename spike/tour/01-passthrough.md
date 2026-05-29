@@ -348,9 +348,15 @@ plus a live SSE stream, through this same gateway.
 
 ## What we noticed
 
-A NoOp passthrough is real and useful — but **blind**. It acts on transport
-facts (the provider in the URL, TLS, size); it cannot act on anything *inside*
-the call. The moment you want to attribute cost to "that Haiku call," route to a
-cheaper model, or rate-limit `gpt-5` separately from `claude-haiku`, you must
-learn something about the call — starting with the cheapest possible thing:
-**observe the response without changing the request.** That's Chapter 2.
+A faithful reverse proxy is the **floor**, not a footnote. It relays the request
+and streams the response back byte-for-byte — every header, the caller's key, the
+SSE framing, untouched. A gateway that can't do *that* cleanly has no business
+doing anything fancier. Chapter 1 clears the bar.
+
+But it's **blind**: it relays the bytes without ever reading them *as data*. It
+acts on transport facts (the provider in the URL, TLS, size) and never parses
+what's inside the call — or the response. The moment you want to attribute cost
+to "that Haiku call," route to a cheaper model, or rate-limit `gpt-5` separately
+from `claude-haiku`, you have to learn something about the call — starting with
+the cheapest possible thing: **observe the response without changing the
+request.** That's Chapter 2.
