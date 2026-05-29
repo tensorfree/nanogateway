@@ -113,29 +113,22 @@ and relays bytes to the Provider.
 
 ## The configuration
 
-Setting up a NoOp for a provider is **one line**:
+We build the config up one step at a time. Step one — a NoOp for a provider is
+**one line**:
 
 ```toml
 # config.toml
-providers = ["anthropic"]
+providers = ["anthropic"]      # public Anthropic, all defaults
 ```
 
-That's it. You name the provider; the code already knows the rest (its host, how
-to reach it). Listing it is what makes `/v1/proxy/anthropic/…` exist — no
-provider, no route.
+You name the provider; the code already knows the rest (its host, how to reach
+it). Listing it is what makes `/v1/proxy/anthropic/…` exist — no provider, no
+route. That's the common case, done.
 
-## The code
-
-**The provider's vendor facts live in code — its defaults are shipped, not
-typed.** The wire format `anthropic` speaks, its model catalog, and its
-**default** host (`api.anthropic.com`) are facts the provider ships. So
-`providers = ["anthropic"]` just works — you get public Anthropic, no host to
-type.
-
-But — like everything in this system — those are **defaults you can override**.
-Point `base_url` at a corporate proxy, a PrivateLink endpoint, a regional
-gateway, or a self-hosted Anthropic-compatible backend; the *kind* still owns the
-format and catalog, the *instance* overrides the operational bits:
+Step two — **override the defaults** when you need to: a corporate proxy, a
+PrivateLink endpoint, a regional gateway, a self-hosted Anthropic-compatible
+backend, or a CI mock. The *kind* keeps the format + catalog; the *instance*
+overrides the operational bits:
 
 ```toml
 [providers.my-claude]
@@ -143,9 +136,15 @@ kind     = "anthropic"                  # speaks Anthropic Messages, its catalog
 base_url = "https://vllm.internal/v1"   # override the default host
 ```
 
-Code ships the default (public); config overrides when you need to. Either way
-the route `/v1/proxy/{name}/…` is a projection of the provider: **no provider,
-no route.**
+**Code ships the default (public); config overrides when you need to.** That's
+the pattern for everything in this system — and the only two knobs you've met so
+far. Each later chapter adds one more step to this same config.
+
+## The code
+
+The provider's vendor facts — the wire format it speaks, its model catalog, and
+its default host — live in **code**, shipped by the provider itself. That's why
+config only needs a *name*: the defaults are already there.
 
 → [`src/providers/anthropic.rs`](../src/providers/anthropic.rs) ·
 [`src/domain/provider.rs`](../src/domain/provider.rs)
