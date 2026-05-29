@@ -27,7 +27,14 @@ async fn main() -> anyhow::Result<()> {
     println!("── capital-of-japan · single response ──");
     let req = samples::capital_of_japan().anthropic_proxy_request(&api_key, false);
     let resp = gateway.serve(&req, &HttpForwarder::new()).await;
-    println!("status {} · {}\n", resp.status, resp.body.as_str());
+    println!("status {} · {}", resp.status, resp.body.as_str());
+    // The real call is only useful if we VALIDATE it — assert the answer.
+    anyhow::ensure!(
+        resp.body.as_str().contains("Tokyo"),
+        "expected the response to contain \"Tokyo\", got: {}",
+        resp.body.as_str()
+    );
+    println!("✓ response body contains \"Tokyo\"\n");
 
     // ── 2. SSE stream (stream = true) ────────────────────────────────────────
     println!("── lighthouse-story · SSE, streaming live ──");

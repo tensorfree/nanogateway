@@ -117,9 +117,18 @@ impl Middleware for ReplayMiddleware {
             return Ok(vec![]); // cache miss → proceed to real dispatch
         };
         // Drift: the inbound call must match what was recorded (integrity).
+        // Show BOTH requests so the offending field (a stray UUID, a timestamp)
+        // is visible — never serve a stale hit on a request that changed.
         let inbound = ctx.unified_call.as_ref().expect("unified-call read declared");
-        if serde_json::to_value(inbound)? != serde_json::to_value(&cassette.request)? {
-            anyhow::bail!("recorder: request changed since recording at {} (drift)", key);
+        let inbound_json = serde_json::to_value(inbound)?;
+        let recorded_json = serde_json::to_value(&cassette.request)?;
+        if inbound_json != recorded_json {
+            anyhow::bail!(
+                "recorder: request changed since recording at {} (drift)\n  recorded: {}\n  inbound:  {}",
+                key,
+                recorded_json,
+                inbound_json
+            );
         }
         // HIT → terminal Fulfill (the Shortcut). Enrichment + audit still run.
         Ok(vec![Action {

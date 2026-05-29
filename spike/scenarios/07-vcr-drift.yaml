@@ -1,0 +1,52 @@
+name: vcr-drift
+description: |
+  The drift guard (F32/F33). Same cassette `(label, run)` as scenario 05 recorded
+  — but the inbound request is NOT identical: it carries a per-request UUID in the
+  message (the classic non-determinism foot-gun — a request id, timestamp, or
+  nonce baked into the body). REPLAY finds the cassette by key, but the recorded
+  request != the inbound request, so the recorder REFUSES to serve a stale hit
+  and bails with "drift". This is why the key is `(label, run)` and not a body
+  hash: the body legitimately varies, so integrity is a separate, explicit check.
+
+gateway:
+  enable:
+    - recorder
+  plugins:
+    recorder:
+      mode: replay
+
+given:
+  route: /v1/proxy/anthropic/v1/messages
+  identity:
+    id: alice@bigcorp
+    account_type: user
+    tenant: bigcorp
+    memberships: [foo-dev]
+    max_scope:
+      permissions: ["*"]
+  tenant:
+    id: bigcorp
+    name: BigCorp
+  workspace:
+    id: foo-dev
+    kind: project
+  target:
+    kind: llm
+    deployment: claude-opus-4-7@anthropic
+  call:
+    kind: llm-inference
+    model: claude-opus-4-7
+    messages:
+      - role: user
+        # Same intent as 05/06, but with a random request id baked in — so the
+        # recorded UnifiedCall and this one differ byte-for-byte.
+        content: "summarize this design doc [req-id: 7f3a9c2e-1b4d-4e8a-9f01-d2c5a6b7e8f9]"
+  # Same label + run as 05/06 → the key HITS the cassette 05 recorded.
+  tags:
+    vcr-cassette: alice-summarize-design-doc
+
+expect:
+  # The drift guard fails the call: the gateway returns 500 with a reason that
+  # names the integrity violation, rather than serving a stale recorded hit.
+  status: 500
+  reason_contains: "drift"
