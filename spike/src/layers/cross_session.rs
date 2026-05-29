@@ -19,11 +19,11 @@ use tokio::sync::RwLock;
 
 use crate::domain::names::{Reason, TagKey};
 use crate::domain::work::{SessionId, SessionLifecycle};
-use crate::pipeline::action::{Action, ActionKind, DelegationSource, ImperativeAction};
-use crate::pipeline::context::ActionContext;
-use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Category, Middleware, Surface};
-use crate::pipeline::stage::Stage;
+use crate::core::runtime::action::{Action, ActionKind, DelegationSource, ImperativeAction};
+use crate::core::runtime::context::ActionContext;
+use crate::core::runtime::layer::{Capability, Layer};
+use crate::core::runtime::middleware::{Category, Middleware, Surface};
+use crate::core::runtime::stage::Stage;
 
 /// Shared across calls. Live in the gateway process; Imperative Actions
 /// targeting another call's Session ID land here.
@@ -119,7 +119,7 @@ pub fn register(r: &mut crate::layers::LayerRegistry) {
         // Fetch the shared SessionRegistry by type (FINDING F19) — the core
         // deps no longer name it.
         let registry = deps.services.require::<SessionRegistry>()?;
-        Ok(std::sync::Arc::new(CrossSessionLayer { registry: (*registry).clone() }) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+        Ok(std::sync::Arc::new(CrossSessionLayer { registry: (*registry).clone() }) as std::sync::Arc<dyn crate::core::runtime::layer::Layer>)
     });
 }
 

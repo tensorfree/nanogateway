@@ -10,7 +10,7 @@
 //! The prompts come from `spike::samples` — saved, typed `LlmRequest`s, not
 //! hand-rolled JSON.
 
-use spike::forward::HttpForwarder;
+use spike::core::transport::forward::HttpForwarder;
 use spike::passthrough::Gateway;
 use spike::samples;
 

@@ -11,9 +11,9 @@ use serde::Deserialize;
 use crate::domain::names::{Hostname, RoutePath, StatusCode};
 use crate::domain::request::{Headers, Method, Request};
 use crate::domain::targets::Upstream;
-use crate::forward::{RecordingForwarder, Response};
+use crate::core::transport::forward::{RecordingForwarder, Response};
 use crate::passthrough::Gateway;
-use crate::pipeline::action::ReactiveAction;
+use crate::core::runtime::action::ReactiveAction;
 
 #[derive(Deserialize)]
 struct ScenarioFile {

@@ -8,10 +8,9 @@
 
 pub mod config;
 pub mod domain;
-pub mod forward;
 pub mod layers;
 pub mod passthrough;
-pub mod pipeline;
+pub mod core;
 pub mod recorder;
 pub mod providers;
 pub mod samples;

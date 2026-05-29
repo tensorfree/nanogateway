@@ -13,11 +13,11 @@ use async_trait::async_trait;
 
 use crate::domain::names::{Reason, StatusCode};
 use crate::layers::risk_score::{RiskScore, RISK_SCORED};
-use crate::pipeline::action::{Action, ActionKind, DelegationSource, ReactiveAction};
-use crate::pipeline::context::{ActionContext, SourceKind};
-use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Category, Middleware, Surface};
-use crate::pipeline::stage::Stage;
+use crate::core::runtime::action::{Action, ActionKind, DelegationSource, ReactiveAction};
+use crate::core::runtime::context::{ActionContext, SourceKind};
+use crate::core::runtime::layer::{Capability, Layer};
+use crate::core::runtime::middleware::{Category, Middleware, Surface};
+use crate::core::runtime::stage::Stage;
 
 const THRESHOLD: u8 = 50;
 
@@ -78,7 +78,7 @@ impl Middleware for RiskGateMiddleware {
 
 pub fn register(r: &mut crate::layers::LayerRegistry) {
     r.register("risk-gate", |_deps| {
-        Ok(std::sync::Arc::new(RiskGateLayer) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+        Ok(std::sync::Arc::new(RiskGateLayer) as std::sync::Arc<dyn crate::core::runtime::layer::Layer>)
     });
 }
 

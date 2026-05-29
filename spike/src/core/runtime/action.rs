@@ -29,8 +29,8 @@ use crate::domain::names::{
 use crate::domain::targets::{DeploymentId, Target, TranslationVerdict, Upstream};
 use crate::domain::unified::{UnifiedCall, UnifiedResponse};
 use crate::domain::work::{Session, SessionId, Task};
-use crate::pipeline::context::ContextValue;
-use crate::pipeline::policy::AuthorizationDecision;
+use crate::core::runtime::context::ContextValue;
+use crate::core::runtime::policy::AuthorizationDecision;
 
 /// Per-Action provenance: who authorized this Action to fire. Without this
 /// field, the gateway can't claim "delegated control with audit replay" — see

@@ -11,8 +11,8 @@ use anyhow::{anyhow, Context, Result};
 use serde::de::DeserializeOwned;
 
 use crate::domain::names::LayerName;
-use crate::pipeline::layer::Layer;
-use crate::pipeline::services::Services;
+use crate::core::runtime::layer::Layer;
+use crate::core::runtime::services::Services;
 
 pub mod audit;
 pub mod auth_resolve;

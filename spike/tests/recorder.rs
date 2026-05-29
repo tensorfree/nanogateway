@@ -6,7 +6,7 @@ use std::sync::Arc;
 use spike::domain::names::{Hostname, RoutePath, StatusCode};
 use spike::domain::request::{Headers, Method, Request};
 use spike::domain::targets::{ProviderId, Upstream};
-use spike::forward::{Body, Forwarder, Response};
+use spike::core::transport::forward::{Body, Forwarder, Response};
 use spike::recorder::{Cassettes, MemoryCassettes, Recorder, Replayer, HEADER_CASSETTE, HEADER_RUN_ID};
 
 /// A stub upstream that returns a different answer per run — standing in for a

@@ -20,11 +20,11 @@ use async_trait::async_trait;
 
 use crate::domain::cost::Usage;
 use crate::domain::unified::UnifiedResponse;
-use crate::pipeline::action::{Action, ActionKind, ContextUpdate, DelegationSource};
-use crate::pipeline::context::{ActionContext, SourceKind};
-use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Category, Middleware, Surface};
-use crate::pipeline::stage::Stage;
+use crate::core::runtime::action::{Action, ActionKind, ContextUpdate, DelegationSource};
+use crate::core::runtime::context::{ActionContext, SourceKind};
+use crate::core::runtime::layer::{Capability, Layer};
+use crate::core::runtime::middleware::{Category, Middleware, Surface};
+use crate::core::runtime::stage::Stage;
 
 pub struct ExtractUsageLayer;
 
@@ -81,7 +81,7 @@ impl Middleware for ExtractUsageMiddleware {
 /// core never names it. Listed once in `layers::registry()`.
 pub fn register(r: &mut crate::layers::LayerRegistry) {
     r.register("extract-usage", |_deps| {
-        Ok(std::sync::Arc::new(ExtractUsageLayer) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+        Ok(std::sync::Arc::new(ExtractUsageLayer) as std::sync::Arc<dyn crate::core::runtime::layer::Layer>)
     });
 }
 

@@ -115,8 +115,8 @@ mod tests {
     #[test]
     fn distinct_paths_resolve_cleanly() {
         let table = RouteTable::resolve([
-            (MountSource::provider("anthropic"), vec![mount("/v1/llm", Domain::LlmCall)]),
-            (MountSource::provider("github"), vec![mount("/v1/mcp", Domain::ToolCall)]),
+            (MountSource::provider("provider-a"), vec![mount("/v1/llm", Domain::LlmCall)]),
+            (MountSource::provider("provider-b"), vec![mount("/v1/mcp", Domain::ToolCall)]),
         ])
         .expect("no conflict");
         assert_eq!(table.len(), 2);
@@ -127,24 +127,24 @@ mod tests {
     #[test]
     fn two_providers_same_path_is_a_conflict() {
         let err = RouteTable::resolve([
-            (MountSource::provider("anthropic"), vec![mount("/v1/llm", Domain::LlmCall)]),
-            (MountSource::provider("openai"), vec![mount("/v1/llm", Domain::LlmCall)]),
+            (MountSource::provider("provider-a"), vec![mount("/v1/llm", Domain::LlmCall)]),
+            (MountSource::provider("provider-c"), vec![mount("/v1/llm", Domain::LlmCall)]),
         ])
         .expect_err("must conflict");
         assert_eq!(err.path.as_str(), "/v1/llm");
-        assert_eq!(err.first, MountSource::provider("anthropic"));
-        assert_eq!(err.second, MountSource::provider("openai"));
+        assert_eq!(err.first, MountSource::provider("provider-a"));
+        assert_eq!(err.second, MountSource::provider("provider-c"));
     }
 
     #[test]
     fn provider_vs_control_layer_conflict_is_caught() {
         // A control-plane Layer mounting a path a Provider already claimed.
         let err = RouteTable::resolve([
-            (MountSource::provider("anthropic"), vec![mount("/v1/llm", Domain::LlmCall)]),
+            (MountSource::provider("provider-a"), vec![mount("/v1/llm", Domain::LlmCall)]),
             (MountSource::layer("admin-api"), vec![mount("/v1/llm", Domain::LlmCall)]),
         ])
         .expect_err("must conflict across source kinds");
-        assert!(err.to_string().contains("provider:anthropic"));
+        assert!(err.to_string().contains("provider:provider-a"));
         assert!(err.to_string().contains("layer:admin-api"));
     }
 

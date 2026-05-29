@@ -19,14 +19,14 @@ use chrono::Utc;
 use crate::domain::auth::IdentityId;
 use crate::domain::names::{PolicyName, Reason, StatusCode, ToolName};
 use crate::domain::targets::Target;
-use crate::pipeline::action::{Action, ActionKind, ContextUpdate, DelegationSource, ReactiveAction};
-use crate::pipeline::context::{ActionContext, SourceKind};
-use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Category, Middleware, Surface};
-use crate::pipeline::policy::{
+use crate::core::runtime::action::{Action, ActionKind, ContextUpdate, DelegationSource, ReactiveAction};
+use crate::core::runtime::context::{ActionContext, SourceKind};
+use crate::core::runtime::layer::{Capability, Layer};
+use crate::core::runtime::middleware::{Category, Middleware, Surface};
+use crate::core::runtime::policy::{
     AuthorizationDecision, ContextPredicate, PolicyRule, TargetKindPattern, Verdict,
 };
-use crate::pipeline::stage::Stage;
+use crate::core::runtime::stage::Stage;
 
 pub struct AuthorizeLayer;
 
@@ -170,7 +170,7 @@ mod tests {
     //! that **Commitment #4** (authority from Principal slot only) holds.
 
     use super::*;
-    use crate::pipeline::test_fixtures::{llm_target, mcp_target, synthetic_context};
+    use crate::core::runtime::test_fixtures::{llm_target, mcp_target, synthetic_context};
 
     fn middleware() -> AuthorizeMiddleware {
         AuthorizeMiddleware { rules: default_rules() }
@@ -278,7 +278,7 @@ fn default_rules() -> Vec<PolicyRule> {
 /// core never names it. Listed once in `layers::registry()`.
 pub fn register(r: &mut crate::layers::LayerRegistry) {
     r.register("authorize", |_deps| {
-        Ok(std::sync::Arc::new(AuthorizeLayer) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+        Ok(std::sync::Arc::new(AuthorizeLayer) as std::sync::Arc<dyn crate::core::runtime::layer::Layer>)
     });
 }
 

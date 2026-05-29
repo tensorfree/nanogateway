@@ -16,11 +16,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::domain::names::{Reason, StatusCode, TagKey};
-use crate::pipeline::action::{Action, ActionKind, DelegationSource, ReactiveAction};
-use crate::pipeline::context::{ActionContext, SourceKind};
-use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Category, Middleware, Surface};
-use crate::pipeline::stage::Stage;
+use crate::core::runtime::action::{Action, ActionKind, DelegationSource, ReactiveAction};
+use crate::core::runtime::context::{ActionContext, SourceKind};
+use crate::core::runtime::layer::{Capability, Layer};
+use crate::core::runtime::middleware::{Category, Middleware, Surface};
+use crate::core::runtime::stage::Stage;
 
 pub struct RateLimitLayer;
 
@@ -85,7 +85,7 @@ mod tests {
     //! both LLM and MCP traffic — no special-cased branches.
 
     use super::*;
-    use crate::pipeline::test_fixtures::{llm_target, mcp_target, synthetic_context};
+    use crate::core::runtime::test_fixtures::{llm_target, mcp_target, synthetic_context};
 
     fn assert_short_circuit(actions: &[Action], expected_status: StatusCode) {
         match &actions[0].kind {
@@ -145,7 +145,7 @@ mod tests {
 /// core never names it. Listed once in `layers::registry()`.
 pub fn register(r: &mut crate::layers::LayerRegistry) {
     r.register("rate-limit", |_deps| {
-        Ok(std::sync::Arc::new(RateLimitLayer) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+        Ok(std::sync::Arc::new(RateLimitLayer) as std::sync::Arc<dyn crate::core::runtime::layer::Layer>)
     });
 }
 

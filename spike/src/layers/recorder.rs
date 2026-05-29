@@ -22,11 +22,11 @@ use chrono::Utc;
 use serde::Deserialize;
 
 use crate::domain::names::{AnnotationKey, DimensionKey, DimensionValue, TagKey};
-use crate::pipeline::action::{Action, ActionKind, ContextUpdate, DelegationSource, ReactiveAction};
-use crate::pipeline::context::{ActionContext, SourceKind};
-use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Category, Middleware, Surface};
-use crate::pipeline::stage::Stage;
+use crate::core::runtime::action::{Action, ActionKind, ContextUpdate, DelegationSource, ReactiveAction};
+use crate::core::runtime::context::{ActionContext, SourceKind};
+use crate::core::runtime::layer::{Capability, Layer};
+use crate::core::runtime::middleware::{Category, Middleware, Surface};
+use crate::core::runtime::stage::Stage;
 use crate::vcr::cassette::{Cassette, CassetteKey, CassetteMetadata};
 use crate::vcr::store::FixtureStore;
 
@@ -210,7 +210,7 @@ pub fn register(r: &mut crate::layers::LayerRegistry) {
         let cfg: RecorderConfig = deps.plugin_config("recorder")?.unwrap_or_default();
         let store = deps.services.require::<crate::vcr::store::FixtureStoreHandle>()?;
         Ok(std::sync::Arc::new(RecorderLayer { store: store.0.clone(), mode: cfg.mode })
-            as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+            as std::sync::Arc<dyn crate::core::runtime::layer::Layer>)
     });
 }
 

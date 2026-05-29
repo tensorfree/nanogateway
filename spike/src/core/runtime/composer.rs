@@ -118,7 +118,7 @@ impl Composer {
         // naming both colliding sources. No silent last-write-wins. No
         // Provider → no route.
         use crate::domain::provider::Provider;
-        use crate::pipeline::route_table::{MountSource, RouteTable};
+        use crate::core::runtime::route_table::{MountSource, RouteTable};
         // Vendor identity is code (F13): config references a known provider by
         // key; the registry builds it with its baked-in transport/wire/catalog.
         let registry = crate::providers::registry();

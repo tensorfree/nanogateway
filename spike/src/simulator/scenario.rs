@@ -163,8 +163,8 @@ impl Scenario {
     /// Build an initial `ActionContext` from the scenario fixture. The
     /// `given` block populates the Sources that would normally be populated
     /// by Ingress + AuthResolve + ScopeResolve Middlewares in production.
-    pub fn build_context(&self) -> crate::pipeline::context::ActionContext {
-        use crate::pipeline::context::ActionContext;
+    pub fn build_context(&self) -> crate::core::runtime::context::ActionContext {
+        use crate::core::runtime::context::ActionContext;
 
         let mut ctx = ActionContext::new(
             CallId::new(format!("call-{}", self.name)),

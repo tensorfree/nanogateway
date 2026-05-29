@@ -27,11 +27,11 @@ use serde_json::json;
 use crate::domain::auth::TenantId;
 use crate::domain::names::AnnotationKey;
 use crate::domain::targets::DeploymentId;
-use crate::pipeline::action::{Action, ActionKind, ContextUpdate, DelegationSource};
-use crate::pipeline::context::{ActionContext, SourceKind};
-use crate::pipeline::layer::{Capability, Layer, RouteContext};
-use crate::pipeline::middleware::{Category, Middleware, Surface};
-use crate::pipeline::stage::Stage;
+use crate::core::runtime::action::{Action, ActionKind, ContextUpdate, DelegationSource};
+use crate::core::runtime::context::{ActionContext, SourceKind};
+use crate::core::runtime::layer::{Capability, Layer, RouteContext};
+use crate::core::runtime::middleware::{Category, Middleware, Surface};
+use crate::core::runtime::stage::Stage;
 
 /// Per-deployment rates + per-tenant multipliers — read from `plugins.pricing`.
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -145,7 +145,7 @@ mod tests {
 
     use super::*;
     use crate::domain::cost::Usage;
-    use crate::pipeline::test_fixtures::{llm_target, synthetic_context};
+    use crate::core::runtime::test_fixtures::{llm_target, synthetic_context};
 
     fn config() -> PricingConfig {
         let mut deployments = HashMap::new();
@@ -213,7 +213,7 @@ mod tests {
 pub fn register(r: &mut crate::layers::LayerRegistry) {
     r.register("pricing", |deps| {
         let config: PricingConfig = deps.plugin_config("pricing")?.unwrap_or_default();
-        Ok(std::sync::Arc::new(PricingLayer::new(config)) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+        Ok(std::sync::Arc::new(PricingLayer::new(config)) as std::sync::Arc<dyn crate::core::runtime::layer::Layer>)
     });
 }
 

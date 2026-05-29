@@ -22,7 +22,7 @@ use async_trait::async_trait;
 
 use crate::domain::request::Request;
 use crate::domain::targets::Upstream;
-use crate::forward::{Body, Forwarder, Response};
+use crate::core::transport::forward::{Body, Forwarder, Response};
 
 /// Header naming the cassette (which logical call this is).
 pub const HEADER_CASSETTE: &str = "tensorzero-cassette";

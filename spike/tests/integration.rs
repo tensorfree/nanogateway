@@ -15,10 +15,10 @@ use spike::config::provider::{ConfigProvider, ConfigSnapshot};
 use spike::domain::names::{RoutePath, StatusCode};
 use spike::layers::cross_session::SessionRegistry;
 use spike::layers::LayerDeps;
-use spike::pipeline::composer::Composer;
-use spike::pipeline::executor::{Executor, LiveExecutor};
-use spike::pipeline::pipeline::Pipeline;
-use spike::pipeline::services::Services;
+use spike::core::runtime::composer::Composer;
+use spike::core::runtime::executor::{Executor, LiveExecutor};
+use spike::core::runtime::pipeline::Pipeline;
+use spike::core::runtime::services::Services;
 use spike::simulator::scenario::Scenario;
 use spike::vcr::store::{FixtureStore, FixtureStoreHandle, MemoryFixtureStore};
 
@@ -152,9 +152,9 @@ async fn budget_exhaustion_cancels_all_sessions() {
     use spike::domain::unified::{CallKind, Message, UnifiedCall};
     use spike::domain::work::{SessionId, SessionLifecycle};
     use spike::layers::budget::{BudgetConfig, BudgetLayer};
-    use spike::pipeline::context::ActionContext;
-    use spike::pipeline::layer::Layer;
-    use spike::pipeline::middleware::Middleware;
+    use spike::core::runtime::context::ActionContext;
+    use spike::core::runtime::layer::Layer;
+    use spike::core::runtime::middleware::Middleware;
     use std::collections::{BTreeSet, HashMap};
 
     let registry = SessionRegistry::default();
@@ -254,8 +254,8 @@ async fn hot_reload_swaps_composition_arc() {
 async fn extension_shared_across_plugins_and_validated() {
     use spike::config::provider::ConfigSnapshot;
     use spike::domain::names::{CallId, LayerName, TagKey, TagValue};
-    use spike::pipeline::context::ActionContext;
-    use spike::pipeline::executor::RecordingExecutor;
+    use spike::core::runtime::context::ActionContext;
+    use spike::core::runtime::executor::RecordingExecutor;
     use spike::providers::{ProviderKey, ProviderMount};
 
     let deps = LayerDeps {
@@ -304,7 +304,7 @@ async fn extension_shared_across_plugins_and_validated() {
 async fn priority_override_respects_capability_dag() {
     use spike::config::provider::ConfigSnapshot;
     use spike::domain::names::LayerName;
-    use spike::pipeline::stage::{Priority, Stage};
+    use spike::core::runtime::stage::{Priority, Stage};
 
     let (snap, _c, deps, _) = boot().await;
     let route = RoutePath::new("/v1/proxy/anthropic/v1/messages");

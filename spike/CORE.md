@@ -9,22 +9,24 @@ So we have to be precise about what "the core" is, and what "touching it" means
 
 ## What IS the core (frozen — the plugin-architecture framework)
 
-The machinery every plugin plugs *into*, and that no plugin should ever force a
-change to:
+It is the **`src/core/`** folder, organized into frozen concerns:
 
-- **`pipeline/`** — `Stage`, `Middleware` + `Category`/`Surface`, `Action` /
-  `ReactiveAction` / `ImperativeAction` / `ContextUpdate`, `ActionContext` +
-  `Extensions`, `Executor` (Live/Recording), `Composer` (DAG + priority),
-  `Capability`, `Services`, `RouteTable`.
-- **`config/provider.rs`** — the `ConfigProvider` trait + `ConfigSnapshot` shape.
-- **`domain/`** — the shared typed vocabulary (Identity, Target, TokenUsage,
-  Request, Upstream, the newtypes…).
-- The **registries** themselves (`LayerRegistry`, `ProviderRegistry`) and the
-  `Forwarder` trait.
+- **`core/runtime/`** — the Behavior runtime: the engine (`composer` DAG +
+  priority, `executor` Live/Recording, `pipeline`, `context` + `Extensions`,
+  `services`, `route_table`) + the plugin contract a plugin *implements*
+  (`layer`, `middleware`, `action` = `Reactive`/`Imperative`/`ContextUpdate`,
+  `stage`, `Capability`).
+- **`core/transport/`** — the wire IO: `forward` (the `Forwarder` seam + the
+  real `HttpForwarder`). The inbound axum server lands here too.
 
-The test (FINDING F15): **grep the core for any plugin's name → nothing.** The
-core knows `Stage`/`Capability`/`Action`; it never knows `rate-limit`, `vcr`,
-`anthropic`.
+Just outside the folder but equally frozen: **`config/provider.rs`** (the
+`ConfigProvider` trait + `ConfigSnapshot`), **`domain/`** (the shared typed
+vocabulary), and the **registries** (`LayerRegistry`, `ProviderRegistry`).
+
+The test (FINDING F15) is now **mechanical**: `tests/core_is_frozen.rs` greps
+`src/core/` and fails if it names any concrete plugin or provider. The core
+knows `Stage`/`Capability`/`Action`; it never knows `rate-limit`, `recorder`,
+`anthropic`. `core/mod.rs` carries the FROZEN banner so it's visible on sight.
 
 ## What is NOT core
 

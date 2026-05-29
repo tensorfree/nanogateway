@@ -8,11 +8,11 @@ use anyhow::{Context, Result};
 use super::scenario::Scenario;
 use crate::config::provider::ConfigSnapshot;
 use crate::layers::LayerDeps;
-use crate::pipeline::composer::Composer;
-use crate::pipeline::context::ActionContext;
-use crate::pipeline::executor::{Executor, RecordingExecutor};
-use crate::pipeline::pipeline::Pipeline;
-use crate::pipeline::stage::Stage;
+use crate::core::runtime::composer::Composer;
+use crate::core::runtime::context::ActionContext;
+use crate::core::runtime::executor::{Executor, RecordingExecutor};
+use crate::core::runtime::pipeline::Pipeline;
+use crate::core::runtime::stage::Stage;
 
 /// The exact resolved Middleware chain for a call — base composition for its
 /// route, refined for its context (FINDING F23) — flattened in execution order.

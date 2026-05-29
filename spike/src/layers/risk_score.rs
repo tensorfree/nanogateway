@@ -14,11 +14,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::domain::names::TagKey;
-use crate::pipeline::action::{Action, ActionKind, ContextUpdate, DelegationSource};
-use crate::pipeline::context::{ActionContext, ContextValue, SourceKind};
-use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Category, Middleware, Surface};
-use crate::pipeline::stage::Stage;
+use crate::core::runtime::action::{Action, ActionKind, ContextUpdate, DelegationSource};
+use crate::core::runtime::context::{ActionContext, ContextValue, SourceKind};
+use crate::core::runtime::layer::{Capability, Layer};
+use crate::core::runtime::middleware::{Category, Middleware, Surface};
+use crate::core::runtime::stage::Stage;
 
 /// The Capability this plugin provides — defined HERE, with its provider
 /// (FINDING F21), not on the core `Capability` type in `layer.rs`.
@@ -94,7 +94,7 @@ impl Middleware for RiskScoreMiddleware {
 
 pub fn register(r: &mut crate::layers::LayerRegistry) {
     r.register("risk-score", |_deps| {
-        Ok(std::sync::Arc::new(RiskScoreLayer) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+        Ok(std::sync::Arc::new(RiskScoreLayer) as std::sync::Arc<dyn crate::core::runtime::layer::Layer>)
     });
 }
 

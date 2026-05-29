@@ -17,8 +17,8 @@ use crate::domain::names::{Reason, RoutePath, StatusCode};
 use crate::domain::provider::Provider;
 use crate::domain::request::Request;
 use crate::domain::targets::Upstream;
-use crate::forward::{Body, Forwarder, Response};
-use crate::pipeline::action::ReactiveAction;
+use crate::core::transport::forward::{Body, Forwarder, Response};
+use crate::core::runtime::action::ReactiveAction;
 use crate::providers::{registry, ProviderKey, ProviderMount};
 
 /// The Chapter-1 gateway: the providers it serves. Built from config; rebuilt

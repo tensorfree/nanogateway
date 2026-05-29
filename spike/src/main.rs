@@ -33,8 +33,8 @@ use spike::config::file::{FileConfigProvider, WatchedFileConfigProvider};
 use spike::config::provider::ConfigProvider;
 use spike::layers::cross_session::SessionRegistry;
 use spike::layers::LayerDeps;
-use spike::pipeline::composer::Composer;
-use spike::pipeline::services::Services;
+use spike::core::runtime::composer::Composer;
+use spike::core::runtime::services::Services;
 use spike::simulator::runner::ScenarioRunner;
 use spike::vcr::store::{FixtureStore, FixtureStoreHandle, MemoryFixtureStore};
 

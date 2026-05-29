@@ -27,11 +27,11 @@ use crate::domain::auth::TenantId;
 use crate::domain::names::{Reason, StatusCode, TagKey};
 use crate::domain::work::{SessionId, SessionLifecycle};
 use crate::layers::cross_session::SessionRegistry;
-use crate::pipeline::action::{Action, ActionKind, DelegationSource, ImperativeAction, ReactiveAction};
-use crate::pipeline::context::{ActionContext, SourceKind};
-use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Category, Middleware, Surface};
-use crate::pipeline::stage::Stage;
+use crate::core::runtime::action::{Action, ActionKind, DelegationSource, ImperativeAction, ReactiveAction};
+use crate::core::runtime::context::{ActionContext, SourceKind};
+use crate::core::runtime::layer::{Capability, Layer};
+use crate::core::runtime::middleware::{Category, Middleware, Surface};
+use crate::core::runtime::stage::Stage;
 
 /// Per-Tenant daily budget in USD. Configured under `plugins.budget` in YAML.
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -158,7 +158,7 @@ pub fn register(r: &mut crate::layers::LayerRegistry) {
     r.register("budget", |deps| {
         let config: BudgetConfig = deps.plugin_config("budget")?.unwrap_or_default();
         let registry = deps.services.require::<SessionRegistry>()?;
-        Ok(std::sync::Arc::new(BudgetLayer::new(config, (*registry).clone())) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+        Ok(std::sync::Arc::new(BudgetLayer::new(config, (*registry).clone())) as std::sync::Arc<dyn crate::core::runtime::layer::Layer>)
     });
 }
 

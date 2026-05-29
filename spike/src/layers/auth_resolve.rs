@@ -14,11 +14,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::domain::auth::{AccountType, Authorship, Identity, IdentityId, Scope, TenantId};
-use crate::pipeline::action::{Action, ActionKind, ContextUpdate, DelegationSource};
-use crate::pipeline::context::ActionContext;
-use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Category, Middleware, Surface};
-use crate::pipeline::stage::Stage;
+use crate::core::runtime::action::{Action, ActionKind, ContextUpdate, DelegationSource};
+use crate::core::runtime::context::ActionContext;
+use crate::core::runtime::layer::{Capability, Layer};
+use crate::core::runtime::middleware::{Category, Middleware, Surface};
+use crate::core::runtime::stage::Stage;
 
 pub struct AuthResolveLayer;
 
@@ -72,7 +72,7 @@ impl Middleware for AuthResolveMiddleware {
 /// core never names it. Listed once in `layers::registry()`.
 pub fn register(r: &mut crate::layers::LayerRegistry) {
     r.register("auth-resolve", |_deps| {
-        Ok(std::sync::Arc::new(AuthResolveLayer) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+        Ok(std::sync::Arc::new(AuthResolveLayer) as std::sync::Arc<dyn crate::core::runtime::layer::Layer>)
     });
 }
 

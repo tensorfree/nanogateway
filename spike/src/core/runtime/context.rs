@@ -19,7 +19,7 @@ use crate::domain::names::{AnnotationKey, CallId, RoutePath};
 use crate::domain::targets::{DeploymentId, Target, TranslationVerdict};
 use crate::domain::unified::{UnifiedCall, UnifiedResponse};
 use crate::domain::work::{Session, Task};
-use crate::pipeline::policy::AuthorizationDecision;
+use crate::core::runtime::policy::AuthorizationDecision;
 
 /// Identifies which Source kinds a Middleware reads — declared as Capability
 /// requires. The Composer verifies a Source is populated (by an earlier

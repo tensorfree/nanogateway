@@ -1,8 +1,9 @@
-//! Pipeline — the Behavior runtime.
+//! runtime — the Behavior runtime: the pipeline engine + the plugin contract.
 //!
 //! Per behavior.md: *"A Pipeline of Middlewares runs per call. Each Middleware,
 //! at its Stage, reads Information Sources, evaluates Policies, and produces
-//! Actions."* That's the entire mechanism.
+//! Actions."* That's the entire mechanism — and the contract a plugin implements
+//! (`layer`, `middleware`, `action`, `stage`) without ever editing it.
 
 pub mod action;
 pub mod composer;

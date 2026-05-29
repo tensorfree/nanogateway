@@ -17,11 +17,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use crate::domain::targets::TranslationVerdict;
-use crate::pipeline::action::{Action, ActionKind, ContextUpdate, DelegationSource};
-use crate::pipeline::context::{ActionContext, SourceKind};
-use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Category, Middleware, Surface};
-use crate::pipeline::stage::Stage;
+use crate::core::runtime::action::{Action, ActionKind, ContextUpdate, DelegationSource};
+use crate::core::runtime::context::{ActionContext, SourceKind};
+use crate::core::runtime::layer::{Capability, Layer};
+use crate::core::runtime::middleware::{Category, Middleware, Surface};
+use crate::core::runtime::stage::Stage;
 
 pub struct TranslationLayer;
 
@@ -65,7 +65,7 @@ impl Middleware for TranslationMiddleware {
 /// core never names it. Listed once in `layers::registry()`.
 pub fn register(r: &mut crate::layers::LayerRegistry) {
     r.register("translation", |_deps| {
-        Ok(std::sync::Arc::new(TranslationLayer) as std::sync::Arc<dyn crate::pipeline::layer::Layer>)
+        Ok(std::sync::Arc::new(TranslationLayer) as std::sync::Arc<dyn crate::core::runtime::layer::Layer>)
     });
 }
 

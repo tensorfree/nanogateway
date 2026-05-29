@@ -18,7 +18,7 @@ use crate::domain::auth::{
 use crate::domain::names::{CallId, RoutePath, TenantName};
 use crate::domain::targets::{DeploymentId, Target, UpstreamId};
 use crate::domain::unified::{CallKind, Message, UnifiedCall};
-use crate::pipeline::context::ActionContext;
+use crate::core::runtime::context::ActionContext;
 
 /// A minimal context with Identity / Tenant / Workspace / Target / UnifiedCall.
 /// Tests adjust fields directly.

@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::domain::names::LayerName;
-use crate::pipeline::stage::Priority;
+use crate::core::runtime::stage::Priority;
 use crate::providers::ProviderMount;
 
 /// The pluggable config source. `Send` so it can be boxed and injected into
