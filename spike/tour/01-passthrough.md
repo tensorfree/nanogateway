@@ -7,7 +7,7 @@
 > [`src/domain/provider.rs`](../src/domain/provider.rs) ·
 > [`src/wire/passthrough.rs`](../src/wire/passthrough.rs)
 
-## Start from a concrete example
+## Calling Haiku through the gateway
 
 A developer has an app that calls **Claude Haiku** with the Anthropic SDK and
 their **own Anthropic API key**. They want to route it through our gateway. The
@@ -16,7 +16,7 @@ their **own Anthropic API key**. They want to route it through our gateway. The
 ```python
 client = anthropic.Anthropic(
     api_key="sk-ant-…",                              # their OWN key, unchanged
-    base_url="https://gw.acme.com/v1/proxy/anthropic",  # ← the one line that changed
+    base_url="https://tensorzero.acme.com/v1/proxy/anthropic",  # ← the one line that changed
 )
 client.messages.create(
     model="claude-haiku-4-5",
@@ -30,7 +30,7 @@ request that lands on the gateway is the **normal Anthropic request**, prefixed
 with where it's going:
 
 ```
-POST https://gw.acme.com/v1/proxy/anthropic/v1/messages
+POST https://tensorzero.acme.com/v1/proxy/anthropic/v1/messages
 x-api-key: sk-ant-…
 anthropic-version: 2023-06-01
 content-type: application/json
@@ -38,8 +38,12 @@ content-type: application/json
 {"model":"claude-haiku-4-5","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}
 ```
 
-What should the gateway do? For this chapter: **nothing to the call itself.** It
-is a **NoOp** — a faithful relay:
+What should the gateway do? For this chapter: **nothing to the call itself.** The
+basics — a **NoOp reverse proxy**: a faithful relay that fronts the upstream
+provider. (*Reverse* proxy because it fronts the *servers* — the customer
+addresses it *as if it were Anthropic*; a *forward* proxy fronts clients and is
+configured on the caller's side. The `base_url` swap is exactly "address the
+reverse proxy as the service.") Concretely it:
 
 1. Read the path `/v1/proxy/anthropic/v1/messages`. The first segment after
    `/v1/proxy/` is the **provider**: `anthropic`. The rest — `/v1/messages` — is
@@ -81,24 +85,29 @@ bytes; it never crosses into "what's inside."
 
 ## The vocabulary (just enough)
 
-Four nouns will carry the whole tour. The Haiku example already contains all of
-them — Chapter 1 only *uses* the first:
+A handful of nouns carry the whole tour. The Haiku example already contains them
+— Chapter 1 only *uses* the first two:
 
 - **Provider** — a hosted upstream we send to (`anthropic` → `api.anthropic.com`).
-  Defined in **code** (its host, transport, catalog are vendor facts); config
-  only references it by name. *This chapter needs only this.*
+  Defined in **code** (host, transport, catalog are vendor facts); config only
+  references it by name. *Used this chapter.*
+- **Transport** — *how the bytes move*: HTTP request/response (unary) vs SSE
+  (streamed), and (later) gRPC, stdio. The NoOp reads exactly one bit of this —
+  *does the response stream?* — and nothing else. *Used this chapter.*
 - **Model** — what the caller asked for (`claude-haiku-4-5`). A *capability*
-  name. The NoOp never reads it.
-- **Wire Format** — the on-the-wire encoding (Anthropic Messages, OpenAI Chat
-  Completions). The "bridge" between raw bytes and parsed meaning. The NoOp
-  stays on the bytes side and never crosses it.
+  name. The NoOp never reads it. *Later.*
+- **Wire Format** — the *body encoding* (Anthropic Messages, OpenAI Chat
+  Completions): the bridge between raw bytes and parsed meaning. Distinct from
+  Transport — one is *what the body says*, the other is *how bytes travel*. The
+  NoOp stays on the bytes side and never crosses it. *Later.*
 - **Deployment** — the operational binding **Model × Provider × Wire Format**
-  (`claude-haiku-4-5 @ anthropic` speaking Anthropic Messages). This is where
-  routing, cost, and translation will attach in later chapters.
+  (`claude-haiku-4-5 @ anthropic`, Anthropic Messages). Where routing, cost, and
+  translation will attach. *Later.*
 
 The shape to remember: *the caller wants a **Model**; the gateway dispatches to a
-**Deployment** (that Model on a **Provider** in a **Wire Format**).* The NoOp
-short-circuits all of it — it just relays to the Provider.
+**Deployment** (that Model on a **Provider** in a **Wire Format**), over a
+**Transport**.* The NoOp short-circuits all of it — it reads the Transport shape
+and relays bytes to the Provider.
 
 ## The configuration
 
@@ -106,21 +115,18 @@ The operator's config for this chapter is one line of intent — *which Provider
 to expose* — and **no plugins**:
 
 ```toml
-# config.toml — a pure NoOp passthrough gateway.
+# config.toml — a pure NoOp reverse proxy. This is the WHOLE config.
 
 # Expose these (code-defined) providers. Each projects /v1/proxy/{name}/… onto
 # the gateway surface. No provider, no route. The vendor's host/transport/
 # catalog are NOT here — config references, code defines (F13).
 providers = ["anthropic"]
-
-# The middleware chain is EMPTY — nothing observes or governs the call yet.
-# Later chapters turn behavior on by adding names here; never by editing code.
-enable = []
 ```
 
-That's the whole gateway: a destination, and an empty pipeline. Everything the
-rest of the tour adds shows up as **a name in `enable`** (a plugin) or **a name
-in `providers`** (a backend) — the core never changes.
+One line. There's no `enable` because the middleware chain is **empty by
+default** — nothing observes or governs the call yet. Everything the rest of the
+tour adds shows up as **a name in `enable`** (a plugin) or **a name in
+`providers`** (a backend) — the core never changes.
 
 ## The code
 
@@ -156,35 +162,23 @@ as doc bugs):
   Provider) pair, not a list on the Provider. And a NoOp needs no wire format at
   all: it never parses.
 
-The relay declines to parse. The `Pass-Through` Wire Format is honest that it
-understands nothing — `model: None`, because we never looked:
+The relay never parses the body — no `UnifiedCall`, no wire format, no model.
+The **one** thing it must know about the call is its **Transport shape**: does
+the response come back as a single body (**HTTP request/response**) or as a
+**stream** (**SSE**)? That decides whether we relay one buffer or relay chunks as
+they arrive — and it's a fact about the *Transport*, not about what's inside the
+bytes.
 
-→ [`src/wire/passthrough.rs`](../src/wire/passthrough.rs)
-
-```rust
-impl WireFormatAdapter for Passthrough {
-    fn parse_request(&self, bytes: &[u8]) -> Result<UnifiedCall> {
-        Ok(UnifiedCall {
-            kind: CallKind::LlmInference,
-            model: None,                 // ← we don't know it's Haiku. We didn't look.
-            messages: vec![Message { role: "raw".into(),
-                                     content: String::from_utf8_lossy(bytes).into_owned() }],
-            tool: None,
-            max_tokens: None,
-        })
-    }
-    fn serialize_request(&self, call: &UnifiedCall) -> Result<Vec<u8>> {
-        Ok(call.messages.first().map(|m| m.content.as_bytes().to_vec()).unwrap_or_default())
-    }
-}
-```
-
-And the gateway at this stage is, conceptually, one line over the resolved
-provider:
+→ [`src/domain/transport.rs`](../src/domain/transport.rs)
 
 ```rust
-async fn proxy(bytes: Vec<u8>, provider: &LlmProvider) -> Vec<u8> {
-    forward(bytes, provider).await   // provider from the URL; bytes untouched
+async fn proxy(req: Bytes, provider: &LlmProvider) -> Response {
+    // The ONLY call-fact we read: does the response stream? Nothing else.
+    if provider.transport.server_streams() {
+        relay_stream(req, provider).await   // SSE — forward chunks as they arrive
+    } else {
+        relay_unary(req, provider).await    // HTTP req/response — forward one body
+    }
 }
 ```
 
