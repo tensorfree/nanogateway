@@ -52,26 +52,21 @@ So when reviewing a plugin PR, the rule is:
 > If it edits any *framework* type, registry body, executor match, or `mod.rs`
 > *logic* — **the design is wrong.**
 
-## The enforcement target: a `nanogateway-core` crate
+## How the boundary is enforced
 
-The single-crate `pub mod` artifact disappears entirely once plugins are their
-own crates. The intended structure:
+The spike stays **one crate** — we deliberately do *not* split `core` into a
+separate `nanogateway-core` crate. The boundary is enforced three ways, all
+visible in-tree:
 
-```
-nanogateway-core      ← the frozen framework above. Depends on NOTHING below.
-  ├── nanogateway-plugin-rate-limit   ─┐
-  ├── nanogateway-plugin-recorder      │  each: a crate + an `inventory::submit!`
-  ├── nanogateway-provider-anthropic   │  adding one = a Cargo dependency,
-  └── …                               ─┘  NEVER an edit to nanogateway-core
-nanogateway (bin)     ← lists which plugin/provider crates are linked in
-```
+1. **The folder.** Everything frozen lives under `src/core/` (`runtime/` +
+   `transport/`). The split is physical and obvious on `ls`.
+2. **The banner.** `core/mod.rs` opens with a FROZEN banner, so the rule is
+   stated where you'd edit.
+3. **The guard test.** `tests/core_is_frozen.rs` greps `src/core/` on every test
+   run and fails if it names any concrete plugin or provider — the mechanical
+   form of F15.
 
-With that split there is **no `pub mod` to add** — a plugin is a `Cargo.toml`
-dependency + a `submit!`, and `nanogateway-core` is physically untouched. If you
-ever have to open `nanogateway-core` to add a plugin, **that is the signal the
-design is wrong** — which is exactly why we want the boundary to be a crate, not
-a convention.
-
-*Status: the spike is currently one crate, so the boundary is by module (above)
-and the `pub mod` artifact is present. Splitting into the `nanogateway-core`
-crate is the structural step that makes "what shouldn't change" physical.*
+The only single-crate artifact is the one-line `pub mod x;` a new plugin file
+needs (above) — packaging, not logic. If a real multi-crate packaging is ever
+wanted later, the folder boundary already maps 1:1 to a crate; nothing about the
+*design* would change. But that's not a goal — the folder + guard are enough.
