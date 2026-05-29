@@ -252,6 +252,57 @@ Demonstrated for real: `risk-score` (producer) puts a non-core `RiskScore` in th
 
 **What the doc should say.** `behavior.md`: middlewares carry a category (type). Operator bypass should target types, but only with a plugin-owned bypass-safety contract that makes critical gates structurally un-droppable — design TBD.
 
+## F25 — COST architecture (chapter 2/3 plan): usage is wire-format-owned, pricing is deployment-owned, billed vs equivalent 🔵 (planned)
+
+A rich, multi-middleware area — deferred to chapter 2/3 because it threads
+usage→pricing→cost across several plugins and is a strong orthogonality test.
+Captured here so the design is pinned before building.
+
+**1. Usage extraction is WIRE-FORMAT-owned.** Each response schema reports usage
+differently, so extraction belongs to the wire-format adapter:
+`WireFormat::extract_usage(&response) -> Usage`. The `extract-usage` Middleware
+delegates to the deployment's adapter and normalizes. The spike's `Usage`
+(`tokens_in/out/cached`) is too coarse — split it to match real billing:
+`input`, `output`, **`cache_read`** (cheap) vs **`cache_write`** (premium — e.g.
+Anthropic prompt-cache *creation* costs MORE than fresh input, reads cost LESS).
+Pricing can't be right without that split. (Wire-format level is the right home,
+per the user — the encoding defines the usage shape.)
+
+**2. Embeddings = the orthogonality smoke test.** Add `openai-embeddings` as a
+new wire format + provider `sdk_path` (`/v1/embeddings`). Usage = input tokens
+only (no output; possibly cache). If the architecture is right this is purely
+additive — a new wire-format adapter + an sdk_path on the provider, the SAME
+`Usage`/pricing path with `output = 0`. "Close enough that it's trivial,
+different enough to prove the axes hold." (Also flushes: is embedding a new
+`Domain` or just another wire format under LLM? Likely a wire format; decide when
+building.)
+
+**3. Pricing is DEPLOYMENT-owned: built-in defaults (provider-shipped) + customer
+override.** Public per-model rates are *vendor facts* → ship in the provider
+crate alongside the catalog (F13/F14: the `anthropic` crate ships Claude pricing).
+A customer overrides per deployment via config. Pricing is a *function/strategy*,
+not just a rate table.
+
+**4. Pricing models: API (metered) vs Subscription — billed vs equivalent.** A
+subscription deployment's **billed marginal cost ≈ 0**, but the pipeline still
+computes the **equivalent API cost** (usage × public rates) for visibility and
+comparison. So `Cost { billed, equivalent_api }`; for metered API they're equal.
+This keeps cost a *pure function of this call's usage* — no per-call quota-state
+tracking needed (the statefulness wrinkle dissolves).
+
+**Open design questions (chapter 2/3, battle them then):**
+- **Override surface**: is a customer pricing override a rate *table* (data), a
+  *formula* DSL (CEL/expression), or *code*? For a gateway, prefer data/config or
+  a sandboxed expression over arbitrary code (security/blast-radius). The spike
+  already has per-Tenant multipliers — that's the seed of the data-override path.
+- **Pricing inputs**: `fn(Usage, Deployment, Tenant?) -> Cost`. Tenant enters for
+  negotiated/volume rates — confirm that's the override dimension, not a separate
+  axis.
+- **`Usage` as a core domain primitive** stays first-class (F20, user's call), now
+  with the 4-field cache split.
+
+Legend note: 🔵 = planned/captured, not yet built (distinct from 🔴 doc-not-updated).
+
 ## How to use this file
 
 - When the spike forces a concept to bend, add a finding here *before* fixing the code, so the doc-side change isn't lost.
