@@ -15,5 +15,6 @@ pub mod recorder;
 pub mod providers;
 pub mod samples;
 pub mod scenarios;
+pub mod server;
 pub mod vcr;
 pub mod wire;

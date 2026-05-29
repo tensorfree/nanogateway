@@ -34,7 +34,7 @@ fn test_services(registry: SessionRegistry) -> Services {
 
 /// Parse the baseline `config.toml` snapshot.
 async fn baseline_snapshot() -> ConfigSnapshot {
-    let provider = FileConfigProvider::new("config.toml");
+    let provider = FileConfigProvider::new("config-governance.toml");
     let mut rx = provider.subscribe();
     rx.recv().await.expect("config event")
 }
@@ -379,4 +379,21 @@ fn wire_format_roundtrips_both_directions() {
         }
         _ => panic!("expected Stream"),
     }
+}
+
+// ── The governance scenario suite — moved out of main.rs (main now boots the
+//    real gateway server; scenario validation lives in `cargo test`). ─────────
+#[tokio::test]
+async fn governance_scenarios_all_pass() {
+    use spike::scenarios::runner::ScenarioRunner;
+    let (snapshot, composer, deps, _) = boot().await;
+    let runner = ScenarioRunner::new(snapshot, composer, deps);
+    let results = runner.run_directory("scenarios").await.expect("run scenarios");
+    let failed: Vec<_> = results.iter().filter(|r| !r.passed).collect();
+    assert!(
+        failed.is_empty(),
+        "governance scenarios failed: {:?}",
+        failed.iter().map(|r| (r.name.clone(), r.diffs.clone())).collect::<Vec<_>>()
+    );
+    assert!(results.len() >= 8, "expected the governance suite to run");
 }

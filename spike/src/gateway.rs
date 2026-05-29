@@ -47,34 +47,39 @@ pub struct Gateway {
 
 impl Gateway {
     /// Chapter-1 sugar: a passthrough serving these providers with vendor
-    /// defaults (enables the `relay` plugin). Panics on an invalid config —
-    /// fine for the test/example constructors that hand in a known-good one.
+    /// defaults. Panics on an invalid config — fine for the test/example
+    /// constructors that hand in a known-good one.
     pub fn with_providers(keys: &[&str]) -> Self {
         Self::passthrough(ProviderMounts::defaults(keys.iter().copied()))
     }
 
-    /// Chapter-1 sugar: a passthrough over these mounts (the `relay` plugin).
+    /// Chapter-1 sugar: a passthrough over these mounts. Just the mounts — no
+    /// plugins; forwarding is the gateway's floor (see `from_config`).
     pub fn passthrough(providers: ProviderMounts) -> Self {
-        let cfg = ConfigSnapshot {
-            enable: vec![LayerName::new("relay")],
-            providers,
-            ..Default::default()
-        };
+        let cfg = ConfigSnapshot { providers, ..Default::default() };
         Self::from_config(&cfg).expect("valid passthrough config")
     }
 
-    /// Build the gateway from config — the one engine builder. It runs **whatever
-    /// plugins the config enables** (Chapter 1 enables `relay`; later chapters
-    /// add more). Returns `Err` on an invalid config (unknown provider, missing/
-    /// circular Capability) — graceful validation, no panic; the caller (server,
-    /// hot-reload loop) decides what to do.
+    /// Build the gateway from config — the one engine builder, the factory the
+    /// config-event system calls. Returns `Err` on an invalid config (unknown
+    /// provider, missing/circular Capability) — graceful validation, no panic.
+    ///
+    /// Forwarding is the floor, so it's implicit: with nothing in `enable`, the
+    /// chain is just `relay` (a NoOp passthrough — the Chapter-1 one-liner).
     pub fn from_config(cfg: &ConfigSnapshot) -> anyhow::Result<Self> {
         let resolver = ProviderResolver::from_mounts(&cfg.providers)?;
         let mut services = Services::new();
         services.insert(std::sync::Arc::new(resolver));
 
         let deps = LayerDeps { services, plugins: cfg.plugins.clone() };
-        let composer = Composer::build(cfg, &deps)?;
+
+        // The implicit floor: a bare provider mount forwards. No `enable` → relay.
+        let snapshot = if cfg.enable.is_empty() {
+            ConfigSnapshot { enable: vec![LayerName::new("relay")], ..cfg.clone() }
+        } else {
+            cfg.clone()
+        };
+        let composer = Composer::build(&snapshot, &deps)?;
         Ok(Self { composer })
     }
 
