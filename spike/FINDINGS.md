@@ -411,6 +411,24 @@ bought with a bit of core surface — add them only when load-bearing.
 
 **What the doc should say.** `properties.md` (Simulation): cassettes are keyed by `(call, run)`, not just `(call)`; the run is the unit that makes record/replay span a *distribution* of responses — the rung between one-shot testing and eval. `behavior.md`: replay is `Fulfill`; latency is observed at the Forwarder.
 
+## F33 — "Shortcut" is a plugin capability; recorder = VCR = cache are Shortcuts; the open limit is effects+effectors 🟡
+
+**Decide vs execute (the spine).** The pipeline *decides* — middlewares produce `Action` values (testable, F31). The executor *performs* — routing each Action to an **effector** that does the I/O. `Forward`→Forwarder is just **one effector**; "cancel a session by calling 3 APIs", audit-write, mint-token are equally effects. There is no special "relay plane" — there's an **execution plane of effectors**.
+
+**Shortcut = a first-class plugin capability.** A plugin may be **the terminal action**: produce exactly one of `Reject | Fulfill | Forward` and end the decision. (Side-effect `Imperative`s alongside are unbounded; the invariant is *one terminal action per call*.) `Reject` (deny), `Fulfill` (serve a response), and the **recorder's replay** are Shortcuts. A Shortcut ends the *decision*, not the *accounting*: a served response still flows through enrichment + audit (`Fulfill` skips Dispatch, not the post-stages).
+
+**Corrects F16/earlier:** cache / replay / VCR / mock are **Shortcuts** (one terminal `Fulfill`), NOT opaque decorators — so they're **testable as Action values** (assert `request → Fulfill(recorded)`). The genuine decorators (wrap + **reinvoke**) are **retry / timeout / hedge / load-balance / circuit-break** — those call the downstream effector 0..N times and can't be a single terminal action. That's the only place a *new* composition shape (onion) is needed.
+
+| concern | shape | tested by |
+|---|---|---|
+| cache / replay / VCR / mock | **Shortcut** (terminal `Fulfill`) | assert the Action (internal) |
+| retry / timeout / hedge / LB | effector decorator (reinvoke) | record/replay (external) |
+| cancel-via-3-APIs / audit / mint | open **Imperative effect + effector** | `RecordingExecutor` dry-run |
+
+**The real limit:** the **execution plane must be OPEN** — a plugin defines its effect *and* registers its effector — yet today `ImperativeAction` is a closed enum and `LiveExecutor` names `SessionRegistry` (the F19 residual). "Stop a session via 3 APIs" can't be a plugin without editing core. Same closed-core anti-pattern as F18/F20, surviving on the execution side. Fix: open it.
+
+**The recorder, concretely (this is what we build):** ONE plugin, mode-selected — **replay** = a Shortcut (`Fulfill` mapped *from* the cassette, miss = loud); **record** = observe-and-write (pass through, persist the response). Operates on `UnifiedResponse`, so **req/response (`Single`) and SSE (`Stream`)** are the same code. Keyed by **(identity, run)**: identity = `unique_key` override else `hash(normalized request)`; the **`run`** lets the same call be recorded many times and replayed deterministically (F32). Backend is the shared `Store`/cache seam. Collapses `vcr_record` + `vcr_replay` into one. 🟡 building.
+
 ## How to use this file
 
 - When the spike forces a concept to bend, add a finding here *before* fixing the code, so the doc-side change isn't lost.

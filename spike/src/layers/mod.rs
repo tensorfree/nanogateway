@@ -29,8 +29,7 @@ pub mod risk_score;
 pub mod routing;
 pub mod scope_resolve;
 pub mod translation;
-pub mod vcr_record;
-pub mod vcr_replay;
+pub mod recorder;
 
 /// Runtime dependencies a Layer may need. Bundled into a single struct so
 /// instantiation stays string-keyed but Layers that need state get it via a

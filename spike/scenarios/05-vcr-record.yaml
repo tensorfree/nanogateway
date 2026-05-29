@@ -5,12 +5,14 @@ description: |
   response to the store under the `vcr-cassette` tag. The call uses the normal
   SDK-native route — no special path. This warms the cache for scenario 06.
 
-# Gateway DELTA: just turn on the vcr-record plugin. No providers (the baseline
-# already serves /v1/proxy/anthropic/v1/messages), no per-route policy, no mode
-# flag — "record" is simply which plugin is enabled (F15/F16).
+# Gateway DELTA: turn on the unified `recorder` plugin in RECORD mode (F33).
+# Mode is plugin config; the same plugin replays in scenario 06.
 gateway:
   enable:
-    - vcr-record
+    - recorder
+  plugins:
+    recorder:
+      mode: record
 
 given:
   route: /v1/proxy/anthropic/v1/messages
@@ -45,5 +47,5 @@ expect:
     - rate-limit
     - authorize
     - dispatch-llm           # real dispatch runs
-    - vcr-record             # records the response
+    - recorder-record        # records the response
     - audit-emit

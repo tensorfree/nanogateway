@@ -25,9 +25,12 @@ use crate::domain::unified::{UnifiedCall, UnifiedResponse};
 pub struct CassetteKey(pub String);
 
 impl CassetteKey {
-    pub fn new(tenant: Option<&TenantId>, label: &str) -> Self {
+    /// Key shape `{tenant}/{label}/{run}` (F32). The **run** lets the same call
+    /// be recorded many times and replayed deterministically. Both tenant and
+    /// run default to `default`.
+    pub fn new(tenant: Option<&TenantId>, label: &str, run: &str) -> Self {
         let tenant = tenant.map(|t| t.0.as_str()).unwrap_or("default");
-        Self(format!("{}/{}", tenant, label))
+        Self(format!("{}/{}/{}", tenant, label, run))
     }
     pub fn as_str(&self) -> &str { &self.0 }
 }

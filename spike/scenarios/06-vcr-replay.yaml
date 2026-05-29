@@ -7,12 +7,14 @@ description: |
   "replay" is simply which plugin is enabled. dispatch-llm is NOT excluded from
   the composition (F15/F16) — it's present but the stage is skipped.
 
-# Gateway DELTA: turn on the vcr-replay (cache-read) plugin. No providers, no
-# route policy, no mode flag. (Depends on scenario 05 having run first to warm
-# the shared in-memory store — the cache story end-to-end.)
+# Gateway DELTA: the same `recorder` plugin in REPLAY mode (F33). Depends on
+# scenario 05 having recorded first (shared store) — the cache story end-to-end.
 gateway:
   enable:
-    - vcr-replay
+    - recorder
+  plugins:
+    recorder:
+      mode: replay
 
 given:
   route: /v1/proxy/anthropic/v1/messages
@@ -46,5 +48,5 @@ expect:
   middlewares_fired:
     - rate-limit
     - authorize
-    - vcr-replay             # replaces real dispatch
+    - recorder-replay        # Shortcut: serves the recorded response
     - audit-emit

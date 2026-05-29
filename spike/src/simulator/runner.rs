@@ -82,7 +82,13 @@ impl ScenarioRunner {
         let composer = match &scenario.gateway {
             Some(delta) => {
                 let merged = self.baseline_snapshot.with_delta(delta);
-                match Composer::build(&merged, &self.deps) {
+                // Build deps with the MERGED plugin config — otherwise a delta's
+                // per-plugin config (e.g. recorder's `mode`) never reaches it.
+                let deps = LayerDeps {
+                    services: self.deps.services.clone(),
+                    plugins: merged.plugins.clone(),
+                };
+                match Composer::build(&merged, &deps) {
                     Ok(c) => c,
                     Err(e) => {
                         return ScenarioResult {
