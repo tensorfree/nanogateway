@@ -20,9 +20,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
+use crate::domain::names::StatusCode;
 use crate::domain::request::Request;
 use crate::domain::targets::Upstream;
-use crate::core::transport::forward::{Body, Forwarder, Response};
+use crate::core::transport::forward::{Forwarder, Response};
 
 /// Header naming the cassette (which logical call this is).
 pub const HEADER_CASSETTE: &str = "tensorzero-cassette";
@@ -37,10 +38,12 @@ pub struct CassetteLabel(pub String);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RunId(pub String);
 
-/// A recorded forward: the baked response + how long the real call took.
+/// A recorded forward: the baked response (status + collected bytes) + how long
+/// the real call took. Bytes, not a live `Response` — a recording is at rest.
 #[derive(Debug, Clone)]
 pub struct Recording {
-    pub response: Response,
+    pub status: StatusCode,
+    pub body: Vec<u8>,
     pub latency: Duration,
 }
 
@@ -89,12 +92,18 @@ impl<F: Forwarder> Recorder<F> {
 impl<F: Forwarder> Forwarder for Recorder<F> {
     async fn forward(&self, req: &Request, upstream: &Upstream) -> Response {
         let start = Instant::now();
-        let response = self.inner.forward(req, upstream).await;
+        let Response { status, body } = self.inner.forward(req, upstream).await;
         let latency = start.elapsed();
-        if let Some((label, run)) = cassette_key(req) {
-            self.store.put(&label, &run, Recording { response: response.clone(), latency });
+        match cassette_key(req) {
+            // Recording buffers (collects the stream) — it's not the hot path.
+            Some((label, run)) => {
+                let bytes = body.collect().await;
+                self.store.put(&label, &run, Recording { status, body: bytes.clone(), latency });
+                Response::unary(status, bytes)
+            }
+            // Untagged → stream straight through, unrecorded.
+            None => Response { status, body },
         }
-        response
     }
 }
 
@@ -115,16 +124,16 @@ impl Forwarder for Replayer {
     async fn forward(&self, req: &Request, _upstream: &Upstream) -> Response {
         match cassette_key(req) {
             Some((label, run)) => match self.store.get(&label, &run) {
-                Some(rec) => rec.response,
-                None => Response {
-                    status: crate::domain::names::StatusCode(404),
-                    body: Body::text(format!("no recording for cassette {:?} run {:?}", label.0, run.0)),
-                },
+                Some(rec) => Response::unary(rec.status, rec.body),
+                None => Response::unary(
+                    StatusCode(404),
+                    format!("no recording for cassette {:?} run {:?}", label.0, run.0).into_bytes(),
+                ),
             },
-            None => Response {
-                status: crate::domain::names::StatusCode(400),
-                body: Body::text(format!("replay needs {HEADER_CASSETTE} + {HEADER_RUN_ID} headers")),
-            },
+            None => Response::unary(
+                StatusCode(400),
+                format!("replay needs {HEADER_CASSETTE} + {HEADER_RUN_ID} headers").into_bytes(),
+            ),
         }
     }
 }

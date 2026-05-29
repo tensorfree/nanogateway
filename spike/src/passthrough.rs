@@ -17,7 +17,7 @@ use crate::domain::names::{Reason, RoutePath, StatusCode};
 use crate::domain::provider::Provider;
 use crate::domain::request::Request;
 use crate::domain::targets::Upstream;
-use crate::core::transport::forward::{Body, Forwarder, Response};
+use crate::core::transport::forward::{BodyStream, Forwarder, Response};
 use crate::core::runtime::action::ReactiveAction;
 use crate::providers::{registry, ProviderMounts};
 
@@ -90,11 +90,11 @@ impl Gateway {
     /// view — pass a `RecordingForwarder` to test without a network).
     pub async fn serve(&self, req: &Request, forwarder: &dyn Forwarder) -> Response {
         match self.decide(req) {
-            ReactiveAction::Reject { status, reason } => Response { status, body: Body::text(reason.as_str()) },
+            ReactiveAction::Reject { status, reason } => Response { status, body: BodyStream::text(reason.as_str()) },
             ReactiveAction::Forward { upstream } => forwarder.forward(req, &upstream).await,
             other => Response {
                 status: StatusCode(500),
-                body: Body::text(format!("chapter 1 produces only Reject/Forward, got {other:?}")),
+                body: BodyStream::text(format!("chapter 1 produces only Reject/Forward, got {other:?}")),
             },
         }
     }

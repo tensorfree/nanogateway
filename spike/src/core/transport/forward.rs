@@ -1,38 +1,84 @@
 //! Forwarding — *executing* a `Forward` decision against an upstream.
 //!
-//! Chapter 1 has two test layers:
-//!   * **inside / logical** — `passthrough::decide` returns the *Action* (the
-//!     decision); you assert it with no client and no socket (the scenario
-//!     harness). Action production is separate from execution.
-//!   * **outside / real** — something must *perform* the `Forward`: relay the
-//!     request to the upstream and return its response. That something is a
-//!     [`Forwarder`], and it is **a trait on purpose**. *How* it relays —
-//!     connection pools, TLS, reqwest/hyper, retries, timeouts — is the impl's
-//!     business and WILL change; the gateway depends only on this seam.
+//! The gateway's decision (the Action) is separate from its execution. Executing
+//! a `Forward` means relaying to the upstream — and that sits behind the
+//! [`Forwarder`] seam on purpose: *how* it relays (pools, TLS, retries) is the
+//! impl's business; the gateway depends only on the trait.
 //!
-//! Production ships an `HttpForwarder` (not in the spike — it'd pull in a real
-//! client). Tests use [`RecordingForwarder`] — the Go `httptest.NewRecorder`
-//! analog: it records what was dialed and returns a canned response.
+//! **Responses stream.** An LLM gateway's job is to get the first token to the
+//! client as fast as the upstream produces it, so a [`Response`] body is a
+//! [`BodyStream`] — chunks flow through as they arrive (one chunk for a single
+//! JSON body, many for SSE). Buffering is a choice the *consumer* makes (e.g. to
+//! record), never forced by the seam.
 
-use std::io::Write;
+use std::pin::Pin;
 use std::sync::Mutex;
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 
 use crate::domain::names::StatusCode;
 use crate::domain::request::{Method, Request};
 use crate::domain::targets::Upstream;
 
-// Body lives in `domain` (request + response share one wire-bytes type); the
-// passthrough vocabulary still reads it as `forward::Body`.
+// Body lives in `domain` (the request's wire-bytes); still read as `forward::Body`.
 pub use crate::domain::request::Body;
 
-/// What the gateway returns to the client.
-#[derive(Debug, Clone)]
+/// A response body delivered as a sequence of byte chunks — one for a unary
+/// response, many for an SSE stream. The gateway never buffers the whole body
+/// unless a consumer asks (via [`BodyStream::collect`]).
+pub struct BodyStream {
+    inner: Pin<Box<dyn Stream<Item = Vec<u8>> + Send>>,
+}
+
+impl BodyStream {
+    /// Wrap any chunk stream.
+    pub fn from_stream(s: impl Stream<Item = Vec<u8>> + Send + 'static) -> Self {
+        Self { inner: Box::pin(s) }
+    }
+
+    /// A single-chunk body (a unary response, a canned/replayed one).
+    pub fn once(bytes: Vec<u8>) -> Self {
+        Self::from_stream(futures::stream::once(async move { bytes }))
+    }
+
+    /// A single-chunk text body (rejections, error messages).
+    pub fn text(s: impl AsRef<str>) -> Self {
+        Self::once(s.as_ref().as_bytes().to_vec())
+    }
+
+    /// Drain the stream into bytes — what a *consumer* does when it needs the
+    /// whole body (a test assertion, the recorder). Production streaming never
+    /// calls this.
+    pub async fn collect(mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some(chunk) = self.inner.next().await {
+            out.extend_from_slice(&chunk);
+        }
+        out
+    }
+}
+
+impl Stream for BodyStream {
+    type Item = Vec<u8>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Vec<u8>>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
+/// What the gateway returns to the client: a status + a streaming body. Not
+/// `Clone` (a live stream isn't) — collect it if you need the bytes twice.
 pub struct Response {
     pub status: StatusCode,
-    pub body: Body,
+    pub body: BodyStream,
+}
+
+impl Response {
+    /// A unary response from status + bytes (the common non-streaming case).
+    pub fn unary(status: StatusCode, body: Vec<u8>) -> Self {
+        Self { status, body: BodyStream::once(body) }
+    }
 }
 
 /// The relay seam. The gateway hands a `Forwarder` the request + resolved
@@ -42,10 +88,12 @@ pub trait Forwarder: Send + Sync {
     async fn forward(&self, req: &Request, upstream: &Upstream) -> Response;
 }
 
-/// Test double — records every upstream it
-/// was asked to dial and returns a fixed canned response. No network.
+/// Test double — records every upstream it was asked to dial and returns a fixed
+/// canned response. No network. (Stores the canned bytes, not a `Response`, so
+/// it can hand out a fresh stream each call.)
 pub struct RecordingForwarder {
-    canned: Response,
+    status: StatusCode,
+    body: Vec<u8>,
     dialed: Mutex<Vec<Upstream>>,
 }
 
@@ -53,7 +101,8 @@ impl RecordingForwarder {
     /// A recorder whose fake upstream always returns this status + body.
     pub fn returning(status: StatusCode, body: impl AsRef<str>) -> Self {
         Self {
-            canned: Response { status, body: Body::text(body) },
+            status,
+            body: body.as_ref().as_bytes().to_vec(),
             dialed: Mutex::new(Vec::new()),
         }
     }
@@ -69,37 +118,25 @@ impl RecordingForwarder {
 impl Forwarder for RecordingForwarder {
     async fn forward(&self, _req: &Request, upstream: &Upstream) -> Response {
         self.dialed.lock().unwrap().push(upstream.clone());
-        self.canned.clone()
+        Response::unary(self.status, self.body.clone())
     }
 }
 
-/// The **real** relay: dials the upstream over HTTPS and returns its response.
-/// This is the production `Forwarder` — the one piece the spike kept abstract
-/// (the trait) now made concrete. It relays the request's OWN headers (the
-/// caller's key, passthrough-style); SSE (`text/event-stream`) responses are
-/// streamed chunk-by-chunk and reassembled.
+/// The **real** relay: dials the upstream over HTTPS and **streams** its response
+/// straight through — the same path for a single JSON body and an SSE stream.
 pub struct HttpForwarder {
     client: reqwest::Client,
-    /// Demo aid: echo each streamed chunk to stdout as it arrives, so a live
-    /// SSE call is *visibly* streaming and not buffered.
-    echo_stream: bool,
 }
 
 impl Default for HttpForwarder {
     fn default() -> Self {
-        Self { client: reqwest::Client::new(), echo_stream: false }
+        Self { client: reqwest::Client::new() }
     }
 }
 
 impl HttpForwarder {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Print each SSE chunk live (for the streaming examples).
-    pub fn echoing(mut self) -> Self {
-        self.echo_stream = true;
-        self
     }
 }
 
@@ -126,36 +163,16 @@ impl Forwarder for HttpForwarder {
         }
         builder = builder.body(req.body.0.clone());
 
-        // Transport failures map to a 502 — the gateway always answers with a
-        // Response (a Forwarder never panics the request path).
+        // Transport failures map to a 502 — a Forwarder never panics the request
+        // path, and an error is a status, never spliced into the body bytes.
         let resp = match builder.send().await {
             Ok(r) => r,
-            Err(e) => {
-                return Response { status: StatusCode(502), body: Body::text(format!("upstream dial failed: {e}")) };
-            }
+            Err(e) => return Response::unary(StatusCode(502), format!("upstream dial failed: {e}").into_bytes()),
         };
 
         let status = StatusCode(resp.status().as_u16());
-
-        // Stream the body. Works for both a single JSON response (one chunk) and
-        // an SSE stream (many `data:` chunks) — one code path.
-        let mut stream = resp.bytes_stream();
-        let mut buf = Vec::new();
-        while let Some(next) = stream.next().await {
-            match next {
-                Ok(chunk) => {
-                    if self.echo_stream {
-                        print!("{}", String::from_utf8_lossy(&chunk));
-                        let _ = std::io::stdout().flush();
-                    }
-                    buf.extend_from_slice(&chunk);
-                }
-                Err(e) => {
-                    buf.extend_from_slice(format!("\n[stream error: {e}]").as_bytes());
-                    break;
-                }
-            }
-        }
-        Response { status, body: Body(buf) }
+        // Stream chunks straight through as they arrive — no buffering.
+        let body = resp.bytes_stream().map(|chunk| chunk.map(|b| b.to_vec()).unwrap_or_default());
+        Response { status, body: BodyStream::from_stream(body) }
     }
 }

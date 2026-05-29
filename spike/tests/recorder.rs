@@ -6,7 +6,7 @@ use std::sync::Arc;
 use spike::domain::names::{Hostname, RoutePath, StatusCode};
 use spike::domain::request::{Headers, Method, Request};
 use spike::domain::targets::{ProviderId, Upstream};
-use spike::core::transport::forward::{Body, Forwarder, Response};
+use spike::core::transport::forward::{Forwarder, Response};
 use spike::recorder::{Cassettes, MemoryCassettes, Recorder, Replayer, HEADER_CASSETTE, HEADER_RUN_ID};
 
 /// A stub upstream that returns a different answer per run — standing in for a
@@ -17,7 +17,7 @@ struct NonDeterministicUpstream;
 impl Forwarder for NonDeterministicUpstream {
     async fn forward(&self, req: &Request, _upstream: &Upstream) -> Response {
         let run = req.headers.get(HEADER_RUN_ID).map(|v| v.0.clone()).unwrap_or_default();
-        Response { status: StatusCode(200), body: Body::text(format!("answer-{run}")) }
+        Response::unary(StatusCode(200), format!("answer-{run}").into_bytes())
     }
 }
 
@@ -39,8 +39,8 @@ fn upstream() -> Upstream {
     }
 }
 
-fn body(r: &Response) -> String {
-    String::from_utf8(r.body.0.clone()).unwrap()
+async fn body(r: Response) -> String {
+    String::from_utf8(r.body.collect().await).unwrap()
 }
 
 #[tokio::test]
@@ -50,15 +50,15 @@ async fn runs_record_then_replay_deterministically() {
     // Record TWO runs of the SAME call (label "summarize-doc"). The upstream is
     // non-deterministic, so the runs differ — that's the point.
     let recorder = Recorder::new(NonDeterministicUpstream, store.clone());
-    assert_eq!(body(&recorder.forward(&call("a"), &upstream()).await), "answer-a");
-    assert_eq!(body(&recorder.forward(&call("b"), &upstream()).await), "answer-b");
+    assert_eq!(body(recorder.forward(&call("a"), &upstream()).await).await, "answer-a");
+    assert_eq!(body(recorder.forward(&call("b"), &upstream()).await).await, "answer-b");
 
     // Replay — no upstream, no network — and it's deterministic per run.
     let replayer = Replayer::new(store.clone());
-    assert_eq!(body(&replayer.forward(&call("a"), &upstream()).await), "answer-a");
-    assert_eq!(body(&replayer.forward(&call("b"), &upstream()).await), "answer-b");
+    assert_eq!(body(replayer.forward(&call("a"), &upstream()).await).await, "answer-a");
+    assert_eq!(body(replayer.forward(&call("b"), &upstream()).await).await, "answer-b");
     // Replaying run "a" again is byte-identical — deterministic across calls.
-    assert_eq!(body(&replayer.forward(&call("a"), &upstream()).await), "answer-a");
+    assert_eq!(body(replayer.forward(&call("a"), &upstream()).await).await, "answer-a");
 
     // An un-recorded run is a loud miss — never silently hits the upstream.
     assert_eq!(replayer.forward(&call("zzz"), &upstream()).await.status, StatusCode(404));
