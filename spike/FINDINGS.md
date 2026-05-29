@@ -378,6 +378,18 @@ bought with a bit of core surface — add them only when load-bearing.
 
 **What the doc should say.** `targets.md`/`behavior.md`: `Protocol` (connect) ≠ streaming shape (per-request) ≠ streaming capability (per-deployment). The F2 `Transport` type conflated them; the protocol is the provider-level part. *(One for tomorrow's critique — touches the F2 axis model.)*
 
+## F30 — a Provider is KIND + INSTANCE: code ships defaults (incl. public host), config overrides 🔵 (planned)
+
+**Surfaced writing Chapter 1.** The doc claimed `anthropic`'s host is fixed in code — "the operator never types it." Too absolute: real customers need a **corporate proxy / PrivateLink**, a **regional endpoint**, a **self-hosted Anthropic-compatible backend** (vLLM, a Claude-API shim), or a **CI mock**. Public-only is rigid and *inconsistent* with the "defaults + override" pattern used for pricing (F25/F26).
+
+**The model.** Separate **kind** from **instance**:
+- **Kind** (`anthropic`, in the crate) owns the *vendor facts*: wire format, SDK paths, model catalog, public pricing, **default host**.
+- **Instance** (config) = *name + kind + optional overrides* (`base_url`, credentials, region/data-boundary). `providers = ["anthropic"]` is sugar for "an instance of kind `anthropic`, all defaults (public)." Self-hosting/proxying is an explicit named instance with an overridden `base_url`.
+
+**Trade-off noted.** Public-only is simplest + secure-by-default (the name guarantees real Anthropic); defaults+override is consistent + flexible but means the name no longer *guarantees* the real vendor. Mitigation: the default stays public; any override is explicit and visible in config. Defaults+override wins (it's the same rule as code-shipped-pricing-with-override).
+
+**What the doc should say.** `targets.md`: Provider = a code-defined *kind* (vendor facts + defaults) referenced by config *instances* that may override operational bits. The spike currently only models the kind with a fixed host — instance-level override is the chapter-2/3 addition.
+
 ## How to use this file
 
 - When the spike forces a concept to bend, add a finding here *before* fixing the code, so the doc-side change isn't lost.
