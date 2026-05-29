@@ -3,9 +3,8 @@
 //! from a new config. No plumbing here.
 
 use spike::config::provider::ConfigSnapshot;
-use spike::domain::names::Hostname;
 use spike::passthrough::Gateway;
-use spike::providers::{ProviderKey, ProviderMount};
+use spike::providers::{ProviderMount, ProviderMounts};
 use spike::simulator::passthrough::{run, Mode};
 
 const SCENARIOS: &str = "scenarios/chapter-1/passthrough.yaml";
@@ -37,9 +36,9 @@ async fn hot_reload_moves_the_upstream() {
 
     // "Send a new config": anthropic now mounts with a base_url override.
     let reloaded = ConfigSnapshot {
-        providers: std::collections::BTreeMap::from([
-            (ProviderKey("anthropic".into()), ProviderMount { base_url: Some(Hostname::new("my-proxy.internal")) }),
-            (ProviderKey("openai".into()), ProviderMount::default()),
+        providers: ProviderMounts::from([
+            ("anthropic", ProviderMount::re_hosted("my-proxy.internal")),
+            ("openai", ProviderMount::defaults()),
         ]),
         ..Default::default()
     };

@@ -75,6 +75,69 @@ pub struct ProviderMount {
     pub base_url: Option<crate::domain::names::Hostname>,
 }
 
+impl ProviderMount {
+    /// Mount with the vendor's public defaults (the common case).
+    pub fn defaults() -> Self {
+        Self::default()
+    }
+
+    /// Mount but re-host at a different base URL (proxy / PrivateLink / mock).
+    pub fn re_hosted(host: impl Into<String>) -> Self {
+        Self { base_url: Some(crate::domain::names::Hostname::new(host.into())) }
+    }
+}
+
+/// The set of mounted providers — `[providers.<name>]` tables in config. A named
+/// type, not a bare map: callers build it with [`ProviderMounts::defaults`] or
+/// [`ProviderMounts::from`], never by spelling out a collection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProviderMounts(std::collections::BTreeMap<ProviderKey, ProviderMount>);
+
+impl ProviderMounts {
+    /// Mount these providers, all with vendor defaults.
+    pub fn defaults<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        names
+            .into_iter()
+            .map(|n| (ProviderKey(n.to_string()), ProviderMount::defaults()))
+            .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The mounted provider keys (each projects `/v1/proxy/<key>/…`).
+    pub fn keys(&self) -> impl Iterator<Item = &ProviderKey> {
+        self.0.keys()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&ProviderKey, &ProviderMount)> {
+        self.0.iter()
+    }
+
+    /// Union another set on top — a same-named entry overrides this one.
+    pub fn merge(&mut self, other: &ProviderMounts) {
+        self.0.extend(other.0.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+}
+
+impl FromIterator<(ProviderKey, ProviderMount)> for ProviderMounts {
+    fn from_iter<I: IntoIterator<Item = (ProviderKey, ProviderMount)>>(it: I) -> Self {
+        Self(it.into_iter().collect())
+    }
+}
+
+/// Literal construction: `ProviderMounts::from([("anthropic", ProviderMount::re_hosted("…"))])`.
+impl<const N: usize> From<[(&str, ProviderMount); N]> for ProviderMounts {
+    fn from(entries: [(&str, ProviderMount); N]) -> Self {
+        entries
+            .into_iter()
+            .map(|(name, mount)| (ProviderKey(name.to_string()), mount))
+            .collect()
+    }
+}
+
 /// A provider crate's constructor: build the fully-formed `Provider` with ALL
 /// vendor facts baked in — transport, hostname, wire format, model catalog, AND
 /// its SDK-native paths. Config supplies nothing but the key (F13/F17): the

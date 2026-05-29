@@ -19,7 +19,7 @@ use crate::domain::request::Request;
 use crate::domain::targets::Upstream;
 use crate::core::transport::forward::{Body, Forwarder, Response};
 use crate::core::runtime::action::ReactiveAction;
-use crate::providers::{registry, ProviderKey, ProviderMount};
+use crate::providers::{registry, ProviderMounts};
 
 /// The Chapter-1 gateway: the providers it serves. Built from config; rebuilt
 /// from a new config on hot reload. Each provider is already fully configured
@@ -33,10 +33,7 @@ impl Gateway {
     /// Convenience: a gateway exposing these providers as default instances
     /// (no overrides). Sugar over `from_config`.
     pub fn with_providers(keys: &[&str]) -> Self {
-        let providers = keys
-            .iter()
-            .map(|k| (ProviderKey(k.to_string()), ProviderMount::default()))
-            .collect();
+        let providers = ProviderMounts::defaults(keys.iter().copied());
         Self::from_config(&ConfigSnapshot { providers, ..Default::default() })
     }
 
