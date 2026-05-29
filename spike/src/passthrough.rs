@@ -22,7 +22,7 @@ use crate::core::runtime::executor::{Executor, RecordingExecutor};
 use crate::core::runtime::pipeline::Pipeline;
 use crate::core::runtime::services::Services;
 use crate::core::transport::forward::{BodyStream, Forwarder, Response};
-use crate::domain::names::{CallId, LayerName, Reason, StatusCode};
+use crate::domain::names::{CallId, LayerName, MiddlewareName, Reason, StatusCode};
 use crate::domain::request::Request;
 use crate::layers::LayerDeps;
 use crate::providers::{ProviderMounts, ProviderResolver};
@@ -31,7 +31,9 @@ use crate::providers::{ProviderMounts, ProviderResolver};
 /// plugin chain (the DAG traversal) that produced it.
 pub struct Decision {
     pub action: ReactiveAction,
-    pub chain: Vec<String>,
+    /// The request's evaluated path through the plugin DAG — the middlewares
+    /// that fired, in order, ending at the terminal Action.
+    pub chain: Vec<MiddlewareName>,
 }
 
 /// The gateway: a `Composer` plus the provider resolution the chain reads. Built
@@ -86,7 +88,6 @@ impl Gateway {
         }
 
         let mut ctx = ActionContext::new(CallId::new(format!("call-{route}")), route);
-        let chain = self.composer.chain_for(&ctx);
 
         let executor = RecordingExecutor::new();
         Pipeline::new(self.composer.clone())
@@ -94,9 +95,22 @@ impl Gateway {
             .await
             .expect("passthrough chain runs");
 
-        // The terminal Action the chain produced (Forward / Reject / Fulfill).
-        let action = executor
-            .recorded()
+        let recorded = executor.recorded();
+
+        // The CHAIN is the request's PATH through the plugin DAG — the evaluated
+        // Action sequence, in order — NOT the DAG's static shape. Its length is
+        // the decision path: `[relay]` here; later `[auth]` (401), `[auth,
+        // credential]` (no creds), or `[auth, credential, relay]` (forward).
+        let mut chain: Vec<MiddlewareName> = Vec::new();
+        for a in &recorded {
+            let name = MiddlewareName::new(a.middleware);
+            if chain.last() != Some(&name) {
+                chain.push(name);
+            }
+        }
+
+        // The terminal Action the path ended at (Forward / Reject / Fulfill).
+        let action = recorded
             .into_iter()
             .find_map(|a| match a.kind {
                 ActionKind::Reactive(r) if is_terminal(&r) => Some(r),

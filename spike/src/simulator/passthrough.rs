@@ -8,7 +8,7 @@
 
 use serde::Deserialize;
 
-use crate::domain::names::{Hostname, RoutePath, StatusCode};
+use crate::domain::names::{Hostname, MiddlewareName, RoutePath, StatusCode};
 use crate::domain::request::{Headers, Method, Request};
 use crate::domain::targets::Upstream;
 use crate::core::transport::forward::{RecordingForwarder, Response};
@@ -41,13 +41,18 @@ impl ReqSpec {
     }
 }
 
-/// Exactly one of these is set — the expected decision for the request.
+/// The expected outcome. The terminal decision (`reject`/`forward`) is what a
+/// customer asserts. `chain` is OPTIONAL — when WE specify it, we also verify
+/// the request's path through the plugin DAG (the evaluated Action sequence).
 #[derive(Deserialize)]
 struct Expect {
     #[serde(default)]
     reject: Option<StatusCode>,
     #[serde(default)]
     forward: Option<ExpectedUpstream>,
+    /// Optional: the evaluated chain (middleware names in the order they fired).
+    #[serde(default)]
+    chain: Option<Vec<MiddlewareName>>,
 }
 
 #[derive(Deserialize)]
@@ -133,8 +138,19 @@ pub async fn run(gateway: &Gateway, path: &str, mode: Mode) {
                 // minus execution. Log the resolved plugin chain (the DAG
                 // traversal), then assert the terminal Action.
                 let decision = gateway.evaluate(&req).await;
-                println!("  inside · {} · chain [{}]", s.name, decision.chain.join(" → "));
-                s.expect.matches_action(&decision.action)
+                let trace = decision.chain.iter().map(|m| m.as_str()).collect::<Vec<_>>().join(" → ");
+                println!("  inside · {} · chain [{}]", s.name, trace);
+                // Always assert the terminal Action (the customer-facing
+                // decision); additionally verify the evaluated chain IF the
+                // scenario pinned one (our deeper check).
+                s.expect.matches_action(&decision.action).and_then(|()| {
+                    match &s.expect.chain {
+                        Some(want) if &decision.chain != want => {
+                            Err(format!("chain: expected {:?}, got {:?}", want, decision.chain))
+                        }
+                        _ => Ok(()),
+                    }
+                })
             }
             Mode::External => {
                 // Fresh recorder per scenario so `dialed` is unambiguous.

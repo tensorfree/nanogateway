@@ -184,20 +184,6 @@ impl Composer {
         self.routes.len()
     }
 
-    /// The resolved plugin chain for a call — the DAG traversal, refined per
-    /// call (FINDING F23), flattened in execution order. This is the INSIDE
-    /// view: exactly which middlewares run for `(this route, this context)`,
-    /// with no server. Empty if no provider serves the route.
-    pub fn chain_for(&self, ctx: &ActionContext) -> Vec<String> {
-        let Some(base) = self.base_composition(&ctx.route) else {
-            return Vec::new();
-        };
-        let refined = self.refine(base, ctx);
-        Stage::ALL
-            .iter()
-            .flat_map(|stage| refined.middlewares_at(*stage).iter().map(|mw| mw.name().to_string()))
-            .collect()
-    }
 
     /// Resolve base composition for a route — Stage 0.
     /// Per behavior.md: precomputed; *lookup* at call time, not rebuild.

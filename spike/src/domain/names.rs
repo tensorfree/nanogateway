@@ -86,6 +86,13 @@ newtype_string! {
     LayerName
 }
 newtype_string! {
+    /// A middleware's name — the unit that appears in an evaluated chain (the
+    /// request's path through the plugin DAG). Distinct from `LayerName`: one
+    /// Layer can contribute several middlewares (e.g. `recorder` →
+    /// `recorder-replay` / `recorder-record`).
+    MiddlewareName
+}
+newtype_string! {
     /// A key in the audit envelope's `dimensions` map. Bounded-cardinality
     /// (per `properties.md` → Observability).
     DimensionKey
