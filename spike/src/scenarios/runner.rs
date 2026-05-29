@@ -9,29 +9,22 @@ use super::scenario::Scenario;
 use crate::config::provider::ConfigSnapshot;
 use crate::layers::LayerDeps;
 use crate::core::runtime::composer::Composer;
-use crate::core::runtime::context::ActionContext;
 use crate::core::runtime::executor::{Executor, RecordingExecutor};
 use crate::core::runtime::pipeline::Pipeline;
-use crate::core::runtime::stage::Stage;
 
-/// The exact resolved Middleware chain for a call — base composition for its
-/// route, refined for its context (FINDING F23) — flattened in execution order.
-/// Pure, no HTTP: this is the low-level introspection the scenario `chain`
-/// assertion checks against.
-fn resolved_chain(composer: &Composer, ctx: &ActionContext) -> Vec<String> {
-    let Some(base) = composer.base_composition(&ctx.route) else {
-        return Vec::new();
-    };
-    let refined = composer.refine(base, ctx);
-    Stage::ALL
-        .iter()
-        .flat_map(|stage| {
-            refined
-                .middlewares_at(*stage)
-                .iter()
-                .map(|mw| mw.name().to_string())
-        })
-        .collect()
+/// The request's evaluated path through the plugin DAG: the middlewares that
+/// fired (produced ≥1 Action), in order, consecutive-deduped. NOT the static
+/// composition — a refined-out plugin (e.g. rate-limit for a super-admin) can't
+/// fire, and a short-circuit ends the path early.
+fn evaluated_chain(recorded: &[crate::core::runtime::action::Action]) -> Vec<String> {
+    let mut chain: Vec<String> = Vec::new();
+    for a in recorded {
+        let name = a.middleware.to_string();
+        if chain.last().map(String::as_str) != Some(name.as_str()) {
+            chain.push(name);
+        }
+    }
+    chain
 }
 
 pub struct ScenarioResult {
@@ -108,19 +101,6 @@ impl ScenarioRunner {
         };
         let mut ctx = scenario.build_context();
 
-        // Low-level visibility (no HTTP): the EXACT resolved Middleware chain
-        // for this {config, request}, after per-call refinement (FINDING F23).
-        let chain = resolved_chain(&composer, &ctx);
-        let mut chain_diffs = Vec::new();
-        if let Some(expected_chain) = &scenario.expect.chain {
-            if &chain != expected_chain {
-                chain_diffs.push(format!(
-                    "chain: expected {:?}, got {:?}",
-                    expected_chain, chain
-                ));
-            }
-        }
-
         let executor = RecordingExecutor::new();
         let pipeline = Pipeline::new(composer);
 
@@ -131,12 +111,22 @@ impl ScenarioRunner {
                     name: scenario.name.clone(),
                     passed: false,
                     diffs: vec![format!("pipeline error: {}", e)],
-                    chain,
+                    chain: Vec::new(),
                 };
             }
         };
 
-        let mut diffs = chain_diffs;
+        // The chain is the request's EVALUATED PATH (what fired), no HTTP —
+        // built from the recorded Actions, never a static composition (D3).
+        let recorded = executor.recorded();
+        let chain = evaluated_chain(&recorded);
+
+        let mut diffs = Vec::new();
+        if let Some(expected_chain) = &scenario.expect.chain {
+            if &chain != expected_chain {
+                diffs.push(format!("chain: expected {:?}, got {:?}", expected_chain, chain));
+            }
+        }
 
         if outcome.status != scenario.expect.status {
             diffs.push(format!(
@@ -162,7 +152,6 @@ impl ScenarioRunner {
         }
 
         if !scenario.expect.middlewares_fired.is_empty() {
-            let recorded = executor.recorded();
             // "Fired" = produced at least one Action of any kind (including
             // ContextUpdate, which is how dispatch Middlewares populate
             // UnifiedResponse). A Middleware that returned `vec![]` is silent.

@@ -40,9 +40,11 @@ given:
 
 expect:
   status: 200                      # but superadmin: rate-limit dropped → 200
+  # The EVALUATED PATH — the middlewares that actually FIRED, in order (not the
+  # static composition). `rate-limit` is ABSENT: refined out for the super-admin,
+  # so it never ran (the F23 point). `auth-resolve`/`scope-resolve` aren't here
+  # because this fixture pre-sets identity/scope, so those stubs produce no Action.
   chain:
-    - auth-resolve
-    - scope-resolve
     - authorize
     - routing
     - translation

@@ -103,11 +103,22 @@ impl Gateway {
         ctx.request = Some(req);
 
         let executor = RecordingExecutor::new();
-        Pipeline::new(self.composer.clone())
-            .run(&mut ctx, &executor)
-            .await
-            .expect("passthrough chain runs");
+        if let Err(e) = Pipeline::new(self.composer.clone()).run(&mut ctx, &executor).await {
+            // A chain error (e.g. an unmet declared read) is a 500 — graceful,
+            // never a panic on the request path.
+            return Decision {
+                action: ReactiveAction::Reject {
+                    status: StatusCode(500),
+                    reason: Reason::new(format!("chain error: {e}")),
+                },
+                chain: Vec::new(),
+                request: ctx.request.take().expect("request was set"),
+            };
+        }
 
+        // Single source of truth: the recorded Action stream. The terminal
+        // ReactiveAction below IS the decision; the Pipeline's status outcome is
+        // derived from the same Actions, so we don't read it here.
         let recorded = executor.recorded();
 
         // The CHAIN is the request's PATH through the plugin DAG — the evaluated
