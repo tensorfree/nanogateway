@@ -124,8 +124,8 @@ impl Composer {
         let registry = crate::providers::registry();
         let backends: Vec<Box<dyn Provider>> = snapshot
             .providers
-            .iter()
-            .map(|mount| registry.build(mount.key()))
+            .keys()
+            .map(|key| registry.build(key))
             .collect::<Result<_>>()?;
         let table = RouteTable::resolve(
             backends

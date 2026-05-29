@@ -25,9 +25,11 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use std::collections::BTreeMap;
+
 use crate::domain::names::LayerName;
 use crate::core::runtime::stage::Priority;
-use crate::providers::ProviderMount;
+use crate::providers::{ProviderKey, ProviderMount};
 
 /// The pluggable config source. `Send` so it can be boxed and injected into
 /// the async gateway loop.
@@ -56,13 +58,14 @@ pub struct ConfigSnapshot {
     /// the Capability DAG breaks ties. Config never sequences middlewares.
     #[serde(default)]
     pub enable: Vec<LayerName>,
-    /// **Provider names** — just `["anthropic", "github"]`. The route surface is
-    /// a PROJECTION of these (FINDING F4): each provider contributes
+    /// **Mounted providers** — a map of `[providers.<name>]` tables (empty body
+    /// = all defaults; add `base_url` to re-host). The route surface is a
+    /// PROJECTION of these (FINDING F4): each provider contributes
     /// `/v1/proxy/{name}/{its-sdk-paths}`; no provider, no route. The vendor's
     /// transport/host/wire-format/catalog/SDK-paths are CODE, not config
     /// (FINDING F13/F17) — config names only WHICH provider, never where or how.
     #[serde(default)]
-    pub providers: Vec<ProviderMount>,
+    pub providers: BTreeMap<ProviderKey, ProviderMount>,
     /// **Priority overrides** — `{ "rate-limit" = 450 }`. A plugin declares its
     /// DEFAULT position via `Middleware::stage()` (rate-limit → PreDispatchPolicy
     /// = 400); the operator may override the effective priority here to reorder
@@ -113,9 +116,10 @@ pub struct GatewayDelta {
     /// Extra plugins to turn on (union with the baseline set).
     #[serde(default)]
     pub enable: Vec<LayerName>,
-    /// Extra provider names to add (appended to the baseline).
+    /// Extra providers to mount (unioned onto the baseline; a same-named entry
+    /// overrides the baseline mount).
     #[serde(default)]
-    pub providers: Vec<ProviderMount>,
+    pub providers: BTreeMap<ProviderKey, ProviderMount>,
     /// Priority overrides this delta applies (overlaid on the baseline).
     #[serde(default)]
     pub priority: HashMap<LayerName, Priority>,
@@ -139,11 +143,8 @@ impl ConfigSnapshot {
             }
         }
         let mut providers = self.providers.clone();
-        for p in &d.providers {
-            if !providers.contains(p) {
-                providers.push(p.clone());
-            }
-        }
+        // Union by name; a same-named delta entry overrides the baseline mount.
+        providers.extend(d.providers.iter().map(|(k, v)| (k.clone(), v.clone())));
         let mut priority = self.priority.clone();
         priority.extend(d.priority.iter().map(|(k, v)| (k.clone(), *v)));
         let mut refine = self.refine.clone();

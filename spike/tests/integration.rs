@@ -217,7 +217,7 @@ async fn hot_reload_swaps_composition_arc() {
     let tmp = std::env::temp_dir().join(format!("spike-hot-test-{}.toml", std::process::id()));
     // Reference a KNOWN provider by name (F13/F17: config names, doesn't define
     // or place). Its route is projected as /v1/proxy/anthropic/v1/messages.
-    let providers = "providers = [\"anthropic\"]\n";
+    let providers = "[providers.anthropic]\n";
     let route = RoutePath::new("/v1/proxy/anthropic/v1/messages");
     let v1 = format!(
         "enable = [\"auth-resolve\", \"scope-resolve\", \"authorize\", \"rate-limit\", \"routing\", \"translation\", \"dispatch-llm\", \"audit\"]\n{providers}"
@@ -269,7 +269,7 @@ async fn extension_shared_across_plugins_and_validated() {
     // value nor handoff touches any core type.
     let snap = ConfigSnapshot {
         enable: vec![LayerName::new("risk-score"), LayerName::new("risk-gate")],
-        providers: vec![ProviderMount::Name(ProviderKey("anthropic".into()))],
+        providers: std::collections::BTreeMap::from([(ProviderKey("anthropic".into()), ProviderMount::default())]),
         ..Default::default()
     };
     let composer = Composer::build(&snap, &deps).expect("both plugins → valid config");
@@ -285,7 +285,7 @@ async fn extension_shared_across_plugins_and_validated() {
     // boot-time capability check rejects it, naming the missing capability.
     let broken = ConfigSnapshot {
         enable: vec![LayerName::new("risk-gate")],
-        providers: vec![ProviderMount::Name(ProviderKey("anthropic".into()))],
+        providers: std::collections::BTreeMap::from([(ProviderKey("anthropic".into()), ProviderMount::default())]),
         ..Default::default()
     };
     let err = match Composer::build(&broken, &deps) {

@@ -36,8 +36,8 @@ pub mod anthropic;
 pub mod github;
 pub mod openai;
 
-/// The key a provider registers under — what config references via `use = "…"`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The key a provider registers under — the `[providers.<key>]` table name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProviderKey(pub String);
 
@@ -53,43 +53,26 @@ impl std::fmt::Display for ProviderKey {
     }
 }
 
-/// A provider mount in config (FINDING F30): either a bare **name** — the public
-/// default instance — or a named **instance** with operational overrides. Both
-/// forms parse from the same `providers` list:
+/// A provider mount in config — keyed by name in a `[providers.<name>]` table.
+/// An empty body means "this provider, all defaults"; add a key to override
+/// (FINDING F30). One uniform syntax for both:
 ///
 /// ```toml
-/// providers = ["anthropic", "github"]          # default instances
-/// # or, with an override:
-/// [[providers]]
-/// use = "anthropic"
-/// base_url = "my-proxy.internal"                # F30: override the host
+/// [providers.anthropic]                      # public Anthropic, all defaults
+///
+/// [providers.anthropic]                      # …or re-host it in place:
+/// base_url = "https://vllm.internal/v1"      # SDK base_url unchanged — transparent
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ProviderMount {
-    Name(ProviderKey),
-    Instance {
-        #[serde(rename = "use")]
-        key: ProviderKey,
-        #[serde(default)]
-        base_url: Option<crate::domain::names::Hostname>,
-    },
-}
-
-impl ProviderMount {
-    pub fn key(&self) -> &ProviderKey {
-        match self {
-            Self::Name(k) => k,
-            Self::Instance { key, .. } => key,
-        }
-    }
-    /// The host override, if this instance set one (F30).
-    pub fn base_url(&self) -> Option<&crate::domain::names::Hostname> {
-        match self {
-            Self::Name(_) => None,
-            Self::Instance { base_url, .. } => base_url.as_ref(),
-        }
-    }
+///
+/// The mount carries only operational overrides; the provider's vendor facts
+/// (transport, hostname, wire format, catalog, SDK paths) live in code, selected
+/// by the table key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderMount {
+    /// Re-host this provider (corporate proxy, PrivateLink, vLLM, CI mock).
+    /// `None` → the vendor's public default host.
+    #[serde(default)]
+    pub base_url: Option<crate::domain::names::Hostname>,
 }
 
 /// A provider crate's constructor: build the fully-formed `Provider` with ALL
@@ -137,9 +120,9 @@ impl ProviderRegistry {
     /// Factory: build the provider a [`ProviderMount`] references, applying its
     /// `base_url` override (F30) if set. The override is a transparent wrapper —
     /// the provider crate never knows it was re-hosted; only `hostname()` differs.
-    pub fn build_mount(&self, mount: &ProviderMount) -> Result<Box<dyn Provider>> {
-        let provider = self.build(mount.key())?;
-        Ok(match mount.base_url() {
+    pub fn build_mount(&self, key: &ProviderKey, mount: &ProviderMount) -> Result<Box<dyn Provider>> {
+        let provider = self.build(key)?;
+        Ok(match &mount.base_url {
             Some(host) => Box::new(HostOverride { inner: provider, host: host.clone() }),
             None => provider,
         })

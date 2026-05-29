@@ -33,7 +33,10 @@ impl Gateway {
     /// Convenience: a gateway exposing these providers as default instances
     /// (no overrides). Sugar over `from_config`.
     pub fn with_providers(keys: &[&str]) -> Self {
-        let providers = keys.iter().map(|k| ProviderMount::Name(ProviderKey(k.to_string()))).collect();
+        let providers = keys
+            .iter()
+            .map(|k| (ProviderKey(k.to_string()), ProviderMount::default()))
+            .collect();
         Self::from_config(&ConfigSnapshot { providers, ..Default::default() })
     }
 
@@ -46,7 +49,7 @@ impl Gateway {
         let providers = cfg
             .providers
             .iter()
-            .map(|mount| reg.build_mount(mount).expect("known provider"))
+            .map(|(key, mount)| reg.build_mount(key, mount).expect("known provider"))
             .collect();
         Self { providers }
     }

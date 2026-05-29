@@ -32,7 +32,10 @@ enable = [
 # anthropic → /v1/proxy/anthropic/v1/messages. So a customer's only change is
 # base_url = ".../v1/proxy/anthropic" and their existing SDK works unchanged.
 # The route surface is a PROJECTION of these (F4); conflicts fail fast (F12).
-providers = ["anthropic", "github"]
+# One `[providers.<name>]` table each — empty body = all defaults; add `base_url`
+# to re-host in place.
+[providers.anthropic]
+[providers.github]
 
 # Per-call composition refinement (F23) — OPERATOR POLICY, not plugin code.
 # A super-admin (role resolved by the auth plugin) bypasses rate-limit: this

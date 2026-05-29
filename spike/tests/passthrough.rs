@@ -37,13 +37,10 @@ async fn hot_reload_moves_the_upstream() {
 
     // "Send a new config": anthropic now mounts with a base_url override.
     let reloaded = ConfigSnapshot {
-        providers: vec![
-            ProviderMount::Instance {
-                key: ProviderKey("anthropic".into()),
-                base_url: Some(Hostname::new("my-proxy.internal")),
-            },
-            ProviderMount::Name(ProviderKey("openai".into())),
-        ],
+        providers: std::collections::BTreeMap::from([
+            (ProviderKey("anthropic".into()), ProviderMount { base_url: Some(Hostname::new("my-proxy.internal")) }),
+            (ProviderKey("openai".into()), ProviderMount::default()),
+        ]),
         ..Default::default()
     };
     let gen2 = Gateway::from_config(&reloaded);
