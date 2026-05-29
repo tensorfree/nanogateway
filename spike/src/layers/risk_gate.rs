@@ -64,7 +64,7 @@ impl Middleware for RiskGateMiddleware {
         let score = ctx.extensions.get::<RiskScore>().map(|s| s.0).unwrap_or(0);
         if score > THRESHOLD {
             return Ok(vec![Action {
-                kind: ActionKind::Reactive(ReactiveAction::ShortCircuit {
+                kind: ActionKind::Reactive(ReactiveAction::Reject {
                     status: 403,
                     reason: Reason::new(format!("risk score {} exceeds threshold {}", score, THRESHOLD)),
                 }),

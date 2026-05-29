@@ -93,7 +93,7 @@ impl Middleware for AuthorizeMiddleware {
                         middleware: "authorize",
                     },
                     Verdict::Deny { reason } => Action {
-                        kind: ActionKind::Reactive(ReactiveAction::ShortCircuit {
+                        kind: ActionKind::Reactive(ReactiveAction::Reject {
                             status: 403,
                             reason: reason.clone(),
                         }),
@@ -120,7 +120,7 @@ impl Middleware for AuthorizeMiddleware {
                 middleware: "authorize",
             },
             Action {
-                kind: ActionKind::Reactive(ReactiveAction::ShortCircuit {
+                kind: ActionKind::Reactive(ReactiveAction::Reject {
                     status: 403,
                     reason: no_match,
                 }),
@@ -216,11 +216,11 @@ mod tests {
         let actions = middleware().run(&ctx).await.unwrap();
         assert_eq!(actions.len(), 2);
         match &actions[1].kind {
-            ActionKind::Reactive(ReactiveAction::ShortCircuit { status, reason }) => {
+            ActionKind::Reactive(ReactiveAction::Reject { status, reason }) => {
                 assert_eq!(*status, 403);
                 assert!(reason.as_str().contains("no matching policy"));
             }
-            other => panic!("expected ShortCircuit, got {:?}", other),
+            other => panic!("expected Reject, got {:?}", other),
         }
         assert!(matches!(
             actions[1].delegation_source,

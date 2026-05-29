@@ -61,7 +61,7 @@ impl Middleware for RateLimitMiddleware {
 
         if over {
             Ok(vec![Action {
-                kind: ActionKind::Reactive(ReactiveAction::ShortCircuit {
+                kind: ActionKind::Reactive(ReactiveAction::Reject {
                     status: 429,
                     reason: Reason::new(format!("rate limit exceeded for {}", key)),
                 }),
@@ -89,10 +89,10 @@ mod tests {
 
     fn assert_short_circuit(actions: &[Action], expected_status: u16) {
         match &actions[0].kind {
-            ActionKind::Reactive(ReactiveAction::ShortCircuit { status, .. }) => {
+            ActionKind::Reactive(ReactiveAction::Reject { status, .. }) => {
                 assert_eq!(*status, expected_status);
             }
-            other => panic!("expected ShortCircuit, got {:?}", other),
+            other => panic!("expected Reject, got {:?}", other),
         }
     }
 
@@ -133,7 +133,7 @@ mod tests {
         // Verify the reason carries the typed Target key — proves the Middleware
         // read the cross-cutting key, not a special-cased branch.
         match &actions[0].kind {
-            ActionKind::Reactive(ReactiveAction::ShortCircuit { reason, .. }) => {
+            ActionKind::Reactive(ReactiveAction::Reject { reason, .. }) => {
                 assert!(reason.as_str().contains("mcp:github:list_issues"));
             }
             _ => unreachable!(),

@@ -137,19 +137,20 @@ where
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum ReactiveAction {
-    /// Short-circuit with a **deny** verdict — halts the call (rate-limit, ACL).
-    ShortCircuit { status: u16, reason: Reason },
-    /// Short-circuit by **serving a response** — a cache hit, a VCR replay, a
-    /// canned mock. Sets `ctx.unified_response`; the call then *continues*
-    /// (audit, usage, response-stream still run), but the Dispatch Stage is
-    /// skipped because a response already exists. This is the second shape of
-    /// short-circuit (fulfill), distinct from deny. No core knowledge of any
-    /// specific plugin — cache / replay / mock all produce this one Action.
+    /// **Reject** the call with an error status — terminates it (404 unknown
+    /// provider, 401 no key, 403 denied, 429 rate-limited). The deny outcome.
+    Reject { status: u16, reason: Reason },
+    /// **Fulfill** — terminate by *serving a response* (a cache hit, a VCR
+    /// replay, a canned mock). Sets `ctx.unified_response`; the call continues
+    /// (audit, usage still run) but the Dispatch Stage is skipped — a response
+    /// already exists. The success short-circuit, distinct from `Reject`. No
+    /// core knowledge of any plugin: cache / replay / mock all produce this.
     Fulfill { response: UnifiedResponse },
     /// Modify the in-flight UnifiedCall (translation, header injection, etc.).
     RewriteCall(UnifiedCall),
-    /// Forward downstream; consumed by Dispatch Middlewares.
-    Dispatch { target: Target },
+    /// **Forward** the call to an upstream Provider — the happy path (this is
+    /// what a passthrough produces). The relay; consumed by the Dispatch Stage.
+    Forward { target: Target },
     /// Continue without changing the call.
     Continue,
 }

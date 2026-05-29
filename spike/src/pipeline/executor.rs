@@ -30,7 +30,7 @@ use crate::layers::cross_session::SessionRegistry;
 pub enum ExecOutcome {
     /// Continue to the next Middleware / Stage.
     Continue,
-    /// Halt the call. Set by ShortCircuit reactive Action or by a failing
+    /// Halt the call. Set by Reject reactive Action or by a failing
     /// action-surface Middleware. Carries the status + reason for audit.
     Halt { status: u16, reason: Reason },
 }
@@ -76,7 +76,7 @@ impl Executor for LiveExecutor {
         match &action.kind {
             ActionKind::Context(_) => ExecOutcome::Continue,
             ActionKind::Reactive(r) => match r {
-                ReactiveAction::ShortCircuit { status, reason } => ExecOutcome::Halt {
+                ReactiveAction::Reject { status, reason } => ExecOutcome::Halt {
                     status: *status,
                     reason: reason.clone(),
                 },
@@ -90,7 +90,7 @@ impl Executor for LiveExecutor {
                     ctx.unified_call = Some(call.clone());
                     ExecOutcome::Continue
                 }
-                ReactiveAction::Dispatch { target } => {
+                ReactiveAction::Forward { target } => {
                     ctx.target = Some(target.clone());
                     ExecOutcome::Continue
                 }
@@ -155,7 +155,7 @@ impl Executor for RecordingExecutor {
         match &action.kind {
             ActionKind::Context(_) | ActionKind::Imperative(_) => ExecOutcome::Continue,
             ActionKind::Reactive(r) => match r {
-                ReactiveAction::ShortCircuit { status, reason } => ExecOutcome::Halt {
+                ReactiveAction::Reject { status, reason } => ExecOutcome::Halt {
                     status: *status,
                     reason: reason.clone(),
                 },
@@ -167,7 +167,7 @@ impl Executor for RecordingExecutor {
                     ctx.unified_call = Some(call.clone());
                     ExecOutcome::Continue
                 }
-                ReactiveAction::Dispatch { target } => {
+                ReactiveAction::Forward { target } => {
                     ctx.target = Some(target.clone());
                     ExecOutcome::Continue
                 }

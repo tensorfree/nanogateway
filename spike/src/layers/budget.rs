@@ -127,7 +127,7 @@ impl Middleware for BudgetMiddleware {
 
         // Short-circuit *this* call too — it's the call that tripped the budget.
         actions.push(Action {
-            kind: ActionKind::Reactive(ReactiveAction::ShortCircuit {
+            kind: ActionKind::Reactive(ReactiveAction::Reject {
                 status: 402, // Payment Required
                 reason,
             }),
