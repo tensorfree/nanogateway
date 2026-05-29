@@ -2,7 +2,6 @@
 //! the same YAML against it, internal or external. Hot reload = a new gateway
 //! from a new config. No plumbing here.
 
-use spike::config::provider::ConfigSnapshot;
 use spike::gateway::Gateway;
 use spike::providers::{ProviderMount, ProviderMounts};
 use spike::scenarios::passthrough::{run, Mode};
@@ -35,13 +34,9 @@ async fn hot_reload_moves_the_upstream() {
     run(&gen1, SCENARIOS, Mode::External).await;
 
     // "Send a new config": anthropic now mounts with a base_url override.
-    let reloaded = ConfigSnapshot {
-        providers: ProviderMounts::from([
-            ("anthropic", ProviderMount::re_hosted("my-proxy.internal")),
-        ]),
-        ..Default::default()
-    };
-    let gen2 = Gateway::from_config(&reloaded);
+    let gen2 = Gateway::passthrough(ProviderMounts::from([
+        ("anthropic", ProviderMount::re_hosted("my-proxy.internal")),
+    ]));
 
     // Same request, new generation → the upstream moved. Inside and outside.
     run(&gen2, RELOADED, Mode::Internal).await;

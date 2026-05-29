@@ -30,7 +30,7 @@ async fn main() -> anyhow::Result<()> {
     // ── 1. single response (stream = false) — collect the one chunk ───────────
     println!("── capital-of-japan · single response ──");
     let req = samples::capital_of_japan().anthropic_proxy_request(&api_key, false);
-    let Response { status, body } = gateway.serve(&req, &HttpForwarder::new()).await;
+    let Response { status, body } = gateway.serve(req, &HttpForwarder::new()).await;
     let text = String::from_utf8_lossy(&body.collect().await).into_owned();
     println!("status {status} · {text}");
     anyhow::ensure!(text.contains("Tokyo"), "expected \"Tokyo\" in the response, got: {text}");
@@ -39,7 +39,7 @@ async fn main() -> anyhow::Result<()> {
     // ── 2. SSE stream (stream = true) — print each chunk as it ARRIVES ────────
     println!("── lighthouse-story · SSE, streaming live ──");
     let req = samples::lighthouse_story().anthropic_proxy_request(&api_key, true);
-    let Response { status, mut body } = gateway.serve(&req, &HttpForwarder::new()).await;
+    let Response { status, mut body } = gateway.serve(req, &HttpForwarder::new()).await;
     let mut total = 0usize;
     while let Some(chunk) = body.next().await {
         print!("{}", String::from_utf8_lossy(&chunk));

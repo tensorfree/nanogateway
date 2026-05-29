@@ -16,6 +16,7 @@ use std::sync::Arc;
 use crate::domain::auth::{DelegationChain, Identity, IdentityId, Tenant, Workspace, WorkspaceId};
 use crate::domain::cost::Tags;
 use crate::domain::names::{AnnotationKey, CallId, RoutePath};
+use crate::domain::request::Request;
 use crate::domain::targets::{DeploymentId, Target, TranslationVerdict};
 use crate::domain::unified::{UnifiedCall, UnifiedResponse};
 use crate::domain::work::{Session, Task};
@@ -95,6 +96,11 @@ impl Extensions {
 pub struct ActionContext {
     pub call_id: CallId,
     pub route: RoutePath,
+    /// The raw inbound request. A plugin is `func(ctx)->Action` and may read it
+    /// (headers, body) — and mutate it via a `RewriteRequest` Action (e.g. a
+    /// credentials plugin injecting the provider's key). `None` only before
+    /// ingress / in fixture-only governance scenarios.
+    pub request: Option<Request>,
     pub identity: Option<Identity>,
     /// Full RFC 8693 delegation chain — Principal + ordered Actors.
     /// `None` for fixture-only scenarios; populated by `auth-resolve` in real

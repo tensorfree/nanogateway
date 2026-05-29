@@ -129,9 +129,11 @@ impl LiveExecutor {
     }
 }
 
-/// Recording executor: applies ContextUpdate (so downstream Middlewares can
-/// run), but records all Reactive + Imperative Actions without executing them.
-/// Used by scenario runs + audit-replay.
+/// The executor for the DECISION path: applies ContextUpdate (so the chain can
+/// proceed) but RECORDS Reactive + Imperative Actions instead of performing
+/// them. This is what `Gateway::evaluate` runs — the request's path through the
+/// plugin DAG with zero side effects and no server. (`serve` then executes the
+/// terminal Action.)
 pub struct RecordingExecutor {
     recorded: tokio::sync::Mutex<Vec<Action>>,
 }

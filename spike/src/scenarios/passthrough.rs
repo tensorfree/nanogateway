@@ -137,7 +137,7 @@ pub async fn run(gateway: &Gateway, path: &str, mode: Mode) {
                 // Inside = run the SAME chain evaluation the HTTP server runs,
                 // minus execution. Log the resolved plugin chain (the DAG
                 // traversal), then assert the terminal Action.
-                let decision = gateway.evaluate(&req).await;
+                let decision = gateway.evaluate(req).await;
                 let trace = decision.chain.iter().map(|m| m.as_str()).collect::<Vec<_>>().join(" → ");
                 println!("  inside · {} · chain [{}]", s.name, trace);
                 // Always assert the terminal Action (the customer-facing
@@ -155,7 +155,7 @@ pub async fn run(gateway: &Gateway, path: &str, mode: Mode) {
             Mode::External => {
                 // Fresh recorder per scenario so `dialed` is unambiguous.
                 let fwd = RecordingForwarder::returning(StatusCode(200), "canned-upstream-response");
-                let resp = gateway.serve(&req, &fwd).await;
+                let resp = gateway.serve(req, &fwd).await;
                 s.expect.matches_served(&resp, &fwd.dialed())
             }
         };

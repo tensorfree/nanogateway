@@ -27,13 +27,16 @@ use crate::domain::request::Request;
 use crate::layers::LayerDeps;
 use crate::providers::{ProviderMounts, ProviderResolver};
 
-/// The outcome of evaluating the chain: the terminal Action + the resolved
-/// plugin chain (the DAG traversal) that produced it.
+/// The outcome of evaluating the chain: the terminal Action, the resolved plugin
+/// chain (the path), and the **final request** — the same request the chain ran
+/// on, after any mutations (e.g. a credential plugin injecting a header). `serve`
+/// forwards *this* request; the request is moved through, never cloned.
 pub struct Decision {
     pub action: ReactiveAction,
     /// The request's evaluated path through the plugin DAG — the middlewares
     /// that fired, in order, ending at the terminal Action.
     pub chain: Vec<MiddlewareName>,
+    pub request: Request,
 }
 
 /// The gateway: a `Composer` plus the provider resolution the chain reads. Built
@@ -43,40 +46,46 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    /// Convenience: a gateway serving these providers with vendor defaults.
+    /// Chapter-1 sugar: a passthrough serving these providers with vendor
+    /// defaults (enables the `relay` plugin). Panics on an invalid config —
+    /// fine for the test/example constructors that hand in a known-good one.
     pub fn with_providers(keys: &[&str]) -> Self {
-        Self::from_config(&ConfigSnapshot {
-            providers: ProviderMounts::defaults(keys.iter().copied()),
-            ..Default::default()
-        })
+        Self::passthrough(ProviderMounts::defaults(keys.iter().copied()))
     }
 
-    /// Build the gateway from config — the constructor that "receives config."
-    /// The provider resolution is injected as a service; the chain is the real
-    /// engine running the `relay` plugin.
-    pub fn from_config(cfg: &ConfigSnapshot) -> Self {
-        let resolver = ProviderResolver::from_mounts(&cfg.providers).expect("known providers");
+    /// Chapter-1 sugar: a passthrough over these mounts (the `relay` plugin).
+    pub fn passthrough(providers: ProviderMounts) -> Self {
+        let cfg = ConfigSnapshot {
+            enable: vec![LayerName::new("relay")],
+            providers,
+            ..Default::default()
+        };
+        Self::from_config(&cfg).expect("valid passthrough config")
+    }
+
+    /// Build the gateway from config — the one engine builder. It runs **whatever
+    /// plugins the config enables** (Chapter 1 enables `relay`; later chapters
+    /// add more). Returns `Err` on an invalid config (unknown provider, missing/
+    /// circular Capability) — graceful validation, no panic; the caller (server,
+    /// hot-reload loop) decides what to do.
+    pub fn from_config(cfg: &ConfigSnapshot) -> anyhow::Result<Self> {
+        let resolver = ProviderResolver::from_mounts(&cfg.providers)?;
         let mut services = Services::new();
         services.insert(std::sync::Arc::new(resolver));
 
-        let snapshot = ConfigSnapshot {
-            enable: vec![LayerName::new("relay")],
-            providers: cfg.providers.clone(),
-            ..Default::default()
-        };
-        let deps = LayerDeps { services, plugins: Default::default() };
-        let composer = Composer::build(&snapshot, &deps).expect("passthrough config is valid");
-        Self { composer }
+        let deps = LayerDeps { services, plugins: cfg.plugins.clone() };
+        let composer = Composer::build(cfg, &deps)?;
+        Ok(Self { composer })
     }
 
     /// Evaluate the plugin chain for a request → the terminal Action + the
     /// resolved chain. No execution, no server — the inside view, and the exact
     /// work the HTTP server does before executing.
-    pub async fn evaluate(&self, req: &Request) -> Decision {
+    pub async fn evaluate(&self, req: Request) -> Decision {
         let route = req.path.clone();
 
         // No composition for this route → no provider serves it → 404, and the
-        // chain never runs.
+        // chain never runs. (The request is handed back untouched.)
         if self.composer.base_composition(&route).is_none() {
             return Decision {
                 action: ReactiveAction::Reject {
@@ -84,10 +93,14 @@ impl Gateway {
                     reason: Reason::new(format!("no provider serves {route}")),
                 },
                 chain: Vec::new(),
+                request: req,
             };
         }
 
+        // Move the request INTO the context — the chain is `func(ctx)->Action`
+        // and may read or mutate it. No clone.
         let mut ctx = ActionContext::new(CallId::new(format!("call-{route}")), route);
+        ctx.request = Some(req);
 
         let executor = RecordingExecutor::new();
         Pipeline::new(self.composer.clone())
@@ -121,15 +134,19 @@ impl Gateway {
                 reason: Reason::new("chain produced no terminal action"),
             });
 
-        Decision { action, chain }
+        // Take the (possibly-mutated) request back out of the context — `serve`
+        // forwards exactly this.
+        let request = ctx.request.take().expect("request was set");
+        Decision { action, chain, request }
     }
 
     /// Evaluate, then EXECUTE the terminal Action — what the HTTP server does.
-    /// A `Forward` relays through the `Forwarder` (pass a `RecordingForwarder`
-    /// to assert the dial with no network).
-    pub async fn serve(&self, req: &Request, forwarder: &dyn Forwarder) -> Response {
-        match self.evaluate(req).await.action {
-            ReactiveAction::Forward { upstream } => forwarder.forward(req, &upstream).await,
+    /// A `Forward` relays the **final** request (after any chain mutation) through
+    /// the `Forwarder` (pass a `RecordingForwarder` to assert the dial, no network).
+    pub async fn serve(&self, req: Request, forwarder: &dyn Forwarder) -> Response {
+        let decision = self.evaluate(req).await;
+        match decision.action {
+            ReactiveAction::Forward { upstream } => forwarder.forward(&decision.request, &upstream).await,
             ReactiveAction::Reject { status, reason } => {
                 Response { status, body: BodyStream::text(reason.as_str()) }
             }

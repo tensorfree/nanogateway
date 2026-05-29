@@ -15,16 +15,19 @@ use spike::samples;
 #[tokio::main]
 async fn main() {
     let gw = Gateway::with_providers(&["anthropic"]);
-    let req = samples::capital_of_japan().anthropic_proxy_request("sk-ant-test", false);
 
+    // `evaluate` consumes the request (moved into the context — never cloned), so
+    // pre-build the batch OUTSIDE the timed loop; only the chain evaluation is timed.
     let n = 1000;
+    let build = || samples::capital_of_japan().anthropic_proxy_request("sk-ant-test", false);
     for _ in 0..n {
-        black_box(gw.evaluate(black_box(&req)).await); // warm up
+        black_box(gw.evaluate(build()).await); // warm up
     }
+    let reqs: Vec<_> = (0..n).map(|_| build()).collect();
 
     let t = Instant::now();
-    for _ in 0..n {
-        black_box(gw.evaluate(black_box(&req)).await);
+    for req in reqs {
+        black_box(gw.evaluate(black_box(req)).await);
     }
     let elapsed = t.elapsed();
 
