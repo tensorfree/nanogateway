@@ -358,6 +358,18 @@ for known kinds, the unconstrained path for everything else. F24's `Category`
 Policy, Routing/choice, …) vs stay generic? Each typed kind is ergonomics+safety
 bought with a bit of core surface — add them only when load-bearing.
 
+## F27 — `Region` is not a domain primitive; the concept is Data Boundary / Jurisdiction 🟢 (spike)
+
+**The break.** The spike (and an old `targets.md` Provider description) carried a `Region` enum (`UsEast1`, `EuWest1`, …) as a domain type. The v3 docs deprecated this: the load-bearing vocabulary is **Data Boundary** (67 mentions) + **Jurisdiction** (~49) + residency — a *compliance* concept. "region" appears mostly lowercase, as a cloud-infra detail or an example attribute (`region=eu`), never a first-class noun.
+
+**The fix.** A cloud region is an infra detail of *where a Deployment runs*, not a Provider/domain primitive. Removed the (entirely vestigial — defined, never used) `Region` enum from the spike. When location/compliance matters, model **Data Boundary** (the operator-facing constraint), not raw cloud regions. Doc `targets.md` should drop `region` from the Provider description.
+
+## F28 — wire format is a property of the Deployment, not a `speaks` list on the Provider 🟢 (spike)
+
+**The break.** `targets.md`'s Provider has `speaks: Vec<WireFormatId>` (and the old tour Chapter 1 copied it). It reads as if the wire format is a Provider-level fact.
+
+**The fix.** Wire format is fixed by the **(Model × Provider) binding = the Deployment** — Claude is Anthropic-Messages@anthropic *or* Converse@bedrock; a Model alone doesn't fix it, and a Provider (Bedrock) genuinely speaks several. So `wire_format` lives on `ModelDeployment` (the spike already does this); the set a Provider "speaks" is **derivable** from its Deployments, never a stored primary field. Storing `speaks` on the Provider is the smell. (For a *passthrough*, no wire format is needed at all — it never parses.)
+
 ## How to use this file
 
 - When the spike forces a concept to bend, add a finding here *before* fixing the code, so the doc-side change isn't lost.

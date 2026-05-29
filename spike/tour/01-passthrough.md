@@ -1,124 +1,211 @@
 # Chapter 1 — Passthrough
 
-← [Back to tour](README.md) · Next: [Crossing the bridge](02-unified-call.md)
+← [Back to tour](README.md) · Next: [Enrichment](02-enrichment.md)
 
 > **Code references in this chapter:**
-> [`src/domain/targets.rs`](../src/domain/targets.rs) ·
+> [`src/providers/anthropic.rs`](../src/providers/anthropic.rs) ·
+> [`src/domain/provider.rs`](../src/domain/provider.rs) ·
 > [`src/wire/passthrough.rs`](../src/wire/passthrough.rs)
->
-> **Design docs grounding this chapter:**
-> [`targets.md` → Provider](../../design/abstractions-v3/targets.md) ·
-> [`targets.md` → Wire Format](../../design/abstractions-v3/targets.md) ·
-> [`product.md` → Beyond a proxy](../../design/abstractions-v3/product.md)
 
-## The problem
+## Start from a concrete example
 
-You want to build a gateway. Bytes come in from a customer, the gateway forwards them to an upstream LLM (OpenAI, Anthropic, whatever), bytes come back, the gateway returns them.
+A developer has an app that calls **Claude Haiku** with the Anthropic SDK and
+their **own Anthropic API key**. They want to route it through our gateway. The
+*only* change they make:
 
-What's the *minimum* you need to express this?
-
-## The design choice
-
-There's a tempting wrong answer: *"parse the call into a structured request type, then forward it."* That's premature. A passthrough gateway never needs to understand what's in the call. It needs exactly one thing: **somewhere to send the bytes.**
-
-The doc names that somewhere a **Provider** ([`targets.md`](../../design/abstractions-v3/targets.md)):
-
-> *"A Provider is a hosted upstream service that exposes some Models over some Wire Formats. Has a hostname, credential mechanism, region…"*
-
-And it names the gap between "raw bytes on the wire" and "structured request we understand" the **Wire Format** — explicitly *"the bridge between network primitives and business-domain concepts."* The crucial corollary, also in the doc:
-
-> *"…provides a generic `Pass-Through` wire format for everything else."*
-
-So the foundational picture is:
-
-```
-client ──bytes──▶  gateway ──(Pass-Through wire format)──▶  Provider
-                            the bridge is NOT crossed —
-                            bytes stay bytes, never parsed
+```python
+client = anthropic.Anthropic(
+    api_key="sk-ant-…",                              # their OWN key, unchanged
+    base_url="https://gw.acme.com/v1/proxy/anthropic",  # ← the one line that changed
+)
+client.messages.create(
+    model="claude-haiku-4-5",
+    max_tokens=100,
+    messages=[{"role": "user", "content": "hi"}],
+)
 ```
 
-The passthrough gateway lives **entirely on the network-primitives side of the bridge.** It has a Provider (a destination) and the `Pass-Through` Wire Format (the bridge it declines to cross). It does *not* have — and does not need — a parsed `UnifiedCall`, a Model, or anything business-domain.
+The SDK does exactly what it always does — it just aims at a different host. The
+request that lands on the gateway is the **normal Anthropic request**, prefixed
+with where it's going:
 
-This is the **"gateway as proxy"** baseline, and the strategy doc ([`product.md`](../../design/abstractions-v3/product.md)) is explicit that it's the *narrow* frame everyone starts at:
+```
+POST https://gw.acme.com/v1/proxy/anthropic/v1/messages
+x-api-key: sk-ant-…
+anthropic-version: 2023-06-01
+content-type: application/json
 
-> *"A classic HTTP proxy attaches at one surface (the LLM call on the wire) using one mechanism per axis — the bytes it sees, the bytes it modifies."*
-> *"Anyone who keeps the model rooted in 'gateway for HTTP requests' loses the battle for mission control of AI."*
+{"model":"claude-haiku-4-5","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}
+```
 
-**Chapter 1 is the narrow frame. The rest of the tour is the journey out of it** — each chapter adds something the passthrough can't express, and shows what concept earns its place to support it.
+What should the gateway do? For this chapter: **nothing to the call itself.** It
+is a **NoOp** — a faithful relay:
 
-**What we considered:**
+1. Read the path `/v1/proxy/anthropic/v1/messages`. The first segment after
+   `/v1/proxy/` is the **provider**: `anthropic`. The rest — `/v1/messages` — is
+   the SDK-native path, untouched.
+2. Look up `anthropic` → its real host, `api.anthropic.com`.
+3. Forward `POST api.anthropic.com/v1/messages` with the body **and headers
+   (including the caller's `x-api-key`) exactly as received**.
+4. Stream the SSE response back, byte for byte.
+
+The gateway never reads the body. It doesn't know the model is Haiku, doesn't
+touch the credentials, doesn't parse anything. It moves bytes.
+
+## What the example forces — and what it doesn't
+
+Walk the NoOp and ask *what is the minimum the gateway must know* to do it:
+
+| To do this… | …the gateway needs | …it does NOT need |
+| --- | --- | --- |
+| Pick the destination host | the **provider name from the URL** (`anthropic` → `api.anthropic.com`) | to parse the body |
+| Forward body + headers | nothing — relay the bytes | the model, the messages, the token count |
+| Pass auth through | nothing — the caller's own key rides along | to mint or verify a key |
+| Return the response | nothing — relay the bytes back | to understand the response shape |
+
+So the whole chapter needs exactly **one concept: a destination.** The v3 docs
+call it a **Provider**. Everything business-domain — the model, a parsed
+request, cost, identity — is **not needed yet**, so we don't introduce it.
+
+The tempting wrong answer is to parse the call into a structured request type at
+ingress "so we're ready." That's premature: parsing is a cost you pay to
+*govern* or *translate*, and we have no reason to yet. A NoOp forwarder lives
+entirely on the **network-primitives side** — it has a destination and relays
+bytes; it never crosses into "what's inside."
 
 | Option | Foundational object | Why not (yet) |
 | --- | --- | --- |
-| Parse into a structured request type at ingress | `UnifiedCall` first | Premature — crosses the Wire Format bridge before we have a reason to. A forwarder doesn't need the model, the messages, or the tool. Parsing is cost you pay to *govern* or *translate* — we pay it in Chapter 2. |
-| Vendor-specific request structs | `AnthropicRequest`, `OpenAIRequest` | Even more premature, and creates N×M translation later. |
-| **Provider + Pass-Through Wire Format** | The destination | The honest minimum. A working forwarder needs *where to send*, not *what's inside*. |
+| Parse into a structured request at ingress | `UnifiedCall` first | Premature — we don't need the model or messages to relay. We pay for parsing when we translate (a later chapter). |
+| Vendor-specific request structs | `AnthropicRequest`, … | Worse — N×M translation later, for zero benefit now. |
+| **Provider + relay the bytes** | the destination | The honest minimum. A working forwarder needs *where to send*, not *what's inside*. |
+
+## The vocabulary (just enough)
+
+Four nouns will carry the whole tour. The Haiku example already contains all of
+them — Chapter 1 only *uses* the first:
+
+- **Provider** — a hosted upstream we send to (`anthropic` → `api.anthropic.com`).
+  Defined in **code** (its host, transport, catalog are vendor facts); config
+  only references it by name. *This chapter needs only this.*
+- **Model** — what the caller asked for (`claude-haiku-4-5`). A *capability*
+  name. The NoOp never reads it.
+- **Wire Format** — the on-the-wire encoding (Anthropic Messages, OpenAI Chat
+  Completions). The "bridge" between raw bytes and parsed meaning. The NoOp
+  stays on the bytes side and never crosses it.
+- **Deployment** — the operational binding **Model × Provider × Wire Format**
+  (`claude-haiku-4-5 @ anthropic` speaking Anthropic Messages). This is where
+  routing, cost, and translation will attach in later chapters.
+
+The shape to remember: *the caller wants a **Model**; the gateway dispatches to a
+**Deployment** (that Model on a **Provider** in a **Wire Format**).* The NoOp
+short-circuits all of it — it just relays to the Provider.
+
+## The configuration
+
+The operator's config for this chapter is one line of intent — *which Providers
+to expose* — and **no plugins**:
+
+```toml
+# config.toml — a pure NoOp passthrough gateway.
+
+# Expose these (code-defined) providers. Each projects /v1/proxy/{name}/… onto
+# the gateway surface. No provider, no route. The vendor's host/transport/
+# catalog are NOT here — config references, code defines (F13).
+providers = ["anthropic"]
+
+# The middleware chain is EMPTY — nothing observes or governs the call yet.
+# Later chapters turn behavior on by adding names here; never by editing code.
+enable = []
+```
+
+That's the whole gateway: a destination, and an empty pipeline. Everything the
+rest of the tour adds shows up as **a name in `enable`** (a plugin) or **a name
+in `providers`** (a backend) — the core never changes.
 
 ## The code
 
-The destination, per `targets.md`:
+**The provider is the destination — and it's defined in code, not config.** That
+`anthropic` resolves to `api.anthropic.com` over HTTP+SSE is a *fact about
+Anthropic*; the operator never types it. Config only *references* the provider
+by name (`providers = ["anthropic"]`), and the route surface
+`/v1/proxy/anthropic/…` is a projection of it: **no provider, no route.**
 
-→ [`src/domain/targets.rs`](../src/domain/targets.rs)
+→ [`src/providers/anthropic.rs`](../src/providers/anthropic.rs) ·
+[`src/domain/provider.rs`](../src/domain/provider.rs)
 
 ```rust
-pub struct Provider {
-    pub id: ProviderId,
-    pub hostname: Hostname,        // api.anthropic.com
-    pub region: Region,
-    pub speaks: Vec<WireFormatId>, // which wire formats it accepts
+// A Provider is just a destination: an id, where it lives, and HOW bytes reach
+// it (the Transport). That is all a NoOp passthrough needs.
+pub struct LlmProvider {
+    pub id: ProviderId,        // "anthropic" — the URL segment that selects it
+    pub hostname: Hostname,    // api.anthropic.com
+    pub transport: Transport,  // how bytes travel: HTTP+SSE
+    // ...Deployments (Model × WireFormat) come later; a passthrough needs none.
 }
 ```
 
-The `Pass-Through` Wire Format — the bridge the passthrough declines to cross. It carries opaque bytes and is honest that it understands nothing:
+Two fields you might expect are deliberately **absent** (the spike surfaced both
+as doc bugs):
+
+- **No `region`** (FINDING F27). The v3 vocabulary is **Data Boundary** /
+  Jurisdiction — a compliance concept. A cloud region is an infra detail of
+  *where a Deployment runs*, not a Provider primitive.
+- **No `speaks: Vec<WireFormatId>`** (FINDING F28). Wire format is a property of
+  a **Deployment** (the `Model × Provider × WireFormat` binding) — Claude is
+  Anthropic-Messages@anthropic *or* Converse@bedrock, fixed by the (Model,
+  Provider) pair, not a list on the Provider. And a NoOp needs no wire format at
+  all: it never parses.
+
+The relay declines to parse. The `Pass-Through` Wire Format is honest that it
+understands nothing — `model: None`, because we never looked:
 
 → [`src/wire/passthrough.rs`](../src/wire/passthrough.rs)
 
 ```rust
 impl WireFormatAdapter for Passthrough {
     fn parse_request(&self, bytes: &[u8]) -> Result<UnifiedCall> {
-        // We carry the bytes; we don't interpret them.
         Ok(UnifiedCall {
             kind: CallKind::LlmInference,
-            model: None,            // ← we don't know. We didn't cross the bridge.
+            model: None,                 // ← we don't know it's Haiku. We didn't look.
             messages: vec![Message { role: "raw".into(),
                                      content: String::from_utf8_lossy(bytes).into_owned() }],
             tool: None,
             max_tokens: None,
         })
     }
-
     fn serialize_request(&self, call: &UnifiedCall) -> Result<Vec<u8>> {
-        // Round-trip: the raw bytes are exactly what we forward.
         Ok(call.messages.first().map(|m| m.content.as_bytes().to_vec()).unwrap_or_default())
     }
 }
 ```
 
-`model: None` is the whole point. The passthrough is a carrier, not a parser. The conceptual gateway at this stage:
+And the gateway at this stage is, conceptually, one line over the resolved
+provider:
 
 ```rust
-async fn proxy(bytes: Vec<u8>, provider: &Provider) -> Vec<u8> {
-    forward(bytes, provider).await   // one Provider; bytes untouched
+async fn proxy(bytes: Vec<u8>, provider: &LlmProvider) -> Vec<u8> {
+    forward(bytes, provider).await   // provider from the URL; bytes untouched
 }
 ```
-
-> **Spike honesty note.** The spike's `ModelDeployment` currently requires a concrete `model: ModelId`, which doesn't perfectly model the "Model unknown" passthrough case. `targets.md` actually allows this — *"the inner Model may be hidden… the Model is a visibility property"* — so a faithful implementation would make `Deployment.model: Option<ModelId>`. This is a real finding the tour surfaces; see [Chapter 6](06-targets.md) where Deployment is introduced properly.
 
 ## What this admits — use cases + tests possible now
 
 **Use cases you can build at this stage:**
 
-- ✅ Forward all traffic to a single configured Provider — a working proxy.
-- ✅ TLS termination, connection pooling, request-size limits — transport-level, not call-semantics.
-- ✅ Route by *URL path* (`/anthropic/*` → Anthropic Provider) — routing by ingress shape, not call content.
-- ✅ Swap the Provider for tests — `forward` is just a function over `Provider`.
+- ✅ Call Haiku (or any Anthropic model) through the gateway with your own key —
+  a working NoOp proxy. The customer's integration cost is one line: `base_url`.
+- ✅ Add a second provider (`openai`) — config references it by name; the route
+  `/v1/proxy/openai/…` appears, projected from the provider. No core change.
+- ✅ TLS termination, connection pooling, request-size limits — transport-level,
+  not call-semantics.
+- ✅ Swap the destination for tests — `forward` is just a function over a Provider.
 
-**Tests you can write at this stage:**
+**Tests you can write at this stage** — no HTTP server needed; it's a function:
 
 ```rust
 #[tokio::test]
 async fn passthrough_forwards_bytes_unchanged() {
-    let provider = Provider { id: "anthropic".into(), hostname: "api.anthropic.com".into(), .. };
+    let provider = anthropic::build();      // the known destination, from code
     let input = b"any opaque payload".to_vec();
     let out = proxy(input.clone(), &provider).await;
     assert_eq!(out, mock_provider_echo(input));   // bytes survive the trip
@@ -127,17 +214,20 @@ async fn passthrough_forwards_bytes_unchanged() {
 
 **Use cases you CANNOT build at this stage** (these motivate the rest of the tour):
 
-- ❌ Route by the *model* the customer asked for — we never crossed the bridge, so we don't know the model. → **Chapter 2**.
-- ❌ Let an OpenAI-SDK customer reach an Anthropic backend — needs understanding *both* formats and translating. → **Chapter 2 + Chapter 8**.
-- ❌ Rate-limit / attribute cost per-model — same reason: no model in hand. → **Chapter 2**.
-- ❌ Authenticate the caller and reject — no decision/short-circuit mechanism. → **Chapters 3–4**.
+- ❌ Route to a *cheaper* model than the caller asked for — we never read the
+  model. → needs **enrichment** (Chapter 2) then **routing**.
+- ❌ Let an OpenAI-SDK customer reach an Anthropic backend — needs understanding
+  *both* formats and translating. → **Chapter 4**.
+- ❌ Rate-limit or attribute cost per model — same reason: nothing parsed. →
+  **Chapter 2 → 3**.
+- ❌ Authenticate the caller and reject — no decision / short-circuit mechanism.
+  → **Chapter 3**.
 
 ## What we noticed
 
-A passthrough is real and useful — but *blind*. It acts on transport facts (URL, TLS, size); it cannot act on anything *inside* the call. The moment you want to route to a cheaper model, rate-limit `gpt-5` separately from `claude-haiku`, or let one customer SDK reach many Providers, you must **cross the bridge** — parse the opaque bytes into business-domain concepts: a `model`, a `messages` list, "is this inference or a tool call."
-
-And once you want to do that across *multiple* Providers — and translate between their formats — parsing each into a vendor-specific struct is an N×M mess. You need **one canonical shape** that every Wire Format parses *into* and serializes *out of*.
-
-That canonical shape — the business-domain side of the bridge — is `UnifiedCall`. It earns its place the moment we have a reason to understand the call and more than one Provider to choose between.
-
-→ [Chapter 2: Crossing the bridge](02-unified-call.md)
+A NoOp passthrough is real and useful — but **blind**. It acts on transport
+facts (the provider in the URL, TLS, size); it cannot act on anything *inside*
+the call. The moment you want to attribute cost to "that Haiku call," route to a
+cheaper model, or rate-limit `gpt-5` separately from `claude-haiku`, you must
+learn something about the call — starting with the cheapest possible thing:
+**observe the response without changing the request.** That's Chapter 2.

@@ -14,32 +14,11 @@ use serde::{Deserialize, Serialize};
 
 use super::names::ToolName;
 
-/// Cloud region — open-ended via `Other` so we don't hard-code AWS's region list.
-/// Real implementation would split per-cloud (AwsRegion, GcpRegion, …).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Region {
-    UsEast1,
-    UsWest2,
-    EuWest1,
-    EuCentral1,
-    ApNortheast1,
-    /// Anything not in the reserved set. Real impl would extend the enum.
-    Other(String),
-}
-
-impl Region {
-    pub fn as_str(&self) -> &str {
-        match self {
-            Region::UsEast1 => "us-east-1",
-            Region::UsWest2 => "us-west-2",
-            Region::EuWest1 => "eu-west-1",
-            Region::EuCentral1 => "eu-central-1",
-            Region::ApNortheast1 => "ap-northeast-1",
-            Region::Other(s) => s,
-        }
-    }
-}
+// NOTE (FINDING F27): there is deliberately NO `Region` type. The v3 docs
+// deprecated cloud `Region` as a domain primitive in favor of **Data Boundary**
+// (+ Jurisdiction / residency) — the compliance concept. A cloud region is an
+// infra detail of *where a Deployment runs*, not a first-class domain noun. The
+// old `Region` enum here was vestigial (defined, never used) and is removed.
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ModelId(pub String);
@@ -112,7 +91,7 @@ pub struct Model {
 
 // NOTE: `Provider` moved to `domain::provider` and became a kind-polymorphic
 // trait (LlmProvider | McpServer | …) per FINDINGS F3/F10. The old flat struct
-// here was vestigial. `Region` / `Hostname` are still used by the new kinds.
+// here was vestigial. `Hostname` is still used by the new kinds.
 
 /// A Wire Format = an **encoding** (F2's second axis) tagged with the **Domain**
 /// it implies. The `id` names the encoding (anthropic-messages, openai-chat-…);
