@@ -65,22 +65,25 @@ this same file.
 
 ## ⭐ The differentiator — validate your gateway *before* you ship
 
-Here's the part nobody else has. Treat the gateway's **decision as a value** and
-you can write a scenario suite that checks the *whole* decision — routing *and*
-governance — on every config change, **with no server and no network**:
+Here's the part nobody else has. The gateway's core is one function:
+
+> **`evaluate(request)`** → the **Action** the plugin chain produces (Reject /
+> Forward), plus the **chain**: the request's evaluated path through the plugin
+> DAG.
+
+That is **the exact code the running gateway executes** — there is no test
+double. The HTTP server is just `evaluate` + *execute that Action*, behind a
+socket. So a test doesn't simulate anything: it **calls the same `evaluate`** and
+asserts what comes back — no server, no network, identical code path.
 
 ```yaml
-# scenarios/chapter-1/passthrough.yaml
+# scenarios/chapter-1/passthrough.yaml — { request } → expected decision
 scenarios:
   - name: wrong provider → 404
     request: { method: POST, path: /v1/proxy/nope/v1/messages }
     expect:  { reject: 404 }
-  - name: no API key → 401
-    request: { method: POST, path: /v1/proxy/anthropic/v1/messages }
-    expect:  { reject: 401 }
   - name: valid → forward to the real upstream
-    request: { method: POST, path: /v1/proxy/anthropic/v1/messages,
-               headers: { x-api-key: "sk-ant-test" } }
+    request: { method: POST, path: /v1/proxy/anthropic/v1/messages }
     expect:  { forward: { host: api.anthropic.com, path: /v1/messages } }
 ```
 
@@ -88,31 +91,34 @@ scenarios:
 > Envoy's route-check tests **routes**. OPA/Cedar test **policy decisions**.
 > KrakenD has integration specs. **None** lets a customer write a scenario suite
 > that validates the **entire gateway decision — routing *and* governance —** on
-> a config change, with no server stood up. That is the payoff of treating the
-> decision as a value, and it is the reason to build on this.
+> a config change, by running the *real gateway code* with no server stood up.
 
-You run the same scenarios two ways:
+You exercise the same gateway two ways:
 
-**Inside — assert the decision.** The harness runs the request through the
-middleware pipeline and hands you back **the Actions it produced** — the decision
-as a value: `Reject(404)`, `Reject(401)`, `Forward { api.anthropic.com/v1/messages }`.
-No client, no socket, no upstream. *(This middleware evaluation is also, exactly,
-the gateway's per-request **overhead** — the work it adds on top of the upstream
-call — so this same path is what the load bench measures.)*
+**Inside — call `evaluate`, assert the decision.** Hand it a request, read back
+the terminal **Action** (`Reject(404)` or `Forward { api.anthropic.com/v1/messages }`)
+and the **chain** — the path the request took through the DAG (`[relay]` here;
+once auth lands, `[auth]` / `[auth, credential]` / `[auth, credential, relay]` —
+the length *is* the decision path). No client, no socket. This is literally the
+gateway's per-request work, so it's also exactly what the overhead bench measures.
 
 ```rust
 let gw = Gateway::with_providers(&["anthropic"]);
-run(&gw, SCENARIOS, Mode::Internal).await;     // asserts the Action per request
+let decision = gw.evaluate(&request).await;   // the SAME call the HTTP server makes — no execution
+// decision.action == Forward { … } ; decision.chain == [relay]
 ```
 
-**Outside — assert the execution.** Same scenarios, but now something *performs*
-the `Forward`. A `RecordingForwarder` stands in for the network: it returns a
-canned response and records **exactly which upstream was dialed** (and proves a
-rejected request dials *nothing*). Still no network.
+**Outside — call `serve`, assert the execution.** `serve` *is* `evaluate` + execute
+the Action — the exact thing the HTTP server does. A `RecordingForwarder` stands
+in for the network: it returns a canned response and records which upstream was
+dialed (a rejected request dials nothing). Still no network, still the same code.
 
 ```rust
-run(&gw, SCENARIOS, Mode::External).await;     // asserts the real status + the upstream dialed
+let response = gw.serve(&request, &RecordingForwarder::…).await;
 ```
+
+(The scenario suite just loops these two calls over the YAML above — it adds no
+code path of its own.)
 
 **Record & replay real calls — by *run*.** When you *do* hit a real upstream, the
 forwarder is also where you record. Because LLM responses are non-deterministic,
@@ -136,9 +142,10 @@ before it ever reaches production.
 - ✅ Transport-level controls: TLS termination, connection pooling, size limits.
 - ✅ Ship config changes with confidence — the scenario suite gates every one.
 
-*(Curious how it works? It's ~100 lines: `src/passthrough.rs` decides,
-`src/core/transport/forward.rs` relays. But you don't need to read them to use
-it — that's the point.)*
+*(Curious how it works? `src/passthrough.rs` is the gateway — `evaluate` (the
+chain) and `serve` (chain + execute); `src/core/transport/forward.rs` relays.
+The HTTP server is just `serve` behind a socket. But you don't need to read them
+to use it — that's the point.)*
 
 ## What's missing — and why Chapter 2 matters
 
