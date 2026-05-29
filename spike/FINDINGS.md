@@ -390,7 +390,7 @@ bought with a bit of core surface — add them only when load-bearing.
 
 **What the doc should say.** `targets.md`: Provider = a code-defined *kind* (vendor facts + defaults) referenced by config *instances* that may override operational bits. 🟢 **Built**: config `providers` is `Vec<ProviderMount>` (`"anthropic"` *or* `{ use, base_url }`); `ProviderRegistry::build_mount` is the **factory** that returns a fully-configured provider, applying a `base_url` override through a transparent `HostOverride` wrapper (the provider crate never knows). The gateway holds no override bookkeeping.
 
-## F31 — the gateway validates its OWN config via a scenario suite (no other gateway ships this) 🟢 (spike)
+## F31 — the gateway validates its OWN config via a scenario suite (no other gateway ships this) 🟢 (spike) · ⭐ **MUST SHIP — product differentiator**
 
 **The capability.** Because *producing an Action is separate from executing it*, the gateway's decision for a `{config, request}` is a **value you can assert** — so a customer can write a **scenario suite** and run it on every config change. A scenario is `{request} → expected Action`, run against a **gateway passed in**, in two layers over the **same YAML**: `Mode::Internal` (assert the decision, no socket) and `Mode::External` (serve through a `RecordingForwarder`, assert the response + the upstream dialed, no network). Hot reload is just a new gateway from a new config, re-run against the suite — proven by the `base_url`-override test (forward target moves, inside and outside).
 
