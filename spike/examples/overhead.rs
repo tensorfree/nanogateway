@@ -9,7 +9,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use spike::passthrough::Gateway;
+use spike::gateway::Gateway;
 use spike::samples;
 
 #[tokio::main]

@@ -9,7 +9,7 @@
 pub mod config;
 pub mod domain;
 pub mod layers;
-pub mod passthrough;
+pub mod gateway;
 pub mod core;
 pub mod recorder;
 pub mod providers;

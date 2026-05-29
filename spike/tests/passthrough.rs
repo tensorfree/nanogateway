@@ -3,7 +3,7 @@
 //! from a new config. No plumbing here.
 
 use spike::config::provider::ConfigSnapshot;
-use spike::passthrough::Gateway;
+use spike::gateway::Gateway;
 use spike::providers::{ProviderMount, ProviderMounts};
 use spike::scenarios::passthrough::{run, Mode};
 

@@ -12,7 +12,7 @@ use crate::domain::names::{Hostname, MiddlewareName, RoutePath, StatusCode};
 use crate::domain::request::{Headers, Method, Request};
 use crate::domain::targets::Upstream;
 use crate::core::transport::forward::{RecordingForwarder, Response};
-use crate::passthrough::Gateway;
+use crate::gateway::Gateway;
 use crate::core::runtime::action::ReactiveAction;
 
 #[derive(Deserialize)]

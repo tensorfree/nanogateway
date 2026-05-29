@@ -15,7 +15,7 @@ use std::io::Write;
 
 use futures::StreamExt;
 use spike::core::transport::forward::{HttpForwarder, Response};
-use spike::passthrough::Gateway;
+use spike::gateway::Gateway;
 use spike::samples;
 
 #[tokio::main]
