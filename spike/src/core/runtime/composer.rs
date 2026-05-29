@@ -142,7 +142,7 @@ impl Composer {
         for mount in table.mounts() {
             let route_ctx = RouteContext {
                 path: &mount.path,
-                domain: mount.domain,
+                traffic_kind: mount.traffic_kind,
             };
             let applicable: Vec<&Arc<dyn Layer>> = order
                 .iter()

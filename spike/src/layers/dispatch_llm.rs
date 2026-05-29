@@ -39,7 +39,7 @@ impl Layer for DispatchLlmLayer {
         // or caching (F15/F16): if a cache/replay plugin already produced a
         // response at PreDispatch, the Pipeline skips the whole Dispatch Stage
         // generically. No `vcr_mode` check here.
-        route.domain == crate::domain::targets::Domain::LlmCall
+        route.traffic_kind == crate::domain::targets::TrafficKind::LlmCall
     }
 }
 

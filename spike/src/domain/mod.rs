@@ -1,4 +1,4 @@
-//! Domain — the five bounded contexts.
+//! TrafficKind — the five bounded contexts.
 //!
 //! Per properties.md → "Bounded contexts match the doc structure": each of the
 //! v3 concept domains is its own module. Cross-context references are explicit

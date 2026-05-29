@@ -17,7 +17,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::names::{Hostname, RoutePath, ToolName};
-use super::targets::{Domain, ModelDeployment, ProviderId};
+use super::targets::{TrafficKind, ModelDeployment, ProviderId};
 use super::transport::Transport;
 
 /// A route a Provider (or Layer) projects onto the gateway surface. Carries
@@ -26,7 +26,7 @@ use super::transport::Transport;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteMount {
     pub path: RoutePath,
-    pub domain: Domain,
+    pub traffic_kind: TrafficKind,
 }
 
 /// The universal route-mounting seam. Implemented by **Providers** (data-plane
@@ -70,7 +70,7 @@ impl MountsRoutes for LlmProvider {
     fn routes(&self) -> Vec<RouteMount> {
         self.sdk_paths
             .iter()
-            .map(|p| RouteMount { path: proxy_route(&self.id, p), domain: Domain::LlmCall })
+            .map(|p| RouteMount { path: proxy_route(&self.id, p), traffic_kind: TrafficKind::LlmCall })
             .collect()
     }
 }
@@ -102,7 +102,7 @@ impl MountsRoutes for McpServer {
         // MCP endpoints. Tools are namespaced under each (one virtual server).
         self.sdk_paths
             .iter()
-            .map(|p| RouteMount { path: proxy_route(&self.id, p), domain: Domain::ToolCall })
+            .map(|p| RouteMount { path: proxy_route(&self.id, p), traffic_kind: TrafficKind::ToolCall })
             .collect()
     }
 }
@@ -183,11 +183,11 @@ mod tests {
         // LLM provider → an LLM-domain route at /v1/proxy/{id}/{sdk-path} (F17).
         assert!(routes
             .iter()
-            .any(|r| r.path.as_str() == "/v1/proxy/anthropic/v1/messages" && r.domain == Domain::LlmCall));
+            .any(|r| r.path.as_str() == "/v1/proxy/anthropic/v1/messages" && r.traffic_kind == TrafficKind::LlmCall));
         // MCP provider → a Tool-domain route — same projection mechanism, different kind.
         assert!(routes
             .iter()
-            .any(|r| r.path.as_str() == "/v1/proxy/github/mcp" && r.domain == Domain::ToolCall));
+            .any(|r| r.path.as_str() == "/v1/proxy/github/mcp" && r.traffic_kind == TrafficKind::ToolCall));
     }
 
     #[test]
@@ -195,7 +195,7 @@ mod tests {
         let mcp = mcp();
         let only_mcp = project(&[&mcp]);
         assert_eq!(only_mcp.len(), 1);
-        assert_eq!(only_mcp[0].domain, Domain::ToolCall);
+        assert_eq!(only_mcp[0].traffic_kind, TrafficKind::ToolCall);
         // The LLM route is simply absent — not configured-out, just not projected.
     }
 

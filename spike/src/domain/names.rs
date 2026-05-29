@@ -1,4 +1,4 @@
-//! Domain newtypes — *string is not a type, it's an implementation detail*.
+//! TrafficKind newtypes — *string is not a type, it's an implementation detail*.
 //!
 //! Every leaf-level identifier / name in the domain has its own type. The
 //! constraint is structural: a `PolicyName` cannot be passed where a `RoutePath`

@@ -33,7 +33,7 @@ impl Layer for DispatchMcpLayer {
     }
     fn applies_to_route(&self, route: &RouteContext<'_>) -> bool {
         // Knows nothing about VCR/cache (F15) — see dispatch_llm.
-        route.domain == crate::domain::targets::Domain::ToolCall
+        route.traffic_kind == crate::domain::targets::TrafficKind::ToolCall
     }
 }
 

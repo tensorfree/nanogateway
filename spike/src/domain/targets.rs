@@ -52,29 +52,32 @@ impl std::fmt::Display for Upstream {
     }
 }
 
-/// **Domain** — what the call *is*. The third of F2's three axes (Transport /
-/// Encoding / Domain), and the governance axis the pipeline keys on (→ `Target`).
+/// **TrafficKind** — what the call *is*. The third of F2's three axes (Transport /
+/// Encoding / TrafficKind), and the governance axis the pipeline keys on (→ `Target`).
 ///
 /// FINDING F9: this consolidates the old `WireFormatKind` and `TrafficShape`,
-/// which were the same axis under two names. Domain rides on the Wire Format
-/// encoding adapter (each encoding implies a domain — Anthropic Messages ⇒ LLM,
+/// which were the same axis under two names. TrafficKind rides on the Wire Format
+/// encoding adapter (each encoding implies a kind — Anthropic Messages ⇒ LLM,
 /// MCP JSON-RPC ⇒ Tool) and is surfaced into `Target` once known.
+///
+/// (Named `TrafficKind`, not `Domain`: "domain" is the DDD *bounded-context*
+/// word everywhere else in this codebase — the homonym was a reading hazard.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum Domain {
+pub enum TrafficKind {
     LlmCall,
     ToolCall,
     AgentApi,
     A2aMessage,
 }
 
-impl Domain {
+impl TrafficKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            Domain::LlmCall => "llm-call",
-            Domain::ToolCall => "tool-call",
-            Domain::AgentApi => "agent-api",
-            Domain::A2aMessage => "a2a-message",
+            TrafficKind::LlmCall => "llm-call",
+            TrafficKind::ToolCall => "tool-call",
+            TrafficKind::AgentApi => "agent-api",
+            TrafficKind::A2aMessage => "a2a-message",
         }
     }
 }
@@ -110,13 +113,13 @@ pub struct Model {
 // trait (LlmProvider | McpServer | …) per FINDINGS F3/F10. The old flat struct
 // here was vestigial. `Hostname` is still used by the new kinds.
 
-/// A Wire Format = an **encoding** (F2's second axis) tagged with the **Domain**
+/// A Wire Format = an **encoding** (F2's second axis) tagged with the **TrafficKind**
 /// it implies. The `id` names the encoding (anthropic-messages, openai-chat-…);
 /// `domain` is what that encoding's calls *are*.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireFormat {
     pub id: WireFormatId,
-    pub domain: Domain,
+    pub traffic_kind: TrafficKind,
 }
 
 /// The named `(Model, Provider, WireFormat)` triple — the operational primary.

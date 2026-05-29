@@ -3,9 +3,10 @@
 ← [Back to tour](README.md) · Next: [Enrichment](02-enrichment.md)
 
 > **Code references in this chapter:**
+> [`src/passthrough.rs`](../src/passthrough.rs) (the Gateway — `decide` + `serve`) ·
+> [`src/core/transport/forward.rs`](../src/core/transport/forward.rs) (the `Forwarder` + `HttpForwarder`) ·
 > [`src/providers/anthropic.rs`](../src/providers/anthropic.rs) ·
-> [`src/domain/provider.rs`](../src/domain/provider.rs) ·
-> [`src/wire/passthrough.rs`](../src/wire/passthrough.rs)
+> [`src/domain/provider.rs`](../src/domain/provider.rs)
 
 ## Calling Haiku through the gateway
 
@@ -92,10 +93,12 @@ A handful of nouns carry the whole tour. The Haiku example already contains them
   Defined in **code** (host, transport, catalog are vendor facts); config only
   references it by name. *Used this chapter.*
 - **Transport** — *how the bytes move*: HTTP request/response (unary) vs SSE
-  (streamed), and (later) gRPC, stdio. The NoOp reads exactly one bit — *did the
-  caller ask to stream?* — **from the request** (the client's per-call choice),
-  and pipes the response to match. (Not a Provider fact; whether a deployment
-  *supports* streaming is a capability for later.) *Used this chapter.*
+  (streamed), and (later) gRPC, stdio. The NoOp doesn't even *read* it — the
+  forwarder pipes the upstream's response bytes back as they arrive, which is the
+  same code path for a single JSON body and an SSE stream. (Streaming is the
+  client's per-call choice, carried in the body the relay forwards untouched;
+  whether a deployment *supports* streaming is a Provider/Deployment capability
+  for later.) *Used this chapter.*
 - **Model** — what the caller asked for (`claude-haiku-4-5`). A *capability*
   name. The NoOp never reads it. *Later.*
 - **Wire Format** — the *body encoding* (Anthropic Messages, OpenAI Chat
@@ -108,8 +111,8 @@ A handful of nouns carry the whole tour. The Haiku example already contains them
 
 The shape to remember: *the caller wants a **Model**; the gateway dispatches to a
 **Deployment** (that Model on a **Provider** in a **Wire Format**), over a
-**Transport**.* The NoOp short-circuits all of it — it reads the Transport shape
-and relays bytes to the Provider.
+**Transport**.* The NoOp short-circuits all of it — it relays bytes to the
+Provider and pipes the answer back.
 
 ## The configuration
 
@@ -150,14 +153,16 @@ config only needs a *name*: the defaults are already there.
 [`src/domain/provider.rs`](../src/domain/provider.rs)
 
 ```rust
-// A Provider is just a destination: an id, where it lives, and HOW bytes reach
-// it (the Transport). That is all a NoOp passthrough needs.
+// A Provider is a code-owned destination. For a NoOp the gateway needs only the
+// id (the URL segment that selects it), the hostname, and the Transport. The
+// catalog + sdk_paths are vendor facts used to PROJECT the route; a passthrough
+// reads no further (never the body).
 pub struct LlmProvider {
-    pub id: ProviderId,        // "anthropic" — the URL segment that selects it
-    pub hostname: Hostname,    // api.anthropic.com
-    pub protocol: Protocol,    // how we connect: HTTP (gRPC / stdio later).
-                               // NOTE: streaming (SSE) is per-REQUEST, not here.
-    // ...Deployments (Model × WireFormat) come later; a passthrough needs none.
+    pub id: ProviderId,                     // "anthropic" — the URL segment that selects it
+    pub hostname: Hostname,                 // api.anthropic.com
+    pub transport: Transport,               // HTTP + SSE (gRPC / stdio later)
+    pub deployments: Vec<ModelDeployment>,  // Model × WireFormat catalog — NOT read by a NoOp
+    pub sdk_paths: Vec<RoutePath>,          // SDK-native paths accepted (/v1/messages)
 }
 ```
 
@@ -173,21 +178,38 @@ as doc bugs):
   Provider) pair, not a list on the Provider. And a NoOp needs no wire format at
   all: it never parses.
 
-The relay never parses the call's *semantics* — no `UnifiedCall`, no wire
-format, no model. The **one** thing it reads is the **transport shape: did the
-caller ask to stream?** That's the client's per-call choice, signaled in the
-**request** (`stream: true` / `Accept: text/event-stream`) — so we detect it
-*there*, not from Provider config (streaming isn't a Provider property; some
-deployments support it, some don't — a capability concern for later). Knowing
-the shape, the relay pipes the response back the matching way: one body, or SSE
-chunks as they arrive.
+The gateway produces exactly one **decision** per request — a `ReactiveAction` —
+and never parses the body:
 
 ```rust
-async fn proxy(req: Request, provider: &LlmProvider) -> Response {
-    // The ONE transport-shape fact, read from the REQUEST (the caller opts into
-    // streaming). NOT from provider config; NOT the call's semantics.
-    let streaming = req.wants_streaming();   // `stream: true` / Accept header
-    relay(req, provider, streaming).await    // SSE pipe if streaming, else unary
+// src/passthrough.rs
+pub fn decide(&self, req: &Request) -> ReactiveAction {
+    // 1. No provider serves this path → Reject(404).
+    let Some(provider) = self.provider_for(&req.path) else {
+        return ReactiveAction::Reject { status: StatusCode(404), .. };
+    };
+    // 2. A passthrough relays the caller's OWN key; none present → Reject(401).
+    if !req.headers.has_api_key() {
+        return ReactiveAction::Reject { status: StatusCode(401), .. };
+    }
+    // 3. Forward to the provider's host + the SDK path (proxy prefix stripped).
+    ReactiveAction::Forward { upstream: /* host + /v1/messages */ }
+}
+```
+
+Executing a `Forward` is the only place bytes touch the network — and it sits
+behind the `Forwarder` seam. The live `HttpForwarder` relays the request (body +
+headers, the caller's key along for the ride) and **streams the response back
+chunk-by-chunk** — the *same* code path whether the upstream answers with one
+JSON body or an SSE stream. It never reads `stream: true`; piping the bytes works
+for both.
+
+```rust
+// src/core/transport/forward.rs — the real relay (abridged)
+async fn forward(&self, req: &Request, upstream: &Upstream) -> Response {
+    let resp = self.client.request(method, url).headers(..).body(req.body).send().await?;
+    let mut stream = resp.bytes_stream();          // unary AND SSE, one path
+    while let Some(chunk) = stream.next().await { /* pipe bytes through */ }
 }
 ```
 
@@ -300,17 +322,18 @@ ever touch the inside layer.
   not call-semantics.
 - ✅ Swap the destination for tests — `forward` is just a function over a Provider.
 
-**Tests you can write at this stage** — no HTTP server needed; it's a function:
+**Tests you can write at this stage** — no HTTP server needed; the decision is a
+value and the relay is behind a trait:
 
 ```rust
-#[tokio::test]
-async fn passthrough_forwards_bytes_unchanged() {
-    let provider = anthropic::build();      // the known destination, from code
-    let input = b"any opaque payload".to_vec();
-    let out = proxy(input.clone(), &provider).await;
-    assert_eq!(out, mock_provider_echo(input));   // bytes survive the trip
-}
+let gw = Gateway::with_providers(&["anthropic", "openai"]);
+run(&gw, SCENARIOS, Mode::Internal).await;   // decision, no socket: 404 / 401 / Forward
+run(&gw, SCENARIOS, Mode::External).await;   // execution, no network: assert the exact upstream dialed
 ```
+
+And a real end-to-end call (key from `$ANTHROPIC_API_KEY`) lives in
+[`examples/anthropic_sse.rs`](../examples/anthropic_sse.rs) — a single response
+plus a live SSE stream, through this same gateway.
 
 **Use cases you CANNOT build at this stage** (these motivate the rest of the tour):
 

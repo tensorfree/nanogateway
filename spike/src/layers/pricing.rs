@@ -74,7 +74,7 @@ impl Layer for PricingLayer {
         vec![Arc::new(PricingMiddleware { config: self.config.clone() })]
     }
     fn applies_to_route(&self, route: &RouteContext<'_>) -> bool {
-        route.domain == crate::domain::targets::Domain::LlmCall
+        route.traffic_kind == crate::domain::targets::TrafficKind::LlmCall
     }
 }
 

@@ -28,7 +28,7 @@ impl Layer for RoutingLayer {
     fn applies_to_route(&self, route: &RouteContext<'_>) -> bool {
         // Routing picks a Deployment — applies only to LLM traffic. MCP
         // dispatch goes direct to upstream without a routing decision.
-        route.domain == crate::domain::targets::Domain::LlmCall
+        route.traffic_kind == crate::domain::targets::TrafficKind::LlmCall
     }
 }
 

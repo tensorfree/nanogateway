@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use super::middleware::Middleware;
 use crate::domain::names::RoutePath;
-use crate::domain::targets::Domain;
+use crate::domain::targets::TrafficKind;
 
 /// A Capability is a string-named dependency. Layers declare what they
 /// provide + require; the Composer's DAG resolution links them.
@@ -34,7 +34,7 @@ impl Capability {
 }
 
 /// Per-route filter context — the data Layers see when deciding whether
-/// they're in a route's base composition. Typed: `RoutePath` and `Domain`
+/// they're in a route's base composition. Typed: `RoutePath` and `TrafficKind`
 /// instead of bare strings.
 ///
 /// **The core names no plugin here.** There is deliberately no `vcr_mode` (or
@@ -44,7 +44,7 @@ impl Capability {
 /// call (a cache hit), not by a core field naming the plugin.
 pub struct RouteContext<'a> {
     pub path: &'a RoutePath,
-    pub domain: Domain,
+    pub traffic_kind: TrafficKind,
 }
 
 /// A Layer is a bundle of Middlewares.

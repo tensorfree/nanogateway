@@ -106,17 +106,17 @@ impl RouteTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::targets::Domain;
+    use crate::domain::targets::TrafficKind;
 
-    fn mount(path: &str, domain: Domain) -> RouteMount {
-        RouteMount { path: RoutePath::new(path), domain }
+    fn mount(path: &str, traffic_kind: TrafficKind) -> RouteMount {
+        RouteMount { path: RoutePath::new(path), traffic_kind }
     }
 
     #[test]
     fn distinct_paths_resolve_cleanly() {
         let table = RouteTable::resolve([
-            (MountSource::provider("provider-a"), vec![mount("/v1/llm", Domain::LlmCall)]),
-            (MountSource::provider("provider-b"), vec![mount("/v1/mcp", Domain::ToolCall)]),
+            (MountSource::provider("provider-a"), vec![mount("/v1/llm", TrafficKind::LlmCall)]),
+            (MountSource::provider("provider-b"), vec![mount("/v1/mcp", TrafficKind::ToolCall)]),
         ])
         .expect("no conflict");
         assert_eq!(table.len(), 2);
@@ -127,8 +127,8 @@ mod tests {
     #[test]
     fn two_providers_same_path_is_a_conflict() {
         let err = RouteTable::resolve([
-            (MountSource::provider("provider-a"), vec![mount("/v1/llm", Domain::LlmCall)]),
-            (MountSource::provider("provider-c"), vec![mount("/v1/llm", Domain::LlmCall)]),
+            (MountSource::provider("provider-a"), vec![mount("/v1/llm", TrafficKind::LlmCall)]),
+            (MountSource::provider("provider-c"), vec![mount("/v1/llm", TrafficKind::LlmCall)]),
         ])
         .expect_err("must conflict");
         assert_eq!(err.path.as_str(), "/v1/llm");
@@ -140,8 +140,8 @@ mod tests {
     fn provider_vs_control_layer_conflict_is_caught() {
         // A control-plane Layer mounting a path a Provider already claimed.
         let err = RouteTable::resolve([
-            (MountSource::provider("provider-a"), vec![mount("/v1/llm", Domain::LlmCall)]),
-            (MountSource::layer("admin-api"), vec![mount("/v1/llm", Domain::LlmCall)]),
+            (MountSource::provider("provider-a"), vec![mount("/v1/llm", TrafficKind::LlmCall)]),
+            (MountSource::layer("admin-api"), vec![mount("/v1/llm", TrafficKind::LlmCall)]),
         ])
         .expect_err("must conflict across source kinds");
         assert!(err.to_string().contains("provider:provider-a"));
