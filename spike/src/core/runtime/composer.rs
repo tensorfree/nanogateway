@@ -25,7 +25,7 @@ use super::context::ActionContext;
 use super::layer::{Capability, Layer, RouteContext};
 use super::middleware::Middleware;
 use super::stage::{Priority, Stage};
-use crate::config::provider::ConfigSnapshot;
+use crate::config::manager::ConfigSnapshot;
 use crate::domain::names::{LayerName, RoutePath};
 use crate::layers::{self, LayerDeps};
 
@@ -57,7 +57,7 @@ pub struct Composer {
     layers: Arc<Vec<Arc<dyn Layer>>>,
     /// Operator-configured per-call refinement rules (FINDING F23). Applied in
     /// `refine()` once the Identity's roles are known.
-    refine_rules: Arc<Vec<crate::config::provider::RefineRule>>,
+    refine_rules: Arc<Vec<crate::config::manager::RefineRule>>,
 }
 
 impl Composer {

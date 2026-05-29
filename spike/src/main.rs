@@ -8,7 +8,7 @@
 
 use anyhow::Result;
 use spike::config::file::{FileConfigManager, WatchedFileConfigManager};
-use spike::config::provider::ConfigManager;
+use spike::config::manager::ConfigManager;
 use spike::server::GatewayServer;
 
 #[tokio::main]

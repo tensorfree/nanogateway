@@ -17,7 +17,7 @@ use axum::routing::any;
 use axum::Router;
 use futures::StreamExt;
 
-use crate::config::provider::ConfigManager;
+use crate::config::manager::ConfigManager;
 use crate::core::transport::forward::{Forwarder, HttpForwarder, Response};
 use crate::domain::names::RoutePath;
 use crate::domain::request::{Body as ReqBody, Headers, Method, Request};

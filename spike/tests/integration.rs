@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use spike::config::file::{FileConfigManager, WatchedFileConfigManager};
-use spike::config::provider::{ConfigManager, ConfigSnapshot};
+use spike::config::manager::{ConfigManager, ConfigSnapshot};
 use spike::domain::names::{RoutePath, StatusCode};
 use spike::layers::cross_session::SessionRegistry;
 use spike::layers::LayerDeps;
@@ -252,7 +252,7 @@ async fn hot_reload_swaps_composition_arc() {
 
 #[tokio::test]
 async fn extension_shared_across_plugins_and_validated() {
-    use spike::config::provider::ConfigSnapshot;
+    use spike::config::manager::ConfigSnapshot;
     use spike::domain::names::{CallId, LayerName, TagKey, TagValue};
     use spike::core::runtime::context::ActionContext;
     use spike::core::runtime::executor::RecordingExecutor;
@@ -302,7 +302,7 @@ async fn extension_shared_across_plugins_and_validated() {
 
 #[tokio::test]
 async fn priority_override_respects_capability_dag() {
-    use spike::config::provider::ConfigSnapshot;
+    use spike::config::manager::ConfigSnapshot;
     use spike::domain::names::LayerName;
     use spike::core::runtime::stage::{Priority, Stage};
 

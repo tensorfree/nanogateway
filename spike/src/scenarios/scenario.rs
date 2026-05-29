@@ -35,7 +35,7 @@ pub struct Scenario {
     pub description: Option<String>,
     /// Optional per-scenario gateway delta. `None` → baseline unchanged.
     #[serde(default)]
-    pub gateway: Option<crate::config::provider::GatewayDelta>,
+    pub gateway: Option<crate::config::manager::GatewayDelta>,
     pub given: Given,
     pub expect: Expect,
 }

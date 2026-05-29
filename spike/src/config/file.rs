@@ -1,8 +1,8 @@
-//! File-based config providers — one-event (static) + watched (hot-reload).
+//! File-based config managers — one-event (static) + watched (hot-reload).
 //!
 //! Per properties.md → Hot reload: *"The static 'no hot reload' case is a
 //! degenerate event stream of length 1. There's no special path for static-
-//! config gateways; they're the same architecture with a one-element provider."*
+//! config gateways; they're the same architecture with a one-element manager."*
 //!
 //! `FileConfigManager`         — reads once, emits one event, closes.
 //! `WatchedFileConfigManager`  — polls mtime; emits a new event whenever
@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
-use super::provider::{ConfigManager, ConfigSnapshot};
+use super::manager::{ConfigManager, ConfigSnapshot};
 
 pub struct FileConfigManager {
     path: PathBuf,
@@ -28,7 +28,7 @@ impl FileConfigManager {
 impl ConfigManager for FileConfigManager {
     /// Yields exactly one `ConfigSnapshot` (the parsed file) then closes the
     /// channel. The degenerate one-event stream — same shape as a hot-reload
-    /// provider, fewer events. The gateway loop exits when the channel closes.
+    /// manager, fewer events. The gateway loop exits when the channel closes.
     fn subscribe(&self) -> mpsc::Receiver<ConfigSnapshot> {
         let (tx, rx) = mpsc::channel(4);
         let path = self.path.clone();
@@ -42,11 +42,11 @@ impl ConfigManager for FileConfigManager {
     }
 }
 
-/// Hot-reload provider — polls the file's mtime and emits a new event on change.
+/// Hot-reload manager — polls the file's mtime and emits a new event on change.
 ///
 /// Demonstrates F3 from PLAN.md. The same `ConfigSnapshot` shape flows;
-/// downstream `Composer::build` produces a new `Arc<Composition>` per event,
-/// and in-flight calls keep their old Arc via MVCC.
+/// downstream the factory builds a new gateway per event, and in-flight calls
+/// keep their old generation via MVCC.
 pub struct WatchedFileConfigManager {
     path: PathBuf,
     poll_interval: Duration,
@@ -102,7 +102,6 @@ impl ConfigManager for WatchedFileConfigManager {
 fn parse(path: &Path) -> anyhow::Result<ConfigSnapshot> {
     let content = std::fs::read_to_string(path)?;
     // Gateway config is TOML — less whitespace bookkeeping than YAML for the
-    // nested `[plugins.*]` / `[[providers]]` shape. (Scenario *fixtures* stay
-    // YAML; they're test specs, not gateway config.)
+    // nested `[plugins.*]` shape. (Scenario *fixtures* stay YAML.)
     Ok(toml::from_str(&content)?)
 }

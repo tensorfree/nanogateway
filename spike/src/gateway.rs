@@ -14,7 +14,7 @@
 //! Chapter 1 runs the chain with a single plugin (`relay`). Later chapters add
 //! plugins to the *same* chain — the engine never changes.
 
-use crate::config::provider::ConfigSnapshot;
+use crate::config::manager::ConfigSnapshot;
 use crate::core::runtime::action::{ActionKind, ReactiveAction};
 use crate::core::runtime::composer::Composer;
 use crate::core::runtime::context::ActionContext;

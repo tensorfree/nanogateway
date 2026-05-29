@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 use super::scenario::Scenario;
-use crate::config::provider::ConfigSnapshot;
+use crate::config::manager::ConfigSnapshot;
 use crate::layers::LayerDeps;
 use crate::core::runtime::composer::Composer;
 use crate::core::runtime::executor::{Executor, RecordingExecutor};

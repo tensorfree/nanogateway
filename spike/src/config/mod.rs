@@ -7,5 +7,5 @@
 //! Same architecture as the hot-reload case; just fewer events.
 
 pub mod file;
-pub mod provider;
+pub mod manager;
 pub mod version;
