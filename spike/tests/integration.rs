@@ -256,7 +256,7 @@ async fn extension_shared_across_plugins_and_validated() {
     use spike::domain::names::{CallId, LayerName, TagKey, TagValue};
     use spike::pipeline::context::ActionContext;
     use spike::pipeline::executor::RecordingExecutor;
-    use spike::providers::ProviderKey;
+    use spike::providers::{ProviderKey, ProviderMount};
 
     let deps = LayerDeps {
         services: test_services(SessionRegistry::default()),
@@ -269,7 +269,7 @@ async fn extension_shared_across_plugins_and_validated() {
     // value nor handoff touches any core type.
     let snap = ConfigSnapshot {
         enable: vec![LayerName::new("risk-score"), LayerName::new("risk-gate")],
-        providers: vec![ProviderKey("anthropic".into())],
+        providers: vec![ProviderMount::Name(ProviderKey("anthropic".into()))],
         ..Default::default()
     };
     let composer = Composer::build(&snap, &deps).expect("both plugins → valid config");
@@ -285,7 +285,7 @@ async fn extension_shared_across_plugins_and_validated() {
     // boot-time capability check rejects it, naming the missing capability.
     let broken = ConfigSnapshot {
         enable: vec![LayerName::new("risk-gate")],
-        providers: vec![ProviderKey("anthropic".into())],
+        providers: vec![ProviderMount::Name(ProviderKey("anthropic".into()))],
         ..Default::default()
     };
     let err = match Composer::build(&broken, &deps) {

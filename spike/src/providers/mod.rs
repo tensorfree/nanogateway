@@ -27,7 +27,10 @@ use std::collections::HashMap;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::domain::provider::Provider;
+use crate::domain::names::Hostname;
+use crate::domain::provider::{MountsRoutes, Provider, RouteMount};
+use crate::domain::targets::ProviderId;
+use crate::domain::transport::Transport;
 
 pub mod anthropic;
 pub mod github;
@@ -47,6 +50,45 @@ impl ProviderKey {
 impl std::fmt::Display for ProviderKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// A provider mount in config (FINDING F30): either a bare **name** — the public
+/// default instance — or a named **instance** with operational overrides. Both
+/// forms parse from the same `providers` list:
+///
+/// ```toml
+/// providers = ["anthropic", "github"]          # default instances
+/// # or, with an override:
+/// [[providers]]
+/// use = "anthropic"
+/// base_url = "my-proxy.internal"                # F30: override the host
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ProviderMount {
+    Name(ProviderKey),
+    Instance {
+        #[serde(rename = "use")]
+        key: ProviderKey,
+        #[serde(default)]
+        base_url: Option<crate::domain::names::Hostname>,
+    },
+}
+
+impl ProviderMount {
+    pub fn key(&self) -> &ProviderKey {
+        match self {
+            Self::Name(k) => k,
+            Self::Instance { key, .. } => key,
+        }
+    }
+    /// The host override, if this instance set one (F30).
+    pub fn base_url(&self) -> Option<&crate::domain::names::Hostname> {
+        match self {
+            Self::Name(_) => None,
+            Self::Instance { base_url, .. } => base_url.as_ref(),
+        }
     }
 }
 
@@ -90,6 +132,43 @@ impl ProviderRegistry {
             )
         })?;
         Ok(builder())
+    }
+
+    /// Factory: build the provider a [`ProviderMount`] references, applying its
+    /// `base_url` override (F30) if set. The override is a transparent wrapper —
+    /// the provider crate never knows it was re-hosted; only `hostname()` differs.
+    pub fn build_mount(&self, mount: &ProviderMount) -> Result<Box<dyn Provider>> {
+        let provider = self.build(mount.key())?;
+        Ok(match mount.base_url() {
+            Some(host) => Box::new(HostOverride { inner: provider, host: host.clone() }),
+            None => provider,
+        })
+    }
+}
+
+/// A provider with its host overridden (F30). Delegates everything to `inner`
+/// except `hostname()`, so a config `base_url` takes effect without the provider
+/// crate participating.
+struct HostOverride {
+    inner: Box<dyn Provider>,
+    host: Hostname,
+}
+
+impl MountsRoutes for HostOverride {
+    fn routes(&self) -> Vec<RouteMount> {
+        self.inner.routes()
+    }
+}
+
+impl Provider for HostOverride {
+    fn id(&self) -> &ProviderId {
+        self.inner.id()
+    }
+    fn transport(&self) -> Transport {
+        self.inner.transport()
+    }
+    fn hostname(&self) -> &Hostname {
+        &self.host
     }
 }
 

@@ -1,24 +1,22 @@
-//! Passthrough scenario harness — "this {config, request} → I expect this
-//! Action", run with no server.
+//! Passthrough scenario harness — "this {request} → I expect this Action", run
+//! against a **Gateway you pass in**, in either mode, over the same YAML.
 //!
-//! This is the *library* side: it owns the file parsing and the assertions so a
-//! scenario author writes only YAML and a test is a single line
-//! (`passthrough::check("…")`). The scenario shape is built from domain types
+//! The library owns the parsing + assertions, so a scenario author writes only
+//! YAML and a test is one line. The scenario shape is built from domain types
 //! (`Method`, `RoutePath`, `Headers`, `StatusCode`, `Hostname`) — no naked
-//! primitives leak into the spec, and the serde plumbing stays in here.
+//! primitives in the spec, and the serde plumbing stays in here.
 
 use serde::Deserialize;
 
 use crate::domain::names::{Hostname, RoutePath, StatusCode};
-use crate::domain::provider::Provider;
 use crate::domain::request::{Headers, Method, Request};
-use crate::passthrough::decide;
+use crate::domain::targets::Upstream;
+use crate::forward::{RecordingForwarder, Response};
+use crate::passthrough::Gateway;
 use crate::pipeline::action::ReactiveAction;
-use crate::providers::{registry, ProviderKey};
 
 #[derive(Deserialize)]
 struct ScenarioFile {
-    providers: Vec<ProviderKey>,
     scenarios: Vec<Scenario>,
 }
 
@@ -37,6 +35,12 @@ struct ReqSpec {
     headers: Headers,
 }
 
+impl ReqSpec {
+    fn build(&self) -> Request {
+        Request { method: self.method, path: self.path.clone(), headers: self.headers.clone() }
+    }
+}
+
 /// Exactly one of these is set — the expected decision for the request.
 #[derive(Deserialize)]
 struct Expect {
@@ -53,7 +57,16 @@ struct ExpectedUpstream {
 }
 
 impl Expect {
-    fn matches(&self, action: &ReactiveAction) -> Result<(), String> {
+    fn describe(&self) -> String {
+        match (self.reject, &self.forward) {
+            (Some(s), _) => format!("Reject({s})"),
+            (_, Some(u)) => format!("Forward({}{})", u.host, u.path),
+            _ => "<empty expectation>".to_string(),
+        }
+    }
+
+    /// Inside / logical: check the produced Action.
+    fn matches_action(&self, action: &ReactiveAction) -> Result<(), String> {
         match (self.reject, &self.forward, action) {
             (Some(want), None, ReactiveAction::Reject { status, .. }) if *status == want => Ok(()),
             (None, Some(up), ReactiveAction::Forward { upstream })
@@ -65,45 +78,72 @@ impl Expect {
         }
     }
 
-    fn describe(&self) -> String {
+    /// Outside / real: check the served response + what the gateway dialed.
+    fn matches_served(&self, resp: &Response, dialed: &[Upstream]) -> Result<(), String> {
         match (self.reject, &self.forward) {
-            (Some(s), _) => format!("Reject({s})"),
-            (_, Some(u)) => format!("Forward({}{})", u.host, u.path),
-            _ => "<empty expectation>".to_string(),
+            // Reject → that status, and the upstream is NEVER dialed.
+            (Some(want), None) => {
+                if resp.status != want {
+                    Err(format!("response status {} ≠ {want}", resp.status))
+                } else if !dialed.is_empty() {
+                    Err("rejected request still dialed upstream".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            // Forward → the fake upstream's canned 200, dialed exactly once at it.
+            (None, Some(up)) => match dialed {
+                [u] if u.host == up.host && u.path == up.path => {
+                    if resp.status == StatusCode(200) {
+                        Ok(())
+                    } else {
+                        Err(format!("forwarded response status {} ≠ 200", resp.status))
+                    }
+                }
+                [u] => Err(format!("dialed {}{}, expected {}{}", u.host, u.path, up.host, up.path)),
+                _ => Err(format!("expected exactly one dial, got {}", dialed.len())),
+            },
+            _ => Err("expectation is neither reject nor forward".to_string()),
         }
     }
 }
 
-/// Run every scenario in `path` and panic with a readable summary if any fail.
-/// Designed so the test is a single import-free line.
-pub fn check(path: &str) {
+/// How to evaluate a scenario against the gateway: assert the **decision**
+/// (Action, no execution) or the **execution** (serve through a recording
+/// forwarder). Same YAML, two lenses, one harness.
+#[derive(Debug, Clone, Copy)]
+pub enum Mode {
+    Internal,
+    External,
+}
+
+/// Run every scenario in `path` against `gateway` in `mode`; panic with a
+/// readable summary if any fail. Designed so a test is one import-free line.
+pub async fn run(gateway: &Gateway, path: &str, mode: Mode) {
     let yaml = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
     let file: ScenarioFile =
         serde_yaml::from_str(&yaml).unwrap_or_else(|e| panic!("parse {path}: {e}"));
 
-    let reg = registry();
-    let providers: Vec<Box<dyn Provider>> = file
-        .providers
-        .iter()
-        .map(|k| reg.build(k).expect("known provider"))
-        .collect();
-
-    let failures: Vec<String> = file
-        .scenarios
-        .iter()
-        .filter_map(|s| {
-            let req = Request {
-                method: s.request.method,
-                path: s.request.path.clone(),
-                headers: s.request.headers.clone(),
-            };
-            s.expect.matches(&decide(&req, &providers)).err().map(|diff| format!("  ✗ {}: {diff}", s.name))
-        })
-        .collect();
+    let mut failures = Vec::new();
+    for s in &file.scenarios {
+        let req = s.request.build();
+        let result = match mode {
+            Mode::Internal => s.expect.matches_action(&gateway.decide(&req)),
+            Mode::External => {
+                // Fresh recorder per scenario so `dialed` is unambiguous.
+                let fwd = RecordingForwarder::returning(StatusCode(200), "canned-upstream-response");
+                let resp = gateway.serve(&req, &fwd).await;
+                s.expect.matches_served(&resp, &fwd.dialed())
+            }
+        };
+        if let Err(diff) = result {
+            failures.push(format!("  ✗ {}: {diff}", s.name));
+        }
+    }
 
     assert!(
         failures.is_empty(),
-        "passthrough scenarios in {path} failed:\n{}",
+        "passthrough scenarios in {path} ({mode:?}) failed:\n{}",
         failures.join("\n")
     );
 }

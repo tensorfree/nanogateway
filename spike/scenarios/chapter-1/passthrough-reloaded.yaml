@@ -1,0 +1,14 @@
+# Chapter 1 — after a HOT RELOAD that overrode anthropic's base_url.
+#
+# Same request as the valid case in 01-passthrough.yaml, but run against the
+# reloaded gateway (anthropic now points at my-proxy.internal). The forward
+# target moved — proven inside (decision) AND outside (dialed upstream).
+
+scenarios:
+  - name: after reload → forwards to the overridden host
+    request:
+      method: POST
+      path: /v1/proxy/anthropic/v1/messages
+      headers: { x-api-key: "sk-ant-test" }
+    expect:
+      forward: { host: my-proxy.internal, path: /v1/messages }

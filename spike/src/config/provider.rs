@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::domain::names::LayerName;
 use crate::pipeline::stage::Priority;
-use crate::providers::ProviderKey;
+use crate::providers::ProviderMount;
 
 /// The pluggable config source. `Send` so it can be boxed and injected into
 /// the async gateway loop.
@@ -62,7 +62,7 @@ pub struct ConfigSnapshot {
     /// transport/host/wire-format/catalog/SDK-paths are CODE, not config
     /// (FINDING F13/F17) — config names only WHICH provider, never where or how.
     #[serde(default)]
-    pub providers: Vec<ProviderKey>,
+    pub providers: Vec<ProviderMount>,
     /// **Priority overrides** — `{ "rate-limit" = 450 }`. A plugin declares its
     /// DEFAULT position via `Middleware::stage()` (rate-limit → PreDispatchPolicy
     /// = 400); the operator may override the effective priority here to reorder
@@ -115,7 +115,7 @@ pub struct GatewayDelta {
     pub enable: Vec<LayerName>,
     /// Extra provider names to add (appended to the baseline).
     #[serde(default)]
-    pub providers: Vec<ProviderKey>,
+    pub providers: Vec<ProviderMount>,
     /// Priority overrides this delta applies (overlaid on the baseline).
     #[serde(default)]
     pub priority: HashMap<LayerName, Priority>,

@@ -1,11 +1,9 @@
 # Chapter 1 — passthrough reverse proxy.
-# config under test:  providers = ["anthropic"]
 #
 # Each scenario is { request } → expected Action. We assert the gateway's
-# DECISION (Reject / Forward), with no server and no upstream — see
-# tests/passthrough.rs.
-
-providers: ["anthropic", "openai"]
+# DECISION (Reject / Forward) with no server and no upstream. The gateway is the
+# INPUT (the test builds it and passes it in) — these scenarios run against any
+# gateway, internal or external. See tests/passthrough.rs.
 
 scenarios:
   - name: wrong provider in the URL → 404

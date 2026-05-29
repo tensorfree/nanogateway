@@ -191,6 +191,72 @@ async fn proxy(req: Request, provider: &LlmProvider) -> Response {
 }
 ```
 
+## How do we test this?
+
+Two layers — and you almost never need the second.
+
+**Inside / logical — assert the *decision*.** A request is just data; the
+gateway's job is to decide *what to do* with it. So we hand it a request and
+read the **Action** it produces — `Reject(404)`, `Reject(401)`, `Forward(…)` —
+with **no client, no socket, no upstream.** A scenario is `{request} → expected
+Action`, and the whole test file is one line; the expectations live in YAML
+([`scenarios/01-passthrough.yaml`](../scenarios/01-passthrough.yaml)):
+
+```yaml
+providers: ["anthropic", "openai"]
+scenarios:
+  - name: wrong provider → 404
+    request: { method: POST, path: /v1/proxy/nope/v1/messages }
+    expect:  { reject: 404 }
+  - name: no API key → 401
+    request: { method: POST, path: /v1/proxy/anthropic/v1/messages }
+    expect:  { reject: 401 }
+  - name: valid → forward
+    request: { method: POST, path: /v1/proxy/anthropic/v1/messages,
+               headers: { x-api-key: "sk-ant-test" } }
+    expect:  { forward: { host: api.anthropic.com, path: /v1/messages } }
+  - name: change the URL → a different provider
+    request: { method: POST, path: /v1/proxy/openai/v1/chat/completions,
+               headers: { authorization: "Bearer sk-oai" } }
+    expect:  { forward: { host: api.openai.com, path: /v1/chat/completions } }
+```
+
+```rust
+#[test]
+fn decisions() { passthrough::check("scenarios/01-passthrough.yaml"); }
+```
+
+This is the gateway's `opa test`: test the *config's behavior* without running
+it. (Envoy's route-check tool tests routes; OPA/Cedar test policy decisions; we
+test the gateway's whole decision — routing *and* governance — the same way.)
+It works because **producing an Action is separate from executing it** — the
+decision is a value you can assert.
+
+**Outside / real — assert the *execution*.** Executing a `Forward` means relaying
+to the upstream. That relay sits behind a trait — a **`Forwarder`** — because
+*how* it relays (connection pools, TLS, reqwest/hyper, retries) will change and
+the gateway shouldn't care:
+
+```rust
+#[async_trait]
+trait Forwarder { async fn forward(&self, req: &Request, upstream: &Upstream) -> Response; }
+```
+
+Production ships an `HttpForwarder`. Tests swap a **`RecordingForwarder`** — the
+[`httptest.NewRecorder`](https://pkg.go.dev/net/http/httptest#NewRecorder) analog:
+it records what the gateway dialed and returns a canned response, **no network**.
+The *same* YAML drives it — now asserting the real response status and that the
+gateway dialed exactly the right upstream (and a rejected request dials *nothing*):
+
+```rust
+#[tokio::test]
+async fn served() { passthrough::check_served("scenarios/01-passthrough.yaml").await; }
+```
+
+The split mirrors the architecture: the **decision** (Action) is tested logically
+from the inside; the **execution** (the Forwarder) is tested through a recorder
+from the outside. Most chapters only ever touch the inside layer.
+
 ## What this admits — use cases + tests possible now
 
 **Use cases you can build at this stage:**
