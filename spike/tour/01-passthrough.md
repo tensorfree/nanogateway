@@ -52,7 +52,8 @@ reverse proxy as the service.") Concretely it:
 2. Look up `anthropic` → its real host, `api.anthropic.com`.
 3. Forward `POST api.anthropic.com/v1/messages` with the body **and headers
    (including the caller's `x-api-key`) exactly as received**.
-4. Stream the SSE response back, byte for byte.
+4. Stream the response back, byte for byte — a single JSON body, or SSE chunks
+   if the caller asked to stream (`stream: true`). The relay pipes whatever comes.
 
 The gateway never reads the body. It doesn't know the model is Haiku, doesn't
 touch the credentials, doesn't parse anything. It moves bytes.
