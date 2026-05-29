@@ -30,7 +30,7 @@ use crate::domain::targets::DeploymentId;
 use crate::pipeline::action::{Action, ActionKind, ContextUpdate, DelegationSource};
 use crate::pipeline::context::{ActionContext, SourceKind};
 use crate::pipeline::layer::{Capability, Layer, RouteContext};
-use crate::pipeline::middleware::{Middleware, Surface};
+use crate::pipeline::middleware::{Category, Middleware, Surface};
 use crate::pipeline::stage::Stage;
 
 /// Per-deployment rates + per-tenant multipliers — read from `plugins.pricing`.
@@ -87,6 +87,7 @@ impl Middleware for PricingMiddleware {
     fn name(&self) -> &'static str { "pricing" }
     fn stage(&self) -> Stage { Stage::ResponseStream }
     fn surface(&self) -> Surface { Surface::Observability }
+    fn category(&self) -> Category { Category::Enrichment }
     fn reads(&self) -> &'static [SourceKind] {
         // Three domains' worth of state, all consumed here.
         &[SourceKind::Usage, SourceKind::DispatchTarget, SourceKind::Identity]

@@ -16,7 +16,7 @@ use crate::domain::unified::{Delta, UnifiedResponse};
 use crate::pipeline::action::{Action, ActionKind, ContextUpdate, DelegationSource};
 use crate::pipeline::context::{ActionContext, SourceKind};
 use crate::pipeline::layer::{Capability, Layer, RouteContext};
-use crate::pipeline::middleware::{Middleware, Surface};
+use crate::pipeline::middleware::{Category, Middleware, Surface};
 use crate::pipeline::stage::Stage;
 use crate::wire::llm_stream;
 
@@ -50,6 +50,7 @@ impl Middleware for DispatchLlmMiddleware {
     fn name(&self) -> &'static str { "dispatch-llm" }
     fn stage(&self) -> Stage { Stage::Dispatch }
     fn surface(&self) -> Surface { Surface::Action }
+    fn category(&self) -> Category { Category::Dispatch }
     fn reads(&self) -> &'static [SourceKind] {
         &[SourceKind::Target, SourceKind::DispatchTarget, SourceKind::UnifiedCall]
     }

@@ -21,7 +21,7 @@ use crate::domain::names::{TagKey, TagValue};
 use crate::pipeline::action::{Action, ActionKind, DelegationSource, ReactiveAction};
 use crate::pipeline::context::{ActionContext, SourceKind};
 use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Middleware, Surface};
+use crate::pipeline::middleware::{Category, Middleware, Surface};
 use crate::pipeline::stage::Stage;
 use crate::vcr::cassette::CassetteKey;
 use crate::vcr::store::FixtureStore;
@@ -52,6 +52,7 @@ impl Middleware for VcrReplayMiddleware {
     fn name(&self) -> &'static str { "vcr-replay" }
     fn stage(&self) -> Stage { Stage::PreDispatch }
     fn surface(&self) -> Surface { Surface::Action }
+    fn category(&self) -> Category { Category::Dispatch }
     fn reads(&self) -> &'static [SourceKind] {
         &[SourceKind::Target, SourceKind::UnifiedCall]
     }

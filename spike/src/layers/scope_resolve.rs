@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use crate::pipeline::action::Action;
 use crate::pipeline::context::{ActionContext, SourceKind};
 use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Middleware, Surface};
+use crate::pipeline::middleware::{Category, Middleware, Surface};
 use crate::pipeline::stage::Stage;
 
 pub struct ScopeResolveLayer;
@@ -37,6 +37,7 @@ impl Middleware for ScopeResolveMiddleware {
     fn name(&self) -> &'static str { "scope-resolve" }
     fn stage(&self) -> Stage { Stage::ScopeResolve }
     fn surface(&self) -> Surface { Surface::Action }
+    fn category(&self) -> Category { Category::Enrichment }
     fn reads(&self) -> &'static [SourceKind] { &[SourceKind::Identity] }
 
     async fn run(&self, _ctx: &ActionContext) -> anyhow::Result<Vec<Action>> {

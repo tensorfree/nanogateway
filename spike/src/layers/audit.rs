@@ -19,7 +19,7 @@ use crate::pipeline::action::{
 };
 use crate::pipeline::context::ActionContext;
 use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Middleware, Surface};
+use crate::pipeline::middleware::{Category, Middleware, Surface};
 use crate::pipeline::stage::Stage;
 
 pub struct AuditLayer;
@@ -42,6 +42,7 @@ impl Middleware for AuditMiddleware {
     fn name(&self) -> &'static str { "audit-emit" }
     fn stage(&self) -> Stage { Stage::AuditEmit }
     fn surface(&self) -> Surface { Surface::Both }
+    fn category(&self) -> Category { Category::Observability }
 
     async fn run(&self, ctx: &ActionContext) -> anyhow::Result<Vec<Action>> {
         let identity = ctx.identity.as_ref();

@@ -16,10 +16,34 @@
 //! never branches on Middleware kind.
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 
 use super::action::Action;
 use super::context::{ActionContext, SourceKind};
 use super::stage::Stage;
+
+/// A Middleware's **category** — its *type* of behavior. Lets operator policy
+/// target a CLASS of plugins instead of naming each one (FINDING F24). A refine
+/// rule that drops "all `policy` gates" automatically covers a newly-added rate
+/// limiter — no fragile name list to keep in sync (forgetting one is a
+/// silent security hole). A small canonical taxonomy, like `Stage`/`Surface`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Category {
+    /// An accept/deny gate — *can block the call* (rate-limit, authorize,
+    /// budget, risk-gate, ACL). This is the category operators bypass.
+    Policy,
+    /// Adds derived context (usage extraction, pricing).
+    Enrichment,
+    /// Rewrites the in-flight call (translation, header injection).
+    Transform,
+    /// Sends the call downstream, or serves a stored response.
+    Dispatch,
+    /// Reads + writes to sinks; never blocks (audit, record).
+    Observability,
+    /// Uncategorized — the default.
+    Other,
+}
 
 /// Which governance surface a Middleware attaches to. Per behavior.md → "How
 /// the two governance surfaces attach".
@@ -40,6 +64,23 @@ pub trait Middleware: Send + Sync {
     fn name(&self) -> &'static str;
     fn stage(&self) -> Stage;
     fn surface(&self) -> Surface;
+
+    /// This Middleware's category — **required, no default** (FINDING F24). The
+    /// author MUST classify every Middleware, so operator policy can target a
+    /// *type* ("drop all `policy` gates") and a newly-added gate is covered
+    /// automatically. Forgetting is a compile error, not a silent security
+    /// hole. Designed to be impossible to get wrong: you can't add a gate
+    /// without saying it's a gate.
+    fn category(&self) -> Category;
+
+    // TODO (F24): can operator policy bypass a Middleware by CATEGORY safely?
+    // "drop all `policy` gates for super-admin" would also disable `authorize`
+    // — catastrophic. A bypass-safety contract is needed (e.g. a plugin
+    // declaring itself bypassable, so authz is structurally un-droppable), but
+    // a blanket `bypassable()` on EVERY middleware is awkward — most have no
+    // meaningful notion of it. Design this deliberately before shipping
+    // category-targeted bypass. For now, `[[refine]]` drops by explicit NAME
+    // only (conservative, safe).
 
     /// Declared Information Source dependencies. The framework verifies each
     /// declared Source is populated in `ActionContext` before `run` is called.

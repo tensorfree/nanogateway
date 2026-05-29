@@ -16,7 +16,7 @@ use crate::layers::risk_score::{RiskScore, RISK_SCORED};
 use crate::pipeline::action::{Action, ActionKind, DelegationSource, ReactiveAction};
 use crate::pipeline::context::{ActionContext, SourceKind};
 use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Middleware, Surface};
+use crate::pipeline::middleware::{Category, Middleware, Surface};
 use crate::pipeline::stage::Stage;
 
 const THRESHOLD: u8 = 50;
@@ -52,6 +52,7 @@ impl Middleware for RiskGateMiddleware {
     fn surface(&self) -> Surface {
         Surface::Action
     }
+    fn category(&self) -> Category { Category::Policy }
     fn reads(&self) -> &'static [SourceKind] {
         &[]
     }

@@ -22,7 +22,7 @@ use crate::domain::work::{SessionId, SessionLifecycle};
 use crate::pipeline::action::{Action, ActionKind, DelegationSource, ImperativeAction};
 use crate::pipeline::context::ActionContext;
 use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Middleware, Surface};
+use crate::pipeline::middleware::{Category, Middleware, Surface};
 use crate::pipeline::stage::Stage;
 
 /// Shared across calls. Live in the gateway process; Imperative Actions
@@ -90,6 +90,7 @@ impl Middleware for CrossSessionMiddleware {
     fn name(&self) -> &'static str { "cross-session-cancel-on-tag" }
     fn stage(&self) -> Stage { Stage::PreDispatchPolicy }
     fn surface(&self) -> Surface { Surface::Action }
+    fn category(&self) -> Category { Category::Other }
 
     async fn run(&self, ctx: &ActionContext) -> anyhow::Result<Vec<Action>> {
         // Spike demo: if the inbound call's tags carry

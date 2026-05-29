@@ -23,7 +23,7 @@ use crate::domain::unified::UnifiedResponse;
 use crate::pipeline::action::{Action, ActionKind, ContextUpdate, DelegationSource};
 use crate::pipeline::context::{ActionContext, SourceKind};
 use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Middleware, Surface};
+use crate::pipeline::middleware::{Category, Middleware, Surface};
 use crate::pipeline::stage::Stage;
 
 pub struct ExtractUsageLayer;
@@ -44,6 +44,7 @@ impl Middleware for ExtractUsageMiddleware {
     fn name(&self) -> &'static str { "extract-usage" }
     fn stage(&self) -> Stage { Stage::ResponseStream }
     fn surface(&self) -> Surface { Surface::Observability }
+    fn category(&self) -> Category { Category::Enrichment }
     fn reads(&self) -> &'static [SourceKind] { &[SourceKind::UnifiedResponse] }
 
     async fn run(&self, ctx: &ActionContext) -> anyhow::Result<Vec<Action>> {

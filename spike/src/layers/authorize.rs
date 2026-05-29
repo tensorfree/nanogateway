@@ -22,7 +22,7 @@ use crate::domain::targets::Target;
 use crate::pipeline::action::{Action, ActionKind, ContextUpdate, DelegationSource, ReactiveAction};
 use crate::pipeline::context::{ActionContext, SourceKind};
 use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Middleware, Surface};
+use crate::pipeline::middleware::{Category, Middleware, Surface};
 use crate::pipeline::policy::{
     AuthorizationDecision, ContextPredicate, PolicyRule, TargetKindPattern, Verdict,
 };
@@ -50,6 +50,7 @@ impl Middleware for AuthorizeMiddleware {
     fn name(&self) -> &'static str { "authorize" }
     fn stage(&self) -> Stage { Stage::PreDispatchPolicy }
     fn surface(&self) -> Surface { Surface::Action }
+    fn category(&self) -> Category { Category::Policy }
     fn reads(&self) -> &'static [SourceKind] {
         &[SourceKind::Identity, SourceKind::Target]
     }

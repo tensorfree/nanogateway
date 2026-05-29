@@ -15,7 +15,7 @@ use crate::domain::names::{AnnotationKey, DimensionKey, DimensionValue, TagKey};
 use crate::pipeline::action::{Action, ActionKind, ContextUpdate, DelegationSource};
 use crate::pipeline::context::{ActionContext, SourceKind};
 use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Middleware, Surface};
+use crate::pipeline::middleware::{Category, Middleware, Surface};
 use crate::pipeline::stage::Stage;
 use crate::vcr::cassette::{Cassette, CassetteKey, CassetteMetadata};
 use crate::vcr::store::FixtureStore;
@@ -46,6 +46,7 @@ impl Middleware for VcrRecordMiddleware {
     fn name(&self) -> &'static str { "vcr-record" }
     fn stage(&self) -> Stage { Stage::ResponseStream }
     fn surface(&self) -> Surface { Surface::Observability }
+    fn category(&self) -> Category { Category::Observability }
     fn reads(&self) -> &'static [SourceKind] {
         &[SourceKind::Target, SourceKind::UnifiedCall, SourceKind::UnifiedResponse]
     }

@@ -17,7 +17,7 @@ use crate::domain::auth::{AccountType, Authorship, Identity, IdentityId, Scope, 
 use crate::pipeline::action::{Action, ActionKind, ContextUpdate, DelegationSource};
 use crate::pipeline::context::ActionContext;
 use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Middleware, Surface};
+use crate::pipeline::middleware::{Category, Middleware, Surface};
 use crate::pipeline::stage::Stage;
 
 pub struct AuthResolveLayer;
@@ -38,6 +38,7 @@ impl Middleware for AuthResolveMiddleware {
     fn name(&self) -> &'static str { "auth-resolve" }
     fn stage(&self) -> Stage { Stage::AuthResolve }
     fn surface(&self) -> Surface { Surface::Action }
+    fn category(&self) -> Category { Category::Enrichment }
 
     async fn run(&self, ctx: &ActionContext) -> anyhow::Result<Vec<Action>> {
         // Spike: if no `identity` was pre-set on the ActionContext (e.g. from a

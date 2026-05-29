@@ -17,7 +17,7 @@ use crate::domain::names::TagKey;
 use crate::pipeline::action::{Action, ActionKind, ContextUpdate, DelegationSource};
 use crate::pipeline::context::{ActionContext, ContextValue, SourceKind};
 use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Middleware, Surface};
+use crate::pipeline::middleware::{Category, Middleware, Surface};
 use crate::pipeline::stage::Stage;
 
 /// The Capability this plugin provides — defined HERE, with its provider
@@ -71,6 +71,7 @@ impl Middleware for RiskScoreMiddleware {
     fn surface(&self) -> Surface {
         Surface::Action
     }
+    fn category(&self) -> Category { Category::Enrichment }
     fn reads(&self) -> &'static [SourceKind] {
         &[SourceKind::Tags]
     }

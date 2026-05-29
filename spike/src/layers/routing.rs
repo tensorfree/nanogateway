@@ -13,7 +13,7 @@ use crate::domain::targets::Target;
 use crate::pipeline::action::{Action, ActionKind, ContextUpdate, DelegationSource};
 use crate::pipeline::context::{ActionContext, SourceKind};
 use crate::pipeline::layer::{Capability, Layer, RouteContext};
-use crate::pipeline::middleware::{Middleware, Surface};
+use crate::pipeline::middleware::{Category, Middleware, Surface};
 use crate::pipeline::stage::Stage;
 
 pub struct RoutingLayer;
@@ -39,6 +39,7 @@ impl Middleware for RoutingMiddleware {
     fn name(&self) -> &'static str { "routing" }
     fn stage(&self) -> Stage { Stage::Routing }
     fn surface(&self) -> Surface { Surface::Action }
+    fn category(&self) -> Category { Category::Transform }
     fn reads(&self) -> &'static [SourceKind] { &[SourceKind::Target] }
 
     async fn run(&self, ctx: &ActionContext) -> anyhow::Result<Vec<Action>> {

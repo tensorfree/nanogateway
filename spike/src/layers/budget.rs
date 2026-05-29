@@ -30,7 +30,7 @@ use crate::layers::cross_session::SessionRegistry;
 use crate::pipeline::action::{Action, ActionKind, DelegationSource, ImperativeAction, ReactiveAction};
 use crate::pipeline::context::{ActionContext, SourceKind};
 use crate::pipeline::layer::{Capability, Layer};
-use crate::pipeline::middleware::{Middleware, Surface};
+use crate::pipeline::middleware::{Category, Middleware, Surface};
 use crate::pipeline::stage::Stage;
 
 /// Per-Tenant daily budget in USD. Configured under `plugins.budget` in YAML.
@@ -76,6 +76,7 @@ impl Middleware for BudgetMiddleware {
     fn name(&self) -> &'static str { "budget" }
     fn stage(&self) -> Stage { Stage::PreDispatchPolicy }
     fn surface(&self) -> Surface { Surface::Action }
+    fn category(&self) -> Category { Category::Policy }
     fn reads(&self) -> &'static [SourceKind] {
         &[SourceKind::Identity, SourceKind::Workspace]
     }

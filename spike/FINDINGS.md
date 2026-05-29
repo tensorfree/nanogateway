@@ -242,6 +242,16 @@ Demonstrated for real: `risk-score` (producer) puts a non-core `RiskScore` in th
 
 **What the doc should say.** `behavior.md`: composition is resolved in two phases — base (per route) then refined (per call, post-auth). Refinement is config-driven operator policy over roles the auth plugin provides; the bypassed plugin is unaware. `auth.md`: roles are a core Identity value with a pluggable (auth-plugin) source.
 
+## F24 — middlewares declare a Category (required); category-targeted bypass is a deliberate TODO 🟡
+
+**The pull.** Operator refine rules that `drop = ["rate-limit"]` by NAME are a footgun: add a *second* rate limiter, forget to add it to the list, and the bypass silently misses it. The instinct: target the *type* — "drop all `policy` gates" — so new gates are covered automatically.
+
+**Landed.** Every Middleware declares a `category()` — **required, no default**: `Policy` (accept/deny gate), `Enrichment`, `Transform`, `Dispatch`, `Observability`, `Other`. The compiler forces the author to classify; a new gate can't be silently uncategorized. Small canonical taxonomy, like `Stage`/`Surface`.
+
+**The hard part, deliberately deferred.** "Drop all `policy`" would *also* disable `authorize` — fail-open, catastrophic. The safe shape needs a *bypass contract owned by the plugin* (a critical gate declares itself un-bypassable, so no operator rule can ever drop it, by category or name). But a blanket `bypassable()` on EVERY middleware is awkward — most have no meaningful notion. **This is a genuine design question, not to be rushed** (one wrong call here makes future dev hell). So: `category()` ships now; category-targeted bypass + its safety model is a TODO (noted in `middleware.rs`). For now `[[refine]]` drops by explicit NAME only — conservative and safe.
+
+**What the doc should say.** `behavior.md`: middlewares carry a category (type). Operator bypass should target types, but only with a plugin-owned bypass-safety contract that makes critical gates structurally un-droppable — design TBD.
+
 ## How to use this file
 
 - When the spike forces a concept to bend, add a finding here *before* fixing the code, so the doc-side change isn't lost.
