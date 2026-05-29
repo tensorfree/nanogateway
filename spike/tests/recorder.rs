@@ -27,6 +27,7 @@ fn call(run: &str) -> Request {
         method: Method::Post,
         path: RoutePath::new("/v1/proxy/anthropic/v1/messages"),
         headers: Headers::from_iter([(HEADER_CASSETTE, "summarize-doc"), (HEADER_RUN_ID, run)]),
+        body: Default::default(),
     }
 }
 

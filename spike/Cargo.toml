@@ -21,3 +21,6 @@ inventory = "0.3"
 anyhow = "1"
 futures = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
+# Real upstream calls (HttpForwarder + the live examples). rustls so we don't
+# need a system OpenSSL; `stream` for reading SSE (`text/event-stream`) chunks.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2"] }

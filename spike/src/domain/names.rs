@@ -129,3 +129,14 @@ impl fmt::Display for StatusCode {
         write!(f, "{}", self.0)
     }
 }
+
+/// The output-token ceiling on an LLM call — a domain value, not a naked `u32`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MaxTokens(pub u32);
+
+impl MaxTokens {
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}

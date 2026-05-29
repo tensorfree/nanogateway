@@ -14,6 +14,7 @@ pub mod passthrough;
 pub mod pipeline;
 pub mod recorder;
 pub mod providers;
+pub mod samples;
 pub mod simulator;
 pub mod vcr;
 pub mod wire;

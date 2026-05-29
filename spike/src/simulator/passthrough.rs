@@ -37,7 +37,7 @@ struct ReqSpec {
 
 impl ReqSpec {
     fn build(&self) -> Request {
-        Request { method: self.method, path: self.path.clone(), headers: self.headers.clone() }
+        Request { method: self.method, path: self.path.clone(), headers: self.headers.clone(), body: Default::default() }
     }
 }
 
