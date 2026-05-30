@@ -73,6 +73,14 @@ pub struct ProviderMount {
     /// `None` → the vendor's public default host.
     #[serde(default)]
     pub base_url: Option<crate::domain::names::Hostname>,
+    /// Auth attached to **this provider only** — `[providers.<name>.auth]`. The
+    /// `auth` plugin reads it and scopes those Rules to this mount's routes
+    /// (`/v1/proxy/<name>/…`). The very same shape under `[plugins.auth]` is
+    /// global instead. `None` → no provider-scoped auth (it may still be global).
+    /// This is the per-provider *attach point*; the analog will exist on Models
+    /// and Deployments in later chapters.
+    #[serde(default)]
+    pub auth: Option<crate::domain::auth::AuthConfig>,
 }
 
 impl ProviderMount {
@@ -83,7 +91,10 @@ impl ProviderMount {
 
     /// Mount but re-host at a different base URL (proxy / PrivateLink / mock).
     pub fn re_hosted(host: impl Into<String>) -> Self {
-        Self { base_url: Some(crate::domain::names::Hostname::new(host.into())) }
+        Self {
+            base_url: Some(crate::domain::names::Hostname::new(host.into())),
+            ..Self::default()
+        }
     }
 }
 

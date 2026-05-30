@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use super::action::Action;
 use super::context::{ActionContext, SourceKind};
+use super::layer::RouteContext;
 use super::stage::Stage;
 
 /// A Middleware's **category** — its *type* of behavior. Lets operator policy
@@ -97,6 +98,24 @@ pub trait Middleware: Send + Sync {
     /// Distinct from `Layer::applies_to_route` (route/compile-time); this is
     /// per-call/runtime. Default: always applies.
     fn applies_to_call(&self, _ctx: &ActionContext) -> bool {
+        true
+    }
+
+    /// Per-**route** applicability, evaluated at **build time** (gateway start /
+    /// hot-reload) when the per-route composition is assembled. Returning `false`
+    /// keeps this Middleware out of that route's composition entirely.
+    ///
+    /// This is the middleware-grained twin of [`Layer::applies_to_route`]: a
+    /// Layer can contribute *different* Middlewares to different routes — the
+    /// mechanism for **attaching a plugin to a specific provider** (and, later,
+    /// to a specific model / deployment) rather than globally. It is decided at
+    /// build time, NOT at refine time, because refinement runs *after* the
+    /// AuthResolve Stage — an auth Middleware scoped to one provider must be
+    /// absent from other providers' chains *before* it would ever run, not
+    /// dropped afterwards. Default: applies to every route.
+    ///
+    /// [`Layer::applies_to_route`]: super::layer::Layer::applies_to_route
+    fn applies_to_route(&self, _route: &RouteContext<'_>) -> bool {
         true
     }
 

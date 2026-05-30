@@ -162,6 +162,15 @@ impl Composer {
             let mut by_stage: BTreeMap<Stage, Vec<Arc<dyn Middleware>>> = BTreeMap::new();
             for layer in &applicable {
                 for mw in layer.middlewares() {
+                    // Middleware-grained route scoping (the twin of the Layer's
+                    // `applies_to_route`): a Layer may contribute a Middleware to
+                    // only *some* routes — e.g. an `auth` Layer attaching one rule
+                    // to a specific provider. Decided HERE, at build time, because
+                    // refinement runs after AuthResolve — too late to keep a
+                    // provider-scoped auth Middleware off another provider's chain.
+                    if !mw.applies_to_route(&route_ctx) {
+                        continue;
+                    }
                     by_stage.entry(mw.stage()).or_default().push(mw);
                 }
             }

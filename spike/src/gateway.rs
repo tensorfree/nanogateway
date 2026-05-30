@@ -87,6 +87,10 @@ impl Gateway {
         let mut services = Services::new();
         services.insert(Arc::new(resolver));
         services.insert(Arc::new(CassettesHandle(cassettes.clone()))); // recorder reads it
+        // The mounted providers, as a service — plugins that attach per-provider
+        // (e.g. `auth` reading `[providers.<name>.auth]`) read them by type. The
+        // gateway stays plugin-agnostic: it inserts generic config, names no plugin.
+        services.insert(Arc::new(cfg.providers.clone()));
 
         let deps = LayerDeps { services, plugins: cfg.plugins.clone() };
 

@@ -243,6 +243,54 @@ pub enum WorkspaceState {
     Frozen,
 }
 
+/// How a set of auth Rules combine into one verdict.
+///
+/// `Any` is OR (the first Rule that authenticates wins — a caller may present
+/// *any* accepted credential); `All` is AND (every Rule must authenticate —
+/// e.g. an API key *and* a tenant header). The mode is what makes the resolved
+/// chain dynamic: under `Any` the later Rules drop out once one matches; under
+/// `All` they all run. See [`AuthConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    /// OR — authenticated if *any* Rule matches (first match wins).
+    #[default]
+    Any,
+    /// AND — authenticated only if *every* Rule matches (roles are unioned).
+    All,
+}
+
+/// One authentication Rule — a named CEL expression of type `request → Identity`.
+///
+/// The expression is evaluated against the inbound `request` (`method`, `path`,
+/// `headers`) and returns either a map of Identity attributes
+/// (`{"id": ..., "tenant": ..., "roles": [...]}`) on a match, or `null` when the
+/// Rule does not authenticate. This is the toy *and* the point: auth is a pure
+/// `request → Identity` function the operator writes in config, evaluated by the
+/// `auth` plugin (see `layers/auth.rs`). Extracting an Identity from a header is
+/// a demo, not production — its job is to introduce CEL evaluation of the chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthRule {
+    /// Rule name — surfaces in the resolved chain as the Middleware `auth:<name>`,
+    /// so a scenario can assert *which* Rule authenticated.
+    pub name: String,
+    /// The CEL expression: `request → (identity-map | null)`.
+    pub cel: String,
+}
+
+/// The `auth` plugin's config slice — a `mode` + an ordered list of [`AuthRule`]s.
+///
+/// Lives wherever it is attached: `[plugins.auth]` (global — all routes) or
+/// `[providers.<name>.auth]` (scoped — only that provider's routes). The same
+/// shape in both places; *where* it sits is what sets the attach scope.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AuthConfig {
+    #[serde(default)]
+    pub mode: AuthMode,
+    #[serde(default)]
+    pub rules: Vec<AuthRule>,
+}
+
 #[cfg(test)]
 mod tests {
     //! Exercises the capability-attenuation invariant (B2 in PLAN.md).

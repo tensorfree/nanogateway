@@ -15,6 +15,7 @@ use crate::core::runtime::layer::Layer;
 use crate::core::runtime::services::Services;
 
 pub mod audit;
+pub mod auth;
 pub mod auth_resolve;
 pub mod authorize;
 pub mod budget;
