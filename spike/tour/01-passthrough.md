@@ -1,6 +1,6 @@
 # Chapter 1 — Passthrough
 
-← [Back to tour](README.md) · Next: [Auth & credentials](02-auth.md)
+← [Back to tour](README.md) · Next: [Auth](02-auth.md)
 
 > The honest minimum: front your LLM provider with one line of config, change
 > nothing in your app — and get something no other gateway gives you: a way to

@@ -449,6 +449,20 @@ bought with a bit of core surface — add them only when load-bearing.
 
 **Proven now** (`tests/server.rs`): the SAME request, twice, through the REAL axum server — first dials + records, second replays with no new dial. The cassette backend (`Cassettes`) is the shared store seam (cache / wire / translation reuse it).
 
+## F36 — auth is a CEL function `request → Identity`; one rule = one middleware = a dynamic chain 🟢 (spike)
+
+**The shape.** Auth is a pure function from the inbound to a claimed `Identity`, and the operator *writes that function in CEL* (`request → (identity-map | null)`). One [`AuthRule`] is one CEL expression; the `auth` plugin (Chapter 2) emits each as one Middleware `auth:<name>` at `Stage::AuthResolve`. Extracting an Identity from a header is a **toy** — its purpose is to introduce CEL as the chain's policy language (routing, limits, budgets are all the same `CEL over typed context` shape later).
+
+**Two rules + a mode make the chain dynamic.** `any` (OR) — first matching rule wins, the rest see an Identity already set and step aside; `all` (AND) — every rule runs and a decline rejects 401, roles unioned. So the *recorded chain* differs by request **and** mode (`[auth:api-key, relay]` vs `[auth:api-key, auth:tenant, relay]` vs `[auth-gate]`→401). This is the testable form of "dynamic evaluation of the chain" — every case is an assertion in `tests/auth.rs`. A trailing `auth-gate` is the 401 net under `any`.
+
+**Is `request → Identity` general enough?** The signature is right; the *input* is what generalizes — auth is really `inbound facts → Identity`. In Direct HTTP the inbound *is* the request (the CEL namespace is `request`); under Indirect traffic the inbound carries claims differently (vendor event, agent-API submission) but the function is the same. We keep `request` as the Chapter-2 instance and don't over-build; the `Identity` produced is already the full two-chain model — the toy only fills the single-principal case.
+
+## F37 — attaching a plugin to one provider = build-time route scoping (`Middleware::applies_to_route`) 🟢 (spike)
+
+**The need.** A plugin must be attachable **globally** or to **one provider** (and, later, one Model / Deployment). Config locality sets the scope: `[plugins.auth]` global vs `[providers.<name>.auth]` scoped. The provider mount gains a generic `auth` field; the gateway injects `ProviderMounts` as a *service* (stays plugin-agnostic — it never names `auth`).
+
+**Why build time, not refine.** Composition refinement (the `[[refine]]` role-bypass mechanism, F23) runs **after** `AuthResolve` — too late to keep a provider-scoped auth Middleware off another provider's chain. So scoping must be decided when the per-route chain is assembled. Added `Middleware::applies_to_route` — the middleware-grained twin of the existing `Layer::applies_to_route` — and the Composer filters on it at build. A scoped rule is simply *absent* from non-matching routes (proven: openai forwards with chain `[relay]` while anthropic 401s). Generic, names no plugin → `core_is_frozen` stays green. **This is the one attach mechanism Models and Deployments reuse.**
+
 ## How to use this file
 
 - When the spike forces a concept to bend, add a finding here *before* fixing the code, so the doc-side change isn't lost.
