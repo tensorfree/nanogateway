@@ -67,20 +67,21 @@ impl std::fmt::Display for ProviderKey {
 /// The mount carries only operational overrides; the provider's vendor facts
 /// (transport, hostname, wire format, catalog, SDK paths) live in code, selected
 /// by the table key.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ProviderMount {
     /// Re-host this provider (corporate proxy, PrivateLink, vLLM, CI mock).
     /// `None` → the vendor's public default host.
     #[serde(default)]
     pub base_url: Option<crate::domain::names::Hostname>,
-    /// Auth attached to **this provider only** — `[providers.<name>.auth]`. The
-    /// `auth` plugin reads it and scopes those Rules to this mount's routes
-    /// (`/v1/proxy/<name>/…`). The very same shape under `[plugins.auth]` is
-    /// global instead. `None` → no provider-scoped auth (it may still be global).
-    /// This is the per-provider *attach point*; the analog will exist on Models
-    /// and Deployments in later chapters.
+    /// **Per-provider plugin config** — `[providers.<name>.plugins.<plugin>]`.
+    /// Exactly the shape of the top-level `[plugins.<plugin>]` map, but scoped to
+    /// *this* provider's routes (`/v1/proxy/<name>/…`). A plugin reads its slice
+    /// here to attach to this provider only; the same plugin reading the global
+    /// `[plugins.<plugin>]` attaches everywhere. **The mount names no plugin** —
+    /// it is a generic, opaque map, so adding a per-provider plugin never edits
+    /// this struct. This is the attach point Models and Deployments reuse.
     #[serde(default)]
-    pub auth: Option<crate::domain::auth::AuthConfig>,
+    pub plugins: std::collections::HashMap<crate::domain::names::LayerName, serde_yaml::Value>,
 }
 
 impl ProviderMount {
@@ -101,7 +102,7 @@ impl ProviderMount {
 /// The set of mounted providers — `[providers.<name>]` tables in config. A named
 /// type, not a bare map: callers build it with [`ProviderMounts::defaults`] or
 /// [`ProviderMounts::from`], never by spelling out a collection.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProviderMounts(std::collections::BTreeMap<ProviderKey, ProviderMount>);
 

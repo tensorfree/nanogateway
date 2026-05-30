@@ -1,0 +1,20 @@
+# Chapter 2 — one global rule. Run against scenarios/chapter-2/single.toml.
+# { request } -> expected decision (+ the resolved chain). The SAME harness as
+# Chapter 1 (tests/passthrough.rs), now over an auth config.
+scenarios:
+  - name: valid credential authenticates → forward
+    request:
+      method: POST
+      path: /v1/proxy/anthropic/v1/messages
+      headers: { x-api-key: sk-alice }
+    expect:
+      forward: { host: api.anthropic.com, path: /v1/messages }
+      chain: ["auth:api-key", "relay"]
+
+  - name: no credential → 401, nothing dialed
+    request:
+      method: POST
+      path: /v1/proxy/anthropic/v1/messages
+    expect:
+      reject: 401
+      chain: ["auth-gate"]

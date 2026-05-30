@@ -1,0 +1,29 @@
+# Chapter 2 — `any` (OR). Run against scenarios/chapter-2/any.toml.
+# The chain is DYNAMIC: which rule fired depends on the request.
+scenarios:
+  - name: api-key matches → admin rule never runs
+    request:
+      method: POST
+      path: /v1/proxy/anthropic/v1/messages
+      headers: { x-api-key: sk-alice }
+    expect:
+      forward: { host: api.anthropic.com, path: /v1/messages }
+      chain: ["auth:api-key", "relay"]      # `admin` short-circuited away
+
+  - name: admin token matches → a DIFFERENT chain
+    request:
+      method: POST
+      path: /v1/proxy/anthropic/v1/messages
+      headers: { x-admin-token: root }
+    expect:
+      forward: { host: api.anthropic.com, path: /v1/messages }
+      chain: ["auth:admin", "relay"]        # api-key declined silently
+
+  - name: neither credential accepted → 401
+    request:
+      method: POST
+      path: /v1/proxy/anthropic/v1/messages
+      headers: { x-api-key: wrong }
+    expect:
+      reject: 401
+      chain: ["auth-gate"]

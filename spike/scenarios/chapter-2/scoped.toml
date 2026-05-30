@@ -1,0 +1,22 @@
+# Chapter 2 — auth attached to ONE provider. The config sits under the provider
+# (`[providers.anthropic.plugins.auth]`), so its reach is anthropic's routes only.
+# openai is mounted with no auth — its chain carries none.
+#
+# Note the symmetry: this is the EXACT shape of the global `[plugins.auth]`, just
+# nested under a provider. Same plugin, same config, narrower reach. The mount
+# names no plugin — `plugins` is a generic map, the attach point Models and
+# Deployments will reuse.
+enable = ["auth", "relay"]
+
+[providers.openai]
+
+[providers.anthropic.plugins.auth]
+mode = "any"
+
+[[providers.anthropic.plugins.auth.rules]]
+name = "api-key"
+cel = '''
+"x-api-key" in request.headers && request.headers["x-api-key"] == "sk-alice"
+  ? {"id": "alice", "tenant": "acme", "roles": ["user"]}
+  : null
+'''

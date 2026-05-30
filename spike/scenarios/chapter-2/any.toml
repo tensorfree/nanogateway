@@ -1,0 +1,25 @@
+# Chapter 2 — TWO rules combined with `any` (OR). A caller may present EITHER
+# accepted credential; the first rule that matches wins and the rest drop out of
+# this call's chain.
+enable = ["auth", "relay"]
+
+[providers.anthropic]
+
+[plugins.auth]
+mode = "any"
+
+[[plugins.auth.rules]]
+name = "api-key"
+cel = '''
+"x-api-key" in request.headers && request.headers["x-api-key"] == "sk-alice"
+  ? {"id": "alice", "tenant": "acme", "roles": ["user"]}
+  : null
+'''
+
+[[plugins.auth.rules]]
+name = "admin"
+cel = '''
+"x-admin-token" in request.headers && request.headers["x-admin-token"] == "root"
+  ? {"id": "root", "tenant": "acme", "roles": ["superadmin"]}
+  : null
+'''

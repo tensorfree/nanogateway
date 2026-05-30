@@ -112,3 +112,35 @@ async fn http_recorder_records_then_replays_without_redial() {
     assert_eq!(second.text().await.unwrap(), "model-answer");
     assert_eq!(upstream.dialed().len(), 1, "replay serves the cassette — NO new dial");
 }
+
+// ── Auth — the same engine over a real socket (Chapter 2) ────────────────────
+//
+// Built from the SAME `chapter-2/single.toml` the scenarios run against. A
+// credential-less call is rejected before any forward; a valid one authenticates
+// and forwards once. Proves CEL auth works end-to-end over HTTP, not just in
+// `evaluate`.
+fn auth_gateway() -> server::LiveGateway {
+    let toml = std::fs::read_to_string("scenarios/chapter-2/single.toml")
+        .expect("read chapter-2/single.toml");
+    let cfg: ConfigSnapshot = toml::from_str(&toml).expect("parse chapter-2 auth config");
+    Arc::new(ArcSwap::from_pointee(Gateway::from_config(&cfg).expect("valid auth config")))
+}
+
+#[tokio::test]
+async fn http_auth_blocks_without_credential_then_forwards_with_it() {
+    let upstream = Arc::new(RecordingForwarder::returning(StatusCode(200), "model-answer"));
+    let base = boot_with(auth_gateway(), upstream.clone()).await;
+    let client = reqwest::Client::new();
+    let url = format!("{base}/v1/proxy/anthropic/v1/messages");
+
+    // No credential → 401 over the wire; the upstream is never dialed.
+    let denied = client.post(&url).body("{}").send().await.unwrap();
+    assert_eq!(denied.status(), 401);
+    assert!(upstream.dialed().is_empty(), "a rejected request dials no upstream");
+
+    // With the credential → authenticated, forwarded exactly once.
+    let ok = client.post(&url).header("x-api-key", "sk-alice").body("{}").send().await.unwrap();
+    assert_eq!(ok.status(), 200);
+    assert_eq!(ok.text().await.unwrap(), "model-answer");
+    assert_eq!(upstream.dialed().len(), 1, "authenticated request forwards exactly once");
+}

@@ -31,16 +31,53 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use cel_interpreter::objects::{Key, Map as CelMap};
 use cel_interpreter::{Context as CelContext, Program, Value as CelValue};
+use serde::{Deserialize, Serialize};
 
 use crate::core::runtime::action::{Action, ActionKind, ContextUpdate, DelegationSource, ReactiveAction};
 use crate::core::runtime::context::ActionContext;
 use crate::core::runtime::layer::{Capability, Layer, RouteContext};
 use crate::core::runtime::middleware::{Category, Middleware, Surface};
 use crate::core::runtime::stage::Stage;
-use crate::domain::auth::{AccountType, AuthConfig, AuthMode, Authorship, Identity, IdentityId, Scope, TenantId};
-use crate::domain::names::{Reason, StatusCode};
+use crate::domain::auth::{AccountType, Authorship, Identity, IdentityId, Scope, TenantId};
+use crate::domain::names::{LayerName, Reason, StatusCode};
 use crate::domain::request::{Method, Request};
 use crate::providers::ProviderMounts;
+
+/// This plugin's config slice — a `mode` + an ordered list of [`AuthRule`]s.
+/// Read from `[plugins.auth]` (global) or `[providers.<name>.plugins.auth]`
+/// (scoped to that provider); the *shape* is identical, only the reach differs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AuthConfig {
+    #[serde(default)]
+    pub mode: AuthMode,
+    #[serde(default)]
+    pub rules: Vec<AuthRule>,
+}
+
+/// How a set of Rules combine. `Any` is OR (first match wins — present *any*
+/// accepted credential); `All` is AND (every Rule must match, roles unioned).
+/// The mode is what makes the resolved chain dynamic: under `Any` the later
+/// Rules drop out once one matches; under `All` they all run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    #[default]
+    Any,
+    All,
+}
+
+/// One authentication Rule — a named CEL expression of type `request → Identity`.
+/// It is evaluated against the inbound `request` (`method`, `path`, `headers`)
+/// and returns a map of Identity attributes
+/// (`{"id": …, "tenant": …, "roles": [...]}`) on a match, or `null` to decline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthRule {
+    /// Surfaces in the resolved chain as `auth:<name>`, so a scenario can assert
+    /// *which* Rule authenticated.
+    pub name: String,
+    /// The CEL expression: `request → (identity-map | null)`.
+    pub cel: String,
+}
 
 /// Where an attachment's Rules apply. `Global` = every route; `Provider` matches
 /// a mount's `/v1/proxy/<key>` prefix (the convention the relay uses too).
@@ -374,14 +411,18 @@ pub fn register(r: &mut crate::layers::LayerRegistry) {
             }
         }
 
-        // Per-provider attach: `[providers.<name>.auth]` → that provider's routes.
+        // Per-provider attach: `[providers.<name>.plugins.auth]` → that provider's
+        // routes. Read from the mount's GENERIC plugin map (same `plugin_config`
+        // path as the global slice), so the mount never names this plugin.
         if let Some(mounts) = deps.services.get::<ProviderMounts>() {
-            for (key, mount) in mounts.iter() {
-                if let Some(cfg) = &mount.auth {
-                    if !cfg.rules.is_empty() {
-                        let prefix = format!("/v1/proxy/{}", key.as_str());
-                        attachments.push(Attachment::compile(AuthScope::Provider { prefix }, cfg)?);
-                    }
+            let key = LayerName::new("auth");
+            for (provider, mount) in mounts.iter() {
+                let Some(value) = mount.plugins.get(&key) else { continue };
+                let cfg: AuthConfig = serde_yaml::from_value(value.clone())
+                    .map_err(|e| anyhow!("invalid [providers.{provider}.plugins.auth]: {e}"))?;
+                if !cfg.rules.is_empty() {
+                    let prefix = format!("/v1/proxy/{provider}");
+                    attachments.push(Attachment::compile(AuthScope::Provider { prefix }, &cfg)?);
                 }
             }
         }

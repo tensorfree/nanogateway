@@ -1,0 +1,21 @@
+# Chapter 2 — ONE auth rule, attached globally.
+#
+# `enable` is the SET of active plugins; `relay` is the dispatch floor. WHERE the
+# auth config sits sets its reach — here `[plugins.auth]` is global (every route).
+enable = ["auth", "relay"]
+
+[providers.anthropic]
+
+[plugins.auth]
+mode = "any"
+
+# A rule is a CEL function `request -> (identity-map | null)`. A map authenticates
+# (and becomes the Identity); null declines. Reading a key from a header is a toy
+# — its real job is to introduce CEL as the language the chain is evaluated in.
+[[plugins.auth.rules]]
+name = "api-key"
+cel = '''
+"x-api-key" in request.headers && request.headers["x-api-key"] == "sk-alice"
+  ? {"id": "alice", "tenant": "acme", "roles": ["user"]}
+  : null
+'''
