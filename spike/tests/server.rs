@@ -3,10 +3,11 @@
 //! executed against an **httprecorder** (`RecordingForwarder`): canned upstream,
 //! no network.
 //!
-//! NOTE: record/replay (the cassette) is a **plugin** (F33), not a `Forwarder`
-//! wrapper — and it operates on the *parsed* response, which a Chapter-1 raw
-//! passthrough never produces. So that level lands in a later chapter, tested
-//! through the chain (the recorder plugin), not here.
+//! Record/replay (the cassette) is a chain **plugin** (F33), not a `Forwarder`
+//! wrapper, and it operates on **raw bytes** (stream or unary — no parsing). It's
+//! driven through the real server here too: `http_recorder_records_then_replays_
+//! without_redial` records on the first call and replays from the cassette on the
+//! second, proving (via `dialed()`) the upstream is never re-dialed on replay.
 
 use std::sync::Arc;
 
