@@ -104,7 +104,7 @@ gateway's per-request work, so it's also exactly what the overhead bench measure
 
 ```rust
 let gw = Gateway::with_providers(&["anthropic"]);
-let decision = gw.evaluate(&request).await;   // the SAME call the HTTP server makes — no execution
+let decision = gw.evaluate(request).await;    // the SAME call the HTTP server makes — no execution
 // decision.action == Forward { … } ; decision.chain == [relay]
 ```
 
@@ -114,22 +114,27 @@ in for the network: it returns a canned response and records which upstream was
 dialed (a rejected request dials nothing). Still no network, still the same code.
 
 ```rust
-let response = gw.serve(&request, &RecordingForwarder::…).await;
+let response = gw.serve(request, &RecordingForwarder::…).await;
 ```
 
 (The scenario suite just loops these two calls over the YAML above — it adds no
 code path of its own.)
 
-**Record & replay real calls — by *run*.** When you *do* hit a real upstream, the
-forwarder is also where you record. Because LLM responses are non-deterministic,
-recordings are keyed by **run**: capture the same call many times
-(`TENSORZERO_CASSETTE_RUN_ID = a, b, …`) and replay any run deterministically —
-the rung between "one lucky live call" and a full eval.
+**Record & replay real model calls — on the gateway itself.** Send a request with
+a `tensorzero-vcr: <id>` header and the `recorder` plugin joins the chain: the
+first time it forwards to the real model and **tees the raw response** into a
+cassette (keyed by the id + a hash of the request); the next time it serves that
+recording as a Shortcut and **never dials the upstream** — the chain's terminal
+Action flips from `Forward` to `FetchRecording`, provably (the dial count stays
+at one). That makes **LLM CI testing a feature of the gateway you ship**: record
+once against the model, replay deterministically in CI, on the same binary — no
+separate test harness (raw bytes, stream or unary; no parsing).
 
-**Hot reload — validate the *new* config.** A gateway is built *from* config, so
-"ship a new config" is just building the next one and re-running the suite. Flip
-`base_url` and the same request forwards somewhere new — proven inside and out,
-before it ever reaches production.
+**Hot reload — validate the *new* config.** A gateway is built *from* config via a
+factory, so a new config event just rebuilds it and hot-swaps the live one (`main`
+does exactly this). "Ship a new config" → re-run the suite against the rebuilt
+gateway: flip `base_url` and the same request forwards somewhere new — proven
+inside and out, before it reaches production.
 
 ---
 
@@ -141,11 +146,13 @@ before it ever reaches production.
   CI mock — without touching the app.
 - ✅ Transport-level controls: TLS termination, connection pooling, size limits.
 - ✅ Ship config changes with confidence — the scenario suite gates every one.
+- ✅ Record real model calls and replay them deterministically in CI — built into
+  the gateway (a `tensorzero-vcr` header), no separate test harness.
 
-*(Curious how it works? `src/passthrough.rs` is the gateway — `evaluate` (the
-chain) and `serve` (chain + execute); `src/core/transport/forward.rs` relays.
-The HTTP server is just `serve` behind a socket. But you don't need to read them
-to use it — that's the point.)*
+*(Curious how it works? `src/gateway.rs` is the gateway — `evaluate` (the chain)
+and `serve` (chain + execute); `src/server.rs` is the axum server that `main`
+boots (just `serve` behind a socket); `src/core/transport/forward.rs` relays. But
+you don't need to read them to use it — that's the point.)*
 
 ## What's missing — and why Chapter 2 matters
 
