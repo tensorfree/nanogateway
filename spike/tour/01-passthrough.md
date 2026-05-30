@@ -154,6 +154,106 @@ and `serve` (chain + execute); `src/server.rs` is the axum server that `main`
 boots (just `serve` behind a socket); `src/core/transport/forward.rs` relays. But
 you don't need to read them to use it — that's the point.)*
 
+---
+
+## Part 2 — Under the hood: what happens when a request arrives
+
+*Everything above was the **what** — what passthrough gives you and why the
+validation story is unique. This part is the **how**: the one mechanism every
+request flows through, and a map back to the [design docs](../../design/abstractions-v3/README.md)
+where each piece is specified. If you only want to **use** the gateway, stop at
+Part 1. If you want to **extend** it — every later chapter does — read on.*
+
+### The one mechanism: a chain of middlewares
+
+The gateway has exactly one structural invariant: **it is a Pipeline of
+Middlewares.** Each Middleware runs at a named **Stage**, reads typed inputs,
+and produces **Actions**. There are no special-case code paths — auth, routing,
+rate-limiting, translation, the dispatch itself are all just Middlewares at
+Stages. (This is *the* commitment of the architecture; see
+[Behavior → the single invariant](../../design/abstractions-v3/behavior.md#the-single-invariant-the-middleware-chain).)
+
+Here is the Chapter-1 request, traced through that machine:
+
+```
+POST /v1/proxy/anthropic/v1/messages
+  │
+  ▼  Stage::Ingress      resolve the route from the path  → provider mount `anthropic`
+  ▼  (compose the chain) for THIS call → [relay]           (later: [auth, …, relay])
+  ▼  Stage::Dispatch     `relay` resolves the upstream from the mount
+  │                        ├─ mount exists → Action: Forward { api.anthropic.com }   ← terminal
+  │                        └─ no mount     → Action: Reject  { 404 }                 ← terminal
+  ▼  serve               executes the terminal Action against the network
+```
+
+Match the words to the design vocabulary: **Stage**, **Middleware**, **Action**,
+**Pipeline** are exactly the [Behavior](../../design/abstractions-v3/behavior.md)
+concepts; `Forward` / `Reject` / `FetchRecording` are **Reactive Actions** — the
+[Action concept](../../design/abstractions-v3/behavior.md#action), in code at
+`core/runtime/action.rs`. The chain is **composed per call**, not a universal list
+every request walks and short-circuits through — in Chapter 1 it's just `[relay]`;
+once auth lands it grows ([why per-call composition](../../design/abstractions-v3/behavior.md#pipeline-composition-is-per-call-resolved-not-universal)).
+The recorder simply joins it as `[recorder, relay]`: at `Stage::PreDispatch` (before
+Dispatch) it produces a terminal `FetchRecording` on a cassette hit — so `serve`
+never even reaches `relay`, never dials — or annotates "record me" on a miss.
+
+### Why the differentiators aren't features — they're consequences
+
+The two things [Part 1 called out](#-the-differentiator--validate-your-gateway-before-you-ship)
+— validate-before-ship and record/replay — we did **not** build as features. They
+*fall out* of the mechanism, which is why no proxy-shaped gateway has them:
+
+- **`evaluate` is the gateway's decision with no side effects.** A Middleware
+  reads typed inputs and returns Actions; a Reactive Action doesn't touch the
+  world until `serve` executes it. So a test runs the *real* chain and asserts the
+  terminal Action + the path — no server, no network. The whole runtime is shaped
+  as `fn(state) → Action` precisely so this holds ([Behavior, testability](../../design/abstractions-v3/behavior.md#open-questions)).
+  The scenario suite is that call in a loop — it is the production code path, not a
+  simulator.
+- **Record/replay is just a Middleware that can end the chain early.** Because any
+  Middleware may produce a *terminal* Action, the recorder produces `FetchRecording`
+  and the chain stops there — the core has no "replay mode," record/replay is a
+  Layer like any other. That's why **LLM CI testing is a capability of the gateway
+  you ship** (F35 in [FINDINGS](../FINDINGS.md)), not a separate binary bolted
+  alongside it.
+
+**When new differentiators get introduced** follows from this: Chapter 1 ships the
+engine + one Layer (`relay`) + the two capabilities the engine makes *free*. Every
+later chapter adds **Layers** — auth, credentials, rate-limit, routing,
+translation — and each new differentiator (honest cross-model translation, fidelity
+accounting, auto-routing) arrives the same way: a Layer that reads typed inputs and
+produces Actions. The engine never moves.
+
+### Why the engine never moves: the frozen core
+
+That last claim is load-bearing, so it's enforced, not promised. The Pipeline
+runtime and transport live in **`src/core/`** — it knows `Stage` / `Action` /
+`Capability` and **never names** `anthropic` or `recorder`. Adding a plugin is one
+new file that self-registers (`inventory`); the core doesn't change. A guard test
+greps `src/core/` and fails if it ever names a concrete plugin or provider
+([CORE.md](../CORE.md)). This is the structural answer to the **"god crate"** — the
+failure mode where every feature must edit the same core files
+([what's narrow](../../design/abstractions-v3/whats-narrow.md)).
+
+It also maps onto the product's central reframing — [mission control, gateway is
+*one component*](../../design/abstractions-v3/product.md#the-product-is-mission-control-the-gateway-is-one-component).
+**Config is the Control plane's expression; the gateway is the Data plane that
+*reads* it.** A gateway is built *from* config via a factory and hot-swapped on
+change — `main` does exactly this (`src/server.rs`). And because every Action
+carries its [delegation source](../../design/abstractions-v3/behavior.md#action),
+nothing the gateway does is silent — the audit trail is structural, not a log line.
+Chapter 1 only exercises the implicit "relay" delegation; the chain that records it
+is already the real one.
+
+### The map — where each piece is specified
+
+| Piece | Spec | In the spike |
+| --- | --- | --- |
+| The chain (Stage / Middleware / Action / Pipeline) | [behavior.md](../../design/abstractions-v3/behavior.md) | `src/core/runtime/`, [GLOSSARY §H](../GLOSSARY.md) |
+| Mission control · Control/Data plane · delegation source | [product.md](../../design/abstractions-v3/product.md) | `src/config/`, `src/server.rs` |
+| The frozen core / no god-crate | [whats-narrow.md](../../design/abstractions-v3/whats-narrow.md) | [CORE.md](../CORE.md), `tests/core_is_frozen.rs` |
+| Record/replay as a capability of the gateway | F35 in [FINDINGS.md](../FINDINGS.md) | `src/layers/recorder.rs`, `src/cassette.rs` |
+
 ## What's missing — and why Chapter 2 matters
 
 Look again at that first request: your app is sending its **own Anthropic API
