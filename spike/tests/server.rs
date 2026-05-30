@@ -11,9 +11,11 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use spike::config::manager::ConfigSnapshot;
 use spike::core::transport::forward::{Forwarder, RecordingForwarder};
-use spike::domain::names::StatusCode;
+use spike::domain::names::{LayerName, StatusCode};
 use spike::gateway::Gateway;
+use spike::providers::ProviderMounts;
 use spike::server;
 
 /// Boot `server::app` on an ephemeral port with the given forwarder; return the
@@ -28,6 +30,16 @@ async fn boot_with(gateway: server::LiveGateway, forwarder: Arc<dyn Forwarder>) 
 
 fn anthropic_gateway() -> server::LiveGateway {
     Arc::new(ArcSwap::from_pointee(Gateway::with_providers(&["anthropic"])))
+}
+
+/// A gateway whose chain is `recorder` + the implicit forward.
+fn recorder_gateway() -> server::LiveGateway {
+    let cfg = ConfigSnapshot {
+        enable: vec![LayerName::new("recorder"), LayerName::new("relay")],
+        providers: ProviderMounts::defaults(["anthropic"]),
+        ..Default::default()
+    };
+    Arc::new(ArcSwap::from_pointee(Gateway::from_config(&cfg).expect("valid config")))
 }
 
 // ── Level 3 — httprecorder ───────────────────────────────────────────────────
@@ -64,4 +76,38 @@ async fn http_unknown_provider_is_404_and_dials_nothing() {
         .unwrap();
     assert_eq!(resp.status(), 404);
     assert!(recorder.dialed().is_empty(), "a rejected request dials no upstream");
+}
+
+// ── Recorder — record once, replay deterministically, PROVE no re-dial ───────
+//
+// LLM CI testing as a capability of the gateway itself: the SAME request, run
+// twice through the real server. First run records (dials the model); the
+// second replays from the cassette and NEVER dials. Proven by `dialed()`.
+#[tokio::test]
+async fn http_recorder_records_then_replays_without_redial() {
+    use spike::layers::recorder::HEADER_VCR;
+
+    let upstream = Arc::new(RecordingForwarder::returning(StatusCode(200), "model-answer"));
+    let base = boot_with(recorder_gateway(), upstream.clone()).await;
+    let client = reqwest::Client::new();
+    let send = || {
+        client
+            .post(format!("{base}/v1/proxy/anthropic/v1/messages"))
+            .header(HEADER_VCR, "cassette-1")
+            .body("the-same-request-body")
+            .send()
+    };
+
+    // First run: cassette MISS → terminal Forward → dial the model + record.
+    let first = send().await.unwrap();
+    assert_eq!(first.status(), 200);
+    assert_eq!(first.text().await.unwrap(), "model-answer");
+    assert_eq!(upstream.dialed().len(), 1, "record run dials the real model once");
+
+    // Second run (identical request): cassette HIT → terminal FetchRecording →
+    // served from the cassette, the HTTP client is NEVER triggered.
+    let second = send().await.unwrap();
+    assert_eq!(second.status(), 200);
+    assert_eq!(second.text().await.unwrap(), "model-answer");
+    assert_eq!(upstream.dialed().len(), 1, "replay serves the cassette — NO new dial");
 }

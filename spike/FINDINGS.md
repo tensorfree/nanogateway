@@ -437,6 +437,18 @@ bought with a bit of core surface — add them only when load-bearing.
 
 **Where the 401 *does* come from (Chapter 2).** The credential header is a **provider fact** (Anthropic needs `x-api-key`, OpenAI needs `Authorization`). Auth + credentials is a **plugin that injects that provider-specific header into the request based on the caller's identity** — a request-mutating `func(req)→Action`. So the caller authenticates to the *gateway* and never sends the provider key; the plugin supplies it. A gateway-originated `401` exists only once that plugin is in the chain (caller failed gateway auth). Until then: not our business.
 
+## F35 — LLM CI testing is a built-in capability of the gateway itself ⭐ (spike, proven) — record/replay is a raw-bytes chain plugin
+
+**The product.** Today's nanogateway tests LLM behavior with a *separate binary* (a harness alongside the gateway) — awful. Here, record/replay is the `recorder` **plugin in the gateway's own chain**, so **you test LLM apps on the exact binary you ship**: record real calls against the model once, replay them deterministically in CI. No second tool, no parallel stack.
+
+**Mechanism (corrected — RAW bytes, not parsed).** The recorder operates on the **raw response** (stream or unary), wire-format-agnostic — *no* `UnifiedResponse`, no translation. Gated by the request (`tensorzero-vcr: <id>` header — the conditional `on:` activation that tests dynamic chain evaluation). Keyed by `(id, hash(raw request))`:
+- **HIT** → terminal `FetchRecording { key }` (a Shortcut): `serve` returns the cassette bytes and the upstream is **never dialed** — proven by `dialed().is_empty()`.
+- **MISS** → annotate "record under key"; the call `Forward`s for real and `serve` tees the raw response into the cassette.
+
+**Why a chain plugin, not a Forwarder wrapper (corrected earlier mistake):** only a chain Shortcut can express "the request never reached the HTTP client." Wrapping the forwarder can't. So replay = a `FetchRecording` terminal that skips Dispatch; the proof is the dial count (1 on record → still 1 on replay).
+
+**Proven now** (`tests/server.rs`): the SAME request, twice, through the REAL axum server — first dials + records, second replays with no new dial. The cassette backend (`Cassettes`) is the shared store seam (cache / wire / translation reuse it).
+
 ## How to use this file
 
 - When the spike forces a concept to bend, add a finding here *before* fixing the code, so the doc-side change isn't lost.

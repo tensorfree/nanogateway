@@ -6,12 +6,12 @@
 //! See `tour/` for the progressive walkthrough, `ACHIEVEMENTS.md` for the
 //! commitment→code→test map, and `ADDING.md` for how to extend it.
 
+pub mod cassette;
 pub mod config;
 pub mod domain;
 pub mod layers;
 pub mod gateway;
 pub mod core;
-pub mod recorder;
 pub mod providers;
 pub mod samples;
 pub mod scenarios;

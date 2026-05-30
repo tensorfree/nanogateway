@@ -152,6 +152,11 @@ pub enum ReactiveAction {
     /// what a passthrough produces). Carries the resolved `Upstream` (provider +
     /// host + SDK path) to relay to.
     Forward { upstream: Upstream },
+    /// **FetchRecording** — terminate by serving a recorded raw response (the
+    /// recorder's replay Shortcut). The Dispatch Stage is skipped and the
+    /// upstream is NEVER dialed. The executor fetches the bytes from the cassette
+    /// store by this key. Wire-format-agnostic — raw bytes in, raw bytes out.
+    FetchRecording { key: crate::cassette::CassetteKey },
     /// Continue without changing the call.
     Continue,
 }

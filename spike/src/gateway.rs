@@ -14,6 +14,9 @@
 //! Chapter 1 runs the chain with a single plugin (`relay`). Later chapters add
 //! plugins to the *same* chain — the engine never changes.
 
+use std::sync::Arc;
+
+use crate::cassette::{CassetteKey, Cassettes, CassettesHandle, MemoryCassettes, Recording};
 use crate::config::manager::ConfigSnapshot;
 use crate::core::runtime::action::{ActionKind, ReactiveAction};
 use crate::core::runtime::composer::Composer;
@@ -22,10 +25,14 @@ use crate::core::runtime::executor::{Executor, RecordingExecutor};
 use crate::core::runtime::pipeline::Pipeline;
 use crate::core::runtime::services::Services;
 use crate::core::transport::forward::{BodyStream, Forwarder, Response};
-use crate::domain::names::{CallId, LayerName, MiddlewareName, Reason, StatusCode};
+use crate::domain::names::{AnnotationKey, CallId, LayerName, MiddlewareName, Reason, StatusCode};
 use crate::domain::request::Request;
 use crate::layers::LayerDeps;
 use crate::providers::{ProviderMounts, ProviderResolver};
+
+/// Annotation the `recorder` plugin leaves on a cassette MISS — "record the
+/// response under this key." `serve` performs the write after the forward.
+const RECORD_KEY_ANNOTATION: &str = "recorder.record-key";
 
 /// The outcome of evaluating the chain: the terminal Action, the resolved plugin
 /// chain (the path), and the **final request** — the same request the chain ran
@@ -37,12 +44,19 @@ pub struct Decision {
     /// that fired, in order, ending at the terminal Action.
     pub chain: Vec<MiddlewareName>,
     pub request: Request,
+    /// Set by the `recorder` plugin on a cassette miss: record the forwarded
+    /// response under this key. `serve` performs the write.
+    pub record_key: Option<CassetteKey>,
 }
 
-/// The gateway: a `Composer` plus the provider resolution the chain reads. Built
-/// from config; rebuilt from a new config on hot reload.
+/// The gateway: a `Composer` plus the shared infra the chain reads. Built from
+/// config; rebuilt from a new config on hot reload.
 pub struct Gateway {
     composer: Composer,
+    /// The cassette store the recorder reads/writes (shared with the chain via
+    /// the typed `Services` registry). `serve` writes a recording on a Forward
+    /// and serves one on a `FetchRecording`.
+    cassettes: Arc<dyn Cassettes>,
 }
 
 impl Gateway {
@@ -68,8 +82,11 @@ impl Gateway {
     /// chain is just `relay` (a NoOp passthrough — the Chapter-1 one-liner).
     pub fn from_config(cfg: &ConfigSnapshot) -> anyhow::Result<Self> {
         let resolver = ProviderResolver::from_mounts(&cfg.providers)?;
+        let cassettes: Arc<dyn Cassettes> = Arc::new(MemoryCassettes::default());
+
         let mut services = Services::new();
-        services.insert(std::sync::Arc::new(resolver));
+        services.insert(Arc::new(resolver));
+        services.insert(Arc::new(CassettesHandle(cassettes.clone()))); // recorder reads it
 
         let deps = LayerDeps { services, plugins: cfg.plugins.clone() };
 
@@ -80,7 +97,7 @@ impl Gateway {
             cfg.clone()
         };
         let composer = Composer::build(&snapshot, &deps)?;
-        Ok(Self { composer })
+        Ok(Self { composer, cassettes })
     }
 
     /// Evaluate the plugin chain for a request → the terminal Action + the
@@ -99,6 +116,7 @@ impl Gateway {
                 },
                 chain: Vec::new(),
                 request: req,
+                record_key: None,
             };
         }
 
@@ -118,6 +136,7 @@ impl Gateway {
                 },
                 chain: Vec::new(),
                 request: ctx.request.take().expect("request was set"),
+                record_key: None,
             };
         }
 
@@ -150,10 +169,18 @@ impl Gateway {
                 reason: Reason::new("chain produced no terminal action"),
             });
 
+        // Did the recorder mark this for recording (cassette miss)? It left the
+        // key as an annotation; `serve` writes the response under it.
+        let record_key = ctx
+            .annotations
+            .get(&AnnotationKey::new(RECORD_KEY_ANNOTATION))
+            .and_then(|v| v.as_str())
+            .map(CassetteKey::from_raw);
+
         // Take the (possibly-mutated) request back out of the context — `serve`
         // forwards exactly this.
         let request = ctx.request.take().expect("request was set");
-        Decision { action, chain, request }
+        Decision { action, chain, request, record_key }
     }
 
     /// Evaluate, then EXECUTE the terminal Action — what the HTTP server does.
@@ -162,13 +189,35 @@ impl Gateway {
     pub async fn serve(&self, req: Request, forwarder: &dyn Forwarder) -> Response {
         let decision = self.evaluate(req).await;
         match decision.action {
-            ReactiveAction::Forward { upstream } => forwarder.forward(&decision.request, &upstream).await,
+            // Replay (recorder Shortcut): serve the recorded bytes — the upstream
+            // is NEVER dialed. A miss is a loud 404 (never silently hit upstream).
+            ReactiveAction::FetchRecording { key } => match self.cassettes.get(&key).await {
+                Some(rec) => Response::unary(rec.status, rec.body),
+                None => Response {
+                    status: StatusCode(404),
+                    body: BodyStream::text(format!("no recording for {}", key.as_str())),
+                },
+            },
+            // Forward: dial the upstream. If the recorder marked this for
+            // recording, tee the raw response into the cassette under its key.
+            ReactiveAction::Forward { upstream } => {
+                let response = forwarder.forward(&decision.request, &upstream).await;
+                match decision.record_key {
+                    Some(key) => {
+                        let status = response.status;
+                        let body = response.body.collect().await; // record buffers
+                        self.cassettes.put(key, Recording { status, body: body.clone() }).await;
+                        Response::unary(status, body)
+                    }
+                    None => response,
+                }
+            }
             ReactiveAction::Reject { status, reason } => {
                 Response { status, body: BodyStream::text(reason.as_str()) }
             }
             other => Response {
                 status: StatusCode(500),
-                body: BodyStream::text(format!("chapter 1 produces only Forward/Reject, got {other:?}")),
+                body: BodyStream::text(format!("unexpected terminal action: {other:?}")),
             },
         }
     }
@@ -178,6 +227,9 @@ impl Gateway {
 fn is_terminal(action: &ReactiveAction) -> bool {
     matches!(
         action,
-        ReactiveAction::Forward { .. } | ReactiveAction::Reject { .. } | ReactiveAction::Fulfill { .. }
+        ReactiveAction::Forward { .. }
+            | ReactiveAction::Reject { .. }
+            | ReactiveAction::Fulfill { .. }
+            | ReactiveAction::FetchRecording { .. }
     )
 }

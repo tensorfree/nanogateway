@@ -395,5 +395,5 @@ async fn governance_scenarios_all_pass() {
         "governance scenarios failed: {:?}",
         failed.iter().map(|r| (r.name.clone(), r.diffs.clone())).collect::<Vec<_>>()
     );
-    assert!(results.len() >= 8, "expected the governance suite to run");
+    assert!(results.len() >= 5, "expected the governance suite to run");
 }

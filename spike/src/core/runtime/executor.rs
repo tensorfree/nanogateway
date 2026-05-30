@@ -95,6 +95,9 @@ impl Executor for LiveExecutor {
                     // relay through the executor is a later chapter.
                     ExecOutcome::Continue
                 }
+                // Terminal like Fulfill: the recording is fetched by `serve`;
+                // the chain skips dispatch (the upstream is never dialed).
+                ReactiveAction::FetchRecording { .. } => ExecOutcome::Continue,
                 ReactiveAction::Continue => ExecOutcome::Continue,
             },
             ActionKind::Imperative(imp) => {
@@ -176,6 +179,9 @@ impl Executor for RecordingExecutor {
                     // relay through the executor is a later chapter.
                     ExecOutcome::Continue
                 }
+                // Terminal like Fulfill: the recording is fetched by `serve`;
+                // the chain skips dispatch (the upstream is never dialed).
+                ReactiveAction::FetchRecording { .. } => ExecOutcome::Continue,
                 ReactiveAction::Continue => ExecOutcome::Continue,
             },
         }
