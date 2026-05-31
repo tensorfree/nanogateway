@@ -265,15 +265,17 @@ is already the real one.
 | The frozen core / no god-crate | [whats-narrow.md](../../design/abstractions-v3/whats-narrow.md) | [CORE.md](../CORE.md), `tests/core_is_frozen.rs` |
 | Record/replay as a capability of the gateway | F35 in [FINDINGS.md](../FINDINGS.md) | `src/layers/recorder.rs`, `src/cassette.rs` |
 
-## What's missing — and why Chapter 2 matters
+## The floor is solid — now we build
 
-Look again at that first request: your app is sending its **own Anthropic API
-key** straight through the gateway. That's fine for one developer; it does not
-scale and it is not safe. You don't want every caller holding the provider's
-key, and you want to know *who* is calling before you forward anything.
+That's the whole foundation: a clean relay, a frozen engine, a decision you can
+assert before you ship, and record/replay built in. Everything from here is
+**additive** — each capability is one more plugin on the *same* chain, and the
+engine never moves. We're not patching gaps; we're stacking features on a base
+that holds.
 
-So the next thing the gateway must do is **stop sharing the token**: authenticate
-the **caller** (who is this?) and hold the **upstream credential** itself, so the
-caller never sends the provider key at all.
+First up: the gateway still forwards your app's **own provider key**, and it
+doesn't yet know *who* is calling. So the first plugin we add is **auth** — name
+who may call, and (next) let the gateway hold the upstream credential itself so
+the caller never sends the provider key at all.
 
-That's **Chapter 2 — auth & credentials.**
+That's **[Chapter 2 — Auth](02-auth.md).**
