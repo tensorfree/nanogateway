@@ -176,6 +176,38 @@ async fn level_3_end_to_end_over_http() {
     assert_eq!(upstream.dialed().len(), before + 1, "replay serves the cassette — NO new dial");
 }
 
+// ── Record/replay is faithful for STREAMS, not just unary ────────────────────
+
+/// An SSE-shaped (multi-chunk) upstream, recorded then replayed: the replay
+/// re-streams the SAME chunks — record/replay preserves event boundaries, not
+/// just the flattened bytes — and never re-dials.
+#[tokio::test]
+async fn recorder_replays_a_stream_chunk_for_chunk() {
+    use spike::domain::request::{Body, Method, Request};
+
+    let upstream = Arc::new(RecordingForwarder::returning_stream(
+        StatusCode(200),
+        &["data: one\n\n", "data: two\n\n", "data: [DONE]\n\n"],
+    ));
+    let gw = Gateway::from_config(&recorder_snapshot(&["anthropic"])).unwrap();
+    let req = || Request {
+        method: Method::Post,
+        path: RoutePath::new(MESSAGES),
+        headers: [(HEADER_VCR, "sse-1")].into_iter().collect(),
+        body: Body::text("same-streaming-request"),
+    };
+
+    // Record: dial once, capture the 3 chunks.
+    let recorded = gw.serve(req(), &*upstream).await.body.collect_chunks().await;
+    assert_eq!(recorded.len(), 3, "the stream was captured as 3 events");
+    assert_eq!(upstream.dialed().len(), 1);
+
+    // Replay: same 3 chunks, no new dial.
+    let replayed = gw.serve(req(), &*upstream).await.body.collect_chunks().await;
+    assert_eq!(replayed, recorded, "replay re-streams the exact events");
+    assert_eq!(upstream.dialed().len(), 1, "replay served the cassette — NO re-dial");
+}
+
 // ── Bonus — hot reload preserves plugin STATE ────────────────────────────────
 
 /// The point of *Layer-granular* reload: a config change re-composes the chain

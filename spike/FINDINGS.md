@@ -451,7 +451,7 @@ bought with a bit of core surface — add them only when load-bearing.
 
 **Proven now** (`tests/chapter_1.rs`): the SAME request, twice, through the REAL axum server — first dials + records, second replays with no new dial. The cassette backend (`Cassettes`) is the shared store seam (cache / wire / translation reuse it).
 
-**Honest scope (audit, 2026-05): UNARY only today.** The store collects the response to `Vec<u8>` and replays it via `Response::unary` — a *single* chunk. So a recorded SSE stream replays as one blob, not re-chunked as deltas, and only unary is exercised by tests. The mechanism is wire-format-agnostic (bytes), but **faithful chunk-by-chunk SSE record/replay is a gap** — claim narrowed in the chapter accordingly. Also: the core action's key is now an **opaque `String`** (see F40), not `CassetteKey`.
+**Faithful for streams too (2026-05, closed).** `Recording.body` is now `Vec<Vec<u8>>` — the response captured **preserving chunk boundaries** (`BodyStream::collect_chunks`), and replay re-streams the same events (`BodyStream::from_chunks`), not one flattened blob. Proven by `recorder_replays_a_stream_chunk_for_chunk` (a 3-event SSE upstream → record → replay yields the same 3 chunks, no re-dial). Unary is just the one-chunk case. (Recording still buffers to capture; true zero-buffer streaming tee is a separate perf concern.) The core action's key is an **opaque `String`** (F40), not `CassetteKey`.
 
 ## F36 — auth is a CEL function `request → Identity`; one rule = one middleware = a dynamic chain 🟢 (spike)
 

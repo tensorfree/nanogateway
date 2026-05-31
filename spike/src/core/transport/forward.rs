@@ -48,13 +48,29 @@ impl BodyStream {
         Self::once(s.as_ref().as_bytes().to_vec())
     }
 
+    /// Replay a recorded body **chunk for chunk** — each `Vec<u8>` is one SSE
+    /// event (or the single chunk of a unary body). The dual of [`collect_chunks`].
+    pub fn from_chunks(chunks: Vec<Vec<u8>>) -> Self {
+        Self::from_stream(futures::stream::iter(chunks))
+    }
+
     /// Drain the stream into bytes — what a *consumer* does when it needs the
-    /// whole body (a test assertion, the recorder). Production streaming never
-    /// calls this.
+    /// whole body (a test assertion). Production streaming never calls this.
     pub async fn collect(mut self) -> Vec<u8> {
         let mut out = Vec::new();
         while let Some(chunk) = self.inner.next().await {
             out.extend_from_slice(&chunk);
+        }
+        out
+    }
+
+    /// Drain the stream **preserving chunk boundaries** — what the recorder does to
+    /// capture a response faithfully, so replay re-streams the same events (not one
+    /// flattened blob). The dual of [`from_chunks`].
+    pub async fn collect_chunks(mut self) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        while let Some(chunk) = self.inner.next().await {
+            out.push(chunk);
         }
         out
     }
@@ -93,16 +109,26 @@ pub trait Forwarder: Send + Sync {
 /// it can hand out a fresh stream each call.)
 pub struct RecordingForwarder {
     status: StatusCode,
-    body: Vec<u8>,
+    chunks: Vec<Vec<u8>>,
     dialed: Mutex<Vec<Upstream>>,
 }
 
 impl RecordingForwarder {
-    /// A recorder whose fake upstream always returns this status + body.
+    /// A fake upstream that always returns this status + a unary body.
     pub fn returning(status: StatusCode, body: impl AsRef<str>) -> Self {
         Self {
             status,
-            body: body.as_ref().as_bytes().to_vec(),
+            chunks: vec![body.as_ref().as_bytes().to_vec()],
+            dialed: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A fake upstream that returns a multi-chunk (SSE-shaped) stream — one chunk
+    /// per element — to exercise streaming relay + faithful record/replay.
+    pub fn returning_stream(status: StatusCode, chunks: &[&str]) -> Self {
+        Self {
+            status,
+            chunks: chunks.iter().map(|c| c.as_bytes().to_vec()).collect(),
             dialed: Mutex::new(Vec::new()),
         }
     }
@@ -118,7 +144,7 @@ impl RecordingForwarder {
 impl Forwarder for RecordingForwarder {
     async fn forward(&self, _req: &Request, upstream: &Upstream) -> Response {
         self.dialed.lock().unwrap().push(upstream.clone());
-        Response::unary(self.status, self.body.clone())
+        Response { status: self.status, body: BodyStream::from_chunks(self.chunks.clone()) }
     }
 }
 

@@ -14,12 +14,14 @@ use tokio::sync::RwLock;
 use crate::domain::names::StatusCode;
 use crate::domain::request::Request;
 
-/// One recorded response: the status + the raw body bytes (a unary body, or an
-/// SSE stream collected into bytes — the recorder is wire-format-agnostic).
+/// One recorded response: the status + the raw body as an ordered list of
+/// **chunks** — one chunk for a unary body, one per event for an SSE stream. We
+/// keep the chunk boundaries so replay re-streams the response exactly as it came
+/// back (not flattened into a single blob). Wire-format-agnostic — raw bytes only.
 #[derive(Clone)]
 pub struct Recording {
     pub status: StatusCode,
-    pub body: Vec<u8>,
+    pub body: Vec<Vec<u8>>,
 }
 
 /// The cassette key: the caller's cassette id (from the request header) plus a

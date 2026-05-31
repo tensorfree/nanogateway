@@ -196,7 +196,7 @@ of recurring pain. Here record/replay is *just another plugin on the same chain*
 so it ships as a **product feature of the gateway you already run**: record once
 against the model, replay deterministically in CI, on the same binary your traffic
 flows through — no second stack, no separate harness (raw bytes, no parsing —
-unary today; faithful chunk-by-chunk SSE replay is a tracked gap). The plugin model is what turns an internal testing hack into something
+unary *or* SSE, replayed chunk-for-chunk). The plugin model is what turns an internal testing hack into something
 you can hand to customers.
 
 **Hot reload — validate the *new* config.** A config change re-composes the chain

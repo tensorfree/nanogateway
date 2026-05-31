@@ -74,8 +74,8 @@ impl Effector for CassetteEffector {
         let ReactiveAction::FetchRecording { key } = action else { return None };
         let key = CassetteKey::from_raw(key.as_str());
         Some(match self.store.get(&key).await {
-            // Replay: the recorded bytes, never dialing the upstream.
-            Some(rec) => Response::unary(rec.status, rec.body),
+            // Replay: the recorded chunks, re-streamed exactly — never dialing.
+            Some(rec) => Response { status: rec.status, body: BodyStream::from_chunks(rec.body) },
             // A miss on replay is loud — never a silent upstream hit.
             None => Response {
                 status: StatusCode(404),
@@ -92,10 +92,12 @@ impl Effector for CassetteEffector {
         else {
             return response;
         };
+        // Capture the response preserving chunk boundaries, store it, and re-stream
+        // the same chunks back to the caller (a unary body is just one chunk).
         let status = response.status;
-        let body = response.body.collect().await; // recording buffers the stream
-        self.store.put(CassetteKey::from_raw(key), Recording { status, body: body.clone() }).await;
-        Response::unary(status, body)
+        let chunks = response.body.collect_chunks().await;
+        self.store.put(CassetteKey::from_raw(key), Recording { status, body: chunks.clone() }).await;
+        Response { status, body: BodyStream::from_chunks(chunks) }
     }
 }
 
