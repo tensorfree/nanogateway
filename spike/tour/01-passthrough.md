@@ -120,31 +120,39 @@ scenarios:
 You test at **the level you need** — and it's the *same* code underneath, so the
 levels stack: a pass low down means something higher up.
 
-**1 · No server — `evaluate`.** The most precise level — because it hands back the
-full **decision trace**: every stage's **Action**, in order, not just *which*
-middleware ran but *what each one decided*. In Chapter 1 the trace is short
-(`relay → Forward{…}`), so the payoff is small here — but it's the shape that
-matters. Once later chapters land, the same call reads:
+**1 · No server — `evaluate`.** The most precise level — it hands back the full
+**decision trace**: every stage's **Action**, in order, not just *which* middleware
+ran but *what each one decided*. In Chapter 1 the chain is two steps — it begins by
+**resolving** the target and ends by **forwarding** it:
 
 ```
-auth        → Identity{ alice, roles:[user] }    // who is calling
-credential  → RewriteCall{ + upstream key }      // (Ch3) inject the provider key
-relay       → Forward{ api.anthropic.com }       // terminal
+resolve → Resolve{ provider: anthropic }   // ingress: what is this call for?
+relay   → Forward { api.anthropic.com }     // dispatch: the terminal Action
 ```
 
-You assert the Action at **any** stage — that a bad key produced `Reject(401)` at
-`auth`, that `credential` actually injected the key, that `relay` forwarded — no
-client, no socket, no network. This is where **config + scenario validation** is
-sharpest: you see exactly what each stage decided. (`decision.chain` is the
-name-only projection — `[auth, credential, relay]` — for when you only care which
-ran; `decision.steps` is the full trace.) It's also the gateway's per-request
-work, so it's what the overhead bench measures.
+Here's the split that matters. **A client** only cares about the last line —
+*did it forward, or reject?* — and asserts that. **We** assert the *whole trace*:
+that the chain began by resolving the right provider, that nothing slipped in
+between, that it ended in `Forward`. A far deeper test than a client needs — and
+it's the same `evaluate`, no server, no network. (It's also the gateway's
+per-request work, so it's what the overhead bench measures.)
 
 ```rust
 let d = gw.evaluate(request).await;
-// d.steps  == [ auth → Identity{alice}, relay → Forward{…} ]   ← the per-stage Actions
-// d.chain  == [ auth, relay ]                                  ← names only (a projection)
-// d.action == Forward{…}                                       ← the terminal Action
+// d.steps  == [ resolve → Resolve{anthropic}, relay → Forward{…} ]  ← the full chain (WE assert)
+// d.action == Forward{…}                                            ← the terminal (clients assert)
+// d.chain  == [ resolve, relay ]                                    ← just the middleware names
+```
+
+In the scenario suite (YAML), that's the same split — `forward:` is the client's
+check, `actions:` is ours:
+
+```yaml
+expect:
+  forward: { host: api.anthropic.com, path: /v1/messages }    # what a CLIENT asserts
+  actions:                                                     # what WE assert — the full chain
+    - resolve: { provider: anthropic }
+    - forward: { host: api.anthropic.com, path: /v1/messages }
 ```
 
 **2 · Real HTTP server, mocked execution.** Boot the actual axum server and drive
@@ -243,25 +251,29 @@ and **the gateway evaluates that DAG against each request** — resolving *which
 Middlewares it needs into a concrete path and the Action sequence they produce,
 then runs them. The chain is *constructed per request*, not a fixed filter list
 every call walks and short-circuits through. In Chapter 1 the only input that
-shapes it is the **path** — it resolves the provider, which selects the
-composition (`[relay]`). So every request is two steps: **compose, then run.**
+shapes it is the **path**, so the composition is `[resolve, relay]`. So every
+request is two steps: **compose, then run.**
 
 ```
 POST /v1/proxy/anthropic/v1/messages
   │
-  ▼  Stage::Ingress   resolve the route from the path        → provider mount `anthropic`
-  ▼  COMPOSE          which middlewares does THIS request need?  → [relay]   (later: [auth, …, relay])
-  ▼  RUN · Dispatch   `relay` resolves the upstream from the mount
-  │                     ├─ mount exists → Action: Forward { api.anthropic.com }   ← terminal
-  │                     └─ no mount     → Action: Reject  { 404 }                 ← terminal
+  ▼  COMPOSE              which middlewares does THIS request need?  → [resolve, relay]   (later: [resolve, auth, …, relay])
+  │
+  ▼  RUN · Ingress    `resolve` → Action: Resolve { provider: anthropic, model: None }  (ctx.upstream set)
+  ▼  RUN · Dispatch   `relay`   reads ctx.upstream →
+  │                     ├─ resolved → Action: Forward { api.anthropic.com }   ← terminal
+  │                     └─ none     → Action: Reject  { 404 }                 ← terminal
   ▼  serve            executes the terminal Action against the network
 ```
 
 Match the words to the design vocabulary: **Stage**, **Middleware**, **Action**,
 **Pipeline** are the [Behavior](../../design/abstractions-v3/behavior.md) concepts;
-`Forward` / `Reject` / `FetchRecording` are **Actions** (`core/runtime/action.rs`).
+`Resolve` / `Forward` / `Reject` / `FetchRecording` are **Actions**
+(`core/runtime/action.rs`). Resolution lives in ONE place: `resolve` (Ingress)
+decides *where*, `relay` (Dispatch) only dials — a DAG-enforced dependency
+(`relay` requires the `upstream-resolved` Capability `resolve` provides).
 The composition is [resolved per call](../../design/abstractions-v3/behavior.md#pipeline-composition-is-per-call-resolved-not-universal),
-not universal — the recorder, for one, joins as `[recorder, relay]` and at
+not universal — the recorder, for one, joins as `[resolve, recorder, relay]` and at
 `Stage::PreDispatch` produces a terminal `FetchRecording` on a cassette hit, so
 `serve` never reaches `relay` and never dials.
 

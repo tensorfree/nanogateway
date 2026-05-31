@@ -111,7 +111,7 @@ the same way: hand the gateway a request, check the **terminal Action** *and* th
     headers: { x-admin-token: root }
   expect:
     forward: { host: api.anthropic.com, path: /v1/messages }
-    chain: ["auth:admin", "relay"]      # api-key declined silently; admin authenticated
+    chain: ["resolve", "auth:admin", "relay"]   # api-key declined silently; admin authenticated
 ```
 
 `tests/chapter_2.rs` builds the gateway from each `.toml` and runs its `.yaml` in
@@ -166,7 +166,10 @@ that fired, in order." So the chain is *data that depends on the request and the
 mode* — [per-call composition](../../design/abstractions-v3/behavior.md#pipeline-composition-is-per-call-resolved-not-universal),
 not a fixed list every call walks:
 
-| Config | Request | Resolved chain |
+Every chain begins with the ingress `resolve` (omitted below to keep the focus on
+auth) and, on success, ends with `relay`:
+
+| Config | Request | Resolved chain (after `resolve`) |
 | --- | --- | --- |
 | 1 rule | good key | `[auth:api-key, relay]` |
 | 1 rule | no key | `[auth-gate]` → **401** |
