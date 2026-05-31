@@ -17,6 +17,7 @@ use axum::routing::any;
 use axum::Router;
 use futures::StreamExt;
 
+use crate::cassette::{Cassettes, MemoryCassettes};
 use crate::config::manager::ConfigManager;
 use crate::core::transport::forward::{Forwarder, HttpForwarder, Response};
 use crate::domain::names::RoutePath;
@@ -72,15 +73,26 @@ impl GatewayServer {
             .recv()
             .await
             .ok_or_else(|| anyhow::anyhow!("config manager produced no config"))?;
-        let gateway: LiveGateway = Arc::new(ArcSwap::from_pointee(Gateway::from_config(&first)?));
+
+        // Persistent, stateful services that OUTLIVE any single generation —
+        // created once here and threaded into every reload, so plugin state (the
+        // recorder's cassette store) survives a hot-swap. Re-composition rebuilds
+        // the chain; it does NOT wipe this (FINDING F39).
+        let cassettes: Arc<dyn Cassettes> = Arc::new(MemoryCassettes::default());
+        let gateway: LiveGateway =
+            Arc::new(ArcSwap::from_pointee(Gateway::from_config_sharing(&first, cassettes.clone())?));
 
         let live = gateway.clone();
+        let persistent = cassettes.clone();
         tokio::spawn(async move {
             while let Some(snapshot) = events.recv().await {
-                match Gateway::from_config(&snapshot) {
+                // A reload re-resolves the Capability DAG into a new generation,
+                // sharing the persistent store. A bad config fails the swap — the
+                // previous generation stays live (no half-loaded state).
+                match Gateway::from_config_sharing(&snapshot, persistent.clone()) {
                     Ok(g) => {
                         live.store(Arc::new(g));
-                        println!("config reloaded — gateway hot-swapped");
+                        println!("config reloaded — gateway hot-swapped (plugin state preserved)");
                     }
                     Err(e) => eprintln!("config REJECTED (previous gateway stays live): {e}"),
                 }

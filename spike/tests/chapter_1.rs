@@ -20,6 +20,7 @@ mod common;
 use std::sync::Arc;
 
 use common::{boot, live};
+use spike::cassette::{Cassettes, MemoryCassettes};
 use spike::config::manager::ConfigSnapshot;
 use spike::core::runtime::action::{ActionKind, ReactiveAction};
 use spike::core::transport::forward::RecordingForwarder;
@@ -38,13 +39,16 @@ fn post(path: &str) -> Request {
     Request { method: Method::Post, path: RoutePath::new(path), headers: Default::default(), body: Body::default() }
 }
 
-fn recorder_config() -> Gateway {
-    Gateway::from_config(&ConfigSnapshot {
+fn recorder_snapshot(providers: &[&str]) -> ConfigSnapshot {
+    ConfigSnapshot {
         enable: vec![LayerName::new("recorder"), LayerName::new("relay")],
-        providers: ProviderMounts::defaults(["anthropic"]),
+        providers: ProviderMounts::defaults(providers.iter().copied()),
         ..Default::default()
-    })
-    .expect("recorder config builds")
+    }
+}
+
+fn recorder_config() -> Gateway {
+    Gateway::from_config(&recorder_snapshot(&["anthropic"])).expect("recorder config builds")
 }
 
 // ── Level 1 — the decision ───────────────────────────────────────────────────
@@ -168,4 +172,45 @@ async fn level_3_end_to_end_over_http() {
     assert_eq!(replayed.status(), 200);
     assert_eq!(replayed.text().await.unwrap(), "upstream-says-hi");
     assert_eq!(upstream.dialed().len(), before + 1, "replay serves the cassette — NO new dial");
+}
+
+// ── Bonus — hot reload preserves plugin STATE ────────────────────────────────
+
+/// The point of *Layer-granular* reload: a config change re-composes the chain
+/// but must NOT wipe plugin state. The recorder's cassette store is a shared,
+/// persistent service; `from_config_sharing` threads the SAME store through every
+/// generation, so a recording made before the swap is still replayable after it.
+/// (A wholesale rebuild would lose the recording — exactly the model we reject.)
+#[tokio::test]
+async fn hot_reload_preserves_plugin_state() {
+    let store: Arc<dyn Cassettes> = Arc::new(MemoryCassettes::default());
+    let upstream = Arc::new(RecordingForwarder::returning(StatusCode(200), "model-answer"));
+
+    // Generation 1: recorder + relay, sharing the persistent store.
+    let gen1 = Gateway::from_config_sharing(&recorder_snapshot(&["anthropic"]), store.clone()).unwrap();
+    let gateway = live(gen1);
+    let base = boot(gateway.clone(), upstream.clone()).await;
+    let client = reqwest::Client::new();
+    let send = || {
+        client
+            .post(format!("{base}{MESSAGES}"))
+            .header(HEADER_VCR, "cassette-1")
+            .body("the-same-request-body")
+            .send()
+    };
+
+    // Record under generation 1 — dials the model once.
+    assert_eq!(send().await.unwrap().status(), 200);
+    assert_eq!(upstream.dialed().len(), 1, "record dials once");
+
+    // HOT RELOAD to a DIFFERENT config (now mounting openai too) that SHARES the
+    // same store. The composition changes; the recorder's state does not.
+    let gen2 =
+        Gateway::from_config_sharing(&recorder_snapshot(&["anthropic", "openai"]), store.clone()).unwrap();
+    gateway.store(Arc::new(gen2));
+
+    // Same request after the reload → still a cassette HIT → NO new dial. The
+    // recording survived the swap: plugin state is preserved across re-composition.
+    assert_eq!(send().await.unwrap().status(), 200);
+    assert_eq!(upstream.dialed().len(), 1, "after reload: replay still hits — plugin state survived");
 }
