@@ -475,7 +475,7 @@ bought with a bit of core surface — add them only when load-bearing.
 - **Model** — *request-side* enrichment. Each Provider owns a wire-format parser (`wire/anthropic.rs::parse_request` → `UnifiedCall { model, … }`); an `Enrichment` Middleware materializes it so routing / governance / pricing can read the requested model. Runs before dispatch.
 - **Usage** — *response-side* enrichment, necessarily later: token counts live in the **output**, so `extract-usage` is an `Enrichment` Middleware at `Stage::ResponseStream`, reading the reply as it streams back.
 
-The ladder is provider (path) → model (request body) → usage (response body). Chapter 1 only takes the first rung; the rest are plugins added when there's a reason to read. Keeps the byte-blind relay honest and defers `UnifiedCall` to the translation/targets chapter.
+The ladder is provider (path) → model (request body) → usage (response body). **Update (2026-05):** rungs 1+2 are now done in `resolve` — it extracts BOTH provider and model (the shared top-level `model` field) into `Resolve{provider, model}` + `ctx`, a *read* not a translation (the relay still forwards the body untouched). "Byte-blind" = **no translation layer** (no `UnifiedCall`, no format conversion), not "no reading." Rung 3 (usage) is response-side and lands with the response chapter; full cross-format/cross-model translation is the targets chapter.
 
 ## F39 — hot reload must be Layer-granular (plugins keep state); the spike currently whole-rebuilds 🟡
 

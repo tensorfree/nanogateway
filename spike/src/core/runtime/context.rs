@@ -115,6 +115,11 @@ pub struct ActionContext {
     /// set by the ingress `resolve` plugin and consumed by `relay` at Dispatch.
     /// Keeps resolution in ONE place: `resolve` decides *where*, `relay` just dials.
     pub upstream: Option<crate::domain::targets::Upstream>,
+    /// The requested model, **extracted** (not translated) from the request body by
+    /// `resolve` — a cheap read of the field the LLM wire formats share. `None` when
+    /// the body carries none. Downstream plugins (auth/policy, later routing/pricing)
+    /// read it; the relay still forwards the body untouched.
+    pub model: Option<crate::domain::targets::ModelId>,
     pub task: Option<Task>,
     pub session: Option<Session>,
     pub unified_call: Option<UnifiedCall>,

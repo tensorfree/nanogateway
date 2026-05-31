@@ -24,3 +24,16 @@ scenarios:
       actions:                                                     # what WE assert — the full chain
         - resolve: { provider: anthropic }                         #   ingress: what is this call for
         - forward: { host: api.anthropic.com, path: /v1/messages } #   dispatch: the terminal Action
+
+  - name: a real LLM body → resolve EXTRACTS the model (a read, not a translation)
+    # The relay still forwards the body byte-for-byte; resolve only *reads* the
+    # model out of it, so the chain carries it (auth/routing/pricing use it later).
+    request:
+      method: POST
+      path: /v1/proxy/anthropic/v1/messages
+      body: '{"model":"claude-haiku-4-5","messages":[]}'
+    expect:
+      forward: { host: api.anthropic.com, path: /v1/messages }
+      actions:
+        - resolve: { provider: anthropic, model: claude-haiku-4-5 }   # model now resolved
+        - forward: { host: api.anthropic.com, path: /v1/messages }

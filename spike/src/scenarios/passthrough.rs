@@ -9,7 +9,7 @@
 use serde::Deserialize;
 
 use crate::domain::names::{Hostname, MiddlewareName, RoutePath, StatusCode};
-use crate::domain::request::{Headers, Method, Request};
+use crate::domain::request::{Body, Headers, Method, Request};
 use crate::domain::targets::Upstream;
 use crate::core::transport::forward::{RecordingForwarder, Response};
 use crate::gateway::Gateway;
@@ -33,11 +33,20 @@ struct ReqSpec {
     path: RoutePath,
     #[serde(default)]
     headers: Headers,
+    /// Raw request body (e.g. an LLM JSON call) — so a scenario can exercise model
+    /// extraction. Default: empty (the route/credential checks need no body).
+    #[serde(default)]
+    body: String,
 }
 
 impl ReqSpec {
     fn build(&self) -> Request {
-        Request { method: self.method, path: self.path.clone(), headers: self.headers.clone(), body: Default::default() }
+        Request {
+            method: self.method,
+            path: self.path.clone(),
+            headers: self.headers.clone(),
+            body: Body::text(&self.body),
+        }
     }
 }
 
