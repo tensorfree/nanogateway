@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use crate::cassette::{CassetteKey, Cassettes, CassettesHandle, MemoryCassettes, Recording};
 use crate::config::manager::ConfigSnapshot;
-use crate::core::runtime::action::{ActionKind, ReactiveAction};
+use crate::core::runtime::action::{Action, ActionKind, ReactiveAction};
 use crate::core::runtime::composer::Composer;
 use crate::core::runtime::context::ActionContext;
 use crate::core::runtime::executor::{Executor, RecordingExecutor};
@@ -40,9 +40,19 @@ const RECORD_KEY_ANNOTATION: &str = "recorder.record-key";
 /// forwards *this* request; the request is moved through, never cloned.
 pub struct Decision {
     pub action: ReactiveAction,
-    /// The request's evaluated path through the plugin DAG — the middlewares
-    /// that fired, in order, ending at the terminal Action.
+    /// The request's evaluated path through the plugin DAG — the middleware
+    /// *names* that fired, in order, ending at the terminal Action. A projection
+    /// of [`Decision::steps`] (the names, de-duplicated). Cheap to assert when you
+    /// only care *which* middlewares ran.
     pub chain: Vec<MiddlewareName>,
+    /// The full **decision trace**: every Action the chain produced, in order,
+    /// each tagged with the middleware that produced it (`Action::middleware`).
+    /// This is the most precise view — not just *which* middleware ran but *what
+    /// it decided* at its Stage: `auth` emits a `ContextUpdate::Identity{…}`
+    /// ("who is calling"), a credential plugin emits `RewriteCall{…}` (inject the
+    /// upstream key), `relay` emits the terminal `Forward{…}` / `Reject{…}`. A
+    /// test (or a scenario) can assert the Action at any stage, not only the end.
+    pub steps: Vec<Action>,
     pub request: Request,
     /// Set by the `recorder` plugin on a cassette miss: record the forwarded
     /// response under this key. `serve` performs the write.
@@ -119,6 +129,7 @@ impl Gateway {
                     reason: Reason::new(format!("no provider serves {route}")),
                 },
                 chain: Vec::new(),
+                steps: Vec::new(),
                 request: req,
                 record_key: None,
             };
@@ -139,6 +150,7 @@ impl Gateway {
                     reason: Reason::new(format!("chain error: {e}")),
                 },
                 chain: Vec::new(),
+                steps: Vec::new(),
                 request: ctx.request.take().expect("request was set"),
                 record_key: None,
             };
@@ -147,14 +159,17 @@ impl Gateway {
         // Single source of truth: the recorded Action stream. The terminal
         // ReactiveAction below IS the decision; the Pipeline's status outcome is
         // derived from the same Actions, so we don't read it here.
-        let recorded = executor.recorded();
+        // The full decision trace: every Action the chain produced, in order,
+        // each tagged with its middleware. The single source of truth — `chain`
+        // and the terminal `action` are both projections of it.
+        let steps = executor.recorded();
 
         // The CHAIN is the request's PATH through the plugin DAG — the evaluated
         // Action sequence, in order — NOT the DAG's static shape. Its length is
         // the decision path: `[relay]` here; later `[auth]` (401), `[auth,
         // credential]` (no creds), or `[auth, credential, relay]` (forward).
         let mut chain: Vec<MiddlewareName> = Vec::new();
-        for a in &recorded {
+        for a in &steps {
             let name = MiddlewareName::new(a.middleware);
             if chain.last() != Some(&name) {
                 chain.push(name);
@@ -162,10 +177,10 @@ impl Gateway {
         }
 
         // The terminal Action the path ended at (Forward / Reject / Fulfill).
-        let action = recorded
-            .into_iter()
-            .find_map(|a| match a.kind {
-                ActionKind::Reactive(r) if is_terminal(&r) => Some(r),
+        let action = steps
+            .iter()
+            .find_map(|a| match &a.kind {
+                ActionKind::Reactive(r) if is_terminal(r) => Some(r.clone()),
                 _ => None,
             })
             .unwrap_or(ReactiveAction::Reject {
@@ -184,7 +199,7 @@ impl Gateway {
         // Take the (possibly-mutated) request back out of the context — `serve`
         // forwards exactly this.
         let request = ctx.request.take().expect("request was set");
-        Decision { action, chain, request, record_key }
+        Decision { action, chain, steps, request, record_key }
     }
 
     /// Evaluate, then EXECUTE the terminal Action — what the HTTP server does.

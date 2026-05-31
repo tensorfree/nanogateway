@@ -113,16 +113,31 @@ scenarios:
 You test at **the level you need** — and it's the *same* code underneath, so the
 levels stack: a pass low down means something higher up.
 
-**1 · No server — `evaluate`.** The most precise level. Hand it a request, read
-back the terminal **Action** and the **chain** — the exact middleware/Action
-sequence (`[relay]` here; once auth lands, `[auth, relay]` / `[auth, credential,
-relay]` — the path *is* the decision). No client, no socket, no network. This is
-where **config + scenario validation** lives, because you can inspect *exactly
-what fired and in what order*. (It's the gateway's per-request work, so it's also
-what the overhead bench measures.)
+**1 · No server — `evaluate`.** The most precise level — because it hands back the
+full **decision trace**: every stage's **Action**, in order, not just *which*
+middleware ran but *what each one decided*. In Chapter 1 the trace is short
+(`relay → Forward{…}`), so the payoff is small here — but it's the shape that
+matters. Once later chapters land, the same call reads:
+
+```
+auth        → Identity{ alice, roles:[user] }    // who is calling
+credential  → RewriteCall{ + upstream key }      // (Ch3) inject the provider key
+relay       → Forward{ api.anthropic.com }       // terminal
+```
+
+You assert the Action at **any** stage — that a bad key produced `Reject(401)` at
+`auth`, that `credential` actually injected the key, that `relay` forwarded — no
+client, no socket, no network. This is where **config + scenario validation** is
+sharpest: you see exactly what each stage decided. (`decision.chain` is the
+name-only projection — `[auth, credential, relay]` — for when you only care which
+ran; `decision.steps` is the full trace.) It's also the gateway's per-request
+work, so it's what the overhead bench measures.
 
 ```rust
-let decision = gw.evaluate(request).await;   // decision.action == Forward{…}; decision.chain == [relay]
+let d = gw.evaluate(request).await;
+// d.steps  == [ auth → Identity{alice}, relay → Forward{…} ]   ← the per-stage Actions
+// d.chain  == [ auth, relay ]                                  ← names only (a projection)
+// d.action == Forward{…}                                       ← the terminal Action
 ```
 
 **2 · Real HTTP server, mocked execution.** Boot the actual axum server and drive
@@ -150,15 +165,23 @@ all. Decision logic and network plumbing never have to be tested together.
 (The scenario suite just loops levels 1–2 over the YAML above — it adds no code
 path of its own.)
 
-**Record & replay real model calls — on the gateway itself.** Send a request with
-a `tensorzero-vcr: <id>` header and the `recorder` plugin joins the chain: the
-first time it forwards to the real model and **tees the raw response** into a
-cassette (keyed by the id + a hash of the request); the next time it serves that
-recording as a Shortcut and **never dials the upstream** — the chain's terminal
-Action flips from `Forward` to `FetchRecording`, provably (the dial count stays
-at one). That makes **LLM CI testing a feature of the gateway you ship**: record
-once against the model, replay deterministically in CI, on the same binary — no
-separate test harness (raw bytes, stream or unary; no parsing).
+**Record & replay real model calls — now a *feature*, not a side-car.** Send a
+request with a `tensorzero-vcr: <id>` header and the `recorder` plugin joins the
+chain: the first time it forwards to the real model and **tees the raw response**
+into a cassette (keyed by the id + a hash of the request); the next time it serves
+that recording as a Shortcut and **never dials the upstream** — the chain's
+terminal Action flips from `Forward` to `FetchRecording`, provably (the dial count
+stays at one).
+
+This is a big deal, and it's the plugin architecture paying off. Testing LLM apps
+against recorded provider calls is something today's nanogateway (and TensorZero)
+do with a **separate proxy binary** — an internal tool, awkward to run, a source
+of recurring pain. Here record/replay is *just another plugin on the same chain*,
+so it ships as a **product feature of the gateway you already run**: record once
+against the model, replay deterministically in CI, on the same binary your traffic
+flows through — no second stack, no separate harness (raw bytes, stream or unary;
+no parsing). The plugin model is what turns an internal testing hack into something
+you can hand to customers.
 
 **Hot reload — validate the *new* config.** A gateway is built *from* config, so a
 new config event just rebuilds it and swaps the live one atomically. "Ship a new

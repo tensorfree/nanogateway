@@ -13,6 +13,9 @@
 //! YAML, and the harness is the one Chapter 1 already uses.
 
 use spike::config::manager::ConfigSnapshot;
+use spike::core::runtime::action::{ActionKind, ContextUpdate, ReactiveAction};
+use spike::domain::names::RoutePath;
+use spike::domain::request::{Body, Method, Request};
 use spike::gateway::Gateway;
 use spike::scenarios::passthrough::{run, Mode};
 
@@ -50,4 +53,33 @@ async fn two_rules_all_and() {
 #[tokio::test]
 async fn attached_to_one_provider() {
     check("scoped").await;
+}
+
+/// The most precise level: `evaluate` exposes not just *which* middleware ran but
+/// *what each decided* at its Stage — the per-stage Action trace. A scenario
+/// asserts the chain (names); this asserts the **Actions**.
+#[tokio::test]
+async fn evaluate_exposes_the_per_stage_action_trace() {
+    let gw = gateway_from("scenarios/chapter-2/single.toml");
+    let req = Request {
+        method: Method::Post,
+        path: RoutePath::new("/v1/proxy/anthropic/v1/messages"),
+        headers: [("x-api-key", "sk-alice")].into_iter().collect(),
+        body: Body::default(),
+    };
+    let decision = gw.evaluate(req).await;
+
+    // `auth:api-key` didn't just "run" — it DECIDED "this is alice", emitting an
+    // Identity context update (the gateway now knows who is calling).
+    let auth = &decision.steps[0];
+    assert_eq!(auth.middleware, "auth:api-key");
+    match &auth.kind {
+        ActionKind::Context(ContextUpdate::Identity(id)) => assert_eq!(id.id.0, "alice"),
+        other => panic!("auth stage should add an Identity, got {other:?}"),
+    }
+
+    // `relay` decided Forward — the terminal Action.
+    let relay = decision.steps.last().expect("a terminal step");
+    assert_eq!(relay.middleware, "relay");
+    assert!(matches!(relay.kind, ActionKind::Reactive(ReactiveAction::Forward { .. })));
 }
