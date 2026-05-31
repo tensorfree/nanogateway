@@ -3,7 +3,7 @@
 # Each scenario is { request } → expected Action. We assert the gateway's
 # DECISION (Reject / Forward) with no server and no upstream. The gateway is the
 # INPUT (the test builds it and passes it in) — these scenarios run against any
-# gateway, internal or external. See tests/passthrough.rs.
+# gateway, internal or external. See tests/chapter_1.rs.
 
 scenarios:
   - name: wrong provider in the URL → 404
@@ -20,4 +20,7 @@ scenarios:
       method: POST
       path: /v1/proxy/anthropic/v1/messages
     expect:
-      forward: { host: api.anthropic.com, path: /v1/messages }   # asserted
+      forward: { host: api.anthropic.com, path: /v1/messages }    # what a CLIENT asserts
+      actions:                                                     # what WE assert — the full chain
+        - resolve: { provider: anthropic }                         #   ingress: what is this call for
+        - forward: { host: api.anthropic.com, path: /v1/messages } #   dispatch: the terminal Action

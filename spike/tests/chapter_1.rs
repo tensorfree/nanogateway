@@ -40,7 +40,7 @@ fn post(path: &str) -> Request {
 
 fn recorder_snapshot(providers: &[&str]) -> ConfigSnapshot {
     ConfigSnapshot {
-        enable: vec![LayerName::new("recorder"), LayerName::new("relay")],
+        enable: vec![LayerName::new("resolve"), LayerName::new("recorder"), LayerName::new("relay")],
         providers: ProviderMounts::defaults(providers.iter().copied()),
         ..Default::default()
     }
@@ -67,13 +67,16 @@ async fn level_1_decisions() {
 async fn level_1_the_action_up_close() {
     let gw = Gateway::with_providers(&["anthropic"]);
 
-    // A valid request → relay decides Forward.
+    // A valid request → resolve decides the target, relay forwards. The chain
+    // BEGINS with Resolve and ENDS with the terminal Forward.
     let d = gw.evaluate(post(MESSAGES)).await;
     assert!(matches!(d.action, ReactiveAction::Forward { .. }), "valid → Forward");
-    assert_eq!(d.chain, vec![MiddlewareName::new("relay")]);
-    assert_eq!(d.steps.len(), 1, "one stage produced an Action");
-    assert_eq!(d.steps[0].middleware, "relay");
-    assert!(matches!(d.steps[0].kind, ActionKind::Reactive(ReactiveAction::Forward { .. })));
+    assert_eq!(d.chain, vec![MiddlewareName::new("resolve"), MiddlewareName::new("relay")]);
+    assert_eq!(d.steps.len(), 2, "two stages produced Actions: resolve, then relay");
+    assert_eq!(d.steps[0].middleware, "resolve");
+    assert!(matches!(d.steps[0].kind, ActionKind::Reactive(ReactiveAction::Resolve { .. })));
+    assert_eq!(d.steps[1].middleware, "relay");
+    assert!(matches!(d.steps[1].kind, ActionKind::Reactive(ReactiveAction::Forward { .. })));
 
     // An unknown provider → 404 before the chain even runs (empty chain, no steps).
     let d = gw.evaluate(post("/v1/proxy/nope/v1/messages")).await;

@@ -8,8 +8,12 @@ scenarios:
       path: /v1/proxy/anthropic/v1/messages
       headers: { x-api-key: sk-alice }
     expect:
-      forward: { host: api.anthropic.com, path: /v1/messages }
-      chain: ["auth:api-key", "relay"]
+      forward: { host: api.anthropic.com, path: /v1/messages }   # client: just the terminal
+      chain: ["resolve", "auth:api-key", "relay"]                 # us: which middlewares fired
+      actions:                                                    # us: the full chain, with payloads
+        - resolve:  { provider: anthropic }
+        - identity: { id: alice }
+        - forward:  { host: api.anthropic.com, path: /v1/messages }
 
   - name: no credential → 401, nothing dialed
     request:
@@ -17,4 +21,4 @@ scenarios:
       path: /v1/proxy/anthropic/v1/messages
     expect:
       reject: 401
-      chain: ["auth-gate"]
+      chain: ["resolve", "auth-gate"]

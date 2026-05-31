@@ -6,7 +6,7 @@
 # nested under a provider. Same plugin, same config, narrower reach. The mount
 # names no plugin — `plugins` is a generic map, the attach point Models and
 # Deployments will reuse.
-enable = ["auth", "relay"]
+enable = ["resolve", "auth", "relay"]
 
 [providers.openai]
 

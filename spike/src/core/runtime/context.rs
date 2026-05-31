@@ -111,6 +111,10 @@ pub struct ActionContext {
     pub workspace: Option<Workspace>,
     pub target: Option<Target>,
     pub dispatch_target: Option<DeploymentId>,
+    /// The resolved upstream (provider + host + SDK path) for a passthrough call,
+    /// set by the ingress `resolve` plugin and consumed by `relay` at Dispatch.
+    /// Keeps resolution in ONE place: `resolve` decides *where*, `relay` just dials.
+    pub upstream: Option<crate::domain::targets::Upstream>,
     pub task: Option<Task>,
     pub session: Option<Session>,
     pub unified_call: Option<UnifiedCall>,

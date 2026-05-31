@@ -75,6 +75,12 @@ impl Executor for LiveExecutor {
         match &action.kind {
             ActionKind::Context(_) => ExecOutcome::Continue,
             ActionKind::Reactive(r) => match r {
+                ReactiveAction::Resolve { upstream, .. } => {
+                    // Ingress resolution: record where the call is bound. `relay`
+                    // (Dispatch) reads this; resolution lives in ONE place.
+                    ctx.upstream = Some(upstream.clone());
+                    ExecOutcome::Continue
+                }
                 ReactiveAction::Reject { status, reason } => ExecOutcome::Halt {
                     status: *status,
                     reason: reason.clone(),
@@ -161,6 +167,12 @@ impl Executor for RecordingExecutor {
         match &action.kind {
             ActionKind::Context(_) | ActionKind::Imperative(_) => ExecOutcome::Continue,
             ActionKind::Reactive(r) => match r {
+                ReactiveAction::Resolve { upstream, .. } => {
+                    // Ingress resolution: record where the call is bound. `relay`
+                    // (Dispatch) reads this; resolution lives in ONE place.
+                    ctx.upstream = Some(upstream.clone());
+                    ExecOutcome::Continue
+                }
                 ReactiveAction::Reject { status, reason } => ExecOutcome::Halt {
                     status: *status,
                     reason: reason.clone(),

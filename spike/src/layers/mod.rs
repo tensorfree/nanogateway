@@ -32,6 +32,7 @@ pub mod scope_resolve;
 pub mod translation;
 pub mod recorder;
 pub mod relay;
+pub mod resolve;
 
 /// Runtime dependencies a Layer may need. Bundled into a single struct so
 /// instantiation stays string-keyed but Layers that need state get it via a

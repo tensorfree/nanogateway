@@ -1,11 +1,14 @@
-//! Relay — the passthrough dispatch plugin.
+//! Relay — the passthrough **dispatch** plugin.
 //!
-//! Chapter 1's whole gateway is the real engine running *this one plugin*. It's
-//! a `func(ctx) -> Action`: read the route, look up the upstream (via the
-//! injected `ProviderResolver`), and emit the terminal `Forward` — or `Reject`
-//! if nothing serves the path. No parsing, no body — a faithful relay.
+//! Chapter 1's whole gateway is the real engine running `resolve` + `relay`.
+//! `relay` is a `func(ctx) -> Action`: read the `Upstream` that the ingress
+//! `resolve` plugin put in `ctx.upstream`, and emit the terminal `Forward` — or
+//! `Reject` if nothing resolved. It does NOT resolve the route itself: resolution
+//! lives in `resolve`, dispatch lives here. The dependency is explicit — `relay`
+//! requires the `UPSTREAM_RESOLVED` Capability, so the DAG won't let it run
+//! without an ingress resolver. No parsing, no body — a faithful relay.
 //!
-//! Later chapters ADD plugins to the chain; this one never changes.
+//! Later chapters ADD plugins between resolve and dispatch; this one never changes.
 
 use std::sync::Arc;
 
@@ -17,11 +20,8 @@ use crate::core::runtime::layer::{Capability, Layer};
 use crate::core::runtime::middleware::{Category, Middleware, Surface};
 use crate::core::runtime::stage::Stage;
 use crate::domain::names::{Reason, StatusCode};
-use crate::providers::ProviderResolver;
 
-pub struct RelayLayer {
-    resolver: Arc<ProviderResolver>,
-}
+pub struct RelayLayer;
 
 impl Layer for RelayLayer {
     fn name(&self) -> &'static str {
@@ -31,16 +31,16 @@ impl Layer for RelayLayer {
         vec![]
     }
     fn requires(&self) -> Vec<Capability> {
-        vec![]
+        // Dispatch needs the ingress resolution — DAG-enforced (fail fast if a
+        // dispatch plugin is enabled without `resolve`).
+        vec![Capability::UPSTREAM_RESOLVED]
     }
     fn middlewares(&self) -> Vec<Arc<dyn Middleware>> {
-        vec![Arc::new(RelayMiddleware { resolver: self.resolver.clone() })]
+        vec![Arc::new(RelayMiddleware)]
     }
 }
 
-struct RelayMiddleware {
-    resolver: Arc<ProviderResolver>,
-}
+struct RelayMiddleware;
 
 #[async_trait]
 impl Middleware for RelayMiddleware {
@@ -61,11 +61,11 @@ impl Middleware for RelayMiddleware {
     }
 
     async fn run(&self, ctx: &ActionContext) -> anyhow::Result<Vec<Action>> {
-        let action = match self.resolver.resolve(&ctx.route) {
+        let action = match ctx.upstream.clone() {
             Some(upstream) => ReactiveAction::Forward { upstream },
             None => ReactiveAction::Reject {
                 status: StatusCode(404),
-                reason: Reason::new(format!("no provider serves {}", ctx.route)),
+                reason: Reason::new(format!("no upstream resolved for {}", ctx.route)),
             },
         };
         Ok(vec![Action {
@@ -76,13 +76,10 @@ impl Middleware for RelayMiddleware {
     }
 }
 
-/// Self-registration (F18): reads the `ProviderResolver` service the gateway
-/// inserted, so route→upstream is config-derived data, not core logic.
+/// Self-registration (F18): `relay` is pure dispatch — it reads the resolved
+/// `Upstream` from context (put there by `resolve`), so it needs no services.
 pub fn register(r: &mut crate::layers::LayerRegistry) {
-    r.register("relay", |deps| {
-        let resolver = deps.services.require::<ProviderResolver>()?;
-        Ok(Arc::new(RelayLayer { resolver }) as Arc<dyn crate::core::runtime::layer::Layer>)
-    });
+    r.register("relay", |_deps| Ok(Arc::new(RelayLayer) as Arc<dyn Layer>));
 }
 
 inventory::submit! { crate::layers::LayerRegistrar(register) }

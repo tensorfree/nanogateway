@@ -122,9 +122,15 @@ impl Gateway {
 
         let deps = LayerDeps { services, plugins: cfg.plugins.clone() };
 
-        // The implicit floor: a bare provider mount forwards. No `enable` → relay.
+        // The implicit floor: a bare provider mount forwards. No `enable` → the
+        // ingress→dispatch pair `resolve` + `relay` (resolve sets the upstream,
+        // relay dials it). Explicit chains that use `relay` must list `resolve`
+        // too — the Capability DAG enforces it (relay requires UPSTREAM_RESOLVED).
         let snapshot = if cfg.enable.is_empty() {
-            ConfigSnapshot { enable: vec![LayerName::new("relay")], ..cfg.clone() }
+            ConfigSnapshot {
+                enable: vec![LayerName::new("resolve"), LayerName::new("relay")],
+                ..cfg.clone()
+            }
         } else {
             cfg.clone()
         };

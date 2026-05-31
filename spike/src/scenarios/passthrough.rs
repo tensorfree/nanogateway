@@ -13,7 +13,7 @@ use crate::domain::request::{Headers, Method, Request};
 use crate::domain::targets::Upstream;
 use crate::core::transport::forward::{RecordingForwarder, Response};
 use crate::gateway::Gateway;
-use crate::core::runtime::action::ReactiveAction;
+use crate::core::runtime::action::{Action, ActionKind, ContextUpdate, ReactiveAction};
 
 #[derive(Deserialize)]
 struct ScenarioFile {
@@ -53,12 +53,87 @@ struct Expect {
     /// Optional: the evaluated chain (middleware names in the order they fired).
     #[serde(default)]
     chain: Option<Vec<MiddlewareName>>,
+    /// Optional: the FULL action chain — every stage's Action *with payload*, in
+    /// order (`Resolve{provider}` … `Forward{…}`). This is the deep view **we**
+    /// assert; a customer usually only cares about the terminal `forward`/`reject`.
+    #[serde(default)]
+    actions: Option<Vec<ExpectedAction>>,
 }
 
 #[derive(Deserialize)]
 struct ExpectedUpstream {
     host: Hostname,
     path: RoutePath,
+}
+
+/// One expected step of the full action chain — name the Action a stage produced
+/// (exactly one field set) and the fields that matter.
+#[derive(Deserialize)]
+struct ExpectedAction {
+    #[serde(default)]
+    resolve: Option<ExpectedResolve>,
+    #[serde(default)]
+    forward: Option<ExpectedUpstream>,
+    #[serde(default)]
+    reject: Option<StatusCode>,
+    #[serde(default)]
+    identity: Option<ExpectedIdentity>,
+}
+
+#[derive(Deserialize)]
+struct ExpectedResolve {
+    provider: String,
+    #[serde(default)]
+    model: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ExpectedIdentity {
+    id: String,
+}
+
+/// Match one expected step against the recorded Action (kind + payload).
+fn match_step(e: &ExpectedAction, s: &Action) -> Result<(), String> {
+    if let Some(r) = &e.resolve {
+        return match &s.kind {
+            ActionKind::Reactive(ReactiveAction::Resolve { upstream, model }) => {
+                if upstream.provider.0 != r.provider {
+                    return Err(format!("resolve provider {} ≠ {}", upstream.provider.0, r.provider));
+                }
+                match (&r.model, model) {
+                    (Some(want), Some(got)) if got.0 != *want => {
+                        Err(format!("resolve model {} ≠ {want}", got.0))
+                    }
+                    (Some(want), None) => Err(format!("resolve expected model {want}, got none")),
+                    _ => Ok(()),
+                }
+            }
+            other => Err(format!("expected Resolve, got {other:?}")),
+        };
+    }
+    if let Some(u) = &e.forward {
+        return match &s.kind {
+            ActionKind::Reactive(ReactiveAction::Forward { upstream })
+                if upstream.host == u.host && upstream.path == u.path =>
+            {
+                Ok(())
+            }
+            other => Err(format!("expected Forward {}{}, got {other:?}", u.host, u.path)),
+        };
+    }
+    if let Some(st) = &e.reject {
+        return match &s.kind {
+            ActionKind::Reactive(ReactiveAction::Reject { status, .. }) if status == st => Ok(()),
+            other => Err(format!("expected Reject({st}), got {other:?}")),
+        };
+    }
+    if let Some(id) = &e.identity {
+        return match &s.kind {
+            ActionKind::Context(ContextUpdate::Identity(identity)) if identity.id.0 == id.id => Ok(()),
+            other => Err(format!("expected Identity({}), got {other:?}", id.id)),
+        };
+    }
+    Err("empty expected action (set one of resolve/forward/reject/identity)".to_string())
 }
 
 impl Expect {
@@ -81,6 +156,20 @@ impl Expect {
             }
             (_, _, got) => Err(format!("expected {}, got {:?}", self.describe(), got)),
         }
+    }
+
+    /// The deep check (ours): the full action chain matches, step for step —
+    /// `Resolve{provider}` … `Forward{…}`. Skipped unless the scenario pins it.
+    fn matches_actions(&self, steps: &[Action]) -> Result<(), String> {
+        let Some(want) = &self.actions else { return Ok(()) };
+        if want.len() != steps.len() {
+            let got = steps.iter().map(|s| s.middleware).collect::<Vec<_>>().join(" → ");
+            return Err(format!("actions: expected {} steps, got {} [{got}]", want.len(), steps.len()));
+        }
+        for (i, (e, s)) in want.iter().zip(steps).enumerate() {
+            match_step(e, s).map_err(|m| format!("actions[{i}] ({}): {m}", s.middleware))?;
+        }
+        Ok(())
     }
 
     /// Outside / real: check the served response + what the gateway dialed.
@@ -143,14 +232,15 @@ pub async fn run(gateway: &Gateway, path: &str, mode: Mode) {
                 // Always assert the terminal Action (the customer-facing
                 // decision); additionally verify the evaluated chain IF the
                 // scenario pinned one (our deeper check).
-                s.expect.matches_action(&decision.action).and_then(|()| {
-                    match &s.expect.chain {
+                s.expect
+                    .matches_action(&decision.action)
+                    .and_then(|()| match &s.expect.chain {
                         Some(want) if &decision.chain != want => {
                             Err(format!("chain: expected {:?}, got {:?}", want, decision.chain))
                         }
                         _ => Ok(()),
-                    }
-                })
+                    })
+                    .and_then(|()| s.expect.matches_actions(&decision.steps))
             }
             Mode::External => {
                 // Fresh recorder per scenario so `dialed` is unambiguous.

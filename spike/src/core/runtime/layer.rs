@@ -19,6 +19,10 @@ use crate::domain::targets::TrafficKind;
 pub struct Capability(pub &'static str);
 
 impl Capability {
+    /// Provided by the ingress `resolve` (it sets `ctx.upstream`); required by
+    /// `relay`, so the DAG guarantees resolution-before-dispatch and fails fast if
+    /// a dispatch plugin is enabled without an ingress resolver.
+    pub const UPSTREAM_RESOLVED: Capability = Capability("upstream-resolved");
     pub const AUTH_CONTEXT_RESOLVED: Capability = Capability("auth-context-resolved");
     pub const SCOPE_RESOLVED: Capability = Capability("scope-resolved");
     pub const TARGET_RESOLVED: Capability = Capability("target-resolved");

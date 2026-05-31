@@ -26,7 +26,7 @@ use crate::domain::auth::{Identity, IdentityId, Workspace};
 use crate::domain::names::{
     AnnotationKey, CallId, DimensionKey, DimensionValue, PolicyName, Reason, StatusCode,
 };
-use crate::domain::targets::{DeploymentId, Target, TranslationVerdict, Upstream};
+use crate::domain::targets::{DeploymentId, ModelId, Target, TranslationVerdict, Upstream};
 use crate::domain::unified::{UnifiedCall, UnifiedResponse};
 use crate::domain::work::{Session, SessionId, Task};
 use crate::core::runtime::context::ContextValue;
@@ -137,6 +137,13 @@ where
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum ReactiveAction {
+    /// **Resolve** — the ingress decision: *what* this call is for. Carries the
+    /// resolved `Upstream` (provider + host + SDK path, from the route) and the
+    /// requested `model` (`None` until a wire-format parse reads the body — a
+    /// byte-blind passthrough leaves it `None`). Non-terminal: it's the chain's
+    /// FIRST action, populating `ctx.upstream` so later stages (here `relay`;
+    /// later routing / pricing / scope) act on a single, recorded resolution.
+    Resolve { upstream: Upstream, model: Option<ModelId> },
     /// **Reject** the call with an error status — terminates it (404 unknown
     /// provider, 401 no key, 403 denied, 429 rate-limited). The deny outcome.
     Reject { status: StatusCode, reason: Reason },

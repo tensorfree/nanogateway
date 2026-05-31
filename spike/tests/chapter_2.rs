@@ -58,12 +58,18 @@ async fn level_1_the_action_up_close() {
     };
     let d = gw.evaluate(req).await;
 
-    let auth = &d.steps[0];
+    // The chain begins with the ingress Resolve.
+    assert_eq!(d.steps[0].middleware, "resolve");
+    assert!(matches!(d.steps[0].kind, ActionKind::Reactive(ReactiveAction::Resolve { .. })));
+
+    // Then `auth:api-key` decided "this is alice" — an Identity context update.
+    let auth = &d.steps[1];
     assert_eq!(auth.middleware, "auth:api-key");
     match &auth.kind {
         ActionKind::Context(ContextUpdate::Identity(id)) => assert_eq!(id.id.0, "alice"),
         other => panic!("auth stage should add an Identity, got {other:?}"),
     }
+    // And `relay` decided Forward — the terminal Action.
     let relay = d.steps.last().expect("a terminal step");
     assert_eq!(relay.middleware, "relay");
     assert!(matches!(relay.kind, ActionKind::Reactive(ReactiveAction::Forward { .. })));

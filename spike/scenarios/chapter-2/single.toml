@@ -2,7 +2,7 @@
 #
 # `enable` is the SET of active plugins; `relay` is the dispatch floor. WHERE the
 # auth config sits sets its reach — here `[plugins.auth]` is global (every route).
-enable = ["auth", "relay"]
+enable = ["resolve", "auth", "relay"]
 
 [providers.anthropic]
 
