@@ -7,8 +7,10 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
 use crate::domain::names::StatusCode;
@@ -18,7 +20,7 @@ use crate::domain::request::Request;
 /// **chunks** — one chunk for a unary body, one per event for an SSE stream. We
 /// keep the chunk boundaries so replay re-streams the response exactly as it came
 /// back (not flattened into a single blob). Wire-format-agnostic — raw bytes only.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Recording {
     pub status: StatusCode,
     pub body: Vec<Vec<u8>>,
@@ -68,6 +70,40 @@ impl Cassettes for MemoryCassettes {
     }
     async fn put(&self, key: CassetteKey, recording: Recording) {
         self.inner.write().await.insert(key, recording);
+    }
+}
+
+/// Filesystem backend — one JSON file per recording under `dir`. The same
+/// `Cassettes` interface as `MemoryCassettes`; a real S3/DB backend is the same
+/// seam. Survives process restarts (the recordings are on disk).
+#[derive(Clone)]
+pub struct FilesystemCassettes {
+    dir: PathBuf,
+}
+
+impl FilesystemCassettes {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        let dir = dir.into();
+        let _ = std::fs::create_dir_all(&dir);
+        Self { dir }
+    }
+
+    /// The key is `<id>/<hash>`; flatten the `/` so each recording is one file.
+    fn path(&self, key: &CassetteKey) -> PathBuf {
+        self.dir.join(format!("{}.json", key.as_str().replace('/', "__")))
+    }
+}
+
+#[async_trait::async_trait]
+impl Cassettes for FilesystemCassettes {
+    async fn get(&self, key: &CassetteKey) -> Option<Recording> {
+        let bytes = tokio::fs::read(self.path(key)).await.ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+    async fn put(&self, key: CassetteKey, recording: Recording) {
+        if let Ok(bytes) = serde_json::to_vec(&recording) {
+            let _ = tokio::fs::write(self.path(&key), bytes).await;
+        }
     }
 }
 

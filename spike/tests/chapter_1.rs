@@ -23,7 +23,7 @@ use common::{boot, live};
 use spike::config::manager::ConfigSnapshot;
 use spike::core::runtime::action::{ActionKind, ReactiveAction};
 use spike::core::transport::forward::RecordingForwarder;
-use spike::domain::names::{LayerName, MiddlewareName, RoutePath, StatusCode};
+use spike::domain::names::{MiddlewareName, RoutePath, StatusCode};
 use spike::domain::request::{Body, Method, Request};
 use spike::gateway::Gateway;
 use spike::layers::recorder::HEADER_VCR;
@@ -38,16 +38,24 @@ fn post(path: &str) -> Request {
     Request { method: Method::Post, path: RoutePath::new(path), headers: Default::default(), body: Body::default() }
 }
 
-fn recorder_snapshot(providers: &[&str]) -> ConfigSnapshot {
-    ConfigSnapshot {
-        enable: vec![LayerName::new("resolve"), LayerName::new("recorder"), LayerName::new("relay")],
-        providers: ProviderMounts::defaults(providers.iter().copied()),
-        ..Default::default()
+/// A recorder config built from TOML — NO `enable`: the `[plugins.recorder]` block
+/// turns the recorder on (resolve+relay are automatic), and it picks the
+/// **filesystem** backend under `dir` (our test backend). (Call `fresh_dir(dir)`
+/// once at the start of a test to wipe it; `recorder_snapshot` itself does not, so
+/// a reload to a new config keeps the recordings already on disk.)
+fn recorder_snapshot(providers: &[&str], dir: &str) -> ConfigSnapshot {
+    let mut toml = String::new();
+    for p in providers {
+        toml.push_str(&format!("[providers.{p}]\n"));
     }
+    toml.push_str(&format!("[plugins.recorder.backend]\nkind = \"filesystem\"\ndir = \"{dir}\"\n"));
+    toml::from_str(&toml).expect("recorder TOML parses")
 }
 
-fn recorder_config() -> Gateway {
-    Gateway::from_config(&recorder_snapshot(&["anthropic"])).expect("recorder config builds")
+/// Wipe a cassette dir so a test run starts clean (call once, at the start).
+fn fresh_dir(dir: &str) -> &str {
+    let _ = std::fs::remove_dir_all(dir);
+    dir
 }
 
 // ── Level 1 — the decision ───────────────────────────────────────────────────
@@ -155,7 +163,8 @@ async fn level_3_end_to_end_over_http() {
     // Act 4 · Record / replay (cassettes) — hot-swap to a recorder chain; with a
     // `tensorzero-vcr` header the first call records (dials once), the identical
     // second call replays from the cassette and NEVER dials again.
-    gateway.store(Arc::new(recorder_config()));
+    let dir = fresh_dir("target/test-cassettes/e2e");
+    gateway.store(Arc::new(Gateway::from_config(&recorder_snapshot(&["anthropic"], dir)).unwrap()));
     let before = upstream.dialed().len();
     let send = || {
         client
@@ -189,7 +198,7 @@ async fn recorder_replays_a_stream_chunk_for_chunk() {
         StatusCode(200),
         &["data: one\n\n", "data: two\n\n", "data: [DONE]\n\n"],
     ));
-    let gw = Gateway::from_config(&recorder_snapshot(&["anthropic"])).unwrap();
+    let gw = Gateway::from_config(&recorder_snapshot(&["anthropic"], fresh_dir("target/test-cassettes/sse"))).unwrap();
     let req = || Request {
         method: Method::Post,
         path: RoutePath::new(MESSAGES),
@@ -211,16 +220,17 @@ async fn recorder_replays_a_stream_chunk_for_chunk() {
 // ── Bonus — hot reload preserves plugin STATE ────────────────────────────────
 
 /// The point of *Layer-granular* reload: a config change re-composes the chain
-/// but must NOT wipe plugin state. The recorder's cassette store is a shared,
-/// persistent service; `from_config_sharing` threads the SAME store through every
-/// generation, so a recording made before the swap is still replayable after it.
-/// (A wholesale rebuild would lose the recording — exactly the model we reject.)
+/// but must NOT wipe plugin state. The recorder owns its store in the persistent
+/// registry; `reload` carries it through every generation, so a recording made
+/// before the swap is still replayable after it. (A wholesale rebuild would lose
+/// the recording — exactly the model we reject.)
 #[tokio::test]
 async fn hot_reload_preserves_plugin_state() {
+    let dir = fresh_dir("target/test-cassettes/hot-reload");
     let upstream = Arc::new(RecordingForwarder::returning(StatusCode(200), "model-answer"));
 
     // Generation 1: a recorder chain.
-    let gateway = live(Gateway::from_config(&recorder_snapshot(&["anthropic"])).unwrap());
+    let gateway = live(Gateway::from_config(&recorder_snapshot(&["anthropic"], dir)).unwrap());
     let base = boot(gateway.clone(), upstream.clone()).await;
     let client = reqwest::Client::new();
     let send = || {
@@ -238,7 +248,7 @@ async fn hot_reload_preserves_plugin_state() {
     // HOT RELOAD via the SAME `reload` the server uses: it rebuilds from the
     // previous generation, carrying its persistent plugin state forward. The new
     // config even differs (now mounts openai too); the recorder's state does not.
-    let next = gateway.load().reload(&recorder_snapshot(&["anthropic", "openai"])).unwrap();
+    let next = gateway.load().reload(&recorder_snapshot(&["anthropic", "openai"], dir)).unwrap();
     gateway.store(Arc::new(next));
 
     // Same request after the reload → still a HIT → NO new dial. Plugin state

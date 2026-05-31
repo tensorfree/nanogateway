@@ -14,9 +14,8 @@ reads the inbound request and returns an **Identity** — or `null` to turn the
 caller away:
 
 ```toml
-# scenarios/chapter-2/single.toml
-enable = ["auth", "relay"]            # the active plugins; relay is the dispatch floor
-
+# scenarios/chapter-2/single.toml — no `enable`: the [plugins.auth] block turns
+# auth on (resolve + relay are the automatic floor).
 [providers.anthropic]
 
 [plugins.auth]

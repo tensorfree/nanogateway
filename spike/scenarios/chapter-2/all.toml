@@ -1,8 +1,6 @@
 # Chapter 2 — TWO rules combined with `all` (AND). EVERY rule must authenticate
 # (two factors); their roles are unioned onto one Identity. A declining rule
 # rejects the call.
-enable = ["resolve", "auth", "relay"]
-
 [providers.anthropic]
 
 [plugins.auth]

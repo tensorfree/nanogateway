@@ -124,18 +124,25 @@ impl Gateway {
 
         let deps = LayerDeps { services, persistent: persistent.clone(), plugins: cfg.plugins.clone() };
 
-        // The implicit floor: a bare provider mount forwards. No `enable` → the
-        // ingress→dispatch pair `resolve` + `relay` (resolve sets the upstream,
-        // relay dials it). Explicit chains that use `relay` must list `resolve`
-        // too — the Capability DAG enforces it (relay requires UPSTREAM_RESOLVED).
-        let snapshot = if cfg.enable.is_empty() {
-            ConfigSnapshot {
-                enable: vec![LayerName::new("resolve"), LayerName::new("relay")],
-                ..cfg.clone()
+        // The active plugin set is DERIVED, never written as `enable`:
+        //   * `resolve` + `relay` are the automatic floor (ingress → dispatch);
+        //   * a plugin is on because its config block exists — `[plugins.<name>]`
+        //     (global) or `[providers.<p>.plugins.<name>]` (scoped).
+        // (`cfg.enable` is a low-level escape hatch the product never uses; the
+        // governance fixtures drive the `Composer` directly with their own set.)
+        let mut active: Vec<LayerName> = vec![LayerName::new("resolve"), LayerName::new("relay")];
+        let configured = cfg
+            .plugins
+            .keys()
+            .cloned()
+            .chain(cfg.providers.iter().flat_map(|(_, m)| m.plugins.keys().cloned()))
+            .chain(cfg.enable.iter().cloned());
+        for layer in configured {
+            if !active.contains(&layer) {
+                active.push(layer);
             }
-        } else {
-            cfg.clone()
-        };
+        }
+        let snapshot = ConfigSnapshot { enable: active, ..cfg.clone() };
         let composer = Composer::build(&snapshot, &deps)?;
         // Collect the execution-plane effectors the enabled plugins contribute.
         let effectors = composer.effectors();

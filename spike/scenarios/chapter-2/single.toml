@@ -1,9 +1,8 @@
 # Chapter 2 — ONE auth rule, attached globally.
 #
-# `enable` is the SET of active plugins; `relay` is the dispatch floor. WHERE the
-# auth config sits sets its reach — here `[plugins.auth]` is global (every route).
-enable = ["resolve", "auth", "relay"]
-
+# No `enable` list: `resolve` + `relay` are the automatic floor, and a plugin is on
+# because its config block EXISTS. Where that block sits sets its reach — here
+# `[plugins.auth]` is global (every route).
 [providers.anthropic]
 
 [plugins.auth]

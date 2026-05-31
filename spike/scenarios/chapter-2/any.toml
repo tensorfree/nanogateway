@@ -1,8 +1,6 @@
 # Chapter 2 — TWO rules combined with `any` (OR). A caller may present EITHER
 # accepted credential; the first rule that matches wins and the rest drop out of
 # this call's chain.
-enable = ["resolve", "auth", "relay"]
-
 [providers.anthropic]
 
 [plugins.auth]

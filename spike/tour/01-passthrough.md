@@ -182,14 +182,18 @@ what makes them a self-contained job, not a core change.)
 (The scenario suite just loops levels 1–2 over the YAML above — it adds no code
 path of its own.)
 
-**Record & replay real model calls — now a *feature*, not a side-car.** Turn it on
-by naming the plugin — one word in `enable`:
+**Record & replay real model calls — now a *feature*, not a side-car.** There's no
+`enable` list anywhere: `resolve` + `relay` are the automatic floor, and a plugin
+is **on because its config block exists**. So you turn the recorder on by adding
+its block — which also picks the cassette **backend** (`memory` | `filesystem`):
 
 ```toml
 # config.toml — passthrough + record/replay
-enable = ["resolve", "recorder", "relay"]   # `resolve`+`relay` are the floor; add `recorder`
-
 [providers.anthropic]
+
+[plugins.recorder.backend]   # this block IS the on-switch — no `enable = [...]`
+kind = "filesystem"          # the cassette backend (an interface; S3/DB slot in here)
+dir  = "./cassettes"
 ```
 
 Then send a request with a `tensorzero-vcr: <id>` header and the `recorder` plugin

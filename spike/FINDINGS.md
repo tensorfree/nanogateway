@@ -494,6 +494,12 @@ The ladder is provider (path) → model (request body) → usage (response body)
 
 **The fix.** The action's key is now an **opaque `String`** — core attaches no meaning to it. The plugin that emits the action owns the key's semantics: the recorder produces `FetchRecording { key: cassette_key.as_str().to_string() }`, and `Gateway::serve` (the executor) re-reads it as a `CassetteKey` to hit the store. `cassette` is now in the frozen-guard FORBIDDEN list, so the leak can't regress. (The action name `FetchRecording` stays — a generic "serve a previously-stored response" Shortcut, naming no plugin; only the *key type* was the violation.)
 
+## F41 — config never writes `enable`; presence enables, the floor is automatic; plugins pick a backend 🟢 (spike)
+
+**No `enable` list.** A product config never spells out the active plugin set. Instead: `resolve` + `relay` are the **automatic floor** (ingress → dispatch), and a plugin is on because **its config block exists** — `[plugins.<name>]` (global) or `[providers.<p>.plugins.<name>]` (scoped). `Gateway::from_config` derives the set = `{resolve, relay} ∪ plugins.keys() ∪ per-provider plugins.keys()`. (Governance fixtures still drive the `Composer` directly with an explicit set via `cfg.enable` — a low-level escape hatch, not a product config.)
+
+**Plugins choose a backend.** A stateful plugin's config block selects its backend behind an interface. The recorder: `[plugins.recorder.backend] kind = "filesystem" \| "memory"` (+ `dir` for filesystem). `Backend::build()` returns an `Arc<dyn Cassettes>`; `FilesystemCassettes` writes one JSON file per recording (the `Cassettes` interface; S3/DB slot in the same way). The recorder creates it once in the persistent registry (`get_or_insert`, F39/F40) so it survives reload. Tests use the **filesystem** backend (proven: cassette JSON files land on disk).
+
 ## How to use this file
 
 - When the spike forces a concept to bend, add a finding here *before* fixing the code, so the doc-side change isn't lost.

@@ -20,7 +20,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::cassette::{CassetteKey, Cassettes, CassettesHandle, MemoryCassettes, Recording};
+use serde::Deserialize;
+
+use crate::cassette::{CassetteKey, Cassettes, CassettesHandle, FilesystemCassettes, MemoryCassettes, Recording};
 use crate::core::runtime::action::{Action, ActionKind, ContextUpdate, DelegationSource, ReactiveAction};
 use crate::core::runtime::context::{ActionContext, SourceKind};
 use crate::core::runtime::effector::{Annotations, Effector};
@@ -150,16 +152,47 @@ impl Middleware for RecorderMiddleware {
     }
 }
 
-/// Self-registration (F18): the recorder **owns** its cassette store. It creates
-/// it once in the *persistent* registry (`get_or_insert`), so the store survives a
-/// hot reload (FINDING F39) and the gateway never creates or names it. Both halves
-/// of the recorder — the chain middleware (HIT/MISS) and the effector (replay/tee)
-/// — share this one store.
+/// The recorder's config slice — picks the cassette **backend**. Read from
+/// `[plugins.recorder]`; the *presence* of that block is what turns the recorder
+/// on (no `enable` list anywhere). Default backend: in-memory.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RecorderConfig {
+    #[serde(default)]
+    pub backend: Backend,
+}
+
+/// Which `Cassettes` backend to instantiate. The interface is `Cassettes`; this
+/// chooses the impl. A real S3/DB backend slots in here without touching the chain.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Backend {
+    /// In-process (lost on restart) — the default.
+    #[default]
+    Memory,
+    /// One JSON file per recording under `dir` (survives restarts).
+    Filesystem { dir: String },
+}
+
+impl Backend {
+    fn build(&self) -> Arc<dyn Cassettes> {
+        match self {
+            Backend::Memory => Arc::new(MemoryCassettes::default()),
+            Backend::Filesystem { dir } => Arc::new(FilesystemCassettes::new(dir)),
+        }
+    }
+}
+
+/// Self-registration (F18): the recorder is on because its `[plugins.recorder]`
+/// block exists; it reads that block to pick its backend and **owns** the store,
+/// creating it once in the *persistent* registry (`get_or_insert`) so it survives
+/// a hot reload (F39) — the gateway never creates or names it. Both halves of the
+/// recorder (the chain middleware + the effector) share this one store.
 pub fn register(r: &mut crate::layers::LayerRegistry) {
     r.register("recorder", |deps| {
+        let cfg = deps.plugin_config::<RecorderConfig>("recorder")?.unwrap_or_default();
         let store = deps
             .persistent
-            .get_or_insert::<CassettesHandle>(|| Arc::new(CassettesHandle(Arc::new(MemoryCassettes::default()))));
+            .get_or_insert::<CassettesHandle>(|| Arc::new(CassettesHandle(cfg.backend.build())));
         Ok(Arc::new(RecorderLayer { store: store.0.clone() }) as Arc<dyn Layer>)
     });
 }
