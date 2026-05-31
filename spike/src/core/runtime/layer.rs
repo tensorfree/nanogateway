@@ -65,4 +65,13 @@ pub trait Layer: Send + Sync {
     fn applies_to_route(&self, _route: &RouteContext<'_>) -> bool {
         true
     }
+
+    /// The Layer's **effector** for the execution plane (FINDING F33), if it has
+    /// one. A plugin whose terminal Action is a Shortcut (replay, cache) or which
+    /// has a post-forward side effect (recording) returns it here; the gateway
+    /// collects effectors from enabled Layers and `serve` dispatches to them, so
+    /// the executor names no plugin. Default: none (most Layers only `decide`).
+    fn effector(&self) -> Option<Arc<dyn super::effector::Effector>> {
+        None
+    }
 }

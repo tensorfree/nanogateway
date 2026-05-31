@@ -16,23 +16,20 @@
 
 use std::sync::Arc;
 
-use crate::cassette::{CassetteKey, Cassettes, CassettesHandle, MemoryCassettes, Recording};
+use crate::cassette::{Cassettes, CassettesHandle, MemoryCassettes};
 use crate::config::manager::ConfigSnapshot;
 use crate::core::runtime::action::{Action, ActionKind, ReactiveAction};
 use crate::core::runtime::composer::Composer;
 use crate::core::runtime::context::ActionContext;
+use crate::core::runtime::effector::{Annotations, Effector};
 use crate::core::runtime::executor::{Executor, RecordingExecutor};
 use crate::core::runtime::pipeline::Pipeline;
 use crate::core::runtime::services::Services;
 use crate::core::transport::forward::{BodyStream, Forwarder, Response};
-use crate::domain::names::{AnnotationKey, CallId, LayerName, MiddlewareName, Reason, StatusCode};
+use crate::domain::names::{CallId, LayerName, MiddlewareName, Reason, StatusCode};
 use crate::domain::request::Request;
 use crate::layers::LayerDeps;
 use crate::providers::{ProviderMounts, ProviderResolver};
-
-/// Annotation the `recorder` plugin leaves on a cassette MISS — "record the
-/// response under this key." `serve` performs the write after the forward.
-const RECORD_KEY_ANNOTATION: &str = "recorder.record-key";
 
 /// The outcome of evaluating the chain: the terminal Action, the resolved plugin
 /// chain (the path), and the **final request** — the same request the chain ran
@@ -54,19 +51,24 @@ pub struct Decision {
     /// test (or a scenario) can assert the Action at any stage, not only the end.
     pub steps: Vec<Action>,
     pub request: Request,
-    /// Set by the `recorder` plugin on a cassette miss: record the forwarded
-    /// response under this key. `serve` performs the write.
-    pub record_key: Option<CassetteKey>,
+    /// The annotations the chain left, carried to the execution-plane effectors
+    /// (F33). `serve` passes these through opaquely — e.g. the recorder's effector
+    /// reads its "record under this key" marker here. The executor reads none.
+    pub annotations: Annotations,
 }
 
 /// The gateway: a `Composer` plus the shared infra the chain reads. Built from
 /// config; rebuilt from a new config on hot reload.
 pub struct Gateway {
     composer: Composer,
-    /// The cassette store the recorder reads/writes (shared with the chain via
-    /// the typed `Services` registry). `serve` writes a recording on a Forward
-    /// and serves one on a `FetchRecording`.
+    /// Persistent plugin state the composition root wires + carries across reloads
+    /// (here the recorder's store, injected as a `Services` handle the recorder
+    /// reads). `serve` never touches this — it dispatches to `effectors`.
     cassettes: Arc<dyn Cassettes>,
+    /// The execution-plane effectors (F33) contributed by the enabled plugins.
+    /// `serve` dispatches terminal Shortcuts + post-forward side effects to these,
+    /// so the executor names no plugin (record/replay is an effector, not a branch).
+    effectors: Vec<Arc<dyn Effector>>,
 }
 
 impl Gateway {
@@ -135,7 +137,9 @@ impl Gateway {
             cfg.clone()
         };
         let composer = Composer::build(&snapshot, &deps)?;
-        Ok(Self { composer, cassettes })
+        // Collect the execution-plane effectors the enabled plugins contribute.
+        let effectors = composer.effectors();
+        Ok(Self { composer, cassettes, effectors })
     }
 
     /// Evaluate the plugin chain for a request → the terminal Action + the
@@ -155,7 +159,7 @@ impl Gateway {
                 chain: Vec::new(),
                 steps: Vec::new(),
                 request: req,
-                record_key: None,
+                annotations: Annotations::new(),
             };
         }
 
@@ -176,7 +180,7 @@ impl Gateway {
                 chain: Vec::new(),
                 steps: Vec::new(),
                 request: ctx.request.take().expect("request was set"),
-                record_key: None,
+                annotations: Annotations::new(),
             };
         }
 
@@ -212,18 +216,14 @@ impl Gateway {
                 reason: Reason::new("chain produced no terminal action"),
             });
 
-        // Did the recorder mark this for recording (cassette miss)? It left the
-        // key as an annotation; `serve` writes the response under it.
-        let record_key = ctx
-            .annotations
-            .get(&AnnotationKey::new(RECORD_KEY_ANNOTATION))
-            .and_then(|v| v.as_str())
-            .map(CassetteKey::from_raw);
+        // Carry the chain's annotations to the execution plane (effectors read
+        // what they own — e.g. the recorder's "record under this key" marker).
+        let annotations = std::mem::take(&mut ctx.annotations);
 
         // Take the (possibly-mutated) request back out of the context — `serve`
         // forwards exactly this.
         let request = ctx.request.take().expect("request was set");
-        Decision { action, chain, steps, request, record_key }
+        Decision { action, chain, steps, request, annotations }
     }
 
     /// Evaluate, then EXECUTE the terminal Action — what the HTTP server does.
@@ -231,42 +231,34 @@ impl Gateway {
     /// the `Forwarder` (pass a `RecordingForwarder` to assert the dial, no network).
     pub async fn serve(&self, req: Request, forwarder: &dyn Forwarder) -> Response {
         let decision = self.evaluate(req).await;
-        match decision.action {
-            // Replay (recorder Shortcut): serve the recorded bytes — the upstream
-            // is NEVER dialed. A miss is a loud 404 (never silently hit upstream).
-            // The action's key is opaque (core attaches no meaning); here `serve`
-            // interprets it as a CassetteKey to read the store.
-            ReactiveAction::FetchRecording { key } => {
-                let key = CassetteKey::from_raw(key);
-                match self.cassettes.get(&key).await {
-                    Some(rec) => Response::unary(rec.status, rec.body),
-                    None => Response {
-                        status: StatusCode(404),
-                        body: BodyStream::text(format!("no recording for {}", key.as_str())),
-                    },
-                }
-            }
-            // Forward: dial the upstream. If the recorder marked this for
-            // recording, tee the raw response into the cassette under its key.
-            ReactiveAction::Forward { upstream } => {
-                let response = forwarder.forward(&decision.request, &upstream).await;
-                match decision.record_key {
-                    Some(key) => {
-                        let status = response.status;
-                        let body = response.body.collect().await; // record buffers
-                        self.cassettes.put(key, Recording { status, body: body.clone() }).await;
-                        Response::unary(status, body)
-                    }
-                    None => response,
-                }
-            }
+        match &decision.action {
+            // Built-in: a rejection is just a status + reason on the wire.
             ReactiveAction::Reject { status, reason } => {
-                Response { status, body: BodyStream::text(reason.as_str()) }
+                Response { status: *status, body: BodyStream::text(reason.as_str()) }
             }
-            other => Response {
-                status: StatusCode(500),
-                body: BodyStream::text(format!("unexpected terminal action: {other:?}")),
-            },
+            // Built-in: dial the upstream, then let each effector observe the
+            // response (e.g. the recorder tees it). `serve` names no plugin.
+            ReactiveAction::Forward { upstream } => {
+                let mut response = forwarder.forward(&decision.request, upstream).await;
+                for effector in &self.effectors {
+                    response = effector.after_forward(&decision.annotations, response).await;
+                }
+                response
+            }
+            // Every other terminal is a Shortcut owned by an effector (the
+            // recorder's `FetchRecording` replay, a cache hit, …). Dispatch to the
+            // first effector that fulfills it; a miss is a loud 500.
+            action => {
+                for effector in &self.effectors {
+                    if let Some(response) = effector.fulfill(action).await {
+                        return response;
+                    }
+                }
+                Response {
+                    status: StatusCode(500),
+                    body: BodyStream::text(format!("no effector for terminal action: {action:?}")),
+                }
+            }
         }
     }
 }

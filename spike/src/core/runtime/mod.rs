@@ -8,6 +8,7 @@
 pub mod action;
 pub mod composer;
 pub mod context;
+pub mod effector;
 pub mod executor;
 pub mod layer;
 pub mod middleware;

@@ -193,6 +193,13 @@ impl Composer {
         self.routes.len()
     }
 
+    /// The execution-plane effectors contributed by the enabled Layers (F33) —
+    /// collected once at build, dispatched to by `Gateway::serve`. The core knows
+    /// only the `Effector` trait; which plugin provided one is invisible here.
+    pub fn effectors(&self) -> Vec<Arc<dyn super::effector::Effector>> {
+        self.layers.iter().filter_map(|l| l.effector()).collect()
+    }
+
 
     /// Resolve base composition for a route — Stage 0.
     /// Per behavior.md: precomputed; *lookup* at call time, not rebuild.

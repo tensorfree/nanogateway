@@ -20,18 +20,22 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::cassette::{CassetteKey, Cassettes, CassettesHandle};
+use crate::cassette::{CassetteKey, Cassettes, CassettesHandle, Recording};
 use crate::core::runtime::action::{Action, ActionKind, ContextUpdate, DelegationSource, ReactiveAction};
 use crate::core::runtime::context::{ActionContext, SourceKind};
+use crate::core::runtime::effector::{Annotations, Effector};
 use crate::core::runtime::layer::{Capability, Layer};
 use crate::core::runtime::middleware::{Category, Middleware, Surface};
 use crate::core::runtime::stage::Stage;
-use crate::domain::names::AnnotationKey;
+use crate::core::transport::forward::{BodyStream, Response};
+use crate::domain::names::{AnnotationKey, StatusCode};
 
 /// The request header that opts a call into record/replay; its value is the
 /// cassette id. Absent → the recorder is a no-op for that call.
 pub const HEADER_VCR: &str = "tensorzero-vcr";
-/// The annotation the recorder leaves on a miss (read by `Gateway::serve`).
+/// The annotation the recorder's middleware leaves on a MISS — read back by the
+/// recorder's *effector* after the forward, to record under this key. Both halves
+/// of the recorder share this contract; the executor never sees it.
 pub const RECORD_KEY_ANNOTATION: &str = "recorder.record-key";
 
 pub struct RecorderLayer {
@@ -50,6 +54,48 @@ impl Layer for RecorderLayer {
     }
     fn middlewares(&self) -> Vec<Arc<dyn Middleware>> {
         vec![Arc::new(RecorderMiddleware { store: self.store.clone() })]
+    }
+    fn effector(&self) -> Option<Arc<dyn Effector>> {
+        // The execution-plane half: replay a HIT, tee a MISS — sharing the store.
+        Some(Arc::new(CassetteEffector { store: self.store.clone() }))
+    }
+}
+
+/// The recorder's **effector** (execution plane). `serve` dispatches here, so it
+/// never names cassettes: this fulfills a `FetchRecording` (replay from the store)
+/// and tees a forwarded response into the store when the middleware marked a MISS.
+struct CassetteEffector {
+    store: Arc<dyn Cassettes>,
+}
+
+#[async_trait]
+impl Effector for CassetteEffector {
+    async fn fulfill(&self, action: &ReactiveAction) -> Option<Response> {
+        let ReactiveAction::FetchRecording { key } = action else { return None };
+        let key = CassetteKey::from_raw(key.as_str());
+        Some(match self.store.get(&key).await {
+            // Replay: the recorded bytes, never dialing the upstream.
+            Some(rec) => Response::unary(rec.status, rec.body),
+            // A miss on replay is loud — never a silent upstream hit.
+            None => Response {
+                status: StatusCode(404),
+                body: BodyStream::text(format!("no recording for {}", key.as_str())),
+            },
+        })
+    }
+
+    async fn after_forward(&self, annotations: &Annotations, response: Response) -> Response {
+        // Record only if the middleware left the "record under this key" marker.
+        let Some(key) = annotations
+            .get(&AnnotationKey::new(RECORD_KEY_ANNOTATION))
+            .and_then(|v| v.as_str())
+        else {
+            return response;
+        };
+        let status = response.status;
+        let body = response.body.collect().await; // recording buffers the stream
+        self.store.put(CassetteKey::from_raw(key), Recording { status, body: body.clone() }).await;
+        Response::unary(status, body)
     }
 }
 
