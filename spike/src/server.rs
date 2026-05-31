@@ -3,9 +3,11 @@
 //! (`Gateway::serve` = evaluate the plugin DAG → execute the terminal Action),
 //! and streams the response back.
 //!
-//! `main` boots this with a live `HttpForwarder`; tests boot the *same* server
-//! with a `RecordingForwarder` (httprecorder) or the cassette `Recorder` — the
-//! gateway and chain are identical, only the `Forward` effector differs.
+//! The server knows about the **chain** and nothing else — never about any
+//! individual plugin. It runs `Gateway::serve` and streams the result; which
+//! plugins are in the chain, and what state they keep, is invisible from here.
+//! `main` boots it with a live `HttpForwarder`; tests boot the *same* server with
+//! a `RecordingForwarder` so no network is touched.
 
 use std::sync::Arc;
 
@@ -17,7 +19,6 @@ use axum::routing::any;
 use axum::Router;
 use futures::StreamExt;
 
-use crate::cassette::{Cassettes, MemoryCassettes};
 use crate::config::manager::ConfigManager;
 use crate::core::transport::forward::{Forwarder, HttpForwarder, Response};
 use crate::domain::names::RoutePath;
@@ -43,7 +44,7 @@ pub fn app(gateway: LiveGateway, forwarder: Arc<dyn Forwarder>) -> Router {
 }
 
 /// Bind and serve forever. `main` passes the hot-swappable gateway + a live
-/// `HttpForwarder`; tests pass a fixed gateway + an httprecorder/recorder.
+/// `HttpForwarder`; tests pass a fixed gateway + a recording forwarder (no network).
 pub async fn serve(
     gateway: LiveGateway,
     forwarder: Arc<dyn Forwarder>,
@@ -74,22 +75,16 @@ impl GatewayServer {
             .await
             .ok_or_else(|| anyhow::anyhow!("config manager produced no config"))?;
 
-        // Persistent, stateful services that OUTLIVE any single generation —
-        // created once here and threaded into every reload, so plugin state (the
-        // recorder's cassette store) survives a hot-swap. Re-composition rebuilds
-        // the chain; it does NOT wipe this (FINDING F39).
-        let cassettes: Arc<dyn Cassettes> = Arc::new(MemoryCassettes::default());
-        let gateway: LiveGateway =
-            Arc::new(ArcSwap::from_pointee(Gateway::from_config_sharing(&first, cassettes.clone())?));
+        let gateway: LiveGateway = Arc::new(ArcSwap::from_pointee(Gateway::from_config(&first)?));
 
         let live = gateway.clone();
-        let persistent = cassettes.clone();
         tokio::spawn(async move {
             while let Some(snapshot) = events.recv().await {
-                // A reload re-resolves the Capability DAG into a new generation,
-                // sharing the persistent store. A bad config fails the swap — the
-                // previous generation stays live (no half-loaded state).
-                match Gateway::from_config_sharing(&snapshot, persistent.clone()) {
+                // Rebuild from the PREVIOUS generation via `reload`, which carries
+                // its persistent plugin state forward. The server names nothing
+                // about what's persisted — that's the gateway's concern. A bad
+                // config fails the swap: the previous generation stays live.
+                match live.load().reload(&snapshot) {
                     Ok(g) => {
                         live.store(Arc::new(g));
                         println!("config reloaded — gateway hot-swapped (plugin state preserved)");

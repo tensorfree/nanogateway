@@ -20,7 +20,6 @@ mod common;
 use std::sync::Arc;
 
 use common::{boot, live};
-use spike::cassette::{Cassettes, MemoryCassettes};
 use spike::config::manager::ConfigSnapshot;
 use spike::core::runtime::action::{ActionKind, ReactiveAction};
 use spike::core::transport::forward::RecordingForwarder;
@@ -183,12 +182,10 @@ async fn level_3_end_to_end_over_http() {
 /// (A wholesale rebuild would lose the recording — exactly the model we reject.)
 #[tokio::test]
 async fn hot_reload_preserves_plugin_state() {
-    let store: Arc<dyn Cassettes> = Arc::new(MemoryCassettes::default());
     let upstream = Arc::new(RecordingForwarder::returning(StatusCode(200), "model-answer"));
 
-    // Generation 1: recorder + relay, sharing the persistent store.
-    let gen1 = Gateway::from_config_sharing(&recorder_snapshot(&["anthropic"]), store.clone()).unwrap();
-    let gateway = live(gen1);
+    // Generation 1: a recorder chain.
+    let gateway = live(Gateway::from_config(&recorder_snapshot(&["anthropic"])).unwrap());
     let base = boot(gateway.clone(), upstream.clone()).await;
     let client = reqwest::Client::new();
     let send = || {
@@ -203,14 +200,14 @@ async fn hot_reload_preserves_plugin_state() {
     assert_eq!(send().await.unwrap().status(), 200);
     assert_eq!(upstream.dialed().len(), 1, "record dials once");
 
-    // HOT RELOAD to a DIFFERENT config (now mounting openai too) that SHARES the
-    // same store. The composition changes; the recorder's state does not.
-    let gen2 =
-        Gateway::from_config_sharing(&recorder_snapshot(&["anthropic", "openai"]), store.clone()).unwrap();
-    gateway.store(Arc::new(gen2));
+    // HOT RELOAD via the SAME `reload` the server uses: it rebuilds from the
+    // previous generation, carrying its persistent plugin state forward. The new
+    // config even differs (now mounts openai too); the recorder's state does not.
+    let next = gateway.load().reload(&recorder_snapshot(&["anthropic", "openai"])).unwrap();
+    gateway.store(Arc::new(next));
 
-    // Same request after the reload → still a cassette HIT → NO new dial. The
-    // recording survived the swap: plugin state is preserved across re-composition.
+    // Same request after the reload → still a HIT → NO new dial. Plugin state
+    // survived the swap.
     assert_eq!(send().await.unwrap().status(), 200);
     assert_eq!(upstream.dialed().len(), 1, "after reload: replay still hits — plugin state survived");
 }

@@ -91,23 +91,25 @@ impl Gateway {
     /// Forwarding is the floor, so it's implicit: with nothing in `enable`, the
     /// chain is just `relay` (a NoOp passthrough — the Chapter-1 one-liner).
     pub fn from_config(cfg: &ConfigSnapshot) -> anyhow::Result<Self> {
-        // Standalone build → a fresh cassette store. The hot-reload loop instead
-        // uses `from_config_sharing` to carry persistent plugin state across
-        // generations (see that method).
-        Self::from_config_sharing(cfg, Arc::new(MemoryCassettes::default()))
+        // First build → a fresh persistent store. A *reload* (below) carries the
+        // prior generation's store forward instead.
+        Self::build(cfg, Arc::new(MemoryCassettes::default()))
     }
 
-    /// Build a generation that **shares persistent, stateful services** with the
-    /// generations before it — here the recorder's cassette store. A config reload
-    /// re-composes the chain (fresh Layer instances) but threads the *same* store
-    /// through, so plugin state **survives the swap** (FINDING F39). The pattern:
-    /// stateful plugins keep their state in injected Services, and the framework
-    /// (the hot-reload loop in `server.rs`) owns those Services across generations
-    /// — so re-composing the chain never wipes them.
-    pub fn from_config_sharing(
-        cfg: &ConfigSnapshot,
-        cassettes: Arc<dyn Cassettes>,
-    ) -> anyhow::Result<Self> {
+    /// Rebuild from a new config, **carrying this generation's persistent plugin
+    /// state forward**. A config reload re-composes the chain (fresh Layer
+    /// instances) but must not wipe stateful plugins — so the gateway, as the
+    /// composition root, threads its persistent services into the next generation
+    /// (FINDING F39). The hot-reload loop just calls `prev.reload(cfg)`; it names
+    /// nothing about *what* is persisted — that's the gateway's business, not the
+    /// server's.
+    pub fn reload(&self, cfg: &ConfigSnapshot) -> anyhow::Result<Self> {
+        Self::build(cfg, self.cassettes.clone())
+    }
+
+    /// Build a generation with the given persistent services. Private: the only
+    /// entry points are `from_config` (fresh state) and `reload` (carry-forward).
+    fn build(cfg: &ConfigSnapshot, cassettes: Arc<dyn Cassettes>) -> anyhow::Result<Self> {
         let resolver = ProviderResolver::from_mounts(&cfg.providers)?;
 
         let mut services = Services::new();
