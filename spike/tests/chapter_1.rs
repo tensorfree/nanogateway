@@ -1,22 +1,19 @@
-//! # Chapter 1 — Passthrough, end to end
+//! # Chapter 1 — Passthrough: the complete test
 //!
-//! ONE e2e test that reads like the chapter: it boots the real gateway server
-//! once and walks the whole Chapter-1 story over a socket, hot-swapping the live
-//! config between acts. The forwarder is a mock (`RecordingForwarder`) so no
-//! network is touched — `dialed()` tells us exactly what the gateway *would* have
-//! sent upstream.
+//! Everything Chapter 1 promises, tested at every level, in order — from the
+//! basic Action a request produces, all the way to cassettes. Read it top to
+//! bottom as the chapter's executable spec. The gateway is the INPUT (built here,
+//! passed in); the forwarder is a mock (`RecordingForwarder`) so no network is
+//! touched — `dialed()` tells us what *would* have gone upstream.
 //!
-//! (Levels 1–2 — asserting the decision and the resolved chain precisely — live
-//! in the YAML scenario suite, `tests/passthrough.rs`. This is the full-stack
-//! capstone: the same engine, behind a real HTTP server.)
-//!
-//! The acts:
-//!   1. **Forward** — a valid request relays to the upstream.
-//!   2. **Reject** — an unknown provider is 404, and nothing is dialed.
-//!   3. **Hot reload** — push a new config into the *running* server; the same
-//!      request now forwards somewhere new, with no restart and no dropped calls.
-//!   4. **Record / replay** — hot-swap to a `recorder` config; record a real call
-//!      once, then replay it from the cassette without dialing again.
+//!   * **Level 1 — the decision** (`evaluate`): the terminal Action + the resolved
+//!     chain + the per-stage Action trace. No server, no network. The most precise.
+//!   * **Level 2 — served, no network** (`serve` + recording forwarder): the same
+//!     decisions, executed; assert the response and exactly what was dialed.
+//!   * **Hot reload**: a new config is a new gateway generation; the same request
+//!     decides differently — proven inside and out.
+//!   * **Level 3 — end to end over HTTP**: the real server, then record/replay
+//!     (cassettes) — record once, replay with no re-dial.
 
 mod common;
 
@@ -24,13 +21,22 @@ use std::sync::Arc;
 
 use common::{boot, live};
 use spike::config::manager::ConfigSnapshot;
+use spike::core::runtime::action::{ActionKind, ReactiveAction};
 use spike::core::transport::forward::RecordingForwarder;
-use spike::domain::names::{LayerName, StatusCode};
+use spike::domain::names::{LayerName, MiddlewareName, RoutePath, StatusCode};
+use spike::domain::request::{Body, Method, Request};
 use spike::gateway::Gateway;
 use spike::layers::recorder::HEADER_VCR;
 use spike::providers::{ProviderMount, ProviderMounts};
+use spike::scenarios::passthrough::{run, Mode};
 
+const SCENARIOS: &str = "scenarios/chapter-1/passthrough.yaml";
+const RELOADED: &str = "scenarios/chapter-1/passthrough-reloaded.yaml";
 const MESSAGES: &str = "/v1/proxy/anthropic/v1/messages";
+
+fn post(path: &str) -> Request {
+    Request { method: Method::Post, path: RoutePath::new(path), headers: Default::default(), body: Body::default() }
+}
 
 fn recorder_config() -> Gateway {
     Gateway::from_config(&ConfigSnapshot {
@@ -41,39 +47,95 @@ fn recorder_config() -> Gateway {
     .expect("recorder config builds")
 }
 
+// ── Level 1 — the decision ───────────────────────────────────────────────────
+
+/// The YAML suite, asserting the terminal Action AND the resolved chain for every
+/// case — no server, no network. This is where config validation is sharpest.
 #[tokio::test]
-async fn passthrough_end_to_end() {
+async fn level_1_decisions() {
+    let gw = Gateway::with_providers(&["anthropic"]);
+    run(&gw, SCENARIOS, Mode::Internal).await;
+}
+
+/// The Action up close: `evaluate` hands back not just *which* middleware ran but
+/// *what it decided* — `steps` (per-stage Actions), `chain` (names), `action`
+/// (terminal). In Chapter 1 the chain is a single `relay`.
+#[tokio::test]
+async fn level_1_the_action_up_close() {
+    let gw = Gateway::with_providers(&["anthropic"]);
+
+    // A valid request → relay decides Forward.
+    let d = gw.evaluate(post(MESSAGES)).await;
+    assert!(matches!(d.action, ReactiveAction::Forward { .. }), "valid → Forward");
+    assert_eq!(d.chain, vec![MiddlewareName::new("relay")]);
+    assert_eq!(d.steps.len(), 1, "one stage produced an Action");
+    assert_eq!(d.steps[0].middleware, "relay");
+    assert!(matches!(d.steps[0].kind, ActionKind::Reactive(ReactiveAction::Forward { .. })));
+
+    // An unknown provider → 404 before the chain even runs (empty chain, no steps).
+    let d = gw.evaluate(post("/v1/proxy/nope/v1/messages")).await;
+    assert!(matches!(&d.action, ReactiveAction::Reject { status, .. } if status.0 == 404));
+    assert!(d.chain.is_empty() && d.steps.is_empty(), "no provider → chain never ran");
+}
+
+// ── Level 2 — served, no network ─────────────────────────────────────────────
+
+/// The same scenarios, now *executed* through a recording forwarder: assert the
+/// response status and that a reject dials nothing while a forward dials once.
+#[tokio::test]
+async fn level_2_served() {
+    let gw = Gateway::with_providers(&["anthropic"]);
+    run(&gw, SCENARIOS, Mode::External).await;
+}
+
+// ── Hot reload — a new config is a new generation ────────────────────────────
+
+/// "Ship a new config" → a new gateway built from it. The same request now
+/// forwards to the re-hosted upstream — proven both inside (`evaluate`) and
+/// outside (`serve`). (The live ArcSwap version, over a socket, is in Level 3.)
+#[tokio::test]
+async fn hot_reload_moves_the_upstream() {
+    let gen1 = Gateway::with_providers(&["anthropic"]);
+    run(&gen1, SCENARIOS, Mode::Internal).await;
+    run(&gen1, SCENARIOS, Mode::External).await;
+
+    let gen2 = Gateway::passthrough(ProviderMounts::from([(
+        "anthropic",
+        ProviderMount::re_hosted("my-proxy.internal"),
+    )]));
+    run(&gen2, RELOADED, Mode::Internal).await;
+    run(&gen2, RELOADED, Mode::External).await;
+}
+
+// ── Level 3 — end to end over HTTP, up to cassettes ──────────────────────────
+
+/// The full stack: boot the real server once and walk the chapter over a socket,
+/// hot-swapping the live config between acts — forward → 404 → live hot reload →
+/// record/replay (cassettes), the deepest level.
+#[tokio::test]
+async fn level_3_end_to_end_over_http() {
     let client = reqwest::Client::new();
-    // One mock upstream for the whole run; `dialed()` accumulates, so we read it
-    // by delta between acts. One canned body stands in for the model's reply.
     let upstream = Arc::new(RecordingForwarder::returning(StatusCode(200), "upstream-says-hi"));
 
-    // The gateway behind the running server is hot-swappable. Generation 1 is a
-    // plain passthrough mounting public Anthropic.
     let gateway = live(Gateway::with_providers(&["anthropic"]));
     let base = boot(gateway.clone(), upstream.clone()).await;
 
-    // ── Act 1 · Forward ──────────────────────────────────────────────────────
-    // A valid request relays untouched to the real upstream and streams the reply
-    // back. Exactly one upstream dialed, at Anthropic's host + SDK path.
+    // Act 1 · Forward — a valid request relays to the real upstream, dialed once.
     let resp = client.post(format!("{base}{MESSAGES}")).body("{}").send().await.unwrap();
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text().await.unwrap(), "upstream-says-hi");
     let dialed = upstream.dialed();
-    assert_eq!(dialed.len(), 1, "act 1: exactly one upstream dialed");
+    assert_eq!(dialed.len(), 1);
     assert_eq!(dialed[0].host.as_str(), "api.anthropic.com");
     assert_eq!(dialed[0].path.as_str(), "/v1/messages");
 
-    // ── Act 2 · Reject ───────────────────────────────────────────────────────
-    // No provider serves this path → 404 decided before dispatch → nothing dialed.
+    // Act 2 · Reject — unknown provider → 404, nothing dialed.
     let resp = client.post(format!("{base}/v1/proxy/nope/v1/messages")).send().await.unwrap();
     assert_eq!(resp.status(), 404);
-    assert_eq!(upstream.dialed().len(), 1, "act 2: a rejected request dials nothing new");
+    assert_eq!(upstream.dialed().len(), 1, "a rejected request dials nothing new");
 
-    // ── Act 3 · Hot reload ───────────────────────────────────────────────────
-    // "Ship a new config" while the server keeps running: re-host Anthropic behind
-    // an internal proxy. The swap is atomic; the SAME request now forwards to the
-    // new host — no restart, the app's URL unchanged.
+    // Act 3 · Hot reload (live) — push a new config into the RUNNING server; the
+    // same request now forwards to the new host. No restart.
     gateway.store(Arc::new(Gateway::passthrough(ProviderMounts::from([(
         "anthropic",
         ProviderMount::re_hosted("my-proxy.internal"),
@@ -81,14 +143,12 @@ async fn passthrough_end_to_end() {
     let resp = client.post(format!("{base}{MESSAGES}")).body("{}").send().await.unwrap();
     assert_eq!(resp.status(), 200);
     let dialed = upstream.dialed();
-    assert_eq!(dialed.len(), 2, "act 3: the reloaded gateway forwards again");
-    assert_eq!(dialed[1].host.as_str(), "my-proxy.internal", "act 3: live config moved the upstream");
+    assert_eq!(dialed.len(), 2);
+    assert_eq!(dialed[1].host.as_str(), "my-proxy.internal", "live config moved the upstream");
 
-    // ── Act 4 · Record / replay ──────────────────────────────────────────────
-    // Hot-swap once more to a gateway whose chain is `recorder` + relay. With a
-    // `tensorzero-vcr` header, the first call records (dials the model); the second
-    // identical call replays from the cassette and NEVER dials again — LLM CI
-    // testing as a feature of the gateway itself, proven by the dial count.
+    // Act 4 · Record / replay (cassettes) — hot-swap to a recorder chain; with a
+    // `tensorzero-vcr` header the first call records (dials once), the identical
+    // second call replays from the cassette and NEVER dials again.
     gateway.store(Arc::new(recorder_config()));
     let before = upstream.dialed().len();
     let send = || {
@@ -99,13 +159,13 @@ async fn passthrough_end_to_end() {
             .send()
     };
 
-    let recorded = send().await.unwrap(); // MISS → Forward + tee into the cassette
+    let recorded = send().await.unwrap();
     assert_eq!(recorded.status(), 200);
     assert_eq!(recorded.text().await.unwrap(), "upstream-says-hi");
-    assert_eq!(upstream.dialed().len(), before + 1, "act 4: record dials the model once");
+    assert_eq!(upstream.dialed().len(), before + 1, "record dials the model once");
 
-    let replayed = send().await.unwrap(); // HIT → FetchRecording, no dial
+    let replayed = send().await.unwrap();
     assert_eq!(replayed.status(), 200);
     assert_eq!(replayed.text().await.unwrap(), "upstream-says-hi");
-    assert_eq!(upstream.dialed().len(), before + 1, "act 4: replay serves the cassette — NO new dial");
+    assert_eq!(upstream.dialed().len(), before + 1, "replay serves the cassette — NO new dial");
 }
