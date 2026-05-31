@@ -104,32 +104,45 @@ scenarios:
 > that validates the **entire gateway decision — routing *and* governance —** on
 > a config change, by running the *real gateway code* with no server stood up.
 
-You exercise the same gateway two ways:
+You test at **the level you need** — and it's the *same* code underneath, so the
+levels stack: a pass low down means something higher up.
 
-**Inside — call `evaluate`, assert the decision.** Hand it a request, read back
-the terminal **Action** (`Reject(404)` or `Forward { api.anthropic.com/v1/messages }`)
-and the **chain** — the path the request took through the DAG (`[relay]` here;
-once auth lands, `[auth]` / `[auth, credential]` / `[auth, credential, relay]` —
-the length *is* the decision path). No client, no socket. This is literally the
-gateway's per-request work, so it's also exactly what the overhead bench measures.
-
-```rust
-let gw = Gateway::with_providers(&["anthropic"]);
-let decision = gw.evaluate(request).await;    // the SAME call the HTTP server makes — no execution
-// decision.action == Forward { … } ; decision.chain == [relay]
-```
-
-**Outside — call `serve`, assert the execution.** `serve` *is* `evaluate` + execute
-the Action — the exact thing the HTTP server does. A `RecordingForwarder` stands
-in for the network: it returns a canned response and records which upstream was
-dialed (a rejected request dials nothing). Still no network, still the same code.
+**1 · No server — `evaluate`.** The most precise level. Hand it a request, read
+back the terminal **Action** and the **chain** — the exact middleware/Action
+sequence (`[relay]` here; once auth lands, `[auth, relay]` / `[auth, credential,
+relay]` — the path *is* the decision). No client, no socket, no network. This is
+where **config + scenario validation** lives, because you can inspect *exactly
+what fired and in what order*. (It's the gateway's per-request work, so it's also
+what the overhead bench measures.)
 
 ```rust
-let response = gw.serve(request, &RecordingForwarder::…).await;
+let decision = gw.evaluate(request).await;   // decision.action == Forward{…}; decision.chain == [relay]
 ```
 
-(The scenario suite just loops these two calls over the YAML above — it adds no
-code path of its own.)
+**2 · Real HTTP server, mocked execution.** Boot the actual axum server and drive
+it over a socket (or call `serve` directly) — but hand it a **mock forwarder** so
+Actions don't really execute: it returns a canned response and records what was
+dialed (a rejected request dials nothing). You exercise the *whole* path — parse,
+route, evaluate, execute — and probe the system's behaviour and limits **without
+ever touching the network**.
+
+```rust
+let response = gw.serve(request, &RecordingForwarder::…).await;   // full path, no network
+```
+
+**3 · Full path — a real upstream, or a cassette.** Swap in the real
+`HttpForwarder` against a mock upstream (an httprecorder), or — via the `recorder`
+plugin — a **cassette**: record real model calls once, replay them
+deterministically forever (next section). This is where the actual `Forward` is
+exercised.
+
+**4 · The transport on its own.** The forwarder lives behind a seam (the
+`Forwarder` trait), so the network component — connection pools, TLS, retries,
+timeouts — *can be* its own unit, tested in isolation with no chain stood up at
+all. Decision logic and network plumbing never have to be tested together.
+
+(The scenario suite just loops levels 1–2 over the YAML above — it adds no code
+path of its own.)
 
 **Record & replay real model calls — on the gateway itself.** Send a request with
 a `tensorzero-vcr: <id>` header and the `recorder` plugin joins the chain: the
