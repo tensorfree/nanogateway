@@ -188,38 +188,50 @@ request flows through, and a map back to the [design docs](../../design/abstract
 where each piece is specified. If you only want to **use** the gateway, stop at
 Part 1. If you want to **extend** it — every later chapter does — read on.*
 
-### The one mechanism: a chain of middlewares
+### The one mechanism: a chain the gateway *builds* per request
 
 The gateway has exactly one structural invariant: **it is a Pipeline of
-Middlewares.** Each Middleware runs at a named **Stage**, reads typed inputs,
-and produces **Actions**. There are no special-case code paths — auth, routing,
-rate-limiting, translation, the dispatch itself are all just Middlewares at
-Stages. (This is *the* commitment of the architecture; see
-[Behavior → the single invariant](../../design/abstractions-v3/behavior.md#the-single-invariant-the-middleware-chain).)
+Middlewares.** Each runs at a named **Stage**, reads typed inputs, and produces
+**Actions** — no special-case code paths (auth, routing, rate-limiting,
+translation, even the dispatch are all just Middlewares at Stages; see
+[Behavior → the single invariant](../../design/abstractions-v3/behavior.md#the-single-invariant-the-middleware-chain)).
 
-Here is the Chapter-1 request, traced through that machine:
+But the word that carries the weight isn't *Pipeline* — every proxy has one. It's
+***which***. **The gateway first evaluates which Middlewares this request needs,
+then runs them.** The chain is *constructed per request*, not a fixed filter list
+every call walks and short-circuits through. In Chapter 1 the only input that
+shapes it is the **path** — it resolves the provider, which selects the
+composition (`[relay]`). So every request is two steps: **compose, then run.**
 
 ```
 POST /v1/proxy/anthropic/v1/messages
   │
-  ▼  Stage::Ingress      resolve the route from the path  → provider mount `anthropic`
-  ▼  (compose the chain) for THIS call → [relay]           (later: [auth, …, relay])
-  ▼  Stage::Dispatch     `relay` resolves the upstream from the mount
-  │                        ├─ mount exists → Action: Forward { api.anthropic.com }   ← terminal
-  │                        └─ no mount     → Action: Reject  { 404 }                 ← terminal
-  ▼  serve               executes the terminal Action against the network
+  ▼  Stage::Ingress   resolve the route from the path        → provider mount `anthropic`
+  ▼  COMPOSE          which middlewares does THIS request need?  → [relay]   (later: [auth, …, relay])
+  ▼  RUN · Dispatch   `relay` resolves the upstream from the mount
+  │                     ├─ mount exists → Action: Forward { api.anthropic.com }   ← terminal
+  │                     └─ no mount     → Action: Reject  { 404 }                 ← terminal
+  ▼  serve            executes the terminal Action against the network
 ```
 
 Match the words to the design vocabulary: **Stage**, **Middleware**, **Action**,
-**Pipeline** are exactly the [Behavior](../../design/abstractions-v3/behavior.md)
-concepts; `Forward` / `Reject` / `FetchRecording` are **Reactive Actions** — the
-[Action concept](../../design/abstractions-v3/behavior.md#action), in code at
-`core/runtime/action.rs`. The chain is **composed per call**, not a universal list
-every request walks and short-circuits through — in Chapter 1 it's just `[relay]`;
-once auth lands it grows ([why per-call composition](../../design/abstractions-v3/behavior.md#pipeline-composition-is-per-call-resolved-not-universal)).
-The recorder simply joins it as `[recorder, relay]`: at `Stage::PreDispatch` (before
-Dispatch) it produces a terminal `FetchRecording` on a cassette hit — so `serve`
-never even reaches `relay`, never dials — or annotates "record me" on a miss.
+**Pipeline** are the [Behavior](../../design/abstractions-v3/behavior.md) concepts;
+`Forward` / `Reject` / `FetchRecording` are **Actions** (`core/runtime/action.rs`).
+The composition is [resolved per call](../../design/abstractions-v3/behavior.md#pipeline-composition-is-per-call-resolved-not-universal),
+not universal — the recorder, for one, joins as `[recorder, relay]` and at
+`Stage::PreDispatch` produces a terminal `FetchRecording` on a cassette hit, so
+`serve` never reaches `relay` and never dials.
+
+**This dynamic construction is the whole game.** A classic proxy has a *static*
+filter chain; ours **computes** the chain from the request. Chapter 1 varies it
+only by path, so the payoff looks small here — but the inputs widen fast.
+[Chapter 2 — Auth](02-auth.md) already lets the chain depend on config and
+credentials (one rule vs two, `any` vs `all`, global vs per-provider). The deepest
+form — the chain depending on **who is calling**, so the *same* request takes a
+shorter or longer path once identity and roles resolve (a super-admin skipping a
+rate limit, say) — is what **Chapter 3** is about. Proving the construction is
+genuinely dynamic — that the resolved chain really changes with the request — is
+exactly what those chapters test.
 
 ### Why the differentiators aren't features — they're consequences
 
