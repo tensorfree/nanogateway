@@ -67,14 +67,25 @@ this same file.
 
 Here's the part nobody else has. The gateway's core is one function:
 
-> **`evaluate(request)`** → the **Action** the plugin chain produces (Reject /
-> Forward), plus the **chain**: the request's evaluated path through the plugin
-> DAG.
+> **`evaluate(request)`** → the **Action** the plugin chain produces — today just
+> two, `Reject` or `Forward` — plus the **chain**: the request's evaluated path
+> through the plugin DAG.
 
 That is **the exact code the running gateway executes** — there is no test
 double. The HTTP server is just `evaluate` + *execute that Action*, behind a
 socket. So a test doesn't simulate anything: it **calls the same `evaluate`** and
 asserts what comes back — no server, no network, identical code path.
+
+**Two Actions today — an open set by design.** `Reject` and `Forward` are the
+*entire* vocabulary a baseline reverse-proxy gateway needs, and a large class of
+production traffic never needs more than that. But the set is open: later surfaces
+add Actions that aren't "answer this request" at all — e.g. a managed-agent
+runtime can *cancel an in-flight agent session* at the vendor, an out-of-band
+action the gateway issues rather than a reply it returns. What stays constant is
+the *shape* — **a decision is a value the chain returns, never a side effect it
+performs.** That's exactly what makes it trivial to mock and test: you assert the
+returned Action, and the executor that performs it is the only thing that ever
+touches the network.
 
 ```yaml
 # scenarios/chapter-1/passthrough.yaml — { request } → expected decision
