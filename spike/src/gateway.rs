@@ -16,7 +16,6 @@
 
 use std::sync::Arc;
 
-use crate::cassette::{Cassettes, CassettesHandle, MemoryCassettes};
 use crate::config::manager::ConfigSnapshot;
 use crate::core::runtime::action::{Action, ActionKind, ReactiveAction};
 use crate::core::runtime::composer::Composer;
@@ -24,7 +23,7 @@ use crate::core::runtime::context::ActionContext;
 use crate::core::runtime::effector::{Annotations, Effector};
 use crate::core::runtime::executor::{Executor, RecordingExecutor};
 use crate::core::runtime::pipeline::Pipeline;
-use crate::core::runtime::services::Services;
+use crate::core::runtime::services::{Persistent, Services};
 use crate::core::transport::forward::{BodyStream, Forwarder, Response};
 use crate::domain::names::{CallId, LayerName, MiddlewareName, Reason, StatusCode};
 use crate::domain::request::Request;
@@ -61,10 +60,12 @@ pub struct Decision {
 /// config; rebuilt from a new config on hot reload.
 pub struct Gateway {
     composer: Composer,
-    /// Persistent plugin state the composition root wires + carries across reloads
-    /// (here the recorder's store, injected as a `Services` handle the recorder
-    /// reads). `serve` never touches this — it dispatches to `effectors`.
-    cassettes: Arc<dyn Cassettes>,
+    /// The **persistent** plugin-state registry — created once, carried across
+    /// reloads. Plugins lazily put state here (`get_or_insert`); the gateway names
+    /// none of it — it's a generic `TypeId`-keyed bag. This is what lets a reload
+    /// re-compose the chain without wiping plugin state (the recorder's store lives
+    /// here, created and owned by the recorder, not the gateway).
+    persistent: Persistent,
     /// The execution-plane effectors (F33) contributed by the enabled plugins.
     /// `serve` dispatches terminal Shortcuts + post-forward side effects to these,
     /// so the executor names no plugin (record/replay is an effector, not a branch).
@@ -93,36 +94,35 @@ impl Gateway {
     /// Forwarding is the floor, so it's implicit: with nothing in `enable`, the
     /// chain is just `relay` (a NoOp passthrough — the Chapter-1 one-liner).
     pub fn from_config(cfg: &ConfigSnapshot) -> anyhow::Result<Self> {
-        // First build → a fresh persistent store. A *reload* (below) carries the
-        // prior generation's store forward instead.
-        Self::build(cfg, Arc::new(MemoryCassettes::default()))
+        // First build → a fresh persistent registry. A *reload* (below) carries
+        // the prior generation's registry forward, so plugin state survives.
+        Self::build(cfg, Persistent::new())
     }
 
     /// Rebuild from a new config, **carrying this generation's persistent plugin
     /// state forward**. A config reload re-composes the chain (fresh Layer
-    /// instances) but must not wipe stateful plugins — so the gateway, as the
-    /// composition root, threads its persistent services into the next generation
-    /// (FINDING F39). The hot-reload loop just calls `prev.reload(cfg)`; it names
-    /// nothing about *what* is persisted — that's the gateway's business, not the
-    /// server's.
+    /// instances) but must not wipe stateful plugins — so the gateway threads the
+    /// same `Persistent` registry into the next generation, where each plugin finds
+    /// its state via `get_or_insert` (FINDING F39). The hot-reload loop just calls
+    /// `prev.reload(cfg)`; it names nothing about *what* is persisted — and neither
+    /// does the gateway: the registry is a generic, type-keyed bag.
     pub fn reload(&self, cfg: &ConfigSnapshot) -> anyhow::Result<Self> {
-        Self::build(cfg, self.cassettes.clone())
+        Self::build(cfg, self.persistent.clone())
     }
 
-    /// Build a generation with the given persistent services. Private: the only
-    /// entry points are `from_config` (fresh state) and `reload` (carry-forward).
-    fn build(cfg: &ConfigSnapshot, cassettes: Arc<dyn Cassettes>) -> anyhow::Result<Self> {
+    /// Build a generation against the given persistent registry. Private: the only
+    /// entry points are `from_config` (fresh) and `reload` (carry-forward).
+    fn build(cfg: &ConfigSnapshot, persistent: Persistent) -> anyhow::Result<Self> {
         let resolver = ProviderResolver::from_mounts(&cfg.providers)?;
 
         let mut services = Services::new();
         services.insert(Arc::new(resolver));
-        services.insert(Arc::new(CassettesHandle(cassettes.clone()))); // recorder reads it
         // The mounted providers, as a service — plugins that attach per-provider
         // (e.g. `auth` reading `[providers.<name>.plugins.auth]`) read them by
         // type. The gateway stays plugin-agnostic: generic config in, names no plugin.
         services.insert(Arc::new(cfg.providers.clone()));
 
-        let deps = LayerDeps { services, plugins: cfg.plugins.clone() };
+        let deps = LayerDeps { services, persistent: persistent.clone(), plugins: cfg.plugins.clone() };
 
         // The implicit floor: a bare provider mount forwards. No `enable` → the
         // ingress→dispatch pair `resolve` + `relay` (resolve sets the upstream,
@@ -139,7 +139,7 @@ impl Gateway {
         let composer = Composer::build(&snapshot, &deps)?;
         // Collect the execution-plane effectors the enabled plugins contribute.
         let effectors = composer.effectors();
-        Ok(Self { composer, cassettes, effectors })
+        Ok(Self { composer, persistent, effectors })
     }
 
     /// Evaluate the plugin chain for a request → the terminal Action + the

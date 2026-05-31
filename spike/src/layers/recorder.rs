@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::cassette::{CassetteKey, Cassettes, CassettesHandle, Recording};
+use crate::cassette::{CassetteKey, Cassettes, CassettesHandle, MemoryCassettes, Recording};
 use crate::core::runtime::action::{Action, ActionKind, ContextUpdate, DelegationSource, ReactiveAction};
 use crate::core::runtime::context::{ActionContext, SourceKind};
 use crate::core::runtime::effector::{Annotations, Effector};
@@ -148,11 +148,16 @@ impl Middleware for RecorderMiddleware {
     }
 }
 
-/// Self-registration (F18): the recorder reads the cassette store the gateway
-/// injected; it never names a backend.
+/// Self-registration (F18): the recorder **owns** its cassette store. It creates
+/// it once in the *persistent* registry (`get_or_insert`), so the store survives a
+/// hot reload (FINDING F39) and the gateway never creates or names it. Both halves
+/// of the recorder — the chain middleware (HIT/MISS) and the effector (replay/tee)
+/// — share this one store.
 pub fn register(r: &mut crate::layers::LayerRegistry) {
     r.register("recorder", |deps| {
-        let store = deps.services.require::<CassettesHandle>()?;
+        let store = deps
+            .persistent
+            .get_or_insert::<CassettesHandle>(|| Arc::new(CassettesHandle(Arc::new(MemoryCassettes::default()))));
         Ok(Arc::new(RecorderLayer { store: store.0.clone() }) as Arc<dyn Layer>)
     });
 }

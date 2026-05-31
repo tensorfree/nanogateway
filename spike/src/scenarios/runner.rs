@@ -83,6 +83,7 @@ impl ScenarioRunner {
                 // per-plugin config (e.g. recorder's `mode`) never reaches it.
                 let deps = LayerDeps {
                     services: self.deps.services.clone(),
+                    persistent: self.deps.persistent.clone(),
                     plugins: merged.plugins.clone(),
                 };
                 match Composer::build(&merged, &deps) {

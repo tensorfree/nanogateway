@@ -18,7 +18,7 @@ use spike::layers::LayerDeps;
 use spike::core::runtime::composer::Composer;
 use spike::core::runtime::executor::{Executor, LiveExecutor};
 use spike::core::runtime::pipeline::Pipeline;
-use spike::core::runtime::services::Services;
+use spike::core::runtime::services::{Persistent, Services};
 use spike::scenarios::scenario::Scenario;
 use spike::vcr::store::{FixtureStore, FixtureStoreHandle, MemoryFixtureStore};
 
@@ -45,6 +45,7 @@ async fn boot() -> (ConfigSnapshot, Composer, LayerDeps, SessionRegistry) {
     let registry = SessionRegistry::default();
     let deps = LayerDeps {
         services: test_services(registry.clone()),
+        persistent: Persistent::new(),
         plugins: snapshot.plugins.clone(),
     };
     let composer = Composer::build(&snapshot, &deps).expect("composer builds");
@@ -72,6 +73,7 @@ async fn live_executor_applies_cancel_session() {
     let merged = baseline_snapshot().await.with_delta(delta);
     let deps = LayerDeps {
         services: test_services(registry.clone()),
+        persistent: Persistent::new(),
         plugins: merged.plugins.clone(),
     };
     let composer = Composer::build(&merged, &deps).unwrap();
@@ -260,6 +262,7 @@ async fn extension_shared_across_plugins_and_validated() {
 
     let deps = LayerDeps {
         services: test_services(SessionRegistry::default()),
+        persistent: Persistent::new(),
         plugins: Default::default(),
     };
     let route = RoutePath::new("/v1/proxy/anthropic/v1/messages");

@@ -12,7 +12,7 @@ use serde::de::DeserializeOwned;
 
 use crate::domain::names::LayerName;
 use crate::core::runtime::layer::Layer;
-use crate::core::runtime::services::Services;
+use crate::core::runtime::services::{Persistent, Services};
 
 pub mod audit;
 pub mod auth;
@@ -47,9 +47,14 @@ pub mod resolve;
 /// generic, plugin-agnostic things appear as fields here.
 #[derive(Clone)]
 pub struct LayerDeps {
-    /// Type-keyed shared services. The composition root inserts the concrete
-    /// ones; plugins fetch via `deps.services.require::<T>()`.
+    /// Type-keyed shared services, **rebuilt per generation** (resolver, mounts).
+    /// The composition root inserts the concrete ones; plugins fetch via
+    /// `deps.services.require::<T>()`.
     pub services: Services,
+    /// Type-keyed **persistent** services that survive a config reload — a plugin
+    /// lazily creates its state via `deps.persistent.get_or_insert::<T>(…)`, so
+    /// re-composing the chain never wipes it (e.g. the recorder's store).
+    pub persistent: Persistent,
     pub plugins: HashMap<LayerName, serde_yaml::Value>,
 }
 
