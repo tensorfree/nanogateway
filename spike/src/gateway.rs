@@ -228,13 +228,18 @@ impl Gateway {
         match decision.action {
             // Replay (recorder Shortcut): serve the recorded bytes — the upstream
             // is NEVER dialed. A miss is a loud 404 (never silently hit upstream).
-            ReactiveAction::FetchRecording { key } => match self.cassettes.get(&key).await {
-                Some(rec) => Response::unary(rec.status, rec.body),
-                None => Response {
-                    status: StatusCode(404),
-                    body: BodyStream::text(format!("no recording for {}", key.as_str())),
-                },
-            },
+            // The action's key is opaque (core attaches no meaning); here `serve`
+            // interprets it as a CassetteKey to read the store.
+            ReactiveAction::FetchRecording { key } => {
+                let key = CassetteKey::from_raw(key);
+                match self.cassettes.get(&key).await {
+                    Some(rec) => Response::unary(rec.status, rec.body),
+                    None => Response {
+                        status: StatusCode(404),
+                        body: BodyStream::text(format!("no recording for {}", key.as_str())),
+                    },
+                }
+            }
             // Forward: dial the upstream. If the recorder marked this for
             // recording, tee the raw response into the cassette under its key.
             ReactiveAction::Forward { upstream } => {

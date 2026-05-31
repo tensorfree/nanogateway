@@ -21,6 +21,10 @@ const FORBIDDEN: &[&str] = &[
     "vertex",
     "\"rate-limit\"",
     "\"recorder\"",
+    // The recorder's storage type — core must not import it (it leaked once via
+    // `FetchRecording { key: crate::cassette::CassetteKey }`; the key is now an
+    // opaque String). Bare match: any `crate::cassette` / `CassetteKey` in core code.
+    "cassette",
     "\"pricing\"",
     "\"risk-score\"",
     "\"risk-gate\"",

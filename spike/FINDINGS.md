@@ -447,7 +447,9 @@ bought with a bit of core surface — add them only when load-bearing.
 
 **Why a chain plugin, not a Forwarder wrapper (corrected earlier mistake):** only a chain Shortcut can express "the request never reached the HTTP client." Wrapping the forwarder can't. So replay = a `FetchRecording` terminal that skips Dispatch; the proof is the dial count (1 on record → still 1 on replay).
 
-**Proven now** (`tests/server.rs`): the SAME request, twice, through the REAL axum server — first dials + records, second replays with no new dial. The cassette backend (`Cassettes`) is the shared store seam (cache / wire / translation reuse it).
+**Proven now** (`tests/chapter_1.rs`): the SAME request, twice, through the REAL axum server — first dials + records, second replays with no new dial. The cassette backend (`Cassettes`) is the shared store seam (cache / wire / translation reuse it).
+
+**Honest scope (audit, 2026-05): UNARY only today.** The store collects the response to `Vec<u8>` and replays it via `Response::unary` — a *single* chunk. So a recorded SSE stream replays as one blob, not re-chunked as deltas, and only unary is exercised by tests. The mechanism is wire-format-agnostic (bytes), but **faithful chunk-by-chunk SSE record/replay is a gap** — claim narrowed in the chapter accordingly. Also: the core action's key is now an **opaque `String`** (see F40), not `CassetteKey`.
 
 ## F36 — auth is a CEL function `request → Identity`; one rule = one middleware = a dynamic chain 🟢 (spike)
 
@@ -477,7 +479,13 @@ The ladder is provider (path) → model (request body) → usage (response body)
 
 **The principle.** Config is a **Capability DAG of plugins**, evaluated per request into a middleware path. A config change **re-resolves the DAG** into a new composition *version* — but it must swap **only the plugins that changed**. Everything else keeps running *with its state*: rate-limit counters, circuit breakers, connection pools, the recorder's cassette store. Tearing the whole gateway down and rebuilding it **wipes all of that** — so wholesale rebuild is the wrong model (this corrects an earlier doc framing of "a reload is just build a new gateway from the snapshot"). MVCC versioning: in-flight calls keep the version they entered on; new calls get the new one; old versions GC at refcount zero; removing a Layer drains first; a config that fails to resolve fails the swap (old stays). Per `design/abstractions-v3/properties.md` → "Hot reload — Layer-granular, no restart".
 
-**The spike gap (🟡).** `Gateway::from_config` rebuilds the *entire* gateway (new `Services`, including a fresh `MemoryCassettes`) and `server.rs` `ArcSwap`s it per event. That demonstrates the event-stream factory + a live, no-restart swap, but it does **not** preserve plugin state across a reload. To close it: (1) keep stateful shared services (cassette store, pools, counters) alive across generations rather than rebuilding them, and (2) re-instantiate only the Layers whose config changed (diff the DAG), draining removed ones. Tracked; Chapter-1 doc says this honestly.
+**Spike status (audit, 2026-05 — partially closed).** ✅ Plugin **state survives a reload**: stateful plugins hold state in shared Services; `Gateway::reload(&self, cfg)` carries them into the next generation (the *gateway* — composition root — owns this; `server.rs` just calls `prev.reload(cfg)` and names no plugin). Proven by `tests/chapter_1.rs::hot_reload_preserves_plugin_state` (record → reload to a different config → replay, no re-dial). ✅ MVCC via `ArcSwap::load` + fail-fast swap (bad config → previous generation stays). ⏳ **Still not Layer-granular:** it rebuilds *all* layer instances on reload (harmless — state lives in shared Services) rather than re-instantiating only the changed ones, and there's **no explicit drain** on Layer removal. Those two are the remaining pieces.
+
+## F40 — the frozen core was importing a plugin type (`CassetteKey`); fixed to an opaque key 🟢 (spike)
+
+**The leak (audit, 2026-05).** `core/runtime/action.rs` had `ReactiveAction::FetchRecording { key: crate::cassette::CassetteKey }` — **core importing the recorder plugin's storage type**, a direct violation of "the core names no concrete plugin." The guard (`tests/core_is_frozen.rs`) didn't catch it because `cassette` wasn't in the FORBIDDEN list.
+
+**The fix.** The action's key is now an **opaque `String`** — core attaches no meaning to it. The plugin that emits the action owns the key's semantics: the recorder produces `FetchRecording { key: cassette_key.as_str().to_string() }`, and `Gateway::serve` (the executor) re-reads it as a `CassetteKey` to hit the store. `cassette` is now in the frozen-guard FORBIDDEN list, so the leak can't regress. (The action name `FetchRecording` stays — a generic "serve a previously-stored response" Shortcut, naming no plugin; only the *key type* was the violation.)
 
 ## How to use this file
 

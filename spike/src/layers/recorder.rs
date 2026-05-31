@@ -82,8 +82,10 @@ impl Middleware for RecorderMiddleware {
 
         let key = CassetteKey::of(&id.0, req);
         let action = if self.store.get(&key).await.is_some() {
-            // HIT → replay: serve the recording, never dial the upstream.
-            ActionKind::Reactive(ReactiveAction::FetchRecording { key })
+            // HIT → replay: serve the recording, never dial the upstream. The core
+            // action carries the key as an opaque string; only this plugin (and
+            // `serve`, executing it) knows it's a CassetteKey.
+            ActionKind::Reactive(ReactiveAction::FetchRecording { key: key.as_str().to_string() })
         } else {
             // MISS → mark for recording; the call forwards and `serve` tees it.
             ActionKind::Context(ContextUpdate::Annotation {

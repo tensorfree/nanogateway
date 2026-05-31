@@ -29,7 +29,8 @@ The gateway fronts the provider — your app addresses it *as if it were
 Anthropic*. It reads the provider from the path (`/v1/proxy/**anthropic**/…`),
 forwards the request to `api.anthropic.com` with the body and headers exactly as
 received, and streams the answer straight back — a single JSON body, or SSE
-chunks if you asked to stream. Byte for byte, nothing touched.
+chunks if you asked to stream. It passes your headers and body through unchanged —
+it doesn't rewrite the call.
 
 And notice what it *doesn't* read: only the **path** (which provider), never the
 **body** — it doesn't even parse which *model* you asked for, and counts no tokens.
@@ -164,9 +165,10 @@ deterministically forever (next section). This is where the actual `Forward` is
 exercised.
 
 **4 · The transport on its own.** The forwarder lives behind a seam (the
-`Forwarder` trait), so the network component — connection pools, TLS, retries,
-timeouts — *can be* its own unit, tested in isolation with no chain stood up at
-all. Decision logic and network plumbing never have to be tested together.
+`Forwarder` trait), so the network component — pooling, TLS, retries, timeouts —
+*can be* its own unit, tested in isolation with no chain stood up at all. (The
+spike doesn't ship such a test yet — and those controls aren't built; the seam is
+what makes them a self-contained job, not a core change.)
 
 (The scenario suite just loops levels 1–2 over the YAML above — it adds no code
 path of its own.)
@@ -185,8 +187,8 @@ do with a **separate proxy binary** — an internal tool, awkward to run, a sour
 of recurring pain. Here record/replay is *just another plugin on the same chain*,
 so it ships as a **product feature of the gateway you already run**: record once
 against the model, replay deterministically in CI, on the same binary your traffic
-flows through — no second stack, no separate harness (raw bytes, stream or unary;
-no parsing). The plugin model is what turns an internal testing hack into something
+flows through — no second stack, no separate harness (raw bytes, no parsing —
+unary today; faithful chunk-by-chunk SSE replay is a tracked gap). The plugin model is what turns an internal testing hack into something
 you can hand to customers.
 
 **Hot reload — validate the *new* config.** A config change re-composes the chain
@@ -204,7 +206,8 @@ mechanism — Layer-granular, state-preserving, and why it must be day-one — i
   drop-in proxy, integration cost: one line.
 - ✅ Re-host transparently — corporate proxy, PrivateLink, self-hosted backend,
   CI mock — without touching the app.
-- ✅ Transport-level controls: TLS termination, connection pooling, size limits.
+- ✅ Stream the response straight through — unary JSON or SSE, relayed chunk-by-chunk
+  without buffering the body.
 - ✅ Ship config changes with confidence — the scenario suite gates every one.
 - ✅ Change config **live** — flip a provider, re-host, add a plugin — with no
   restart and no dropped in-flight requests.
@@ -352,16 +355,13 @@ a new composition **version**. Config arrives as an **event stream** from a
 emits one event at boot; a watched file or control plane emits more). No separate
 "static" code path.
 
-The reload is **Layer-granular**, and this is the part to get right: a config event
-swaps in **only the plugins that changed**; every other plugin keeps running, *with
-its state intact* — rate-limit counters, circuit breakers, connection pools, the
-recorder's cassette store. Tearing the whole gateway down and rebuilding it would
-**wipe all of that**, so that is emphatically *not* the model. Versions coexist
-briefly (MVCC, like a database): an in-flight call keeps the version it entered on,
-new calls pick up the new one, the old version is released once no call references
-it, and removing a Layer drains its in-flight calls first. A config that fails to
-resolve (missing/circular capability, a Layer that won't load) **fails the swap** —
-the old version stays serving; never a half-loaded state.
+The **committed model is Layer-granular**: a config change re-resolves the DAG into
+a new composition *version*; only the plugins that *changed* are re-instantiated,
+the rest keep running *with their state* (rate-limit counters, breakers, pools, the
+recorder's store); versions coexist (MVCC, like a database) so an in-flight call
+finishes on the version it entered; removing a Layer **drains** its calls before
+release; and a config that fails to resolve **fails the swap** — the old version
+stays serving, never half-loaded.
 ([properties.md → hot reload, Layer-granular](../../design/abstractions-v3/properties.md#hot-reload--layer-granular-no-restart).)
 
 That is *why it has to be day-one*: bolt reload on later and you retrofit the whole
@@ -370,20 +370,23 @@ snapshots, drain, GC, *and* per-plugin state preservation — across every featu
 already shipped. Build it in first and "static" is the degenerate case; defer it
 and it's a rewrite. **Doing hot reload late is the nightmare.**
 
-> **Spike status (honest).** The spike today rebuilds the whole gateway per event
-> and atomically `ArcSwap`s it (`src/server.rs`) — enough to show the event-stream
-> factory and a live, no-restart swap, but it does **not yet** preserve plugin
-> state across a reload (a fresh build makes a fresh cassette store, etc.). The
-> Layer-granular, state-preserving swap above is the committed architecture and a
-> tracked gap — see [FINDINGS F39](../FINDINGS.md).
-
-**How we test it.** A hot-reload test builds a second generation from a changed
-config and asserts the **same request now decides differently** — the new
-composition is in effect. In `tests/chapter_1.rs`: `hot_reload_moves_the_upstream`
-flips `anthropic`'s `base_url` (proven inside via `evaluate` and outside via
-`serve`), and `level_3_end_to_end_over_http` does the live `ArcSwap` swap **over a
-socket** mid-run. What these don't yet cover — state surviving the swap — is the
-gap above, and it's a test we'll write once the swap is Layer-granular.
+> **What the spike does today (honest).** It gets the load-bearing properties
+> right and is explicit about the rest:
+> - ✅ **Plugin state survives a reload.** Stateful plugins hold their state in
+>   shared Services; `Gateway::reload` carries those into the next generation, so
+>   re-composing the chain doesn't wipe them. `hot_reload_preserves_plugin_state`
+>   (`tests/chapter_1.rs`) records a cassette, reloads to a *different* config, and
+>   replays with **no re-dial**.
+> - ✅ **MVCC + fail-fast.** A request snapshots its generation via `ArcSwap::load`;
+>   a bad config is rejected and the previous generation keeps serving
+>   (`live.load().reload(..)` swaps only on `Ok`). Also covered:
+>   `hot_reload_moves_the_upstream` (new config → same request decides differently,
+>   inside *and* out) and the live swap over a socket in `level_3_end_to_end_over_http`.
+> - ⏳ **Not yet Layer-granular.** It rebuilds *all* layer instances on reload
+>   (harmless — plugin state lives in shared Services), rather than re-instantiating
+>   only the *changed* ones, and there's **no explicit drain** on Layer removal
+>   (just `Arc` refcount drop). Those remaining pieces are tracked in
+>   [FINDINGS F39](../FINDINGS.md).
 
 ### The map — where each piece is specified
 
