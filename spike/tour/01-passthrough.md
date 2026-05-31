@@ -182,13 +182,23 @@ what makes them a self-contained job, not a core change.)
 (The scenario suite just loops levels 1–2 over the YAML above — it adds no code
 path of its own.)
 
-**Record & replay real model calls — now a *feature*, not a side-car.** Send a
-request with a `tensorzero-vcr: <id>` header and the `recorder` plugin joins the
-chain: the first time it forwards to the real model and **tees the raw response**
-into a cassette (keyed by the id + a hash of the request); the next time it serves
-that recording as a Shortcut and **never dials the upstream** — the chain's
-terminal Action flips from `Forward` to `FetchRecording`, provably (the dial count
-stays at one).
+**Record & replay real model calls — now a *feature*, not a side-car.** Turn it on
+by naming the plugin — one word in `enable`:
+
+```toml
+# config.toml — passthrough + record/replay
+enable = ["resolve", "recorder", "relay"]   # `resolve`+`relay` are the floor; add `recorder`
+
+[providers.anthropic]
+```
+
+Then send a request with a `tensorzero-vcr: <id>` header and the `recorder` plugin
+joins the chain: the first time it forwards to the real model and **tees the raw
+response** into a cassette (keyed by the id + a hash of the request); the next time
+it serves that recording as a Shortcut and **never dials the upstream** — the
+chain's terminal Action flips from `Forward` to `FetchRecording`, provably (the
+dial count stays at one). No header → the recorder is a no-op; the call is a plain
+passthrough.
 
 This is a big deal, and it's the plugin architecture paying off. Testing LLM apps
 against recorded provider calls is something today's nanogateway (and TensorZero)
