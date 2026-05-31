@@ -61,6 +61,12 @@ base_url = "https://vllm.internal/v1"    # re-host in place; the SDK never knows
 pattern for everything in this system — each later chapter adds one more line to
 this same file.
 
+And that file is **live**: change it and the running gateway rebuilds and swaps
+itself atomically — no restart, and requests already in flight finish on the
+config they started under. That isn't a bolt-on; it's the day-one shape of the
+gateway, and it's *why* a static config is just the boring case of the same
+machinery ([Part 2](#hot-reload--and-why-it-has-to-be-day-one)).
+
 ---
 
 ## ⭐ The differentiator — validate your gateway *before* you ship
@@ -154,11 +160,12 @@ at one). That makes **LLM CI testing a feature of the gateway you ship**: record
 once against the model, replay deterministically in CI, on the same binary — no
 separate test harness (raw bytes, stream or unary; no parsing).
 
-**Hot reload — validate the *new* config.** A gateway is built *from* config via a
-factory, so a new config event just rebuilds it and hot-swaps the live one (`main`
-does exactly this). "Ship a new config" → re-run the suite against the rebuilt
-gateway: flip `base_url` and the same request forwards somewhere new — proven
-inside and out, before it reaches production.
+**Hot reload — validate the *new* config.** A gateway is built *from* config, so a
+new config event just rebuilds it and swaps the live one atomically. "Ship a new
+config" → re-run the suite against the rebuilt gateway: flip `base_url` and the
+same request forwards somewhere new — proven inside and out, before it reaches
+production. (The mechanism — and why it has to exist from day one — is
+[in Part 2](#hot-reload--and-why-it-has-to-be-day-one).)
 
 ---
 
@@ -170,6 +177,8 @@ inside and out, before it reaches production.
   CI mock — without touching the app.
 - ✅ Transport-level controls: TLS termination, connection pooling, size limits.
 - ✅ Ship config changes with confidence — the scenario suite gates every one.
+- ✅ Change config **live** — flip a provider, re-host, add a plugin — with no
+  restart and no dropped in-flight requests.
 - ✅ Record real model calls and replay them deterministically in CI — built into
   the gateway (a `tensorzero-vcr` header), no separate test harness.
 
@@ -281,6 +290,36 @@ nothing the gateway does is silent — the audit trail is structural, not a log 
 Chapter 1 only exercises the implicit "relay" delegation; the chain that records it
 is already the real one.
 
+### Hot reload — and why it has to be day-one
+
+The gateway is a **pure function of a config snapshot**: `Gateway::from_config(snapshot)`
+builds a whole new gateway, and the running server holds the live one behind an
+`ArcSwap` (`src/server.rs`). Config arrives as an **event stream** from a
+`ConfigManager`; each event builds a new generation and swaps it in atomically.
+In-flight requests keep the generation they started on (MVCC — the swap never
+drops a request), and a config that fails to build is rejected, leaving the
+previous generation serving.
+
+Here is the load-bearing part: **a static config is just an event stream of length
+one.** A file source reads the file at boot and emits exactly one event; a watched
+file or a control-plane source emits more. There is **no separate "static" code
+path** — see [properties.md → hot reload](../../design/abstractions-v3/properties.md#hot-reload--layer-granular-no-restart).
+That is *why it has to be day-one*: ship a gateway that's built once at startup
+and bolt reload on later, and you must retrofit **the entire build path to be
+re-runnable** *and* **the live data path to be swapped without dropping requests**
+— across every feature already shipped. Build it in first and the boring case
+(static) is the *degenerate* case of the live one; defer it and it's a rewrite.
+**Doing hot reload late is the nightmare; doing it first makes "static" free.**
+
+**How we test it — for free.** Because a reload *is* "build a new gateway from the
+next snapshot," testing it needs no special harness: build generation 1, build
+generation 2 from a changed config, and assert the **same request** now decides
+differently. `hot_reload_moves_the_upstream` (`tests/passthrough.rs`) flips
+`anthropic`'s `base_url` and checks the identical request forwards to the new host
+— proven both **inside** (`evaluate`) and **outside** (`serve`). The two
+generations are just two values; the test compares them. Testability falls out of
+the same property that makes "static" free.
+
 ### The map — where each piece is specified
 
 | Piece | Spec | In the spike |
@@ -288,6 +327,7 @@ is already the real one.
 | The chain (Stage / Middleware / Action / Pipeline) | [behavior.md](../../design/abstractions-v3/behavior.md) | `src/core/runtime/`, [GLOSSARY §H](../GLOSSARY.md) |
 | Mission control · Control/Data plane · delegation source | [product.md](../../design/abstractions-v3/product.md) | `src/config/`, `src/server.rs` |
 | The frozen core / no god-crate | [whats-narrow.md](../../design/abstractions-v3/whats-narrow.md) | [CORE.md](../CORE.md), `tests/core_is_frozen.rs` |
+| Hot reload (event stream, MVCC; static = 1 event) | [properties.md → hot reload](../../design/abstractions-v3/properties.md#hot-reload--layer-granular-no-restart) | `src/config/`, `src/server.rs`, `tests/passthrough.rs` |
 | Record/replay as a capability of the gateway | F35 in [FINDINGS.md](../FINDINGS.md) | `src/layers/recorder.rs`, `src/cassette.rs` |
 
 ## The floor is solid — now we build
