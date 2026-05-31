@@ -28,7 +28,7 @@ use crate::domain::names::{
 };
 use crate::domain::targets::{DeploymentId, ModelId, Target, TranslationVerdict, Upstream};
 use crate::domain::unified::{UnifiedCall, UnifiedResponse};
-use crate::domain::work::{Session, SessionId, Task};
+use crate::domain::work::{Session, Task};
 use crate::core::runtime::context::ContextValue;
 use crate::core::runtime::policy::AuthorizationDecision;
 
@@ -174,11 +174,35 @@ pub enum ReactiveAction {
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum ImperativeAction {
     EmitAudit(AuditRecord),
-    /// Cancel another in-flight Session — the cross-session control corner.
-    /// The target Session may belong to a different call still executing.
-    CancelSession { session_id: SessionId, reason: Reason },
     /// Persist a Session for later resumption / replay.
     PersistSession(Session),
+    /// **Custom** — an open imperative effect a plugin defines and performs itself
+    /// (cancel a vendor session, call 3 APIs, write to a sink). The executor runs
+    /// `perform()` and names nothing: the effect holds its own deps. This is the
+    /// imperative twin of the reactive `Effector` (F33) and the open-variant
+    /// pattern of `ContextUpdate::Extension` (F20) — a new effect never edits core.
+    Custom(#[serde(serialize_with = "serialize_effect")] Arc<dyn ImperativeEffect>),
+}
+
+/// An out-of-band side effect a plugin defines (the open imperative plane, F33).
+/// It carries its own dependencies and performs itself, so `LiveExecutor` names no
+/// plugin. Serialized for audit as `{ kind }` (mirrors `ContextValue`).
+#[async_trait::async_trait]
+pub trait ImperativeEffect: Send + Sync + std::fmt::Debug {
+    /// A stable label for audit/trace.
+    fn kind(&self) -> &'static str;
+    /// Perform the effect (write, cancel, notify, …). Holds its own deps.
+    async fn perform(&self);
+}
+
+fn serialize_effect<S>(effect: &Arc<dyn ImperativeEffect>, s: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeMap;
+    let mut m = s.serialize_map(Some(1))?;
+    m.serialize_entry("kind", effect.kind())?;
+    m.end()
 }
 
 /// Typed audit envelope. Per properties.md → Auditability: "every Action

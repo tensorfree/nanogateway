@@ -23,7 +23,6 @@ use super::action::{Action, ActionKind, ContextUpdate, ImperativeAction, Reactiv
 use super::context::ActionContext;
 use super::middleware::Surface;
 use crate::domain::names::{Reason, StatusCode};
-use crate::layers::cross_session::SessionRegistry;
 
 #[derive(Debug, Clone)]
 pub enum ExecOutcome {
@@ -62,11 +61,11 @@ pub trait Executor: Send + Sync {
     }
 }
 
-/// Live executor: applies ContextUpdate to `ctx`, executes Imperative Actions
-/// for real (audit write, session cancel via the SessionRegistry).
-pub struct LiveExecutor {
-    pub session_registry: SessionRegistry,
-}
+/// Live executor: applies ContextUpdate to `ctx`, executes Imperative Actions for
+/// real. It names no plugin — a plugin-defined effect (`ImperativeAction::Custom`)
+/// performs itself; the executor just calls `perform()`.
+#[derive(Default)]
+pub struct LiveExecutor;
 
 #[async_trait]
 impl Executor for LiveExecutor {
@@ -117,8 +116,8 @@ impl Executor for LiveExecutor {
 }
 
 impl LiveExecutor {
-    pub fn new(session_registry: SessionRegistry) -> Self {
-        Self { session_registry }
+    pub fn new() -> Self {
+        Self
     }
 
     async fn execute_imperative(&self, imp: &ImperativeAction) {
@@ -130,8 +129,10 @@ impl LiveExecutor {
                     serde_json::to_string(record).unwrap_or_default()
                 );
             }
-            ImperativeAction::CancelSession { session_id, reason } => {
-                self.session_registry.cancel(session_id, reason).await;
+            // Plugin-defined effect (cancel a session, call APIs, …) — it holds its
+            // own deps and performs itself; the executor names nothing.
+            ImperativeAction::Custom(effect) => {
+                effect.perform().await;
             }
             ImperativeAction::PersistSession(_) => {
                 // Spike: no-op.

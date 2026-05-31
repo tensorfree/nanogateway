@@ -19,7 +19,7 @@ use tokio::sync::RwLock;
 
 use crate::domain::names::{Reason, TagKey};
 use crate::domain::work::{SessionId, SessionLifecycle};
-use crate::core::runtime::action::{Action, ActionKind, DelegationSource, ImperativeAction};
+use crate::core::runtime::action::{Action, ActionKind, DelegationSource, ImperativeAction, ImperativeEffect};
 use crate::core::runtime::context::ActionContext;
 use crate::core::runtime::layer::{Capability, Layer};
 use crate::core::runtime::middleware::{Category, Middleware, Surface};
@@ -81,8 +81,41 @@ impl Layer for CrossSessionLayer {
 }
 
 struct CrossSessionMiddleware {
-    #[allow(dead_code)]
     registry: SessionRegistry,
+}
+
+/// The plugin-defined imperative effect (F33): cancel a Session via the registry
+/// it carries. The executor runs `perform()` and never names the registry. Shared
+/// — `budget` reuses it to fan out cancellations.
+pub struct CancelSessionEffect {
+    registry: SessionRegistry,
+    session_id: SessionId,
+    reason: Reason,
+}
+
+impl CancelSessionEffect {
+    pub fn new(registry: SessionRegistry, session_id: SessionId, reason: Reason) -> Self {
+        Self { registry, session_id, reason }
+    }
+}
+
+impl std::fmt::Debug for CancelSessionEffect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancelSessionEffect")
+            .field("session_id", &self.session_id)
+            .field("reason", &self.reason)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl ImperativeEffect for CancelSessionEffect {
+    fn kind(&self) -> &'static str {
+        "cancel-session"
+    }
+    async fn perform(&self) {
+        self.registry.cancel(&self.session_id, &self.reason).await;
+    }
 }
 
 #[async_trait]
@@ -98,11 +131,16 @@ impl Middleware for CrossSessionMiddleware {
         // Imperative CancelSession against that ID. In real code the trigger
         // would be a budget threshold, a policy violation, an admin command.
         if let Some(target_id) = ctx.tags.get(&TagKey::new("cancel-session")) {
+            // Produce an OPEN imperative effect that carries the registry + target
+            // and cancels itself when the executor performs it — the executor names
+            // neither the registry nor "cancel".
+            let effect = CancelSessionEffect {
+                registry: self.registry.clone(),
+                session_id: SessionId(target_id.0.clone()),
+                reason: Reason::new("policy-triggered cross-call cancellation"),
+            };
             return Ok(vec![Action {
-                kind: ActionKind::Imperative(ImperativeAction::CancelSession {
-                    session_id: SessionId(target_id.0.clone()),
-                    reason: Reason::new("policy-triggered cross-call cancellation"),
-                }),
+                kind: ActionKind::Imperative(ImperativeAction::Custom(Arc::new(effect))),
                 delegation_source: DelegationSource::gateway_default(
                     "cross-session.tag-trigger",
                 ),

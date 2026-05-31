@@ -79,7 +79,7 @@ async fn live_executor_applies_cancel_session() {
     let composer = Composer::build(&merged, &deps).unwrap();
 
     let mut ctx = scenario.build_context();
-    let executor = LiveExecutor::new(registry.clone());
+    let executor = LiveExecutor::new();
     let outcome = Pipeline::new(composer).run(&mut ctx, &executor).await.unwrap();
     assert_eq!(outcome.status, StatusCode(200));
 
@@ -108,7 +108,7 @@ async fn multi_actor_chain_authorizes_on_principal() {
     assert_eq!(ctx.authorizing_identity().unwrap().0, "alice@bigcorp");
 
     let mut ctx = ctx;
-    let executor = LiveExecutor::new(SessionRegistry::default());
+    let executor = LiveExecutor::new();
     let outcome = Pipeline::new(composer).run(&mut ctx, &executor).await.unwrap();
     assert_eq!(outcome.status, StatusCode(200), "Principal alice is authorized");
 }
@@ -199,7 +199,7 @@ async fn budget_exhaustion_cancels_all_sessions() {
     // N cancels + 1 short-circuit.
     assert_eq!(actions.len(), victims.len() + 1);
 
-    let executor = LiveExecutor::new(registry.clone());
+    let executor = LiveExecutor::new();
     for a in &actions {
         let _ = executor.apply(&mut ctx, a).await;
     }

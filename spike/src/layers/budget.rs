@@ -26,7 +26,7 @@ use serde::Deserialize;
 use crate::domain::auth::TenantId;
 use crate::domain::names::{Reason, StatusCode, TagKey};
 use crate::domain::work::{SessionId, SessionLifecycle};
-use crate::layers::cross_session::SessionRegistry;
+use crate::layers::cross_session::{CancelSessionEffect, SessionRegistry};
 use crate::core::runtime::action::{Action, ActionKind, DelegationSource, ImperativeAction, ReactiveAction};
 use crate::core::runtime::context::{ActionContext, SourceKind};
 use crate::core::runtime::layer::{Capability, Layer};
@@ -115,11 +115,15 @@ impl Middleware for BudgetMiddleware {
         ));
 
         for session_id in &victims {
+            // Open imperative effect (F33): the cancel carries the registry + target
+            // and performs itself — reused from the cross-session plugin.
+            let effect = CancelSessionEffect::new(
+                self.registry.clone(),
+                session_id.clone(),
+                reason.clone(),
+            );
             actions.push(Action {
-                kind: ActionKind::Imperative(ImperativeAction::CancelSession {
-                    session_id: session_id.clone(),
-                    reason: reason.clone(),
-                }),
+                kind: ActionKind::Imperative(ImperativeAction::Custom(std::sync::Arc::new(effect))),
                 delegation_source: DelegationSource::gateway_default("budget.over-threshold"),
                 middleware: "budget",
             });
