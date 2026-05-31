@@ -473,6 +473,12 @@ bought with a bit of core surface — add them only when load-bearing.
 
 The ladder is provider (path) → model (request body) → usage (response body). Chapter 1 only takes the first rung; the rest are plugins added when there's a reason to read. Keeps the byte-blind relay honest and defers `UnifiedCall` to the translation/targets chapter.
 
+## F39 — hot reload must be Layer-granular (plugins keep state); the spike currently whole-rebuilds 🟡
+
+**The principle.** Config is a **Capability DAG of plugins**, evaluated per request into a middleware path. A config change **re-resolves the DAG** into a new composition *version* — but it must swap **only the plugins that changed**. Everything else keeps running *with its state*: rate-limit counters, circuit breakers, connection pools, the recorder's cassette store. Tearing the whole gateway down and rebuilding it **wipes all of that** — so wholesale rebuild is the wrong model (this corrects an earlier doc framing of "a reload is just build a new gateway from the snapshot"). MVCC versioning: in-flight calls keep the version they entered on; new calls get the new one; old versions GC at refcount zero; removing a Layer drains first; a config that fails to resolve fails the swap (old stays). Per `design/abstractions-v3/properties.md` → "Hot reload — Layer-granular, no restart".
+
+**The spike gap (🟡).** `Gateway::from_config` rebuilds the *entire* gateway (new `Services`, including a fresh `MemoryCassettes`) and `server.rs` `ArcSwap`s it per event. That demonstrates the event-stream factory + a live, no-restart swap, but it does **not** preserve plugin state across a reload. To close it: (1) keep stateful shared services (cassette store, pools, counters) alive across generations rather than rebuilding them, and (2) re-instantiate only the Layers whose config changed (diff the DAG), draining removed ones. Tracked; Chapter-1 doc says this honestly.
+
 ## How to use this file
 
 - When the spike forces a concept to bend, add a finding here *before* fixing the code, so the doc-side change isn't lost.

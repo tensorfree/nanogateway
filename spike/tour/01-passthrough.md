@@ -66,11 +66,12 @@ base_url = "https://vllm.internal/v1"    # re-host in place; the SDK never knows
 pattern for everything in this system — each later chapter adds one more line to
 this same file.
 
-And that file is **live**: change it and the running gateway rebuilds and swaps
-itself atomically — no restart, and requests already in flight finish on the
-config they started under. That isn't a bolt-on; it's the day-one shape of the
-gateway, and it's *why* a static config is just the boring case of the same
-machinery ([Part 2](#hot-reload--and-why-it-has-to-be-day-one)).
+And that file is **live**: change it and the gateway re-composes — swapping only
+the plugins that changed and applying it atomically, no restart, with requests
+already in flight finishing on the version they started under. That isn't a
+bolt-on; it's the day-one shape of the gateway, and it's *why* a static config is
+just the boring case of the same machinery
+([Part 2](#hot-reload--layer-granular-day-one)).
 
 ---
 
@@ -188,12 +189,12 @@ flows through — no second stack, no separate harness (raw bytes, stream or una
 no parsing). The plugin model is what turns an internal testing hack into something
 you can hand to customers.
 
-**Hot reload — validate the *new* config.** A gateway is built *from* config, so a
-new config event just rebuilds it and swaps the live one atomically. "Ship a new
-config" → re-run the suite against the rebuilt gateway: flip `base_url` and the
-same request forwards somewhere new — proven inside and out, before it reaches
-production. (The mechanism — and why it has to exist from day one — is
-[in Part 2](#hot-reload--and-why-it-has-to-be-day-one).)
+**Hot reload — validate the *new* config.** A config change re-composes the chain
+(swapping only what changed) and applies atomically. "Ship a new config" → re-run
+the suite against the updated gateway: flip `base_url` and the same request
+forwards somewhere new — proven inside and out, before it reaches production. (The
+mechanism — Layer-granular, state-preserving, and why it must be day-one — is
+[in Part 2](#hot-reload--layer-granular-day-one).)
 
 ---
 
@@ -234,8 +235,10 @@ translation, even the dispatch are all just Middlewares at Stages; see
 [Behavior → the single invariant](../../design/abstractions-v3/behavior.md#the-single-invariant-the-middleware-chain)).
 
 But the word that carries the weight isn't *Pipeline* — every proxy has one. It's
-***which***. **The gateway first evaluates which Middlewares this request needs,
-then runs them.** The chain is *constructed per request*, not a fixed filter list
+***which***. Config isn't a list of steps; it's a **Capability DAG of plugins**,
+and **the gateway evaluates that DAG against each request** — resolving *which*
+Middlewares it needs into a concrete path and the Action sequence they produce,
+then runs them. The chain is *constructed per request*, not a fixed filter list
 every call walks and short-circuits through. In Chapter 1 the only input that
 shapes it is the **path** — it resolves the provider, which selects the
 composition (`[relay]`). So every request is two steps: **compose, then run.**
@@ -338,35 +341,49 @@ nothing the gateway does is silent — the audit trail is structural, not a log 
 Chapter 1 only exercises the implicit "relay" delegation; the chain that records it
 is already the real one.
 
-### Hot reload — and why it has to be day-one
+### Hot reload — Layer-granular, day-one
 
-The gateway is a **pure function of a config snapshot**: `Gateway::from_config(snapshot)`
-builds a whole new gateway, and the running server holds the live one behind an
-`ArcSwap` (`src/server.rs`). Config arrives as an **event stream** from a
-`ConfigManager`; each event builds a new generation and swaps it in atomically.
-In-flight requests keep the generation they started on (MVCC — the swap never
-drops a request), and a config that fails to build is rejected, leaving the
-previous generation serving.
+Config isn't a list of steps — it's a **Capability DAG of plugins** (`provides` /
+`requires`). Two things evaluate that DAG: **per request**, the gateway resolves it
+(against the route, then the identity) into a concrete middleware path and the
+Action sequence it produces; **on a config change**, an event *re-resolves* it into
+a new composition **version**. Config arrives as an **event stream** from a
+`ConfigManager` — and a static config is just *a stream of length one* (a file
+emits one event at boot; a watched file or control plane emits more). No separate
+"static" code path.
 
-Here is the load-bearing part: **a static config is just an event stream of length
-one.** A file source reads the file at boot and emits exactly one event; a watched
-file or a control-plane source emits more. There is **no separate "static" code
-path** — see [properties.md → hot reload](../../design/abstractions-v3/properties.md#hot-reload--layer-granular-no-restart).
-That is *why it has to be day-one*: ship a gateway that's built once at startup
-and bolt reload on later, and you must retrofit **the entire build path to be
-re-runnable** *and* **the live data path to be swapped without dropping requests**
-— across every feature already shipped. Build it in first and the boring case
-(static) is the *degenerate* case of the live one; defer it and it's a rewrite.
-**Doing hot reload late is the nightmare; doing it first makes "static" free.**
+The reload is **Layer-granular**, and this is the part to get right: a config event
+swaps in **only the plugins that changed**; every other plugin keeps running, *with
+its state intact* — rate-limit counters, circuit breakers, connection pools, the
+recorder's cassette store. Tearing the whole gateway down and rebuilding it would
+**wipe all of that**, so that is emphatically *not* the model. Versions coexist
+briefly (MVCC, like a database): an in-flight call keeps the version it entered on,
+new calls pick up the new one, the old version is released once no call references
+it, and removing a Layer drains its in-flight calls first. A config that fails to
+resolve (missing/circular capability, a Layer that won't load) **fails the swap** —
+the old version stays serving; never a half-loaded state.
+([properties.md → hot reload, Layer-granular](../../design/abstractions-v3/properties.md#hot-reload--layer-granular-no-restart).)
 
-**How we test it — for free.** Because a reload *is* "build a new gateway from the
-next snapshot," testing it needs no special harness: build generation 1, build
-generation 2 from a changed config, and assert the **same request** now decides
-differently. `hot_reload_moves_the_upstream` (`tests/passthrough.rs`) flips
-`anthropic`'s `base_url` and checks the identical request forwards to the new host
-— proven both **inside** (`evaluate`) and **outside** (`serve`). The two
-generations are just two values; the test compares them. Testability falls out of
-the same property that makes "static" free.
+That is *why it has to be day-one*: bolt reload on later and you retrofit the whole
+config plane **and** the call lifecycle — versioned compositions, in-flight
+snapshots, drain, GC, *and* per-plugin state preservation — across every feature
+already shipped. Build it in first and "static" is the degenerate case; defer it
+and it's a rewrite. **Doing hot reload late is the nightmare.**
+
+> **Spike status (honest).** The spike today rebuilds the whole gateway per event
+> and atomically `ArcSwap`s it (`src/server.rs`) — enough to show the event-stream
+> factory and a live, no-restart swap, but it does **not yet** preserve plugin
+> state across a reload (a fresh build makes a fresh cassette store, etc.). The
+> Layer-granular, state-preserving swap above is the committed architecture and a
+> tracked gap — see [FINDINGS F39](../FINDINGS.md).
+
+**How we test it.** A hot-reload test builds a second generation from a changed
+config and asserts the **same request now decides differently** — the new
+composition is in effect. In `tests/chapter_1.rs`: `hot_reload_moves_the_upstream`
+flips `anthropic`'s `base_url` (proven inside via `evaluate` and outside via
+`serve`), and `level_3_end_to_end_over_http` does the live `ArcSwap` swap **over a
+socket** mid-run. What these don't yet cover — state surviving the swap — is the
+gap above, and it's a test we'll write once the swap is Layer-granular.
 
 ### The map — where each piece is specified
 
@@ -375,7 +392,7 @@ the same property that makes "static" free.
 | The chain (Stage / Middleware / Action / Pipeline) | [behavior.md](../../design/abstractions-v3/behavior.md) | `src/core/runtime/`, [GLOSSARY §H](../GLOSSARY.md) |
 | Mission control · Control/Data plane · delegation source | [product.md](../../design/abstractions-v3/product.md) | `src/config/`, `src/server.rs` |
 | The frozen core / no god-crate | [whats-narrow.md](../../design/abstractions-v3/whats-narrow.md) | [CORE.md](../CORE.md), `tests/core_is_frozen.rs` |
-| Hot reload (event stream, MVCC; static = 1 event) | [properties.md → hot reload](../../design/abstractions-v3/properties.md#hot-reload--layer-granular-no-restart) | `src/config/`, `src/server.rs`, `tests/passthrough.rs` |
+| Hot reload (Layer-granular, MVCC; static = 1 event) | [properties.md → hot reload](../../design/abstractions-v3/properties.md#hot-reload--layer-granular-no-restart) | `src/config/`, `src/server.rs`, `tests/chapter_1.rs` |
 | Record/replay as a capability of the gateway | F35 in [FINDINGS.md](../FINDINGS.md) | `src/layers/recorder.rs`, `src/cassette.rs` |
 
 ## The floor is solid — now we build

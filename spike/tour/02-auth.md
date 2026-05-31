@@ -114,8 +114,8 @@ the same way: hand the gateway a request, check the **terminal Action** *and* th
     chain: ["auth:admin", "relay"]      # api-key declined silently; admin authenticated
 ```
 
-`tests/auth.rs` builds the gateway from each `.toml` and runs its `.yaml` in both
-lenses — **Internal** (the decision + the chain, no server) and **External**
+`tests/chapter_2.rs` builds the gateway from each `.toml` and runs its `.yaml` in
+both lenses — **Internal** (the decision + the chain, no server) and **External**
 (`serve` through a recording forwarder; the 401 dials nothing, the forward dials
 once). So you can prove, before shipping: *the right credential forwards, the
 wrong one 401s, two-factor really needs two factors, openai really stays open.*
