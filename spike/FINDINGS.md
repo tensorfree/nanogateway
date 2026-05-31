@@ -463,6 +463,16 @@ bought with a bit of core surface — add them only when load-bearing.
 
 **Why build time, not refine.** Composition refinement (the `[[refine]]` role-bypass mechanism, F23) runs **after** `AuthResolve` — too late to keep a provider-scoped auth Middleware off another provider's chain. So scoping must be decided when the per-route chain is assembled. Added `Middleware::applies_to_route` — the middleware-grained twin of the existing `Layer::applies_to_route` — and the Composer filters on it at build. A scoped rule is simply *absent* from non-matching routes (proven: openai forwards with chain `[relay]` while anthropic 401s). Generic, names no plugin → `core_is_frozen` stays green. **This is the one attach mechanism Models and Deployments reuse.**
 
+## F38 — the read-side enrichment ladder: provider (path) → model (request) → usage (response) 🟢 (spike)
+
+**What the gateway reads, in stages.** A passthrough reads exactly one thing — the **path** → which Provider (Chapter 1). It never opens the body, so it never learns the **model** and counts no tokens. That's deliberate: a relay can't regress on what it doesn't parse, and a `UnifiedCall` (the wire-format-agnostic request view) **earns its place only when something needs it** (`domain/unified.rs` says this explicitly — a passthrough never materializes one).
+
+**Two more reads, two different Stages, each a plugin:**
+- **Model** — *request-side* enrichment. Each Provider owns a wire-format parser (`wire/anthropic.rs::parse_request` → `UnifiedCall { model, … }`); an `Enrichment` Middleware materializes it so routing / governance / pricing can read the requested model. Runs before dispatch.
+- **Usage** — *response-side* enrichment, necessarily later: token counts live in the **output**, so `extract-usage` is an `Enrichment` Middleware at `Stage::ResponseStream`, reading the reply as it streams back.
+
+The ladder is provider (path) → model (request body) → usage (response body). Chapter 1 only takes the first rung; the rest are plugins added when there's a reason to read. Keeps the byte-blind relay honest and defers `UnifiedCall` to the translation/targets chapter.
+
 ## How to use this file
 
 - When the spike forces a concept to bend, add a finding here *before* fixing the code, so the doc-side change isn't lost.

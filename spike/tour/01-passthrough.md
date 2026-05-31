@@ -31,6 +31,11 @@ forwards the request to `api.anthropic.com` with the body and headers exactly as
 received, and streams the answer straight back — a single JSON body, or SSE
 chunks if you asked to stream. Byte for byte, nothing touched.
 
+And notice what it *doesn't* read: only the **path** (which provider), never the
+**body** — it doesn't even parse which *model* you asked for, and counts no tokens.
+Opening the call is a later **enrichment**, earned only when the gateway has a
+reason to (see [Part 2](#what-the-gateway-reads--and-the-enrichment-it-defers)).
+
 That's table stakes, and it's the floor: a gateway that can't relay *cleanly* —
 every header, your key, the SSE framing — has no business doing anything fancier.
 Chapter 1 clears the bar.
@@ -264,6 +269,26 @@ shorter or longer path once identity and roles resolve (a super-admin skipping a
 rate limit, say) — is what **Chapter 3** is about. Proving the construction is
 genuinely dynamic — that the resolved chain really changes with the request — is
 exactly what those chapters test.
+
+### What the gateway reads — and the enrichment it defers
+
+Look again at `Ingress`: Chapter 1 reads exactly one thing — the **path** (which
+provider). It never opens the **body**, so it never learns which **model** you
+asked for and counts no tokens. That's deliberate: a relay that doesn't parse
+can't regress on what it doesn't read, and a **`UnifiedCall`** — the
+wire-format-agnostic view of the request (model, messages) — *earns its place only
+when something needs it* (`src/domain/unified.rs` says exactly this).
+
+The first read-side step a later chapter adds is **per-provider wire-format
+parsing**: each provider owns a parser (`src/wire/anthropic.rs`, `wire/openai.rs`,
+…) that turns the raw body into a `UnifiedCall`, enriching the chain with the
+**requested model** — an `Enrichment`-category Middleware that downstream stages
+(routing, governance, pricing) read. **Token usage comes later still**, because it
+lives in the *output*: an `Enrichment` Middleware at the `ResponseStream` Stage
+(`extract-usage`) reads the model's reply as it streams back. Two reads, two
+Stages — request-side (model) and response-side (usage) — each a plugin, neither in
+the Chapter-1 chain. The relay stays byte-blind; reading the call is its own
+chapter ([Targets & translation](../../design/abstractions-v3/targets.md)).
 
 ### Why the differentiators aren't features — they're consequences
 
