@@ -15,6 +15,7 @@
 //! `(kind_in, kind_out)` pair has no entry is rejected by the gateway at
 //! dispatch time; see [`resolve`] for the exact rule.
 
+mod binding;
 mod ctx;
 mod error;
 mod identity;
@@ -24,10 +25,12 @@ mod rewrite;
 mod sse;
 mod translator;
 
+pub use binding::Translation;
 pub use ctx::TranslateCtx;
 pub use error::TranslateError;
 pub use identity::Identity;
 pub use registry::resolve;
 pub use response::{TranslatedJsonResponse, TranslatedRequest};
+pub use rewrite::strip_gateway_prefix;
 pub use sse::SseResponseTransducer;
 pub use translator::Translator;

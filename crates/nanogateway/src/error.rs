@@ -66,21 +66,6 @@ pub enum NanogatewayError {
     },
     #[error("unknown routing entry name: {0}")]
     UnknownRoutingEntry(String),
-    /// The leaf resolved to a provider route whose kind has no translator
-    /// from the inbound URL's kind. The pair is unsupported by today's
-    /// translator registry — this is an operator-facing configuration
-    /// mismatch, not a development gap. Future PRs that add direct
-    /// translators (OpenAI ↔ Anthropic, etc.) shrink the set of pairs
-    /// that fall into this branch.
-    #[error(
-        "no translator available from `{kind_in}` to `{kind_out}`",
-        kind_in = kind_in.as_str(),
-        kind_out = kind_out.as_str(),
-    )]
-    NoTranslator {
-        kind_in: SpecialRouteKind,
-        kind_out: SpecialRouteKind,
-    },
     /// A translator is registered for the `(kind_in, kind_out)` pair but
     /// the response-side dispatch in `upstream::commit_attempt` doesn't
     /// know how to drive it yet. This is a development gap — whichever
@@ -218,7 +203,6 @@ impl NanogatewayError {
             | E::ProviderSchemaMismatch
             | E::AmbiguousDirectDispatch { .. }
             | E::UnknownRoutingEntry(_)
-            | E::NoTranslator { .. }
             | E::AwsRegionMismatch { .. }
             | E::AwsRegionMissing
             | E::InvalidDynamicCredentialHeader { .. } => StatusCode::BAD_REQUEST,

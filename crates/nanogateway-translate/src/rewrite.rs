@@ -30,6 +30,22 @@ pub(crate) fn rewrite_body_model(
     Ok((Bytes::from(bytes), parsed))
 }
 
+/// Strip the `/v1/gateway/<schema>/` prefix from an inbound path, yielding
+/// the upstream path the provider expects (e.g.
+/// `/v1/gateway/openai/v1/chat/completions` → `/v1/chat/completions`).
+/// Returns `None` if the path doesn't start with `/v1/gateway/<something>/`.
+///
+/// Public because the dispatcher in `nanogateway::strategy` calls it when
+/// no translator emits a `path_override` (the Regex-route fallback). The
+/// translate crate already owns the gateway URL convention via Identity's
+/// path handling, so consolidating one canonical helper here avoids
+/// drift.
+pub fn strip_gateway_prefix(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/v1/gateway/")?;
+    let slash_idx = rest.find('/')?;
+    Some(rest[slash_idx..].to_owned())
+}
+
 /// Splice `resolved` into `path` at the byte `range` of the URL-captured
 /// model token, returning the new path. Used to substitute the captured
 /// model token (e.g. `openai::gpt-5`) with the resolved provider model
@@ -104,5 +120,39 @@ mod tests {
         assert!(rewrite_url_model_in_path(path, 0..path.len() + 1, "baz").is_none());
         let reversed = Range { start: 5, end: 3 };
         assert!(rewrite_url_model_in_path(path, reversed, "baz").is_none());
+    }
+
+    #[test]
+    fn strip_gateway_prefix_body_based() {
+        assert_eq!(
+            strip_gateway_prefix("/v1/gateway/openai/v1/chat/completions").as_deref(),
+            Some("/v1/chat/completions"),
+        );
+        assert_eq!(
+            strip_gateway_prefix("/v1/gateway/anthropic/v1/messages").as_deref(),
+            Some("/v1/messages"),
+        );
+    }
+
+    #[test]
+    fn strip_gateway_prefix_url_based() {
+        assert_eq!(
+            strip_gateway_prefix("/v1/gateway/google/v1beta/models/X:generateContent").as_deref(),
+            Some("/v1beta/models/X:generateContent"),
+        );
+        assert_eq!(
+            strip_gateway_prefix(
+                "/v1/gateway/gcp_vertex/v1/projects/p/locations/l/publishers/g/models/X:generateContent"
+            )
+            .as_deref(),
+            Some("/v1/projects/p/locations/l/publishers/g/models/X:generateContent"),
+        );
+    }
+
+    #[test]
+    fn strip_gateway_prefix_rejects_non_gateway() {
+        assert!(strip_gateway_prefix("/v1/proxy/openai/v1/chat/completions").is_none());
+        assert!(strip_gateway_prefix("/").is_none());
+        assert!(strip_gateway_prefix("/v1/gateway/openai").is_none()); // no trailing path
     }
 }

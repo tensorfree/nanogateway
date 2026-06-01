@@ -4,7 +4,7 @@ use http::{HeaderMap, StatusCode, request::Parts};
 use crate::ctx::TranslateCtx;
 use crate::error::TranslateError;
 use crate::response::{TranslatedJsonResponse, TranslatedRequest};
-use crate::rewrite::{rewrite_body_model, rewrite_url_model_in_path};
+use crate::rewrite::{rewrite_body_model, rewrite_url_model_in_path, strip_gateway_prefix};
 use crate::sse::SseResponseTransducer;
 use crate::translator::Translator;
 
@@ -35,21 +35,26 @@ impl Translator for Identity {
     ) -> Result<TranslatedRequest, TranslateError> {
         match ctx.url_model_range.clone() {
             // URL-based kind_in: the model lives in the URL, not the body.
-            // Forward the body verbatim and emit a `path_override` with the
-            // model token spliced into the inbound path. The dispatcher
-            // uses the override to skip its own strip-and-substitute step
-            // for URL-based kind_out (Gemini). For body-based kind_out, the
-            // override is ignored and the dispatcher's literal-path branch
-            // takes over — same behavior as before this refactor.
+            // Forward the body verbatim. Build `path_override` as the
+            // *upstream-direct* path: splice the resolved model into the
+            // inbound URL, then strip the `/v1/gateway/<schema>/` prefix
+            // so the dispatcher can use the result verbatim without
+            // re-running its own derivation. This matches the doc's
+            // contract that translators "fully own path construction" for
+            // URL-based `kind_out`.
             Some(range) => {
-                let path_override =
-                    rewrite_url_model_in_path(inbound_parts.uri.path(), range, ctx.model)
-                        .ok_or_else(|| {
-                            TranslateError::RequestShape(
-                                "URL model-token range is out of bounds or non-UTF-8 aligned"
-                                    .to_owned(),
-                            )
-                        })?;
+                let spliced = rewrite_url_model_in_path(inbound_parts.uri.path(), range, ctx.model)
+                    .ok_or_else(|| {
+                        TranslateError::RequestShape(
+                            "URL model-token range is out of bounds or non-UTF-8 aligned"
+                                .to_owned(),
+                        )
+                    })?;
+                let path_override = strip_gateway_prefix(&spliced).ok_or_else(|| {
+                    TranslateError::RequestShape(format!(
+                        "inbound URL `{spliced}` did not start with `/v1/gateway/<schema>/`"
+                    ))
+                })?;
                 Ok(TranslatedRequest {
                     body: inbound_body_bytes.clone(),
                     parsed_body: inbound_body.clone(),

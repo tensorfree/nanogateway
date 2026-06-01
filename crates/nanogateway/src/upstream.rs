@@ -162,19 +162,13 @@ pub struct ResolvedAttempt<'a> {
     /// Pre-parsed body, when the caller has it. Skipped when the request
     /// body wasn't JSON.
     pub parsed_body: Option<serde_json::Value>,
-    /// The translator resolved for the `(kind_in, kind_out)` pair, or
-    /// `None` for the legacy `/v1/proxy/<provider>/...` fallback when the
-    /// inbound path didn't match a special route (no translation
-    /// applies). Today only `Identity` ever appears here; cross-schema
-    /// translators land in a follow-up that lights up the response-side
-    /// dispatch in [`commit_attempt`].
-    pub translator: Option<&'static dyn nanogateway_translate::Translator>,
-    /// Inbound URL schema kind, for the `commit_attempt` short-circuit
-    /// check and for the `TranslatorNotImplemented` / `NoTranslator`
-    /// error messages. `None` for the proxy fallback (no translator).
-    pub kind_in: Option<nanogateway_config::SpecialRouteKind>,
-    /// Provider route schema kind. Same nullability rule as `kind_in`.
-    pub kind_out: Option<nanogateway_config::SpecialRouteKind>,
+    /// The translator + kinds resolved for this attempt, or `None` for
+    /// the legacy `/v1/proxy/<provider>/...` fallback when the inbound
+    /// path didn't match a special route (no translation applies). Today
+    /// only `Identity` ever appears here; cross-schema translators land
+    /// in a follow-up that lights up the response-side dispatch in
+    /// [`commit_attempt`].
+    pub translation: Option<nanogateway_translate::Translation>,
 }
 
 /// State carried between phase 1 ([`send_attempt`]) and phase 2
@@ -205,15 +199,12 @@ pub struct UpstreamAttempt {
     /// populate the cache on a clean 2XX); `NotCacheable` when caching was
     /// skipped, bypassed, or the lookup hit an error.
     cache_state: AttemptCacheState,
-    /// Translator handle threaded from phase 1 so phase 2's
+    /// Translation handle threaded from phase 1 so phase 2's
     /// [`commit_attempt`] can dispatch the response-side methods. `None`
     /// for the legacy `/v1/proxy/<provider>/...` fallback when no special
     /// route matched. Today only `Identity` ever appears here, and
     /// `commit_attempt` short-circuits Identity to today's hot path.
-    translator: Option<&'static dyn nanogateway_translate::Translator>,
-    /// Inbound/outbound kinds for the translator error path.
-    kind_in: Option<nanogateway_config::SpecialRouteKind>,
-    kind_out: Option<nanogateway_config::SpecialRouteKind>,
+    translation: Option<nanogateway_translate::Translation>,
 }
 
 impl UpstreamAttempt {
@@ -328,6 +319,33 @@ pub fn network_request_entry(provider_name: &str, msg: &str) -> RequestEntry {
     }
 }
 
+/// Build a [`RequestEntry`] for a `Strategy::Request` leaf whose
+/// `(kind_in, kind_out)` pair has no translator registered. The leaf
+/// can't be served by this request, but a sibling leaf in the same
+/// fallback might be — so the walker treats this as a wrappable
+/// failure (advance to the next target) rather than a committed error,
+/// and the entry surfaces in the 503 envelope so operators can see
+/// which leaves were skipped and why.
+///
+/// `status_code` is `None` (no upstream was contacted), matching the
+/// shape of [`network_request_entry`].
+pub fn no_translator_request_entry(
+    provider_name: &str,
+    kind_in: nanogateway_config::SpecialRouteKind,
+    kind_out: nanogateway_config::SpecialRouteKind,
+) -> RequestEntry {
+    RequestEntry {
+        provider: provider_name.to_owned(),
+        status_code: None,
+        response_headers: Vec::new(),
+        response_body: format!(
+            "no translator from `{kind_in}` to `{kind_out}`",
+            kind_in = kind_in.as_str(),
+            kind_out = kind_out.as_str(),
+        ),
+    }
+}
+
 /// Phase 1 — run the route-policy gate, the rate-limit pre-check, build
 /// the outbound request, and send it. Returns an [`UpstreamAttempt`]
 /// holding the (un-consumed) upstream response so the caller can peek
@@ -352,9 +370,7 @@ pub async fn send_attempt(
         auth,
         body,
         parsed_body,
-        translator,
-        kind_in,
-        kind_out,
+        translation,
     } = attempt;
 
     let headers = &parts.headers;
@@ -907,9 +923,7 @@ pub async fn send_attempt(
         rate_limit_ticket,
         suppress_content,
         cache_state,
-        translator,
-        kind_in,
-        kind_out,
+        translation,
     })))
 }
 
@@ -936,9 +950,7 @@ pub async fn commit_attempt(
         rate_limit_ticket,
         suppress_content,
         cache_state,
-        translator,
-        kind_in,
-        kind_out,
+        translation,
     } = attempt;
 
     // Translator response-side dispatch.
@@ -970,10 +982,13 @@ pub async fn commit_attempt(
     //      translation. A follow-up will introduce a
     //      `SendOutcome::CachedUpstream` variant for the same reason —
     //      cache hits and misses must share one translation path.
-    if let (Some(t), Some(kind_in), Some(kind_out)) = (translator, kind_in, kind_out)
-        && !t.is_identity()
+    if let Some(translation) = &translation
+        && !translation.translator.is_identity()
     {
-        return Err(NanogatewayError::TranslatorNotImplemented { kind_in, kind_out });
+        return Err(NanogatewayError::TranslatorNotImplemented {
+            kind_in: translation.kind_in,
+            kind_out: translation.kind_out,
+        });
     }
 
     let Some(provider) = state.config.providers.get(provider_name.as_str()) else {
@@ -1186,10 +1201,8 @@ pub async fn drain_attempt_into_entry(
         cache_state: _,
         // The envelope path drains the upstream bytes directly into a
         // `RequestEntry` for the `UpstreamEnvelope` error variant — no
-        // translation runs on non-2xx upstreams, so drop these.
-        translator: _,
-        kind_in: _,
-        kind_out: _,
+        // translation runs on non-2xx upstreams, so drop the handle.
+        translation: _,
     } = attempt;
 
     let response_headers = response_headers_for_envelope(&resp_headers);

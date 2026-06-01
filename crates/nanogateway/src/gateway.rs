@@ -413,6 +413,11 @@ async fn dispatch_direct(
     // operator-supplied translators) automatically applies on this path.
     let translator =
         nanogateway_translate::resolve(kind, kind).ok_or(NanogatewayError::ResponseBuildFailed)?;
+    let translation = nanogateway_translate::Translation {
+        translator,
+        kind_in: kind,
+        kind_out: kind,
+    };
 
     // Direct dispatch wraps every upstream failure into the gateway's
     // `UpstreamEnvelope`: network errors and any non-2xx upstream response
@@ -423,8 +428,7 @@ async fn dispatch_direct(
         provider_name.as_str(),
         model.as_str(),
         matched_special_route_index,
-        translator,
-        kind,
+        &translation,
         &inbound,
     )
     .await

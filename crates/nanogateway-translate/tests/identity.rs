@@ -100,9 +100,11 @@ fn url_based_request_emits_path_override_and_forwards_body_unchanged() {
             &body_value,
         )
         .expect("translate identity url-based");
+    // Upstream-direct: Identity strips the `/v1/gateway/<schema>/`
+    // prefix so the dispatcher can use this verbatim.
     assert_eq!(
         translated.path_override.as_deref(),
-        Some("/v1/gateway/google/v1beta/models/gpt-5-mini:generateContent"),
+        Some("/v1beta/models/gpt-5-mini:generateContent"),
     );
     // Bytes forwarded verbatim. Bytes::clone is Arc-backed, so this is
     // also a zero-copy assertion — Identity does not re-serialize the body

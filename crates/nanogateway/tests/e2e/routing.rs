@@ -114,14 +114,16 @@ async fn test_routing_fallback_strategy_dispatches_to_single_target() {
 }
 
 /// A routing entry whose leaf resolves to a `kind_out` that has no
-/// translator from the inbound URL's `kind_in` is rejected with 400
-/// (`NoTranslator`). Here the leaf resolves to
+/// translator from the inbound URL's `kind_in` produces a 503 envelope
+/// listing the miss. Here the only leaf resolves to
 /// `openai_v1_chat_completions` but the request hits the
 /// `anthropic_v1_messages` schema URL; the only registered translator
 /// today is Identity (`kind_in == kind_out`), so the pair fails to
-/// resolve and the executor refuses to dispatch.
+/// resolve. With nothing else to fall back to, the walker treats the
+/// miss as a wrapped failure and surfaces the standard 503 envelope
+/// with one `RequestEntry` explaining the schema mismatch.
 #[tokio::test]
-async fn test_routing_entry_schema_mismatch_returns_400() {
+async fn test_routing_entry_all_leaves_unsupported_returns_503_envelope() {
     let mock_port = start_mock_upstream();
 
     let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
@@ -154,5 +156,81 @@ async fn test_routing_entry_schema_mismatch_returns_400() {
         .send()
         .await
         .expect("request failed");
-    assert_eq!(resp.status(), 400);
+    assert_eq!(resp.status(), 503);
+    let body: serde_json::Value = resp.json().await.expect("envelope body must be JSON");
+    let requests = body["error"]["requests"]
+        .as_array()
+        .expect("error.requests array");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["provider"], "mock");
+    assert!(requests[0]["status_code"].is_null());
+    let response_body = requests[0]["response_body"]
+        .as_str()
+        .expect("response_body string");
+    assert!(
+        response_body.contains("no translator")
+            && response_body.contains("anthropic_v1_messages")
+            && response_body.contains("openai_v1_chat_completions"),
+        "miss entry must name both kinds; got: {response_body}",
+    );
+}
+
+/// Mixed-kind fallback called through a URL that matches the *second*
+/// leaf's `kind_out`. The first leaf is incompatible (no translator from
+/// `anthropic_v1_messages` to `openai_v1_chat_completions`) and must be
+/// SKIPPED — the walker must reach the second leaf, where Identity can
+/// serve the Anthropic request. Pre-skip behavior committed a 400 on
+/// the first leaf and never tried the second; this test pins the new
+/// behavior.
+#[tokio::test]
+async fn test_routing_fallback_skips_unsupported_leaf_and_reaches_compatible_sibling() {
+    let mock_port = start_mock_upstream();
+
+    let mut tmp = tempfile::NamedTempFile::new().expect("create temp file");
+    tmp.write_all(
+        format!(
+            r#"
+            [providers.mock]
+            hostname = "127.0.0.1:{mock_port}"
+            use_tls = false
+            special_routes = [
+                {{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }},
+                {{ type = "anthropic_v1_messages", route = "/v1/messages" }},
+            ]
+
+            [routing.mixed]
+            strategy = {{ type = "fallback", targets = [
+                {{ type = "request", provider = "mock",
+                   special_route = "openai_v1_chat_completions", model = "gpt-5-mini" }},
+                {{ type = "request", provider = "mock",
+                   special_route = "anthropic_v1_messages", model = "claude-sonnet-4-5" }},
+            ] }}
+            "#
+        )
+        .as_bytes(),
+    )
+    .expect("write temp file");
+
+    let gw = start_gateway(Some(tmp.path()), vec![]);
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/gateway/anthropic/v1/messages"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"model": "mixed", "messages": []}"#)
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(
+        resp.status(),
+        200,
+        "fallback walker must skip the OpenAI leaf (incompatible with the Anthropic URL) and \
+         reach the Anthropic leaf",
+    );
+    let body: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(
+        body,
+        serde_json::json!({"model": "claude-sonnet-4-5", "messages": []}),
+        "mock echoes the body verbatim; reaching the Anthropic leaf rewrites `model` to \
+         `claude-sonnet-4-5` and dispatches to the Anthropic special_route",
+    );
 }

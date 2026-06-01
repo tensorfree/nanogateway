@@ -36,14 +36,14 @@ use http::HeaderMap;
 use http::request::Parts;
 use nanogateway_aws::region_from_sigv4_auth_header;
 use nanogateway_config::{LiteralOrRegex, SpecialRouteKind, Strategy};
-use nanogateway_translate::{TranslateCtx, Translator};
+use nanogateway_translate::{TranslateCtx, Translation, strip_gateway_prefix};
 use tensorzero_auth::middleware::RequestApiKeyExtension;
 
 use crate::error::{NanogatewayError, RequestEntry};
 use crate::proxy::{AppState, ProviderCredential, UNAUTHENTICATED_WORKSPACE};
 use crate::upstream::{
     ResolvedAttempt, SendError, SendOutcome, commit_attempt, drain_attempt_into_entry,
-    network_request_entry, send_attempt,
+    network_request_entry, no_translator_request_entry, send_attempt,
 };
 
 /// Inbound request context handed to the strategy executor. Bundles the
@@ -236,18 +236,29 @@ async fn execute_request_leaf(
     };
     // Resolve the translator for the inbound `kind_in` (from the URL) and
     // the leaf's resolved `kind_out`. Today's registry only returns
-    // Identity (when the two match); cross-schema pairs surface as 400
-    // `NoTranslator` so the operator can tell the routing config asked
-    // for a bridge we don't ship a translator for yet.
+    // Identity (when the two match); cross-schema pairs leave this leaf
+    // structurally inapplicable to the inbound request. We push a
+    // synthetic `RequestEntry` recording the miss and return
+    // `AllWrapped` so the fallback walker advances to the next sibling —
+    // a mixed-kind entry like `[OpenAI leaf, Anthropic leaf]` called
+    // through the Anthropic URL must reach the Anthropic leaf even
+    // though the OpenAI leaf is incompatible. If every leaf in the entry
+    // misses, the existing terminal path turns the buffer into the
+    // standard 503 envelope; the miss entries explain to operators which
+    // pairs were skipped and why.
     let kind_out = provider.special_routes[matched_special_route_index].kind();
     let Some(translator) = nanogateway_translate::resolve(entry_kind, kind_out) else {
-        return WalkOutcome::Committed(
-            NanogatewayError::NoTranslator {
-                kind_in: entry_kind,
-                kind_out,
-            }
-            .into_response(),
-        );
+        entries.push(no_translator_request_entry(
+            req.provider.as_str(),
+            entry_kind,
+            kind_out,
+        ));
+        return WalkOutcome::AllWrapped;
+    };
+    let translation = Translation {
+        translator,
+        kind_in: entry_kind,
+        kind_out,
     };
 
     // Retry loop. `req.retries` is the number of *retries* (not total
@@ -269,8 +280,7 @@ async fn execute_request_leaf(
             req.provider.as_str(),
             req.model.as_str(),
             matched_special_route_index,
-            translator,
-            kind_out,
+            &translation,
             inbound,
         )
         .await
@@ -310,8 +320,7 @@ pub async fn dispatch_resolved(
     provider_name: &str,
     model: &str,
     matched_special_route_index: usize,
-    translator: &'static dyn Translator,
-    kind_out: SpecialRouteKind,
+    translation: &Translation,
     inbound: &InboundContext,
 ) -> AttemptOutcome {
     match dispatch_resolved_inner(
@@ -319,8 +328,7 @@ pub async fn dispatch_resolved(
         provider_name,
         model,
         matched_special_route_index,
-        translator,
-        kind_out,
+        translation,
         inbound,
     )
     .await
@@ -335,8 +343,7 @@ async fn dispatch_resolved_inner(
     provider_name: &str,
     model: &str,
     matched_special_route_index: usize,
-    translator: &'static dyn Translator,
-    kind_out: SpecialRouteKind,
+    translation: &Translation,
     inbound: &InboundContext,
 ) -> Result<AttemptOutcome, NanogatewayError> {
     let InboundContext {
@@ -370,12 +377,14 @@ async fn dispatch_resolved_inner(
     // resolved model spliced into the inbound path. Real cross-schema
     // translators (added in a future PR) emit a fully reshaped body here.
     let ctx = TranslateCtx {
-        kind_in: inbound.kind,
-        kind_out,
+        kind_in: translation.kind_in,
+        kind_out: translation.kind_out,
         model,
         url_model_range: url_model_range.clone(),
     };
-    let translated = translator.translate_request(&ctx, parts, body, parsed_body)?;
+    let translated = translation
+        .translator
+        .translate_request(&ctx, parts, body, parsed_body)?;
     let rewritten_body = translated.body;
     let rewritten_parsed = translated.parsed_body;
     let translator_path_override = translated.path_override;
@@ -397,48 +406,28 @@ async fn dispatch_resolved_inner(
         _ => None,
     });
 
-    // Derive the upstream path from the *matched* `special_route`'s
-    // configured `route`, not from blindly stripping `/v1/gateway/<schema>/`.
-    // Stripping ignores provider-specific path overrides — e.g. the built-in
-    // `google_ai_studio` `openai_v1_chat_completions` route lives at
-    // `/v1beta/openai/chat/completions`, so a request like
-    // `POST /v1/gateway/openai/v1/chat/completions` with
-    // `model = "google_ai_studio::..."` must reach the configured literal,
-    // not the canonical schema path.
-    //
-    // - Literal routes (body-based schemas, plus any provider override):
-    //   use the literal directly.
-    // - Regex routes (URL-based schemas): the regex doesn't yield a literal
-    //   path, so fall back to strip-and-substitute against the gateway URL.
-    //   This assumes the provider's URL pattern shares the canonical shape
-    //   of the gateway route (true for all built-in URL-based routes).
-    let upstream_path = match provider.special_routes[matched_special_route_index]
+    // Derive the upstream path. Three cases, in priority order:
+    //   1. Translator emitted `path_override` — used verbatim. Per the
+    //      translate crate's contract, this is the *upstream-direct*
+    //      path (no `/v1/gateway/<schema>/` prefix). Identity does this
+    //      for URL-based passthrough; cross-schema translators do it for
+    //      any URL-based `kind_out` they target.
+    //   2. No `path_override`, route is `Literal` — use the literal
+    //      directly. Captures provider-specific path overrides, e.g. the
+    //      built-in `google_ai_studio` `openai_v1_chat_completions` route
+    //      at `/v1beta/openai/chat/completions`.
+    //   3. No `path_override`, route is `Regex` — derive by stripping the
+    //      gateway prefix from the inbound URL. Assumes the provider's
+    //      URL pattern shares the canonical shape of the gateway route
+    //      (true for all built-in URL-based routes).
+    let route_path = provider.special_routes[matched_special_route_index]
         .route()
-        .path()
-    {
-        LiteralOrRegex::Literal(path) => path.clone(),
-        LiteralOrRegex::Regex(_) => {
-            // Prefer the translator's `path_override` when it has one — that
-            // path has already had the resolved model spliced in (Identity
-            // does this for URL-based passthrough; cross-schema translators
-            // will own URL construction completely for URL-based `kind_out`).
-            // Fall back to the inbound URL only for body-based `kind_in` where
-            // there's no captured model token to splice; the strip-and-
-            // substitute step below then derives the upstream path.
-            let original_owned;
-            let rewritten_original = match translator_path_override.as_deref() {
-                Some(p) => p,
-                None => {
-                    original_owned = parts.uri.path().to_owned();
-                    original_owned.as_str()
-                }
-            };
-            match strip_gateway_prefix(rewritten_original) {
-                Some(p) => p,
-                None => {
-                    return Err(NanogatewayError::ResponseBuildFailed);
-                }
-            }
+        .path();
+    let upstream_path = match (translator_path_override, route_path) {
+        (Some(p), _) => p,
+        (None, LiteralOrRegex::Literal(p)) => p.clone(),
+        (None, LiteralOrRegex::Regex(_)) => {
+            strip_gateway_prefix(parts.uri.path()).ok_or(NanogatewayError::ResponseBuildFailed)?
         }
     };
     let downstream_path = match parts.uri.query() {
@@ -503,9 +492,11 @@ async fn dispatch_resolved_inner(
         auth: rl_auth,
         body: rewritten_body,
         parsed_body: Some(rewritten_parsed),
-        translator: Some(translator),
-        kind_in: Some(inbound.kind),
-        kind_out: Some(kind_out),
+        translation: Some(Translation {
+            translator: translation.translator,
+            kind_in: translation.kind_in,
+            kind_out: translation.kind_out,
+        }),
     };
     // Phase 1: send + peek status. Every upstream failure wraps into a
     // `RequestEntry` for the routing-envelope path. Internal failures
@@ -569,16 +560,6 @@ fn resolve_gateway_aws_region(
     header_region
         .or_else(|| default_region.map(str::to_owned))
         .ok_or(NanogatewayError::AwsRegionMissing)
-}
-
-/// Strip the `/v1/gateway/<schema>/` prefix from an inbound path, yielding
-/// the upstream path the provider expects (e.g.
-/// `/v1/gateway/openai/v1/chat/completions` → `/v1/chat/completions`).
-/// Returns `None` if the path doesn't start with `/v1/gateway/<something>/`.
-fn strip_gateway_prefix(path: &str) -> Option<String> {
-    let rest = path.strip_prefix("/v1/gateway/")?;
-    let slash_idx = rest.find('/')?;
-    Some(rest[slash_idx..].to_owned())
 }
 
 #[cfg(test)]
@@ -647,40 +628,6 @@ mod tests {
         );
         let err = resolve_gateway_aws_region(&headers, None).unwrap_err();
         assert!(matches!(err, NanogatewayError::AwsRegionMissing));
-    }
-
-    #[test]
-    fn strip_gateway_prefix_body_based() {
-        assert_eq!(
-            strip_gateway_prefix("/v1/gateway/openai/v1/chat/completions").as_deref(),
-            Some("/v1/chat/completions"),
-        );
-        assert_eq!(
-            strip_gateway_prefix("/v1/gateway/anthropic/v1/messages").as_deref(),
-            Some("/v1/messages"),
-        );
-    }
-
-    #[test]
-    fn strip_gateway_prefix_url_based() {
-        assert_eq!(
-            strip_gateway_prefix("/v1/gateway/google/v1beta/models/X:generateContent").as_deref(),
-            Some("/v1beta/models/X:generateContent"),
-        );
-        assert_eq!(
-            strip_gateway_prefix(
-                "/v1/gateway/gcp_vertex/v1/projects/p/locations/l/publishers/g/models/X:generateContent"
-            )
-            .as_deref(),
-            Some("/v1/projects/p/locations/l/publishers/g/models/X:generateContent"),
-        );
-    }
-
-    #[test]
-    fn strip_gateway_prefix_rejects_non_gateway() {
-        assert!(strip_gateway_prefix("/v1/proxy/openai/v1/chat/completions").is_none());
-        assert!(strip_gateway_prefix("/").is_none());
-        assert!(strip_gateway_prefix("/v1/gateway/openai").is_none()); // no trailing path
     }
 
     /// Synthesize a `Vec<RequestEntry>` and assert the walker preserves

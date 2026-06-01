@@ -520,6 +520,15 @@ pub async fn proxy_handler(
     // translator runs on this path. All three translator-related fields
     // stay `None` together; `commit_attempt`'s short-circuit treats this
     // as the Identity-equivalent passthrough.
+    //
+    // Why not `Some(&IDENTITY)`? Identity isn't a true passthrough — it
+    // rewrites the JSON `model` field (or splices the URL model token)
+    // before forwarding. That's the gateway path's contract, not the
+    // proxy's. Plugging Identity in here would silently mutate the
+    // client's body, breaking the "raw forward" promise. The proxy path
+    // also has unmatched-route requests where no `kind_out` exists at
+    // all, so `Some(&IDENTITY)` wouldn't even be derivable in those
+    // cases.
     let attempt = ResolvedAttempt {
         provider_name,
         matched_special_route_index,
@@ -531,9 +540,7 @@ pub async fn proxy_handler(
         auth: rl_auth,
         body,
         parsed_body,
-        translator: None,
-        kind_in: None,
-        kind_out: None,
+        translation: None,
     };
     send_once(&state, provider, credentials, attempt, &parts).await
 }

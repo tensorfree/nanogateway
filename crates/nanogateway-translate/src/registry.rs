@@ -7,9 +7,10 @@ use crate::translator::Translator;
 ///
 /// v1 rule: the only pair that resolves is `(K, K)` — the [`Identity`]
 /// passthrough that also absorbs today's model-rewrite step. Cross-schema
-/// pairs return `None`; the dispatcher turns that into a 400
-/// `NoTranslator` response. New direct translators (added in a future
-/// PR) plug in by adding match arms here.
+/// pairs return `None`; the dispatcher records the miss in the routing
+/// entry's failed-attempts buffer and lets the fallback walker advance
+/// to the next leaf (a sibling may be compatible). New direct
+/// translators (added in a future PR) plug in by adding match arms here.
 ///
 /// The choice of a hardcoded match over `inventory`-style auto-registration
 /// is deliberate: with one entry today, the bookkeeping cost of compile-time
