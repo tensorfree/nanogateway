@@ -286,8 +286,19 @@ pub async fn gateway_handler(
 
     let token = extract_model_token(&gateway_match, &parsed_body)?;
 
-    let parsed_ref =
-        parse_model_token(&token).map_err(|e| NanogatewayError::InvalidModelToken(e.as_str()))?;
+    // `[aliases]` substitution. Aliases are a one-step rename applied
+    // before `parse_model_token` so a request with `model = "fast"` becomes
+    // a normal `provider::model` dispatch against the alias target. Config
+    // validation guarantees alias names don't collide with providers or
+    // routing entries and that the target provider exists, so the post-
+    // substitution token always reaches one of the regular branches below.
+    let resolved_token = match state.config.aliases.get(token.as_str()) {
+        Some(alias) => alias.as_token(),
+        None => token,
+    };
+
+    let parsed_ref = parse_model_token(&resolved_token)
+        .map_err(|e| NanogatewayError::InvalidModelToken(e.as_str()))?;
 
     // Hoist the fields we need out of `gateway_match` so we can move `parts`
     // and `body` into the dispatch path without tripping on

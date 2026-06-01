@@ -1,6 +1,7 @@
 #![cfg(feature = "e2e_tests")]
 #![expect(clippy::expect_used, clippy::panic)]
 
+mod aliases;
 mod auth;
 mod cache;
 mod claude_code;

@@ -1,3 +1,4 @@
+mod alias;
 mod auth;
 mod cache;
 mod credential;
@@ -11,6 +12,7 @@ mod route;
 mod routing;
 mod user_identifier;
 
+pub use alias::{ModelAlias, ModelAliasError};
 pub use auth::{AuthCacheConfig, AuthConfig};
 pub use cache::{CacheBackendKind, CacheConfig};
 pub use credential::{
@@ -83,6 +85,16 @@ pub struct Config {
     /// `Config::from_file` for validation.
     #[serde(default)]
     pub routing: HashMap<UserIdentifier, RoutingEntry>,
+
+    /// `[aliases]` section — short, schema-agnostic names that resolve to a
+    /// `provider::model` target at request time. The gateway substitutes the
+    /// alias before parsing the model token, so e.g. `fast` (mapped to
+    /// `openai::gpt-4o-mini`) dispatches identically to a direct
+    /// `provider::model` reference. Names share the addressing namespace
+    /// with `[providers]` and `[routing]` and must not collide. Empty by
+    /// default.
+    #[serde(default)]
+    pub aliases: HashMap<UserIdentifier, ModelAlias>,
 }
 
 #[expect(
@@ -893,6 +905,7 @@ impl Config {
             .map_err(|e| ConfigError::SpecialRoutes(path.to_path_buf(), e))?;
         routing::validate_routing(&config.gateway, &config.providers, &config.routing)
             .map_err(|e| ConfigError::Routing(path.to_path_buf(), e))?;
+        validate_aliases(&config).map_err(|e| ConfigError::Aliases(path.to_path_buf(), e))?;
 
         // Providers with region_allowlist/denylist or a `default_region` may
         // only configure region-compatible special routes (AWS Bedrock
@@ -1033,6 +1046,38 @@ fn validate_special_routes(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
+/// Cross-field validation for the `[aliases]` section.
+///
+/// Catches:
+/// - alias names that collide with a provider or routing-entry name (they
+///   share the model-token namespace, so a collision would be ambiguous at
+///   dispatch time),
+/// - aliases whose target `provider` is not declared in `[providers]`
+///   (the alias would always 404 at request time otherwise).
+fn validate_aliases(config: &Config) -> Result<(), String> {
+    for (alias_name, alias) in &config.aliases {
+        if config.providers.contains_key(alias_name) {
+            return Err(format!(
+                "alias `{alias_name}` collides with a provider of the same name; aliases, \
+                 providers, and routing entries share the model-token namespace"
+            ));
+        }
+        if config.routing.contains_key(alias_name) {
+            return Err(format!(
+                "alias `{alias_name}` collides with a routing entry of the same name; aliases, \
+                 providers, and routing entries share the model-token namespace"
+            ));
+        }
+        if !config.providers.contains_key(&alias.provider) {
+            return Err(format!(
+                "alias `{alias_name}` targets provider `{}` which does not exist in `[providers]`",
+                alias.provider,
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("failed to read config file {0}: {1}")]
@@ -1045,6 +1090,8 @@ pub enum ConfigError {
     SpecialRoutes(std::path::PathBuf, String),
     #[error("invalid `[routing]` in config file {0}: {1}")]
     Routing(std::path::PathBuf, String),
+    #[error("invalid `[aliases]` in config file {0}: {1}")]
+    Aliases(std::path::PathBuf, String),
     #[error(
         "provider `{provider}` in {path} sets `region_allowlist`/`region_denylist`/`default_region` but has a special route of type `{route_kind:?}` which does not support region checks"
     )]
@@ -2990,5 +3037,130 @@ mod tests {
             .find(|sr| sr.effective_name() == entry.special_route.as_str())
             .expect("resolves by default");
         assert_eq!(resolved.kind(), entry.special_route);
+    }
+
+    // ---------- `[aliases]` section ----------
+
+    #[test]
+    fn test_aliases_parse_provider_and_model() {
+        let tmp = write_temp_config(
+            r#"
+            [aliases]
+            fast = "openai::gpt-4o-mini"
+            smart = "anthropic::claude-sonnet-4-20250514"
+            "#,
+        );
+        let cfg = Config::from_file(tmp.path()).expect("parse config").config;
+
+        let fast = &cfg.aliases[&UserIdentifier::try_from("fast").unwrap()];
+        assert_eq!(fast.provider.as_str(), "openai");
+        assert_eq!(fast.model, "gpt-4o-mini");
+        assert_eq!(fast.as_token(), "openai::gpt-4o-mini");
+
+        let smart = &cfg.aliases[&UserIdentifier::try_from("smart").unwrap()];
+        assert_eq!(smart.provider.as_str(), "anthropic");
+        assert_eq!(smart.model, "claude-sonnet-4-20250514");
+    }
+
+    #[test]
+    fn test_aliases_default_empty() {
+        let tmp = write_temp_config("");
+        let cfg = Config::from_file(tmp.path()).expect("parse config").config;
+        assert!(cfg.aliases.is_empty());
+    }
+
+    #[test]
+    fn test_alias_value_missing_separator_rejected() {
+        let tmp = write_temp_config(
+            r#"
+            [aliases]
+            fast = "gpt-4o-mini"
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::ParseToml(..)), "got: {err}");
+    }
+
+    #[test]
+    fn test_alias_value_empty_model_half_rejected() {
+        let tmp = write_temp_config(
+            r#"
+            [aliases]
+            fast = "openai::"
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::ParseToml(..)), "got: {err}");
+    }
+
+    #[test]
+    fn test_alias_name_collides_with_provider_rejected() {
+        // Alias names share the model-token namespace with providers and
+        // routing entries; a collision would be ambiguous at dispatch time.
+        let tmp = write_temp_config(
+            r#"
+            [aliases]
+            openai = "openai::gpt-4o-mini"
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::Aliases(..)), "got: {err}");
+        assert!(
+            err.to_string().contains("collides with a provider"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_alias_name_collides_with_routing_entry_rejected() {
+        let tmp = write_temp_config(
+            r#"
+            [routing.cheap]
+            special_route = "openai_v1_chat_completions"
+            strategy = { type = "request", provider = "openai", model = "gpt-5-mini" }
+
+            [aliases]
+            cheap = "openai::gpt-4o-mini"
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::Aliases(..)), "got: {err}");
+        assert!(
+            err.to_string().contains("collides with a routing entry"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_alias_unknown_provider_rejected() {
+        let tmp = write_temp_config(
+            r#"
+            [aliases]
+            fast = "no_such_provider::gpt-4o-mini"
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::Aliases(..)), "got: {err}");
+        assert!(
+            err.to_string().contains("no_such_provider"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_alias_reserved_namespace_rejected() {
+        // Alias names go through `UserIdentifier` deserialization, which
+        // rejects `tensorzero::`-style reserved values.
+        let tmp = write_temp_config(
+            r#"
+            [aliases]
+            "tensorzero::fast" = "openai::gpt-4o-mini"
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("tensorzero::"),
+            "expected reserved-prefix error, got: {err}"
+        );
     }
 }
