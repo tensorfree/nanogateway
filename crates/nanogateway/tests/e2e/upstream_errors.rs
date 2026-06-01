@@ -257,8 +257,8 @@ async fn test_single_request_routing_entry_forwards_upstream_503() {
             ]
 
             [routing.solo]
-            special_route = "openai_v1_chat_completions"
-            strategy = {{ type = "request", provider = "mock", model = "gpt-5-mini" }}
+            strategy = {{ type = "request", provider = "mock",
+                          special_route = "openai_v1_chat_completions", model = "gpt-5-mini" }}
             "#
         )
         .as_bytes(),
@@ -325,10 +325,11 @@ async fn test_fallback_advances_past_5xx_to_next_target() {
             ]
 
             [routing.fb]
-            special_route = "openai_v1_chat_completions"
             strategy = {{ type = "fallback", targets = [
-                {{ type = "request", provider = "bad", model = "bad-model" }},
-                {{ type = "request", provider = "good", model = "good-model" }},
+                {{ type = "request", provider = "bad",
+                   special_route = "openai_v1_chat_completions", model = "bad-model" }},
+                {{ type = "request", provider = "good",
+                   special_route = "openai_v1_chat_completions", model = "good-model" }},
             ] }}
             "#
         )
@@ -385,10 +386,11 @@ async fn test_fallback_last_target_wraps_both_upstream_503s_into_envelope() {
             ]
 
             [routing.fb]
-            special_route = "openai_v1_chat_completions"
             strategy = {{ type = "fallback", targets = [
-                {{ type = "request", provider = "first", model = "m1" }},
-                {{ type = "request", provider = "second", model = "m2" }},
+                {{ type = "request", provider = "first",
+                   special_route = "openai_v1_chat_completions", model = "m1" }},
+                {{ type = "request", provider = "second",
+                   special_route = "openai_v1_chat_completions", model = "m2" }},
             ] }}
             "#
         )
@@ -468,10 +470,11 @@ async fn test_fallback_all_network_errors_returns_envelope_503() {
             ]
 
             [routing.fb]
-            special_route = "openai_v1_chat_completions"
             strategy = {{ type = "fallback", targets = [
-                {{ type = "request", provider = "dead_a", model = "m1" }},
-                {{ type = "request", provider = "dead_b", model = "m2" }},
+                {{ type = "request", provider = "dead_a",
+                   special_route = "openai_v1_chat_completions", model = "m1" }},
+                {{ type = "request", provider = "dead_b",
+                   special_route = "openai_v1_chat_completions", model = "m2" }},
             ] }}
             "#
         )
@@ -553,10 +556,12 @@ async fn test_fallback_aggregates_retries_in_503_envelope() {
             ]
 
             [routing.fb]
-            special_route = "openai_v1_chat_completions"
             strategy = {{ type = "fallback", targets = [
-                {{ type = "request", provider = "dead_a", model = "m1", retries = 1 }},
-                {{ type = "request", provider = "dead_b", model = "m2" }},
+                {{ type = "request", provider = "dead_a",
+                   special_route = "openai_v1_chat_completions",
+                   model = "m1", retries = 1 }},
+                {{ type = "request", provider = "dead_b",
+                   special_route = "openai_v1_chat_completions", model = "m2" }},
             ] }}
             "#
         )
@@ -621,8 +626,9 @@ async fn test_single_request_retries_exhaust_then_wraps_upstream_503() {
             ]
 
             [routing.solo_retry]
-            special_route = "openai_v1_chat_completions"
-            strategy = {{ type = "request", provider = "mock", model = "gpt-5-mini", retries = 1 }}
+            strategy = {{ type = "request", provider = "mock",
+                          special_route = "openai_v1_chat_completions",
+                          model = "gpt-5-mini", retries = 1 }}
             "#
         )
         .as_bytes(),
@@ -690,8 +696,9 @@ async fn test_single_request_retries_on_429_status() {
             ]
 
             [routing.solo_retry]
-            special_route = "openai_v1_chat_completions"
-            strategy = {{ type = "request", provider = "mock", model = "gpt-5-mini", retries = 1 }}
+            strategy = {{ type = "request", provider = "mock",
+                          special_route = "openai_v1_chat_completions",
+                          model = "gpt-5-mini", retries = 1 }}
             "#
         )
         .as_bytes(),
@@ -753,8 +760,9 @@ async fn test_single_request_retries_on_500_status() {
             ]
 
             [routing.solo_retry]
-            special_route = "openai_v1_chat_completions"
-            strategy = {{ type = "request", provider = "mock", model = "gpt-5-mini", retries = 1 }}
+            strategy = {{ type = "request", provider = "mock",
+                          special_route = "openai_v1_chat_completions",
+                          model = "gpt-5-mini", retries = 1 }}
             "#
         )
         .as_bytes(),
@@ -821,8 +829,9 @@ async fn test_single_request_attempts_cap_at_retries_plus_one() {
             ]
 
             [routing.solo_retry_two]
-            special_route = "openai_v1_chat_completions"
-            strategy = {{ type = "request", provider = "mock", model = "gpt-5-mini", retries = 2 }}
+            strategy = {{ type = "request", provider = "mock",
+                          special_route = "openai_v1_chat_completions",
+                          model = "gpt-5-mini", retries = 2 }}
             "#
         )
         .as_bytes(),
@@ -895,11 +904,12 @@ async fn test_routing_entry_timeout_returns_504_envelope_with_partial_requests()
             ]
 
             [routing.fb]
-            special_route = "openai_v1_chat_completions"
             timeout_ms = 200
             strategy = {{ type = "fallback", targets = [
-                {{ type = "request", provider = "fast", model = "m1" }},
-                {{ type = "request", provider = "slow", model = "m2" }},
+                {{ type = "request", provider = "fast",
+                   special_route = "openai_v1_chat_completions", model = "m1" }},
+                {{ type = "request", provider = "slow",
+                   special_route = "openai_v1_chat_completions", model = "m2" }},
             ] }}
             "#
         )

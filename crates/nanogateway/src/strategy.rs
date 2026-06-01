@@ -119,7 +119,12 @@ pub async fn execute_routing_entry(
     let Some(entry) = state.config.routing.get(entry_name) else {
         return Err(NanogatewayError::ResponseBuildFailed);
     };
-    let entry_kind = entry.special_route;
+    // The kind passed downward is the *inbound* URL's schema kind. Each
+    // `Request` leaf re-checks that its resolved provider route's kind
+    // matches; mismatches surface as `RoutingEntrySchemaMismatch` (400).
+    // Once cross-schema translation lands, the leaf check becomes a lookup
+    // in the translation table keyed by `(inbound_kind, leaf_kind)`.
+    let entry_kind = inbound.kind;
     // Per-entry total-deadline budget bounding the full strategy walk
     // (every attempt, including future retries/fallbacks). Config validation
     // already caps `entry.timeout_ms` at `gateway.global_outbound_http_timeout_ms`,
@@ -221,14 +226,10 @@ async fn execute_request_leaf(
     let Some(provider) = state.config.providers.get(req.provider.as_str()) else {
         return WalkOutcome::Committed(NanogatewayError::ResponseBuildFailed.into_response());
     };
-    let wanted_name = req
-        .special_route
-        .as_deref()
-        .unwrap_or_else(|| entry_kind.as_str());
     let Some(matched_special_route_index) = provider
         .special_routes
         .iter()
-        .position(|sr| sr.effective_name() == wanted_name)
+        .position(|sr| sr.effective_name() == req.special_route.as_str())
     else {
         return WalkOutcome::Committed(NanogatewayError::ResponseBuildFailed.into_response());
     };

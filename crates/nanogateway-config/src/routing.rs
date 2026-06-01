@@ -2,9 +2,20 @@
 //! to one or more upstream attempts via a (recursive) strategy tree.
 //!
 //! v1 supports `request` (single attempt) and `fallback` (sequential targets).
+//!
+//! The schema kind an entry serves is **not** declared on the entry itself —
+//! it is derived from the entry's `Request` leaves at config-load time and
+//! the inbound URL at request time. The leaf's required `special_route`
+//! string resolves via [`crate::SpecialRoute::effective_name`] against the
+//! named provider's `special_routes`, and the resolved route's `kind()` is
+//! the leaf's effective kind. All leaves under a single routing entry must
+//! resolve to the same kind today; the runtime check that the inbound URL's
+//! kind matches the resolved leaf kind happens at dispatch time in
+//! `nanogateway::strategy`.
 
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use crate::gateway::GatewayConfig;
 use crate::user_identifier::UserIdentifier;
@@ -15,9 +26,6 @@ const MAX_STRATEGY_DEPTH: usize = 8;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoutingEntry {
-    /// Schema (type) this entry serves — selects which of the provider's
-    /// `special_routes` are eligible for `request` leaves below.
-    pub special_route: SpecialRouteKind,
     /// Optional ceiling on the total time spent executing the strategy tree.
     /// Bounded above by `gateway.global_outbound_http_timeout_ms`.
     #[serde(default)]
@@ -36,14 +44,12 @@ pub enum Strategy {
 #[serde(deny_unknown_fields)]
 pub struct RequestStrategy {
     pub provider: UserIdentifier,
+    /// Identifies which of the provider's `special_routes` this leaf uses.
+    /// Matched against [`crate::SpecialRoute::effective_name`] — either the
+    /// snake_case `type` string (selects the default-named route of that
+    /// type) or an explicit `name` field on a provider route.
+    pub special_route: String,
     pub model: String,
-    /// Disambiguates which of the provider's `special_routes` to use when the
-    /// provider has multiple routes of the entry's `special_route` type.
-    /// Defaults at validation time to the parent entry's `special_route`
-    /// (the type string), which matches an unnamed sibling or one explicitly
-    /// named the same.
-    #[serde(default)]
-    pub special_route: Option<String>,
     #[serde(default)]
     pub retries: usize,
     #[serde(default = "default_max_delay_s")]
@@ -67,7 +73,9 @@ fn default_max_delay_s() -> f32 {
 /// - `fallback` strategies with no targets,
 /// - strategy trees deeper than `MAX_STRATEGY_DEPTH`,
 /// - `request` leaves whose `(provider, special_route)` pair fails to resolve
-///   to a single provider special route of the entry's schema.
+///   to a single provider special route,
+/// - routing entries whose `Request` leaves resolve to differing
+///   `SpecialRouteKind`s — see [`collect_strategy_kinds`].
 pub fn validate_routing(
     gateway: &GatewayConfig,
     providers: &HashMap<UserIdentifier, ProviderConfig>,
@@ -91,14 +99,25 @@ pub fn validate_routing(
                  would never take effect"
             ));
         }
-        validate_strategy(entry_name, entry, &entry.strategy, providers, 1)?;
+        validate_strategy(entry_name, &entry.strategy, providers, 1)?;
+        // TODO: relax this once cross-schema translation lands — leaves of
+        // different kinds will be allowed when the (inbound, leaf) pair is
+        // in the translation table. For now, all `Request` leaves under one
+        // routing entry must resolve to the same `SpecialRouteKind`.
+        let mut kinds: HashSet<SpecialRouteKind> = HashSet::new();
+        collect_strategy_kinds(&entry.strategy, providers, &mut kinds);
+        if kinds.len() > 1 {
+            return Err(format!(
+                "routing entry `{entry_name}`: all Request leaves must resolve to the same \
+                 special_route kind"
+            ));
+        }
     }
     Ok(())
 }
 
 fn validate_strategy(
     entry_name: &UserIdentifier,
-    entry: &RoutingEntry,
     strategy: &Strategy,
     providers: &HashMap<UserIdentifier, ProviderConfig>,
     depth: usize,
@@ -116,31 +135,17 @@ fn validate_strategy(
                     req.provider
                 )
             })?;
-            let wanted_kind = entry.special_route;
-            let wanted_name = req
-                .special_route
-                .as_deref()
-                .unwrap_or_else(|| wanted_kind.as_str());
-            let matching = provider
+            provider
                 .special_routes
                 .iter()
-                .find(|sr| sr.effective_name() == wanted_name)
+                .find(|sr| sr.effective_name() == req.special_route.as_str())
                 .ok_or_else(|| {
                     format!(
                         "routing entry `{entry_name}` references provider `{}`'s special_route \
-                         `{wanted_name}`, but that provider has no special_route with that name",
-                        req.provider
+                         `{}`, but that provider has no special_route with that name",
+                        req.provider, req.special_route,
                     )
                 })?;
-            if matching.kind() != wanted_kind {
-                return Err(format!(
-                    "routing entry `{entry_name}` requires special_route of type `{}`, but \
-                     provider `{}`'s special_route `{wanted_name}` is of type `{}`",
-                    wanted_kind.as_str(),
-                    req.provider,
-                    matching.kind().as_str(),
-                ));
-            }
             // `max_delay_s` is only consumed when `retries > 0`. We still
             // require it to be a finite number (TOML accepts `inf`/`nan`,
             // which would later panic in `Duration::from_secs_f32`) and to
@@ -170,9 +175,37 @@ fn validate_strategy(
                 ));
             }
             for child in &fb.targets {
-                validate_strategy(entry_name, entry, child, providers, depth + 1)?;
+                validate_strategy(entry_name, child, providers, depth + 1)?;
             }
         }
     }
     Ok(())
+}
+
+/// Walk the strategy tree, collecting the `SpecialRouteKind` each `Request`
+/// leaf resolves to. Assumes `validate_strategy` has already succeeded for
+/// the same tree, so every leaf resolves cleanly — missing provider or
+/// special_route entries are silently skipped here rather than re-reported.
+fn collect_strategy_kinds(
+    strategy: &Strategy,
+    providers: &HashMap<UserIdentifier, ProviderConfig>,
+    out: &mut HashSet<SpecialRouteKind>,
+) {
+    match strategy {
+        Strategy::Request(req) => {
+            if let Some(provider) = providers.get(&req.provider)
+                && let Some(sr) = provider
+                    .special_routes
+                    .iter()
+                    .find(|sr| sr.effective_name() == req.special_route.as_str())
+            {
+                out.insert(sr.kind());
+            }
+        }
+        Strategy::Fallback(fb) => {
+            for child in &fb.targets {
+                collect_strategy_kinds(child, providers, out);
+            }
+        }
+    }
 }
