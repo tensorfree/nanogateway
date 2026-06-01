@@ -164,24 +164,24 @@ pub enum NanogatewayError {
     AwsRegionUnresolved,
     #[error("failed to build response")]
     ResponseBuildFailed,
-}
 
-impl From<nanogateway_translate::TranslateError> for NanogatewayError {
-    /// Map translation failures back onto the existing user-facing error
-    /// shapes. Identity's only failure mode that mattered before this
-    /// refactor was a missing `"model"` field; preserve its wire status
-    /// (400 `MissingModelInBody`) exactly so the e2e suite stays
-    /// behavior-identical. Other variants (re-serialize, URL splice out
-    /// of bounds, future shape mismatches) collapse onto the catch-all
-    /// 500 `ResponseBuildFailed` — same status today's code returns from
-    /// the same failure paths.
-    fn from(err: nanogateway_translate::TranslateError) -> Self {
-        use nanogateway_translate::TranslateError;
-        match err {
-            TranslateError::MissingField("model") => Self::MissingModelInBody,
-            _ => Self::ResponseBuildFailed,
-        }
-    }
+    /// A [`nanogateway_translate::Translator`] failed. The inner variant
+    /// decides the wire status:
+    /// - [`TranslateError::MissingField`] and [`TranslateError::RequestShape`]
+    ///   → 400 (the client's body didn't match the expected `kind_in`
+    ///   shape).
+    /// - [`TranslateError::ResponseShape`] → 502 (the upstream's 2xx
+    ///   response didn't match the expected `kind_out` shape — gateway
+    ///   relayed it, but the upstream gave us bytes we can't decode).
+    ///
+    /// The inner `TranslateError`'s `Display` impl carries the
+    /// schema-specific detail, so the client/operator sees *why* the
+    /// translation failed. Identity in this PR can only emit
+    /// `MissingField("model")` and an unreachable
+    /// `RequestShape(URL-splice-out-of-bounds)`; the remaining variants
+    /// fire once real translators land.
+    #[error(transparent)]
+    Translate(#[from] nanogateway_translate::TranslateError),
 }
 
 impl From<nanogateway_config::Denied> for NanogatewayError {
@@ -205,6 +205,7 @@ impl NanogatewayError {
     /// else picks from the per-category fan-out below.
     pub fn status_code(&self) -> StatusCode {
         use NanogatewayError as E;
+        use nanogateway_translate::TranslateError;
         match self {
             E::MissingProviderName
             | E::InvalidJsonBody
@@ -221,6 +222,15 @@ impl NanogatewayError {
             | E::AwsRegionMismatch { .. }
             | E::AwsRegionMissing
             | E::InvalidDynamicCredentialHeader { .. } => StatusCode::BAD_REQUEST,
+            // Client input failed translation → 400. Upstream's 2xx body
+            // failed translation → 502 (we got a response, but the
+            // upstream's shape is wrong, so the gateway can't honor it).
+            E::Translate(te) => match te {
+                TranslateError::MissingField(_) | TranslateError::RequestShape(_) => {
+                    StatusCode::BAD_REQUEST
+                }
+                TranslateError::ResponseShape(_) => StatusCode::BAD_GATEWAY,
+            },
             E::RouteNotAllowed { .. }
             | E::WorkspaceNotAllowed { .. }
             | E::ModelNotAllowed { .. }
