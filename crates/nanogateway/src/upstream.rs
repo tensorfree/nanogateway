@@ -682,7 +682,8 @@ pub async fn send_attempt(
     // it can't debit `requests_per_X` or `tokens_per_X` buckets.
     if let CacheDecision::Hit(entry) = cache_decision {
         inner_span.record("nanogateway.cache.hit", true);
-        inner_span.record("http.response.status_code", entry.status);
+        // Cast to i64 — without it `u16` lands as a string attribute, not numeric.
+        inner_span.record("http.response.status_code", entry.status as i64);
         return Ok(SendOutcome::Cached(cache::response_from_hit(entry)));
     }
 
@@ -863,7 +864,8 @@ pub async fn send_attempt(
         })?;
 
     let status = upstream_resp.status();
-    inner_span.record("http.response.status_code", status.as_u16());
+    // Cast to i64 — without it `u16` lands as a string attribute, not numeric.
+    inner_span.record("http.response.status_code", status.as_u16() as i64);
     if status.is_server_error() {
         inner_span.record("otel.status_code", "ERROR");
         inner_span.record("error.type", status.as_str());

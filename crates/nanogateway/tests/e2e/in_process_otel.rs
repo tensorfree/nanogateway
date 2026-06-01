@@ -425,6 +425,51 @@ async fn test_in_process_no_span_leak_after_clean_shutdown() {
         let _body = resp.bytes().await.expect("read body");
     }
 
+    // ---- Drive a handful of error-path requests through the same
+    // subscriber so the leak-detector assertion below also covers
+    // `proxy_handler`'s early-error branches. Each early-error path
+    // returns *before* `send_attempt` opens an inner CLIENT span, so
+    // there's no `Case`-shaped assertion to add — the leak count is the
+    // only signal that matters. If a future regression starts opening a
+    // span on these paths and forgets to close it, the leak assertion
+    // below trips. See `super::otel` for the corresponding attribute
+    // assertions on the subprocess gateway.
+    //
+    // - Unknown provider (404) — `proxy_handler` returns before parsing
+    //   the body.
+    // - Invalid JSON body (400) — provider exists, but the body parse
+    //   fails before dispatch.
+    let unknown_resp = client
+        .post(format!(
+            "http://{local_addr}/v1/proxy/fake_provider/12341124341235"
+        ))
+        .json(&serde_json::json!({"foo": "bar"}))
+        .send()
+        .await
+        .expect("send unknown-provider request");
+    assert_eq!(
+        unknown_resp.status(),
+        404,
+        "unknown provider must surface as 404",
+    );
+    let _ = unknown_resp.bytes().await.expect("read body");
+
+    let invalid_json_resp = client
+        .post(format!(
+            "http://{local_addr}/v1/proxy/mock/v1/chat/completions"
+        ))
+        .header("Content-Type", "application/json")
+        .body("this is not valid json {{{")
+        .send()
+        .await
+        .expect("send invalid-json request");
+    assert_eq!(
+        invalid_json_resp.status(),
+        400,
+        "invalid JSON body must surface as 400",
+    );
+    let _ = invalid_json_resp.bytes().await.expect("read body");
+
     // ---- Stop the server, drain in-flight, flush --------------------------
     let _ = shutdown_tx.send(());
     let _ = server_handle.await;

@@ -744,6 +744,99 @@ pub fn start_failing_stream_upstream() -> u16 {
     panic!("failing upstream did not start");
 }
 
+/// Starts a mock upstream that emits an OpenAI Chat Completions SSE stream
+/// with `chunk_delay_ms` between every chunk. Three text delta chunks then
+/// a final chunk with `finish_reason=stop`. Routes both `/v1/chat/completions`
+/// and `/v1/chat/completions/stream` so a `special_routes` declaration of
+/// either form picks the streaming parser path.
+///
+/// Used by the client-disconnect e2e tests: spaced-out chunks give the test
+/// client time to receive a few bytes from the gateway, then drop the
+/// response without reading the rest. The gateway's response-body tee
+/// observes that drop and flips `nanogateway.otel.client_disconnected` on
+/// the inner CLIENT span.
+pub fn start_slow_streaming_chat_completions_upstream(chunk_delay_ms: u64) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow stream upstream");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let handler = post(move || async move {
+        let chunk = |delta: serde_json::Value, finish_reason: Option<&'static str>| {
+            format!(
+                "data: {}\n\n",
+                serde_json::json!({
+                    "id": "chatcmpl-mock-slow",
+                    "object": "chat.completion.chunk",
+                    "model": "gpt-4o-slow",
+                    "choices": [{
+                        "index": 0,
+                        "delta": delta,
+                        "finish_reason": finish_reason,
+                    }],
+                })
+            )
+        };
+        let final_chunk = format!(
+            "data: {}\n\n",
+            serde_json::json!({
+                "id": "chatcmpl-mock-slow",
+                "object": "chat.completion.chunk",
+                "model": "gpt-4o-slow",
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "stop",
+                }],
+                "usage": {
+                    "prompt_tokens": 11,
+                    "completion_tokens": 4,
+                    "total_tokens": 15,
+                },
+            })
+        );
+        let chunks: Vec<Result<String, std::io::Error>> = vec![
+            Ok(chunk(
+                serde_json::json!({"role": "assistant", "content": "Hi "}),
+                None,
+            )),
+            Ok(chunk(serde_json::json!({"content": "slow "}), None)),
+            Ok(chunk(serde_json::json!({"content": "stream."}), None)),
+            Ok(final_chunk),
+            Ok("data: [DONE]\n\n".to_owned()),
+        ];
+        let stream =
+            stream::iter(chunks).throttle(std::time::Duration::from_millis(chunk_delay_ms));
+        (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            Body::from_stream(stream),
+        )
+    });
+
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", handler.clone())
+        .route("/v1/chat/completions/stream", handler);
+
+    listener
+        .set_nonblocking(true)
+        .expect("set_nonblocking on slow stream upstream");
+
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .expect("create runtime")
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("from_std");
+                axum::serve(listener, app).await.expect("serve");
+            });
+    });
+
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+            return port;
+        }
+    }
+    panic!("slow stream upstream did not start");
+}
+
 /// Starts a mock upstream that responds to `POST /v1/chat/completions` (and
 /// any other path, via the axum fallback) with a fixed status code, headers,
 /// and JSON body. Used by error-propagation tests to pin how the gateway
