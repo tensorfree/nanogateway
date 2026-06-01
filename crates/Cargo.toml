@@ -9,6 +9,7 @@ members = [
     "nanogateway-genai-types",
     "nanogateway-otel",
     "nanogateway-rate-limiting",
+    "nanogateway-translate",
     "tensorzero-auth",
 ]
 resolver = "2"

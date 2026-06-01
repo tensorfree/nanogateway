@@ -25,6 +25,7 @@ nanogateway-core = { path = "../nanogateway-core" }
 nanogateway-gcp = { path = "../nanogateway-gcp" }
 nanogateway-otel = { path = "../nanogateway-otel" }
 nanogateway-rate-limiting = { path = "../nanogateway-rate-limiting" }
+nanogateway-translate = { path = "../nanogateway-translate" }
 opentelemetry-otlp = { workspace = true }
 regex = { workspace = true }
 secrecy = { workspace = true }

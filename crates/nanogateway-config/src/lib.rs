@@ -2743,11 +2743,12 @@ mod tests {
     }
 
     #[test]
-    fn test_routing_mixed_kind_fallback_rejected() {
+    fn test_routing_mixed_kind_fallback_accepted_at_load() {
         // Two `Request` leaves in one fallback resolve to provider routes of
-        // different kinds. Today this must be rejected; once cross-schema
-        // translation lands the same config will be accepted when a
-        // translation from the inbound kind to each leaf kind exists.
+        // different kinds. Config-load no longer rejects this — coverage is
+        // a per-request decision against the translator registry in
+        // `nanogateway-translate`. Whether the inbound URL kind can actually
+        // route into either leaf is checked at the leaf at request time.
         let tmp = write_temp_config(
             r#"
             [providers.custom]
@@ -2759,7 +2760,7 @@ mod tests {
                 route = "/v1/messages" },
             ]
 
-            [routing.bad]
+            [routing.mixed]
             strategy = { type = "fallback", targets = [
               { type = "request", provider = "custom",
                 special_route = "openai_v1_chat_completions", model = "x" },
@@ -2768,13 +2769,7 @@ mod tests {
             ] }
             "#,
         );
-        let err = Config::from_file(tmp.path()).unwrap_err();
-        assert!(matches!(err, ConfigError::Routing(..)), "got: {err}");
-        assert!(
-            err.to_string()
-                .contains("all Request leaves must resolve to the same special_route kind"),
-            "unexpected error: {err}"
-        );
+        let _ = Config::from_file(tmp.path()).expect("parse config");
     }
 
     #[test]

@@ -2541,6 +2541,7 @@ dependencies = [
  "nanogateway-gcp",
  "nanogateway-otel",
  "nanogateway-rate-limiting",
+ "nanogateway-translate",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry-proto",
@@ -2692,6 +2693,17 @@ dependencies = [
  "tokio",
  "toml 1.1.2+spec-1.1.0",
  "tracing",
+]
+
+[[package]]
+name = "nanogateway-translate"
+version = "0.0.0"
+dependencies = [
+ "bytes",
+ "http 1.4.1",
+ "nanogateway-config",
+ "serde_json",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

@@ -405,6 +405,15 @@ async fn dispatch_direct(
         kind,
         url_model_range,
     };
+    // Direct dispatch always has `kind_in == kind_out` (the matched route
+    // was picked by kind-matching above), so the resolver returns
+    // `Identity`. The `Some` here is an invariant: every kind matches
+    // itself. We still go through `resolve` rather than hard-wiring
+    // `&IDENTITY` so any future widening of resolution rules (e.g.
+    // operator-supplied translators) automatically applies on this path.
+    let translator =
+        nanogateway_translate::resolve(kind, kind).ok_or(NanogatewayError::ResponseBuildFailed)?;
+
     // Direct dispatch wraps every upstream failure into the gateway's
     // `UpstreamEnvelope`: network errors and any non-2xx upstream response
     // both flow back as `AttemptOutcome::Wrapped` and surface as a 503
@@ -414,6 +423,8 @@ async fn dispatch_direct(
         provider_name.as_str(),
         model.as_str(),
         matched_special_route_index,
+        translator,
+        kind,
         &inbound,
     )
     .await

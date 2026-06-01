@@ -3,23 +3,20 @@
 //!
 //! v1 supports `request` (single attempt) and `fallback` (sequential targets).
 //!
-//! The schema kind an entry serves is **not** declared on the entry itself —
-//! it is derived from the entry's `Request` leaves at config-load time and
-//! the inbound URL at request time. The leaf's required `special_route`
-//! string resolves via [`crate::SpecialRoute::effective_name`] against the
-//! named provider's `special_routes`, and the resolved route's `kind()` is
-//! the leaf's effective kind. All leaves under a single routing entry must
-//! resolve to the same kind today; the runtime check that the inbound URL's
-//! kind matches the resolved leaf kind happens at dispatch time in
-//! `nanogateway::strategy`.
+//! The schema kind an entry serves is **not** declared on the entry itself.
+//! The inbound `kind_in` comes from the URL at request time; each leaf's
+//! `kind_out` is derived from the resolved provider route. Whether the
+//! `(kind_in, kind_out)` pair is supported is checked per-request against
+//! the translator registry in `nanogateway-translate` — leaves of
+//! differing kinds are accepted at config-load and rejected at the leaf
+//! when no translator exists for the inbound pair.
 
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::collections::HashSet;
 
+use crate::ProviderConfig;
 use crate::gateway::GatewayConfig;
 use crate::user_identifier::UserIdentifier;
-use crate::{ProviderConfig, SpecialRouteKind};
 
 const MAX_STRATEGY_DEPTH: usize = 8;
 
@@ -73,9 +70,12 @@ fn default_max_delay_s() -> f32 {
 /// - `fallback` strategies with no targets,
 /// - strategy trees deeper than `MAX_STRATEGY_DEPTH`,
 /// - `request` leaves whose `(provider, special_route)` pair fails to resolve
-///   to a single provider special route,
-/// - routing entries whose `Request` leaves resolve to differing
-///   `SpecialRouteKind`s — see [`collect_strategy_kinds`].
+///   to a single provider special route.
+///
+/// Does NOT check that leaves under one entry agree on `SpecialRouteKind`:
+/// cross-schema translation is opt-in per `(kind_in, kind_out)` pair, and
+/// the inbound `kind_in` is only known at request time, so coverage is
+/// checked at the leaf against the translator registry rather than here.
 pub fn validate_routing(
     gateway: &GatewayConfig,
     providers: &HashMap<UserIdentifier, ProviderConfig>,
@@ -100,18 +100,6 @@ pub fn validate_routing(
             ));
         }
         validate_strategy(entry_name, &entry.strategy, providers, 1)?;
-        // TODO: relax this once cross-schema translation lands — leaves of
-        // different kinds will be allowed when the (inbound, leaf) pair is
-        // in the translation table. For now, all `Request` leaves under one
-        // routing entry must resolve to the same `SpecialRouteKind`.
-        let mut kinds: HashSet<SpecialRouteKind> = HashSet::new();
-        collect_strategy_kinds(&entry.strategy, providers, &mut kinds);
-        if kinds.len() > 1 {
-            return Err(format!(
-                "routing entry `{entry_name}`: all Request leaves must resolve to the same \
-                 special_route kind"
-            ));
-        }
     }
     Ok(())
 }
@@ -180,32 +168,4 @@ fn validate_strategy(
         }
     }
     Ok(())
-}
-
-/// Walk the strategy tree, collecting the `SpecialRouteKind` each `Request`
-/// leaf resolves to. Assumes `validate_strategy` has already succeeded for
-/// the same tree, so every leaf resolves cleanly — missing provider or
-/// special_route entries are silently skipped here rather than re-reported.
-fn collect_strategy_kinds(
-    strategy: &Strategy,
-    providers: &HashMap<UserIdentifier, ProviderConfig>,
-    out: &mut HashSet<SpecialRouteKind>,
-) {
-    match strategy {
-        Strategy::Request(req) => {
-            if let Some(provider) = providers.get(&req.provider)
-                && let Some(sr) = provider
-                    .special_routes
-                    .iter()
-                    .find(|sr| sr.effective_name() == req.special_route.as_str())
-            {
-                out.insert(sr.kind());
-            }
-        }
-        Strategy::Fallback(fb) => {
-            for child in &fb.targets {
-                collect_strategy_kinds(child, providers, out);
-            }
-        }
-    }
 }

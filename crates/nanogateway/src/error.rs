@@ -4,6 +4,7 @@ use axum::body::Body;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use http::header::CONTENT_TYPE;
+use nanogateway_config::SpecialRouteKind;
 use nanogateway_rate_limiting::RateLimitError;
 use serde::Serialize;
 use thiserror::Error;
@@ -65,8 +66,39 @@ pub enum NanogatewayError {
     },
     #[error("unknown routing entry name: {0}")]
     UnknownRoutingEntry(String),
-    #[error("routing entry's `special_route` type does not match the gateway schema")]
-    RoutingEntrySchemaMismatch,
+    /// The leaf resolved to a provider route whose kind has no translator
+    /// from the inbound URL's kind. The pair is unsupported by today's
+    /// translator registry — this is an operator-facing configuration
+    /// mismatch, not a development gap. Future PRs that add direct
+    /// translators (OpenAI ↔ Anthropic, etc.) shrink the set of pairs
+    /// that fall into this branch.
+    #[error(
+        "no translator available from `{kind_in}` to `{kind_out}`",
+        kind_in = kind_in.as_str(),
+        kind_out = kind_out.as_str(),
+    )]
+    NoTranslator {
+        kind_in: SpecialRouteKind,
+        kind_out: SpecialRouteKind,
+    },
+    /// A translator is registered for the `(kind_in, kind_out)` pair but
+    /// the response-side dispatch in `upstream::commit_attempt` doesn't
+    /// know how to drive it yet. This is a development gap — whichever
+    /// future PR lands the first non-Identity translator must replace
+    /// `commit_attempt`'s short-circuit with the real Content-Type-driven
+    /// dispatch into `translate_json_response` /
+    /// `streaming_response_transducer`. Unreachable today; returning 501
+    /// instead of panicking keeps the gateway up if it ever does fire.
+    #[error(
+        "translator from `{kind_in}` to `{kind_out}` is registered but not yet wired into the \
+         dispatch path",
+        kind_in = kind_in.as_str(),
+        kind_out = kind_out.as_str(),
+    )]
+    TranslatorNotImplemented {
+        kind_in: SpecialRouteKind,
+        kind_out: SpecialRouteKind,
+    },
     #[error("routing entry `{entry}` timed out after {timeout_ms} ms")]
     RoutingEntryTimeout { entry: String, timeout_ms: u64 },
     #[error("AWS region mismatch: URL says '{url}', SigV4 `Authorization` header says '{header}'")]
@@ -134,6 +166,24 @@ pub enum NanogatewayError {
     ResponseBuildFailed,
 }
 
+impl From<nanogateway_translate::TranslateError> for NanogatewayError {
+    /// Map translation failures back onto the existing user-facing error
+    /// shapes. Identity's only failure mode that mattered before this
+    /// refactor was a missing `"model"` field; preserve its wire status
+    /// (400 `MissingModelInBody`) exactly so the e2e suite stays
+    /// behavior-identical. Other variants (re-serialize, URL splice out
+    /// of bounds, future shape mismatches) collapse onto the catch-all
+    /// 500 `ResponseBuildFailed` — same status today's code returns from
+    /// the same failure paths.
+    fn from(err: nanogateway_translate::TranslateError) -> Self {
+        use nanogateway_translate::TranslateError;
+        match err {
+            TranslateError::MissingField("model") => Self::MissingModelInBody,
+            _ => Self::ResponseBuildFailed,
+        }
+    }
+}
+
 impl From<nanogateway_config::Denied> for NanogatewayError {
     fn from(denied: nanogateway_config::Denied) -> Self {
         use nanogateway_config::Denied;
@@ -167,7 +217,7 @@ impl NanogatewayError {
             | E::ProviderSchemaMismatch
             | E::AmbiguousDirectDispatch { .. }
             | E::UnknownRoutingEntry(_)
-            | E::RoutingEntrySchemaMismatch
+            | E::NoTranslator { .. }
             | E::AwsRegionMismatch { .. }
             | E::AwsRegionMissing
             | E::InvalidDynamicCredentialHeader { .. } => StatusCode::BAD_REQUEST,
@@ -178,7 +228,9 @@ impl NanogatewayError {
             | E::RegionNotAllowed { .. } => StatusCode::FORBIDDEN,
             E::UnknownProvider(_) | E::UnknownGatewayRoute => StatusCode::NOT_FOUND,
             E::MissingDynamicCredentialHeader { .. } => StatusCode::UNAUTHORIZED,
-            E::NotImplemented(_) => StatusCode::NOT_IMPLEMENTED,
+            E::NotImplemented(_) | E::TranslatorNotImplemented { .. } => {
+                StatusCode::NOT_IMPLEMENTED
+            }
             E::UpstreamEnvelope { status, .. } => *status,
             E::RoutingEntryTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,
             E::InvalidUpstreamHeader

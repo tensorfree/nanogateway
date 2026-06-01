@@ -516,6 +516,10 @@ pub async fn proxy_handler(
     // response-body tee, and post-flight rate-limit debit live in
     // `crate::upstream::send_once`. `provider` and `credentials` are passed
     // through so `send_once` doesn't have to re-look them up.
+    // The `/v1/proxy/<provider>/...` surface forwards verbatim — no
+    // translator runs on this path. All three translator-related fields
+    // stay `None` together; `commit_attempt`'s short-circuit treats this
+    // as the Identity-equivalent passthrough.
     let attempt = ResolvedAttempt {
         provider_name,
         matched_special_route_index,
@@ -527,6 +531,9 @@ pub async fn proxy_handler(
         auth: rl_auth,
         body,
         parsed_body,
+        translator: None,
+        kind_in: None,
+        kind_out: None,
     };
     send_once(&state, provider, credentials, attempt, &parts).await
 }

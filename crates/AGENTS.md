@@ -5,6 +5,7 @@ This folder is the Cargo workspace root.
 - `nanogateway`: gateway binary
 - `nanogateway-aws`: library for AWS credential resolution and SigV4 request signing
 - `nanogateway-config`: library for loading the configuration (TOML), starting with built-in defaults and optionally user-provided overrides
+- `nanogateway-translate`: library defining the cross-schema `Translator` trait, the compile-time registry, and the `Identity` passthrough (which absorbs today's model-rewrite step)
 
 ## Rust Development
 

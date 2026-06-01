@@ -36,6 +36,7 @@ use http::HeaderMap;
 use http::request::Parts;
 use nanogateway_aws::region_from_sigv4_auth_header;
 use nanogateway_config::{LiteralOrRegex, SpecialRouteKind, Strategy};
+use nanogateway_translate::{TranslateCtx, Translator};
 use tensorzero_auth::middleware::RequestApiKeyExtension;
 
 use crate::error::{NanogatewayError, RequestEntry};
@@ -233,11 +234,21 @@ async fn execute_request_leaf(
     else {
         return WalkOutcome::Committed(NanogatewayError::ResponseBuildFailed.into_response());
     };
-    if provider.special_routes[matched_special_route_index].kind() != entry_kind {
+    // Resolve the translator for the inbound `kind_in` (from the URL) and
+    // the leaf's resolved `kind_out`. Today's registry only returns
+    // Identity (when the two match); cross-schema pairs surface as 400
+    // `NoTranslator` so the operator can tell the routing config asked
+    // for a bridge we don't ship a translator for yet.
+    let kind_out = provider.special_routes[matched_special_route_index].kind();
+    let Some(translator) = nanogateway_translate::resolve(entry_kind, kind_out) else {
         return WalkOutcome::Committed(
-            NanogatewayError::RoutingEntrySchemaMismatch.into_response(),
+            NanogatewayError::NoTranslator {
+                kind_in: entry_kind,
+                kind_out,
+            }
+            .into_response(),
         );
-    }
+    };
 
     // Retry loop. `req.retries` is the number of *retries* (not total
     // attempts) — total = 1 initial + `retries` retries. Backoff resets per
@@ -258,6 +269,8 @@ async fn execute_request_leaf(
             req.provider.as_str(),
             req.model.as_str(),
             matched_special_route_index,
+            translator,
+            kind_out,
             inbound,
         )
         .await
@@ -297,6 +310,8 @@ pub async fn dispatch_resolved(
     provider_name: &str,
     model: &str,
     matched_special_route_index: usize,
+    translator: &'static dyn Translator,
+    kind_out: SpecialRouteKind,
     inbound: &InboundContext,
 ) -> AttemptOutcome {
     match dispatch_resolved_inner(
@@ -304,6 +319,8 @@ pub async fn dispatch_resolved(
         provider_name,
         model,
         matched_special_route_index,
+        translator,
+        kind_out,
         inbound,
     )
     .await
@@ -318,6 +335,8 @@ async fn dispatch_resolved_inner(
     provider_name: &str,
     model: &str,
     matched_special_route_index: usize,
+    translator: &'static dyn Translator,
+    kind_out: SpecialRouteKind,
     inbound: &InboundContext,
 ) -> Result<AttemptOutcome, NanogatewayError> {
     let InboundContext {
@@ -344,21 +363,22 @@ async fn dispatch_resolved_inner(
     // Model allowlist against the *resolved* model.
     provider.check_model(model)?;
 
-    // Body vs URL rewrite. The gateway parses the inbound body upfront so
-    // `parsed_body` is always present. URL-based schemas forward the body
-    // verbatim; body-based schemas rewrite the JSON `model` field.
-    //
-    // `body` is `Bytes` (Arc-backed; clone is cheap). `parsed_body` is the
-    // expensive one — we clone-and-mutate in the body-rewrite path and
-    // shallow-clone for the URL pass-through path. Cloning here (rather
-    // than in the fallback walker) means each attempt only pays for what
-    // it actually forwards.
-    let url_based = url_model_range.is_some();
-    let (rewritten_body, rewritten_parsed) = if url_based {
-        (body.clone(), parsed_body.clone())
-    } else {
-        rewrite_body_model(parsed_body.clone(), model)?
+    // Run the translator over the inbound request to produce the
+    // upstream-shaped body. Under Identity (the only translator in v1) the
+    // body-based branch rewrites the JSON `"model"` field and the URL-based
+    // branch returns the body unchanged plus a `path_override` with the
+    // resolved model spliced into the inbound path. Real cross-schema
+    // translators (added in a future PR) emit a fully reshaped body here.
+    let ctx = TranslateCtx {
+        kind_in: inbound.kind,
+        kind_out,
+        model,
+        url_model_range: url_model_range.clone(),
     };
+    let translated = translator.translate_request(&ctx, parts, body, parsed_body)?;
+    let rewritten_body = translated.body;
+    let rewritten_parsed = translated.parsed_body;
+    let translator_path_override = translated.path_override;
 
     // Credential resolution. AWS regions and hostnames depend on the
     // upstream path (for `region_capture_group` extraction on Vertex),
@@ -398,17 +418,22 @@ async fn dispatch_resolved_inner(
     {
         LiteralOrRegex::Literal(path) => path.clone(),
         LiteralOrRegex::Regex(_) => {
-            let original = parts.uri.path();
-            let rewritten_original = match url_model_range.clone() {
-                Some(range) => match rewrite_url_model_in_path(original, range, model) {
-                    Some(p) => p,
-                    None => {
-                        return Err(NanogatewayError::ResponseBuildFailed);
-                    }
-                },
-                None => original.to_owned(),
+            // Prefer the translator's `path_override` when it has one — that
+            // path has already had the resolved model spliced in (Identity
+            // does this for URL-based passthrough; cross-schema translators
+            // will own URL construction completely for URL-based `kind_out`).
+            // Fall back to the inbound URL only for body-based `kind_in` where
+            // there's no captured model token to splice; the strip-and-
+            // substitute step below then derives the upstream path.
+            let original_owned;
+            let rewritten_original = match translator_path_override.as_deref() {
+                Some(p) => p,
+                None => {
+                    original_owned = parts.uri.path().to_owned();
+                    original_owned.as_str()
+                }
             };
-            match strip_gateway_prefix(&rewritten_original) {
+            match strip_gateway_prefix(rewritten_original) {
                 Some(p) => p,
                 None => {
                     return Err(NanogatewayError::ResponseBuildFailed);
@@ -478,6 +503,9 @@ async fn dispatch_resolved_inner(
         auth: rl_auth,
         body: rewritten_body,
         parsed_body: Some(rewritten_parsed),
+        translator: Some(translator),
+        kind_in: Some(inbound.kind),
+        kind_out: Some(kind_out),
     };
     // Phase 1: send + peek status. Every upstream failure wraps into a
     // `RequestEntry` for the routing-envelope path. Internal failures
@@ -521,22 +549,6 @@ async fn dispatch_resolved_inner(
     })
 }
 
-/// Rewrite the `model` field in a parsed JSON body to `resolved` and
-/// re-serialize. Returns the new bytes and the (now-mutated) `Value` so
-/// `send_once` can reuse it for OTel request parsing without reparsing.
-fn rewrite_body_model(
-    mut parsed: serde_json::Value,
-    resolved: &str,
-) -> Result<(Bytes, serde_json::Value), NanogatewayError> {
-    if let Some(slot) = parsed.get_mut("model") {
-        *slot = serde_json::Value::String(resolved.to_owned());
-    } else {
-        return Err(NanogatewayError::MissingModelInBody);
-    }
-    let bytes = serde_json::to_vec(&parsed).map_err(|_| NanogatewayError::ResponseBuildFailed)?;
-    Ok((Bytes::from(bytes), parsed))
-}
-
 /// Derive the AWS region for a gateway-surface dispatch. Two sources, in
 /// precedence order:
 ///   1. The inbound SigV4 `Authorization` header's credential scope.
@@ -559,28 +571,6 @@ fn resolve_gateway_aws_region(
         .ok_or(NanogatewayError::AwsRegionMissing)
 }
 
-/// Splice `resolved` into `path` at the byte `range` of the URL-captured
-/// model token, returning the new path. Used to substitute the captured
-/// model token (e.g. `openai::gpt-5`) with the resolved provider model
-/// (e.g. `gpt-5`) for URL-based gateway schemas.
-fn rewrite_url_model_in_path(
-    path: &str,
-    range: std::ops::Range<usize>,
-    resolved: &str,
-) -> Option<String> {
-    if range.start > range.end || range.end > path.len() {
-        return None;
-    }
-    if !path.is_char_boundary(range.start) || !path.is_char_boundary(range.end) {
-        return None;
-    }
-    let mut out = String::with_capacity(path.len() - (range.end - range.start) + resolved.len());
-    out.push_str(&path[..range.start]);
-    out.push_str(resolved);
-    out.push_str(&path[range.end..]);
-    Some(out)
-}
-
 /// Strip the `/v1/gateway/<schema>/` prefix from an inbound path, yielding
 /// the upstream path the provider expects (e.g.
 /// `/v1/gateway/openai/v1/chat/completions` → `/v1/chat/completions`).
@@ -594,56 +584,6 @@ fn strip_gateway_prefix(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rewrite_body_model_replaces_existing_field() {
-        let parsed: serde_json::Value =
-            serde_json::from_str(r#"{"model": "openai::gpt-5", "messages": []}"#).unwrap();
-        let (bytes, new_parsed) = rewrite_body_model(parsed, "gpt-5-mini").expect("rewrites");
-        assert_eq!(new_parsed["model"].as_str(), Some("gpt-5-mini"));
-        let roundtrip: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(roundtrip["model"].as_str(), Some("gpt-5-mini"));
-        // Untouched fields survive.
-        assert_eq!(roundtrip["messages"], serde_json::json!([]));
-    }
-
-    #[test]
-    fn rewrite_body_model_rejects_missing_field() {
-        let parsed: serde_json::Value = serde_json::from_str(r#"{"messages": []}"#).unwrap();
-        let err = rewrite_body_model(parsed, "gpt-5-mini").unwrap_err();
-        assert!(matches!(err, NanogatewayError::MissingModelInBody));
-    }
-
-    #[test]
-    fn rewrite_url_model_replaces_provider_model_token() {
-        let path = "/v1beta/models/openai::gpt-5:generateContent";
-        let start = path
-            .find("openai::gpt-5")
-            .expect("token present in fixture");
-        let range = start..start + "openai::gpt-5".len();
-        let out = rewrite_url_model_in_path(path, range, "gpt-5-mini").expect("rewrites");
-        assert_eq!(out, "/v1beta/models/gpt-5-mini:generateContent");
-    }
-
-    #[test]
-    fn rewrite_url_model_preserves_path_around_token() {
-        let path = "/v1/projects/p/locations/l/publishers/google/models/X:generateContent";
-        let start = path.rfind('X').expect("token present in fixture");
-        let range = start..start + 1;
-        let out = rewrite_url_model_in_path(path, range, "gemini-2.0-flash").expect("rewrites");
-        assert_eq!(
-            out,
-            "/v1/projects/p/locations/l/publishers/google/models/gemini-2.0-flash:generateContent",
-        );
-    }
-
-    #[test]
-    fn rewrite_url_model_returns_none_when_range_out_of_bounds() {
-        let path = "/v1beta/models/foo:generateContent";
-        assert!(rewrite_url_model_in_path(path, 0..path.len() + 1, "baz").is_none());
-        let reversed = std::ops::Range { start: 5, end: 3 };
-        assert!(rewrite_url_model_in_path(path, reversed, "baz").is_none());
-    }
 
     #[test]
     fn resolve_gateway_aws_region_extracts_from_sigv4_header() {

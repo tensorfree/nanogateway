@@ -113,12 +113,13 @@ async fn test_routing_fallback_strategy_dispatches_to_single_target() {
     );
 }
 
-/// A routing entry whose `special_route` kind doesn't match the inbound
-/// gateway schema is rejected with 400 (`RoutingEntrySchemaMismatch`).
-/// Here the entry is declared for `openai_v1_chat_completions` but the
-/// request hits the `anthropic_v1_messages` schema URL — the executor
-/// must refuse to dispatch instead of silently sending an OpenAI body to
-/// the Anthropic schema's matched provider route.
+/// A routing entry whose leaf resolves to a `kind_out` that has no
+/// translator from the inbound URL's `kind_in` is rejected with 400
+/// (`NoTranslator`). Here the leaf resolves to
+/// `openai_v1_chat_completions` but the request hits the
+/// `anthropic_v1_messages` schema URL; the only registered translator
+/// today is Identity (`kind_in == kind_out`), so the pair fails to
+/// resolve and the executor refuses to dispatch.
 #[tokio::test]
 async fn test_routing_entry_schema_mismatch_returns_400() {
     let mock_port = start_mock_upstream();
