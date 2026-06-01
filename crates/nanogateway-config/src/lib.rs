@@ -381,6 +381,22 @@ impl SpecialRouteKind {
 /// - URL-based types (`google_v1beta_models_generate_content`, `google_v1beta_models_stream_generate_content`,
 ///   `gcp_vertex_v1_models_generate_content`, `gcp_vertex_v1_models_stream_generate_content`):
 ///   model is extracted from the URL path between `/models/` and `:`.
+///
+/// Each provider that offers streaming exposes its streaming and
+/// non-streaming endpoints as *separate* variants (the Bedrock
+/// `Converse`/`ConverseStream` and `InvokeModel`/`InvokeModelWithResponseStream`
+/// pairs, and the Vertex/Google `generateContent`/`streamGenerateContent`
+/// pairs) rather than one variant with a `stream: bool` flag. They are
+/// kept distinct because each pair is two different upstream HTTP operations
+/// on different paths (e.g. `/invoke` vs `/invoke-with-response-stream`),
+/// matched by separate gateway route patterns, and each `type` string is a
+/// public rate-limit/cache scope ([`SpecialRouteKind`]) that operators select
+/// independently. The streaming endpoints also return a different response
+/// wire format (`application/vnd.amazon.eventstream` frames, or a Gemini JSON
+/// array) and dispatch through a separate response parser. The `InvokeModel`
+/// pair happens to be handled identically today only because no parser is
+/// wired for it yet; the split is already load-bearing for the `Converse`
+/// pair and becomes so for `InvokeModel` the moment a parser lands.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SpecialRoute {
