@@ -34,6 +34,7 @@ pub use route::Route;
 pub use routing::{FallbackStrategy, RequestStrategy, RoutingEntry, Strategy};
 pub use user_identifier::{RESERVED_SEPARATOR, UserIdentifier, UserIdentifierError};
 
+use http::Method;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
@@ -197,7 +198,7 @@ impl ProviderConfig {
     ///
     /// The resolved region is then validated against the provider's
     /// `region_allowlist` / `region_denylist`; a denied region returns
-    /// `Err(RegionNotAllowed { region })`. Callers convert that into
+    /// `Err(Denied::Region(region))`. Callers convert that into
     /// their crate-local error type (e.g.
     /// `nanogateway::error::NanogatewayError::RegionNotAllowed`). The
     /// `default_region` fallback in the no-matched-route case is what
@@ -210,7 +211,7 @@ impl ProviderConfig {
         path: &str,
         aws_region: Option<&str>,
         aws_service_subdomain: Option<&str>,
-    ) -> Result<UpstreamRouting, RegionNotAllowed> {
+    ) -> Result<UpstreamRouting, Denied> {
         let routing = match matched_special_route_index {
             Some(idx) => self.special_routes[idx].upstream_routing(
                 &self.hostname,
@@ -226,18 +227,70 @@ impl ProviderConfig {
                     .or_else(|| self.default_region.clone()),
             },
         };
-        if let Some(region) = routing.region.as_deref()
-            && !is_allowed(
-                region,
-                self.region_allowlist.as_deref(),
-                self.region_denylist.as_deref(),
-            )
-        {
-            return Err(RegionNotAllowed {
-                region: region.to_owned(),
-            });
+        if let Some(region) = routing.region.as_deref() {
+            self.check_region(region)?;
         }
         Ok(routing)
+    }
+
+    /// Returns `Err(Denied::Workspace)` if `workspace` is rejected by this
+    /// provider's `workspace_allowlist` / `workspace_denylist`.
+    pub fn check_workspace(&self, workspace: &str) -> Result<(), Denied> {
+        if is_allowed(
+            workspace,
+            self.workspace_allowlist.as_deref(),
+            self.workspace_denylist.as_deref(),
+        ) {
+            Ok(())
+        } else {
+            Err(Denied::Workspace(workspace.to_owned()))
+        }
+    }
+
+    /// Returns `Err(Denied::Model)` if `model` is rejected by this provider's
+    /// `model_allowlist` / `model_denylist`.
+    pub fn check_model(&self, model: &str) -> Result<(), Denied> {
+        if is_allowed(
+            model,
+            self.model_allowlist.as_deref(),
+            self.model_denylist.as_deref(),
+        ) {
+            Ok(())
+        } else {
+            Err(Denied::Model(model.to_owned()))
+        }
+    }
+
+    /// Returns `Err(Denied::Region)` if `region` is rejected by this provider's
+    /// `region_allowlist` / `region_denylist`.
+    pub fn check_region(&self, region: &str) -> Result<(), Denied> {
+        if is_allowed(
+            region,
+            self.region_allowlist.as_deref(),
+            self.region_denylist.as_deref(),
+        ) {
+            Ok(())
+        } else {
+            Err(Denied::Region(region.to_owned()))
+        }
+    }
+
+    /// Returns `Err(Denied::Route)` if `(method, path)` is rejected by this
+    /// provider's `route_allowlist` / `route_denylist`.
+    pub fn check_route(&self, method: &Method, path: &str) -> Result<(), Denied> {
+        if is_route_allowed(
+            method,
+            path,
+            self.route_allowlist.as_deref(),
+            self.route_denylist.as_deref(),
+        ) {
+            Ok(())
+        } else {
+            Err(Denied::Route {
+                method: method.clone(),
+                path: path.to_owned(),
+            })
+        }
     }
 }
 
@@ -252,14 +305,17 @@ pub struct UpstreamRouting {
     pub region: Option<String>,
 }
 
-/// Error returned by [`ProviderConfig::upstream_routing`] when the
-/// resolved region is rejected by the provider's
-/// `region_allowlist` / `region_denylist`. Callers translate this into
-/// their crate-local error type (the gateway crate wraps it into
-/// `NanogatewayError::RegionNotAllowed`, which surfaces as a 403).
+/// Neutral "this dimension denied the request" reason produced by the
+/// [`ProviderConfig`] `check_*` methods (and [`ProviderConfig::upstream_routing`]
+/// for the region dimension). This crate can't name the gateway's error type,
+/// so the binary maps each variant once via `From<Denied>` for its
+/// crate-local error (each surfaces as a 403).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RegionNotAllowed {
-    pub region: String,
+pub enum Denied {
+    Workspace(String),
+    Model(String),
+    Region(String),
+    Route { method: Method, path: String },
 }
 
 /// Identifier mirror of [`SpecialRoute`] for use as a rate-limiting scope
@@ -1178,6 +1234,106 @@ mod tests {
         let default_aws = &default_config.providers["aws_bedrock"];
         assert!(default_aws.region_allowlist.is_none());
         assert!(default_aws.region_denylist.is_none());
+    }
+
+    // --- check_* (deny-wins) ---
+
+    #[test]
+    fn check_no_lists_allows_all() {
+        let cfg = Config::default();
+        let provider = &cfg.providers["openai"];
+        assert_eq!(provider.check_workspace("anyone"), Ok(()));
+        assert_eq!(provider.check_model("any-model"), Ok(()));
+        assert_eq!(provider.check_region("any-region"), Ok(()));
+        assert_eq!(provider.check_route(&Method::POST, "/v1/anything"), Ok(()));
+    }
+
+    #[test]
+    fn check_workspace_denylist_overrides_allowlist() {
+        let tmp = write_temp_config(
+            r#"
+            [providers.openai]
+            workspace_allowlist = ["regex::.*"]
+            workspace_denylist = ["blocked"]
+            "#,
+        );
+        let cfg = Config::from_file(tmp.path()).expect("parse config").config;
+        let provider = &cfg.providers["openai"];
+        assert_eq!(provider.check_workspace("allowed"), Ok(()));
+        assert_eq!(
+            provider.check_workspace("blocked"),
+            Err(Denied::Workspace("blocked".into()))
+        );
+    }
+
+    #[test]
+    fn check_model_denylist_overrides_allowlist() {
+        let tmp = write_temp_config(
+            r#"
+            [providers.openai]
+            model_allowlist = ["regex::^gpt-.*"]
+            model_denylist = ["gpt-5-preview"]
+            "#,
+        );
+        let cfg = Config::from_file(tmp.path()).expect("parse config").config;
+        let provider = &cfg.providers["openai"];
+        assert_eq!(provider.check_model("gpt-4o"), Ok(()));
+        assert_eq!(
+            provider.check_model("gpt-5-preview"),
+            Err(Denied::Model("gpt-5-preview".into()))
+        );
+        assert_eq!(
+            provider.check_model("claude-3"),
+            Err(Denied::Model("claude-3".into()))
+        );
+    }
+
+    #[test]
+    fn check_region_denylist_overrides_allowlist() {
+        let tmp = write_temp_config(
+            r#"
+            [providers.aws_bedrock]
+            region_allowlist = ["regex::^us-.*"]
+            region_denylist = ["us-west-1"]
+            "#,
+        );
+        let cfg = Config::from_file(tmp.path()).expect("parse config").config;
+        let provider = &cfg.providers["aws_bedrock"];
+        assert_eq!(provider.check_region("us-east-1"), Ok(()));
+        assert_eq!(
+            provider.check_region("us-west-1"),
+            Err(Denied::Region("us-west-1".into()))
+        );
+        assert_eq!(
+            provider.check_region("eu-west-1"),
+            Err(Denied::Region("eu-west-1".into()))
+        );
+    }
+
+    #[test]
+    fn check_route_denylist_overrides_allowlist() {
+        let tmp = write_temp_config(
+            r#"
+            [providers.openai]
+            route_allowlist = ["regex::.*"]
+            route_denylist = [{ method = "POST", path = "/v1/admin" }]
+            "#,
+        );
+        let cfg = Config::from_file(tmp.path()).expect("parse config").config;
+        let provider = &cfg.providers["openai"];
+        assert_eq!(
+            provider.check_route(&Method::POST, "/v1/chat/completions"),
+            Ok(())
+        );
+        // GET is still allowed via the wildcard allowlist; only POST is denied.
+        assert_eq!(provider.check_route(&Method::GET, "/v1/admin"), Ok(()));
+        assert_eq!(
+            provider.check_route(&Method::POST, "/v1/admin"),
+            Err(Denied::Route {
+                method: Method::POST,
+                path: "/v1/admin".into(),
+            })
+        );
     }
 
     #[test]

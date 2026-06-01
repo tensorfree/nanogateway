@@ -46,7 +46,7 @@ use nanogateway_aws::{DeferredAwsField, ResolvedAwsCredential, sign_request};
 use nanogateway_cache::CacheEntry;
 use nanogateway_config::{
     CredentialResolution, DYNAMIC_HEADER_PREFIX, ProviderConfig, ResolvedCredentialKind,
-    credential_header as resolve_credential_header, is_route_allowed,
+    credential_header as resolve_credential_header,
 };
 use nanogateway_core::Target;
 use nanogateway_otel::{
@@ -347,17 +347,9 @@ pub async fn send_attempt(
     // was written) or debit any `requests_per_X` bucket — there is no
     // refund path on the `Ticket` once `pre_check` consumes it, so the
     // ordering here is load-bearing.
-    if !is_route_allowed(
-        &parts.method,
-        &path_for_route_check,
-        provider.route_allowlist.as_deref(),
-        provider.route_denylist.as_deref(),
-    ) {
-        return Err(SendError::Internal(NanogatewayError::RouteNotAllowed {
-            method: parts.method.clone(),
-            route: path_for_route_check,
-        }));
-    }
+    provider
+        .check_route(&parts.method, &path_for_route_check)
+        .map_err(|denied| SendError::Internal(denied.into()))?;
 
     // Dynamic-credential validation — runs ahead of the cache lookup and
     // the rate-limit pre-check for the same load-bearing reason as the

@@ -6,7 +6,6 @@ use nanogateway_aws::{ResolvedAwsCredential, region_from_sigv4_auth_header};
 use nanogateway_config::{
     Config, Credential, CredentialError, CredentialKind, Credentials, EnvSource, GatewayConfig,
     ProviderConfig, ResolvedCredentialKind, ResolvedOtlpTracesConfig, StdEnvSource, UserIdentifier,
-    is_allowed,
 };
 use nanogateway_gcp::ResolvedGcpCredential;
 use nanogateway_rate_limiting::{RateLimitManager, backend::valkey::ValkeyBackend};
@@ -346,15 +345,7 @@ pub async fn proxy_handler(
         .as_ref()
         .map(|Extension(ext)| ext.key_info.workspace.as_str())
         .unwrap_or(UNAUTHENTICATED_WORKSPACE);
-    if !is_allowed(
-        workspace,
-        provider.workspace_allowlist.as_deref(),
-        provider.workspace_denylist.as_deref(),
-    ) {
-        return Err(NanogatewayError::WorkspaceNotAllowed {
-            workspace: workspace.to_owned(),
-        });
-    }
+    provider.check_workspace(workspace)?;
 
     // Match special routes.
     let matched_special_route_index = provider
@@ -401,21 +392,10 @@ pub async fn proxy_handler(
 
         if special_route.must_check_model_in_url() {
             match extracted_model {
-                Some(model)
-                    if !is_allowed(
-                        model,
-                        provider.model_allowlist.as_deref(),
-                        provider.model_denylist.as_deref(),
-                    ) =>
-                {
-                    return Err(NanogatewayError::ModelNotAllowed {
-                        model: model.to_owned(),
-                    });
-                }
+                Some(model) => provider.check_model(model)?,
                 None => {
                     return Err(NanogatewayError::ModelNotExtractableFromUrl);
                 }
-                Some(_) => {}
             }
         }
 
@@ -424,15 +404,7 @@ pub async fn proxy_handler(
                 return Err(NanogatewayError::MissingModelInBody);
             };
 
-            if !is_allowed(
-                model,
-                provider.model_allowlist.as_deref(),
-                provider.model_denylist.as_deref(),
-            ) {
-                return Err(NanogatewayError::ModelNotAllowed {
-                    model: model.to_owned(),
-                });
-            }
+            provider.check_model(model)?;
         }
     }
 
@@ -512,16 +484,12 @@ pub async fn proxy_handler(
     // GCP uses the URL/default chain handled inside `upstream_routing`.
     // A denied region propagates back as a 403 via the typed gateway
     // error.
-    let routing = provider
-        .upstream_routing(
-            matched_special_route_index,
-            path_without_provider,
-            aws_region.as_deref(),
-            aws_service_subdomain,
-        )
-        .map_err(|nanogateway_config::RegionNotAllowed { region }| {
-            NanogatewayError::RegionNotAllowed { region }
-        })?;
+    let routing = provider.upstream_routing(
+        matched_special_route_index,
+        path_without_provider,
+        aws_region.as_deref(),
+        aws_service_subdomain,
+    )?;
     // Auth identity for the rate-limit key — `None` for unauthenticated
     // requests (only legal when `auth.required = false`); the rate-limit
     // tree walker silently skips the workspace and api-key tiers in that

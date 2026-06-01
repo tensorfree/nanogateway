@@ -35,7 +35,7 @@ use bytes::Bytes;
 use http::HeaderMap;
 use http::request::Parts;
 use nanogateway_aws::region_from_sigv4_auth_header;
-use nanogateway_config::{LiteralOrRegex, SpecialRouteKind, Strategy, is_allowed};
+use nanogateway_config::{LiteralOrRegex, SpecialRouteKind, Strategy};
 use tensorzero_auth::middleware::RequestApiKeyExtension;
 
 use crate::error::{NanogatewayError, RequestEntry};
@@ -338,26 +338,10 @@ async fn dispatch_resolved_inner(
         .as_ref()
         .map(|ext| ext.key_info.workspace.as_str())
         .unwrap_or(UNAUTHENTICATED_WORKSPACE);
-    if !is_allowed(
-        workspace,
-        provider.workspace_allowlist.as_deref(),
-        provider.workspace_denylist.as_deref(),
-    ) {
-        return Err(NanogatewayError::WorkspaceNotAllowed {
-            workspace: workspace.to_owned(),
-        });
-    }
+    provider.check_workspace(workspace)?;
 
     // Model allowlist against the *resolved* model.
-    if !is_allowed(
-        model,
-        provider.model_allowlist.as_deref(),
-        provider.model_denylist.as_deref(),
-    ) {
-        return Err(NanogatewayError::ModelNotAllowed {
-            model: model.to_owned(),
-        });
-    }
+    provider.check_model(model)?;
 
     // Body vs URL rewrite. The gateway parses the inbound body upfront so
     // `parsed_body` is always present. URL-based schemas forward the body
@@ -464,16 +448,12 @@ async fn dispatch_resolved_inner(
     // allowlist/denylist to that region — AWS reconciliation feeds in
     // via `aws_region`, GCP Vertex resolves from the URL/default chain
     // inside `upstream_routing`. A denied region returns 403.
-    let routing = provider
-        .upstream_routing(
-            Some(matched_special_route_index),
-            &upstream_path,
-            aws_region.as_deref(),
-            aws_service_subdomain,
-        )
-        .map_err(|nanogateway_config::RegionNotAllowed { region }| {
-            NanogatewayError::RegionNotAllowed { region }
-        })?;
+    let routing = provider.upstream_routing(
+        Some(matched_special_route_index),
+        &upstream_path,
+        aws_region.as_deref(),
+        aws_service_subdomain,
+    )?;
     let hostname = routing.hostname;
 
     // Auth identity for the rate-limit key (the pre-check itself runs

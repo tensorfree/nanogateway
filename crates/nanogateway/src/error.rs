@@ -134,6 +134,21 @@ pub enum NanogatewayError {
     ResponseBuildFailed,
 }
 
+impl From<nanogateway_config::Denied> for NanogatewayError {
+    fn from(denied: nanogateway_config::Denied) -> Self {
+        use nanogateway_config::Denied;
+        match denied {
+            Denied::Workspace(workspace) => Self::WorkspaceNotAllowed { workspace },
+            Denied::Model(model) => Self::ModelNotAllowed { model },
+            Denied::Region(region) => Self::RegionNotAllowed { region },
+            Denied::Route { method, path } => Self::RouteNotAllowed {
+                method,
+                route: path,
+            },
+        }
+    }
+}
+
 impl NanogatewayError {
     /// Status code for the wire response. Rate-limit errors borrow their
     /// status (429 / 503) from `RateLimitError::status_code()`; everything
