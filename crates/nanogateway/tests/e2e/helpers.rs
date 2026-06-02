@@ -589,7 +589,7 @@ pub fn start_canned_genai_upstream() -> u16 {
     // AWS Bedrock Converse handler — non-streaming. Returns a canned
     // ConverseOutput envelope shaped per the API reference. The
     // hardcoded `bedrock-mock` model name lines up with the
-    // `/model/bedrock-mock/converse` literal route used by the e2e test.
+    // `/model/bedrock-mock/converse` path the e2e test sends to.
     let bedrock_converse_handler = post(|_body: Json<serde_json::Value>| async move {
         Json(serde_json::json!({
             "output": {

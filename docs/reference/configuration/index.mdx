@@ -675,7 +675,7 @@ TODO: `--config` and so on.
 
               <ResponseField name="route" type="string" required>
 
-                Specifies the path that triggers this special route. Either a literal path or a regex prefixed with `regex::`. URL-based types (see `type`) expect a regex with a single capture group around the model name.
+                Specifies the path that triggers this special route. Either a literal path or a regex prefixed with `regex::`. URL-based types (see `type`) require a regex with a `(?<model>...)` named capture group around the model name; literal routes and regexes without that capture are rejected at load time.
 
                 <Expandable title="example">
 
@@ -683,7 +683,7 @@ TODO: `--config` and so on.
                 [providers.gcp_vertex]
                 # ...
                 special_routes = [
-                  { type = "gcp_vertex_v1_models_generate_content", route = "regex::/publishers/[^/]+/models/([^/:]+):generateContent" },
+                  { type = "gcp_vertex_v1_models_generate_content", route = "regex::/publishers/[^/]+/models/(?<model>[^/:]+):generateContent" },
                 ]
                 # ...
                 ```
