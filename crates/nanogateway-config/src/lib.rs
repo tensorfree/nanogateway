@@ -1028,6 +1028,29 @@ fn validate_special_routes(config: &Config) -> Result<(), String> {
                     route = special_route.route(),
                 ));
             }
+
+            // URL-based schemas (AWS Bedrock, GCP Vertex, Google v1beta) carry
+            // the model in the path. The model is extracted via the route
+            // regex's `<model>` named capture group, which a literal can't
+            // provide — so `check_model_in_url` is unconditionally `None` for
+            // a literal route, breaking OTel model attribution and the
+            // route-policy gate's model extraction. Reject at load time
+            // rather than letting the misconfiguration silently disable those
+            // features.
+            if special_route.must_check_model_in_url()
+                && matches!(special_route.route().path(), LiteralOrRegex::Literal(_))
+            {
+                return Err(format!(
+                    "special_route of type `{kind}` in provider '{provider_name}' uses a \
+                     literal route `{route}`, but URL-based routes (model lives in the URL \
+                     path, not the JSON body) must use a regex `route` with a `<model>` \
+                     named capture group — a literal can't bind the resolved model into \
+                     the path, and downstream model extraction (OTel, route-policy gate) \
+                     would silently return `None`",
+                    kind = special_route.kind().as_str(),
+                    route = special_route.route(),
+                ));
+            }
         }
     }
     Ok(())
@@ -1755,9 +1778,10 @@ mod tests {
 
     #[test]
     fn test_must_check_model_in_url() {
-        let route = Route::path_only(LiteralOrRegex::Literal(
-            "/v1beta/models/gemini-2.0-flash:generateContent".into(),
-        ));
+        let route = Route::path_only(
+            LiteralOrRegex::parse("regex::/v1beta/models/(?<model>[^/:]+):generateContent")
+                .unwrap(),
+        );
         let google = SpecialRoute::GoogleV1betaModelsGenerateContent {
             name: None,
             route: route.clone(),
@@ -2318,6 +2342,32 @@ mod tests {
         let msg = err.to_string();
         assert!(
             msg.contains("body-based") && msg.contains("openai_v1_chat_completions"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_literal_route_rejected_on_url_based_special_route() {
+        // URL-based schemas extract the model from the path via the route
+        // regex's `<model>` named capture group. A literal can't carry a
+        // capture, so `check_model_in_url` would silently return `None` —
+        // breaking OTel model attribution and the route-policy gate's model
+        // extraction. `validate_special_routes` must reject this shape at
+        // load time.
+        let tmp = write_temp_config(
+            r#"
+            [providers.google_ai_studio]
+            special_routes = [
+                { type = "google_v1beta_models_generate_content",
+                  route = "/v1beta/models/gemini-2.0-flash:generateContent" },
+            ]
+            "#,
+        );
+        let err = Config::from_file(tmp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::SpecialRoutes(..)));
+        let msg = err.to_string();
+        assert!(
+            msg.contains("URL-based") && msg.contains("google_v1beta_models_generate_content"),
             "unexpected error: {msg}"
         );
     }
