@@ -86,38 +86,33 @@ special_routes = [
     { type = "openai_v1_chat_completions", route = "/v1/chat/completions" },
 ]
 
-# `azure_anthropic` — Anthropic Claude on Microsoft Foundry. No builtin
-# block because the hostname is the user's per-resource Foundry domain
-# (`<resource-name>.services.ai.azure.com`); add a user-supplied
-# override in your own config:
+# `azure` — Microsoft Foundry. A single Foundry resource serves both the
+# OSS / serverless catalog (Llama, Mistral, Phi, Kimi, etc.) and partner
+# models such as Anthropic Claude, all under one per-resource hostname
+# (`<resource-name>.services.ai.azure.com`), so they're configured as one
+# provider with multiple `special_routes` rather than separate keys. No
+# builtin block because the hostname is tenant-specific; add a
+# user-supplied override in your own config:
 #
-#     [providers.azure_anthropic]
+#     [providers.azure]
 #     hostname = "<resource-name>.services.ai.azure.com"
-#     credentials = [{ type = "header", source = "env::<YOUR_API_KEY_ENV>", header = "x-api-key" }]
-#     special_routes = [
-#         { type = "anthropic_v1_messages", route = "/anthropic/v1/messages" },
-#     ]
-#
-# Use the provider key `azure_anthropic` so OTel mapping resolves
-# `gen_ai.provider.name = "azure.ai.inference"`. Requests use the
-# native Anthropic Messages wire format (same body shape as direct
-# Anthropic).
-
-# `azure_oss` — OSS / serverless models deployed on Microsoft Foundry
-# (Llama, Mistral, Phi, Kimi, etc.). No builtin block because the
-# hostname is the user's per-resource Foundry domain
-# (`<resource-name>.services.ai.azure.com`); add a user-supplied
-# override in your own config:
-#
-#     [providers.azure_oss]
-#     hostname = "<resource-name>.services.ai.azure.com"
+#     # Default credential for the Foundry `/models` surface (OSS / serverless).
 #     credentials = [{ type = "header", source = "env::<YOUR_API_KEY_ENV>", header = "api-key" }]
 #     special_routes = [
+#         # OSS / serverless models — OpenAI Chat Completions wire format,
+#         # model selected in the request body. Foundry's `/models` surface
+#         # also requires a dated `api-version` query parameter
+#         # (e.g. `?api-version=2024-05-01-preview`).
 #         { type = "openai_v1_chat_completions", route = "/models/chat/completions" },
+#         # Anthropic Claude on Foundry — native Anthropic Messages wire
+#         # format (same body shape as direct Anthropic). The Anthropic
+#         # surface authenticates with the `x-api-key` header, so override
+#         # the provider default for just this route. (Inline tables must
+#         # stay on one line — TOML rejects newlines inside `{ ... }`.)
+#         { type = "anthropic_v1_messages", route = "/anthropic/v1/messages", credentials = [{ type = "header", source = "env::<YOUR_API_KEY_ENV>", header = "x-api-key" }] },
+#         # Azure OpenAI models on Foundry — the v1 OpenAI surface
+#         # (`/openai/v1/chat/completions`, body-based `model`, no
+#         # `api-version`). Named to disambiguate from the OSS route above
+#         # (two `openai_v1_chat_completions` siblings need distinct names).
+#         { type = "openai_v1_chat_completions", route = "/openai/v1/chat/completions", name = "openai" },
 #     ]
-#
-# Use the provider key `azure_oss` so OTel mapping resolves
-# `gen_ai.provider.name = "azure.ai.inference"`. Foundry's `/models`
-# surface uses the OpenAI Chat Completions wire format with `model`
-# selection in the request body, and requires a dated `api-version`
-# query parameter (e.g. `?api-version=2024-05-01-preview`).

@@ -3,7 +3,7 @@
 Driven by `python -m _harness.runner azure_oss_chat_simple`. Foundry's
 `/models/chat/completions` speaks OpenAI Chat Completions on the wire,
 so the OpenAI SDK works unchanged against
-`/v1/proxy/azure_oss/models` (the SDK appends `/chat/completions`).
+`/v1/proxy/azure/models` (the SDK appends `/chat/completions`).
 `default_query` carries the required `api-version`. Auth is `api-key`
 (the gateway rewrites the OpenAI SDK's outbound `Authorization: Bearer`
 to `api-key` on the upstream hop).

@@ -1332,8 +1332,8 @@ async fn test_otel_exact_match_anthropic_messages() {
 /// Chat Completions but served from Foundry's `/models/chat/completions`
 /// surface with body-based `model` selection. Targets the
 /// `t0-dev-eastus2-resource` Foundry resource where Kimi-K2.5 is
-/// deployed alongside the Azure Anthropic Claude deployment used by the
-/// `azure_anthropic` provider; both providers share the same per-resource
+/// deployed alongside the Claude deployment that the Anthropic surface of
+/// the same `azure` provider uses; both surfaces share the per-resource
 /// `AZURE_EAST2_API_KEY`, distinct from the `t0-azure-openai-east`
 /// resource that hosts the Azure OpenAI deployment above.
 ///
@@ -1360,16 +1360,16 @@ async fn test_otel_exact_match_azure_oss_chat() {
 
     // Foundry resource + model id. Hardcoded rather than env-driven
     // because they're part of the test's deployment contract —
-    // Kimi-K2.5 lives only on this resource (same one the
-    // `azure_anthropic` Claude deployment uses), so the test isn't
-    // meant to work across tenants (unlike `azure_openai`, where the
-    // resource/deployment names are per-tenant).
+    // Kimi-K2.5 lives only on this resource (same one the `azure`
+    // provider's Anthropic/Claude deployment uses), so the test isn't
+    // meant to work across tenants (unlike the OpenAI-on-Foundry surface,
+    // whose resource/deployment names are read from env per-tenant).
     const HOSTNAME: &str = "t0-dev-eastus2-resource.services.ai.azure.com";
     const MODEL: &str = "Kimi-K2.5";
 
     let config = format!(
         r#"
-        [providers.azure_oss]
+        [providers.azure]
         hostname = "{HOSTNAME}"
         credentials = [{{ type = "header", header = "api-key", source = "env::AZURE_EAST2_API_KEY" }}]
         special_routes = [
@@ -1407,7 +1407,7 @@ async fn test_otel_exact_match_azure_oss_chat() {
           "scope_version": "",
           "spans": [
             {
-              "name": "POST /v1/proxy/azure_oss",
+              "name": "POST /v1/proxy/azure",
               "kind": "SPAN_KIND_SERVER",
               "status_code": "STATUS_CODE_OK",
               "attributes": {
@@ -1417,7 +1417,7 @@ async fn test_otel_exact_match_azure_oss_chat() {
                 "code.module.name": "tensorzero_otel",
                 "http.request.method": "POST",
                 "http.response.status_code": 200,
-                "http.route": "/v1/proxy/azure_oss",
+                "http.route": "/v1/proxy/azure",
                 "idle_ns": "<REDACTED>",
                 "level": "INFO",
                 "network.protocol.version": "1.1",
@@ -1426,7 +1426,7 @@ async fn test_otel_exact_match_azure_oss_chat() {
                 "target": "tensorzero_otel",
                 "thread.id": "<REDACTED>",
                 "thread.name": "tokio-rt-worker",
-                "url.path": "/v1/proxy/azure_oss/models/chat/completions",
+                "url.path": "/v1/proxy/azure/models/chat/completions",
                 "url.query": "api-version=2024-05-01-preview",
                 "url.scheme": "",
                 "user_agent.original": "<REDACTED>"
@@ -1484,8 +1484,8 @@ async fn test_otel_exact_match_azure_oss_chat() {
         // The Python smoke wraps `cfg.base_url` with `/models` before
         // handing it to the OpenAI SDK, which then appends
         // `/chat/completions`, so anchor the subpath at the bare
-        // `/v1/proxy/azure_oss` provider root.
-        gateway_subpath: "/v1/proxy/azure_oss",
+        // `/v1/proxy/azure` provider root.
+        gateway_subpath: "/v1/proxy/azure",
         client_extra_env: &[],
         // This request was never seeded into the provider-proxy cache, so
         // every CI run goes live (CI logs show `Cache miss ... file_mtime
@@ -1519,8 +1519,8 @@ async fn test_otel_exact_match_azure_oss_chat() {
 /// Azure Anthropic (Microsoft Foundry) Messages — native Anthropic wire
 /// format served from Foundry's `/anthropic/v1/messages` surface, behind
 /// an `x-api-key` header. Targets the `t0-dev-eastus2-resource` Foundry
-/// resource where Claude is deployed alongside Kimi-K2.5 (see
-/// `azure_oss`); both providers share the same per-resource
+/// resource where Claude is deployed alongside Kimi-K2.5 (the OSS surface
+/// of the same `azure` provider); both surfaces share the per-resource
 /// `AZURE_EAST2_API_KEY`, distinct from the `t0-azure-openai-east`
 /// resource that hosts the Azure OpenAI deployment.
 ///
@@ -1543,14 +1543,14 @@ async fn test_otel_exact_match_azure_anthropic_messages() {
     // Foundry resource + model id. Hardcoded rather than env-driven
     // because they're part of the test's deployment contract — the
     // Anthropic deployment lives only on this resource, so the test
-    // isn't meant to work across tenants (unlike `azure_openai`, where
-    // the resource/deployment names are per-tenant).
+    // isn't meant to work across tenants (unlike the OpenAI-on-Foundry
+    // surface, whose resource/deployment names are read from env per-tenant).
     const HOSTNAME: &str = "t0-dev-eastus2-resource.services.ai.azure.com";
     const MODEL: &str = "claude-haiku-4-5";
 
     let config = format!(
         r#"
-        [providers.azure_anthropic]
+        [providers.azure]
         hostname = "{HOSTNAME}"
         credentials = [{{ type = "header", header = "x-api-key", source = "env::AZURE_EAST2_API_KEY" }}]
         special_routes = [
@@ -1587,7 +1587,7 @@ async fn test_otel_exact_match_azure_anthropic_messages() {
           "scope_version": "",
           "spans": [
             {
-              "name": "POST /v1/proxy/azure_anthropic",
+              "name": "POST /v1/proxy/azure",
               "kind": "SPAN_KIND_SERVER",
               "status_code": "STATUS_CODE_OK",
               "attributes": {
@@ -1597,7 +1597,7 @@ async fn test_otel_exact_match_azure_anthropic_messages() {
                 "code.module.name": "tensorzero_otel",
                 "http.request.method": "POST",
                 "http.response.status_code": 200,
-                "http.route": "/v1/proxy/azure_anthropic",
+                "http.route": "/v1/proxy/azure",
                 "idle_ns": "<REDACTED>",
                 "level": "INFO",
                 "network.protocol.version": "1.1",
@@ -1606,7 +1606,7 @@ async fn test_otel_exact_match_azure_anthropic_messages() {
                 "target": "tensorzero_otel",
                 "thread.id": "<REDACTED>",
                 "thread.name": "tokio-rt-worker",
-                "url.path": "/v1/proxy/azure_anthropic/anthropic/v1/messages",
+                "url.path": "/v1/proxy/azure/anthropic/v1/messages",
                 "url.scheme": "",
                 "user_agent.original": "<REDACTED>"
               },
@@ -1663,7 +1663,7 @@ async fn test_otel_exact_match_azure_anthropic_messages() {
         // The Anthropic SDK appends `/v1/messages` to its `base_url`, so
         // anchor the subpath at the provider's `/anthropic` root under
         // `/v1/proxy/`.
-        gateway_subpath: "/v1/proxy/azure_anthropic/anthropic",
+        gateway_subpath: "/v1/proxy/azure/anthropic",
         client_extra_env: &[],
         extra_masked_attributes: &[],
         config_toml: Some(&config),
@@ -1672,13 +1672,16 @@ async fn test_otel_exact_match_azure_anthropic_messages() {
     .await;
 }
 
-/// Azure OpenAI Chat Completions — same wire format as OpenAI but the
-/// resource hostname / deployment name vary per tenant, so the test reads
-/// them from the environment and synthesizes a config rather than relying
-/// on a builtin provider:
+/// Azure OpenAI Chat Completions on Foundry — same wire format as OpenAI,
+/// configured as the OpenAI surface of the unified `azure` provider so it
+/// resolves to `gen_ai.provider.name = "azure.ai.inference"` (same Foundry
+/// inference endpoint as the OSS and Anthropic surfaces). The resource
+/// hostname / deployment name vary per tenant, so the test reads them from
+/// the environment and synthesizes a config rather than relying on a
+/// builtin provider:
 ///
 /// - `AZURE_AI_FOUNDRY_API_KEY`    — api-key forwarded for credential resolution
-/// - `AZURE_AI_FOUNDRY_HOSTNAME`   — e.g. `my-resource.openai.azure.com`
+/// - `AZURE_AI_FOUNDRY_HOSTNAME`   — per-tenant Foundry resource host
 /// - `AZURE_AI_FOUNDRY_DEPLOYMENT` — deployment name (= SDK `model` param)
 ///
 /// Targets Azure's v1 OpenAI surface — no `api-version` query parameter,
@@ -1712,13 +1715,14 @@ async fn test_otel_exact_match_azure_openai_chat() {
     // parser (Azure's wire format is byte-identical). The route must
     // be literal: body-based parsers like `openai_v1_chat_completions`
     // pull the model out of the JSON body, so there's no URL slice
-    // for a regex capture to substitute. We deliberately do NOT set
-    // `otel_provider_name` here: leaving it unset exercises the
-    // built-in `azure_openai` → `azure.ai.openai` mapping, so this
-    // test guards that mapping against regressions.
+    // for a regex capture to substitute. The OpenAI v1 surface is one
+    // of the Foundry inference endpoint's surfaces, so it's configured
+    // under the unified `azure` provider key and resolves to
+    // `gen_ai.provider.name = "azure.ai.inference"` like the OSS and
+    // Anthropic surfaces — this test guards that mapping.
     let config = format!(
         r#"
-        [providers.azure_openai]
+        [providers.azure]
         hostname = "{hostname}"
         credentials = [{{ type = "header", header = "api-key", source = "env::AZURE_AI_FOUNDRY_API_KEY" }}]
         special_routes = [
@@ -1756,7 +1760,7 @@ async fn test_otel_exact_match_azure_openai_chat() {
           "scope_version": "",
           "spans": [
             {
-              "name": "POST /v1/proxy/azure_openai",
+              "name": "POST /v1/proxy/azure",
               "kind": "SPAN_KIND_SERVER",
               "status_code": "STATUS_CODE_OK",
               "attributes": {
@@ -1766,7 +1770,7 @@ async fn test_otel_exact_match_azure_openai_chat() {
                 "code.module.name": "tensorzero_otel",
                 "http.request.method": "POST",
                 "http.response.status_code": 200,
-                "http.route": "/v1/proxy/azure_openai",
+                "http.route": "/v1/proxy/azure",
                 "idle_ns": "<REDACTED>",
                 "level": "INFO",
                 "network.protocol.version": "1.1",
@@ -1775,7 +1779,7 @@ async fn test_otel_exact_match_azure_openai_chat() {
                 "target": "tensorzero_otel",
                 "thread.id": "<REDACTED>",
                 "thread.name": "tokio-rt-worker",
-                "url.path": "/v1/proxy/azure_openai/openai/v1/chat/completions",
+                "url.path": "/v1/proxy/azure/openai/v1/chat/completions",
                 "url.scheme": "",
                 "user_agent.original": "<REDACTED>"
               },
@@ -1792,7 +1796,7 @@ async fn test_otel_exact_match_azure_openai_chat() {
                     "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello from the exact-match test.\"}]}]",
                     "gen_ai.operation.name": "chat",
                     "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"\"}],\"finish_reason\":\"length\"}]",
-                    "gen_ai.provider.name": "azure.ai.openai",
+                    "gen_ai.provider.name": "azure.ai.inference",
                     "gen_ai.request.max_tokens": 64,
                     "gen_ai.request.model": "__DEPLOYMENT__",
                     "gen_ai.response.finish_reasons": "[\"length\"]",
@@ -1832,7 +1836,7 @@ async fn test_otel_exact_match_azure_openai_chat() {
         // The plain OpenAI client (v1 Azure surface) appends
         // `chat/completions` to its base URL, so anchor the subpath at
         // the provider's `/openai/v1` root under `/v1/proxy/`.
-        gateway_subpath: "/v1/proxy/azure_openai/openai/v1",
+        gateway_subpath: "/v1/proxy/azure/openai/v1",
         // The deployment name is per-tenant, so pass it as the SDK
         // `model` via the runner's `NANOGATEWAY_MODEL` env var rather
         // than baking a `DEFAULT_MODEL` into the Python client.

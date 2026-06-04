@@ -39,7 +39,7 @@ fn required_env(name: &str) -> String {
 fn azure_oss_config() -> tempfile::NamedTempFile {
     let toml = format!(
         r#"
-        [providers.azure_oss]
+        [providers.azure]
         hostname = "{AZURE_FOUNDRY_HOSTNAME}"
         credentials = [{{ type = "header", source = "env::AZURE_EAST2_API_KEY", header = "api-key" }}]
         special_routes = [
@@ -78,7 +78,7 @@ fn start_azure_oss_gateway_with_bad_key() -> GatewayProcess {
 }
 
 fn chat_completions_path() -> String {
-    format!("/v1/proxy/azure_oss/models/chat/completions?api-version={API_VERSION}")
+    format!("/v1/proxy/azure/models/chat/completions?api-version={API_VERSION}")
 }
 
 #[tokio::test]

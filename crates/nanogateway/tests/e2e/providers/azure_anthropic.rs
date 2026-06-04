@@ -16,7 +16,7 @@ const AZURE_ANTHROPIC_MODEL: &str = "claude-haiku-4-5";
 // resource has its own api-key, so this file reads `AZURE_EAST2_API_KEY`
 // rather than the OpenAI tests' `AZURE_AI_FOUNDRY_API_KEY`.
 const AZURE_FOUNDRY_HOSTNAME: &str = "t0-dev-eastus2-resource.services.ai.azure.com";
-const MESSAGES_PATH: &str = "/v1/proxy/azure_anthropic/anthropic/v1/messages";
+const MESSAGES_PATH: &str = "/v1/proxy/azure/anthropic/v1/messages";
 
 // Treats `Ok("")` the same as `Err` — CI's `${{ vars.X }}` and compose's
 // `${X:-}` both materialize unset vars as empty strings, which would
@@ -35,7 +35,7 @@ fn required_env(name: &str) -> String {
 fn azure_anthropic_config() -> tempfile::NamedTempFile {
     let toml = format!(
         r#"
-        [providers.azure_anthropic]
+        [providers.azure]
         hostname = "{AZURE_FOUNDRY_HOSTNAME}"
         credentials = [{{ type = "header", source = "env::AZURE_EAST2_API_KEY", header = "x-api-key" }}]
         special_routes = [

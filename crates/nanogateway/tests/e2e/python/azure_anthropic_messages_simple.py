@@ -3,7 +3,7 @@
 Driven by `python -m _harness.runner azure_anthropic_messages_simple`.
 Claude on Foundry speaks native Anthropic Messages, so the official
 `anthropic` Python SDK works unchanged once we point its `base_url`
-at the gateway's `/v1/proxy/azure_anthropic/anthropic` prefix (the
+at the gateway's `/v1/proxy/azure/anthropic` prefix (the
 SDK appends `/v1/messages` itself). Auth is `x-api-key`.
 """
 

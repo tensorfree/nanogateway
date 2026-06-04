@@ -16,7 +16,7 @@ use crate::helpers::{GatewayProcess, http_client, start_gateway, write_config};
 // `api-version` query parameter in favor of body-based `model`
 // selection. The hostname and deployment id are per-tenant so they're
 // read from env at start time rather than hardcoded.
-const CHAT_COMPLETIONS_PATH: &str = "/v1/proxy/azure_openai/openai/v1/chat/completions";
+const CHAT_COMPLETIONS_PATH: &str = "/v1/proxy/azure/openai/v1/chat/completions";
 
 // Treats `Ok("")` the same as `Err` — CI's `${{ vars.X }}` and compose's
 // `${X:-}` both materialize unset vars as empty strings, which would
@@ -43,7 +43,7 @@ fn foundry_deployment() -> String {
 fn azure_config(hostname: &str) -> tempfile::NamedTempFile {
     let toml = format!(
         r#"
-        [providers.azure_openai]
+        [providers.azure]
         hostname = "{hostname}"
         credentials = [{{ type = "header", source = "env::AZURE_AI_FOUNDRY_API_KEY", header = "api-key" }}]
         special_routes = [
