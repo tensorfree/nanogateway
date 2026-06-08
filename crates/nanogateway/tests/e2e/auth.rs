@@ -755,10 +755,10 @@ async fn test_proxy_does_not_forward_client_authorization() {
 #[tokio::test]
 async fn test_admin_key_without_postgres_fails_startup() {
     let config_file = write_config(
-        r#"
+        r"
         [auth]
         required = false
-        "#,
+        ",
     );
 
     let output = nanogateway_bin()

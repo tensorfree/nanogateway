@@ -591,7 +591,7 @@ async fn run_otel_exact_match_with_protocol(case: ExactMatchCase<'_>, export: Ot
     // gRPC base URL.
     let collector = match export {
         OtlpExport::HttpProtobuf => OtlpTestCollector::start().await,
-        OtlpExport::Grpc => OtlpTestCollector::start_grpc().await,
+        OtlpExport::Grpc => OtlpTestCollector::start_grpc(),
     };
     let (endpoint, protocol): (String, &str) = match export {
         OtlpExport::HttpProtobuf => (collector.traces_url(), "http/protobuf"),

@@ -37,6 +37,11 @@ impl LiteralOrRegex {
         Ok(LiteralOrRegex::Regex(CompiledRegex { pattern, regex }))
     }
 
+    /// Returns a pattern that matches any value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the hardcoded catch-all regex fails to compile, which cannot happen.
     #[expect(clippy::expect_used, reason = "hardcoded catch-all regex is valid")]
     pub fn match_all() -> Self {
         Self::regex(".*").expect("internal regex pattern should always compile")

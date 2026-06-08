@@ -166,9 +166,7 @@ async fn resolve_kind(
             .resolve(env)
             .map(ProviderCredential::Simple)
             .map_err(|e| vec![e]),
-        CredentialKind::Aws(aws) => nanogateway_aws::resolve(aws, env)
-            .await
-            .map(ProviderCredential::Aws),
+        CredentialKind::Aws(aws) => nanogateway_aws::resolve(aws, env).map(ProviderCredential::Aws),
         CredentialKind::Gcp(gcp) => nanogateway_gcp::resolve(gcp, env)
             .await
             .map(ProviderCredential::Gcp),

@@ -1045,12 +1045,12 @@ mod tests {
     #[test]
     fn shorthand_and_expanded_equivalent() {
         let cfg = parse(
-            r#"
+            r"
             enabled = true
             [rules.global.inference]
             requests_per_minute = 100
             tokens_per_hour = { capacity = 1_000_000, refill_rate = 100_000 }
-            "#,
+            ",
         );
         let llm = &cfg.rules.global.inference;
         assert_eq!(llm.requests_per_minute, Some(BucketSpec::Shorthand(100)));
@@ -1175,11 +1175,11 @@ mod tests {
     #[test]
     fn refill_rate_exceeding_capacity_is_rejected() {
         let cfg = parse(
-            r#"
+            r"
             enabled = true
             [rules.global.inference]
             requests_per_minute = { capacity = 10, refill_rate = 50 }
-            "#,
+            ",
         );
         let err = cfg.validate(&auth_required()).unwrap_err();
         assert!(err.contains("refill_rate"), "got: {err}");
@@ -1191,11 +1191,11 @@ mod tests {
         // An otherwise-rejectable config (refill > capacity) is allowed because
         // `enabled = false` short-circuits validation.
         let cfg = parse(
-            r#"
+            r"
             enabled = false
             [rules.global.inference]
             requests_per_minute = { capacity = 10, refill_rate = 50 }
-            "#,
+            ",
         );
         cfg.validate(&auth_off()).expect("ok when disabled");
         assert!(!logs_contain("rate-limiting config:"));

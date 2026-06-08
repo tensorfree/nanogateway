@@ -180,7 +180,7 @@ fn read_deferred(
 /// capture the inbound header name for per-request lookup. When both are
 /// absent, the AWS SDK credential chain is used. Chain walking (the
 /// `Credential::fallback` field) is handled by the caller.
-pub async fn resolve(
+pub fn resolve(
     aws: &AwsCred,
     env: &impl EnvSource,
 ) -> Result<ResolvedAwsCredential, Vec<CredentialError>> {
@@ -281,7 +281,7 @@ pub async fn sign_request(
     headers: &[(impl AsRef<str>, impl AsRef<str>)],
     body: &[u8],
 ) -> Result<SignedHeaders, AwsSigningError> {
-    let credentials = resolve_credentials(cache, credential).await?;
+    let credentials = Box::pin(resolve_credentials(cache, credential)).await?;
     let identity: Identity = credentials.into();
 
     let signing_params = v4::SigningParams::builder()
@@ -445,13 +445,15 @@ async fn resolve_credentials(
         // Not cached (an `Explicit` credential): resolve directly.
         return resolve_credentials_uncached(credential).await;
     };
-    cache
-        .inner
-        .try_get_with(key, resolve_credentials_uncached(credential))
-        .await
-        // `try_get_with` wraps the init error in `Arc`; unwrap it back into
-        // a fresh `AwsSigningError` carrying the same message.
-        .map_err(|e| AwsSigningError(e.to_string()))
+    Box::pin(
+        cache
+            .inner
+            .try_get_with(key, resolve_credentials_uncached(credential)),
+    )
+    .await
+    // `try_get_with` wraps the init error in `Arc`; unwrap it back into
+    // a fresh `AwsSigningError` carrying the same message.
+    .map_err(|e| AwsSigningError(e.to_string()))
 }
 
 async fn resolve_credentials_uncached(
@@ -635,7 +637,7 @@ mod tests {
             service_name: "bedrock".to_owned(),
             service_subdomain: "bedrock-runtime".to_owned(),
         };
-        match resolve(&aws, &EmptyEnv).await.expect("resolve") {
+        match resolve(&aws, &EmptyEnv).expect("resolve") {
             ResolvedAwsCredential::Explicit {
                 access_key_id,
                 secret_access_key,
@@ -652,7 +654,9 @@ mod tests {
                 ));
                 assert!(session_token.is_none());
             }
-            other => panic!("expected Explicit, got {}", aws_kind(&other)),
+            other @ ResolvedAwsCredential::Sdk { .. } => {
+                panic!("expected Explicit, got {}", aws_kind(&other))
+            }
         }
     }
 
@@ -732,7 +736,9 @@ mod tests {
             MaterializeError::MissingHeader { header_name } => {
                 assert_eq!(header_name, "nanogateway-dynamic-ak");
             }
-            other => panic!("expected MissingHeader, got {other:?}"),
+            other @ MaterializeError::InvalidHeaderValue { .. } => {
+                panic!("expected MissingHeader, got {other:?}")
+            }
         }
     }
 
@@ -753,7 +759,9 @@ mod tests {
             MaterializeError::InvalidHeaderValue { header_name } => {
                 assert_eq!(header_name, "nanogateway-dynamic-ak");
             }
-            other => panic!("expected InvalidHeaderValue, got {other:?}"),
+            other @ MaterializeError::MissingHeader { .. } => {
+                panic!("expected InvalidHeaderValue, got {other:?}")
+            }
         }
     }
 
@@ -1041,8 +1049,12 @@ mod tests {
     async fn resolve_credentials_explicit_resolves_but_is_not_cached() {
         let cache = CredentialsCache::new();
         let cred = explicit_static("AKIACACHETEST", "cache-secret", None);
-        let first = resolve_credentials(&cache, &cred).await.expect("resolve");
-        let second = resolve_credentials(&cache, &cred).await.expect("resolve");
+        let first = Box::pin(resolve_credentials(&cache, &cred))
+            .await
+            .expect("resolve");
+        let second = Box::pin(resolve_credentials(&cache, &cred))
+            .await
+            .expect("resolve");
         // Explicit credentials resolve directly each time and produce the
         // configured value; none of it is retained in the cache.
         assert_eq!(first.access_key_id(), "AKIACACHETEST");

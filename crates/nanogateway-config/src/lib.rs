@@ -1538,9 +1538,9 @@ mod tests {
     fn test_no_region_list_allows_any_special_routes() {
         // Without region_allowlist/denylist set, the validation is skipped.
         let tmp = write_temp_config(
-            r#"
+            r"
             [providers.openai]
-            "#,
+            ",
         );
         let _ = Config::from_file(tmp.path()).expect("parse config");
     }
@@ -1569,10 +1569,10 @@ mod tests {
     #[test]
     fn test_config_from_file_bad_wrong_type_hostname() {
         let tmp = write_temp_config(
-            r#"
+            r"
             [providers.bad]
             hostname = 12345
-            "#,
+            ",
         );
         assert!(Config::from_file(tmp.path()).is_err());
     }
@@ -2623,7 +2623,7 @@ mod tests {
                 assert_eq!(req.retries, 0);
                 assert!((req.max_delay_s - 10.0).abs() < f32::EPSILON);
             }
-            other => panic!("expected Request strategy, got {other:?}"),
+            other @ Strategy::Fallback(_) => panic!("expected Request strategy, got {other:?}"),
         }
     }
 
@@ -2847,10 +2847,10 @@ mod tests {
             strategy = format!("{{ type = \"fallback\", targets = [{strategy}] }}");
         }
         let tmp = write_temp_config(&format!(
-            r#"
+            r"
             [routing.deep]
             strategy = {strategy}
-            "#,
+            ",
         ));
         let err = Config::from_file(tmp.path()).unwrap_err();
         assert!(matches!(err, ConfigError::Routing(..)), "got: {err}");

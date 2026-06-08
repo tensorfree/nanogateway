@@ -83,9 +83,9 @@ async fn requests_per_minute_caps_burst_and_429s() {
     let mock_port = start_canned_genai_upstream();
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.global.inference]
+        r"[rate_limiting.rules.global.inference]
            requests_per_minute = 2
-"#,
+",
     );
     let cfg_file = write_config(&cfg);
     let gw = start_gateway(
@@ -148,9 +148,9 @@ async fn tokens_overdraw_then_next_request_429s() {
     // request 429s because pre-check sees balance ≤ 0.
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.global.inference]
+        r"[rate_limiting.rules.global.inference]
            tokens_per_minute = 1
-        "#,
+        ",
     );
     let cfg_file = write_config(&cfg);
     let gw = start_gateway(
@@ -319,9 +319,9 @@ async fn refill_brings_depleted_bucket_back_when_windows_have_elapsed() {
     let mock_port = start_canned_genai_upstream();
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.global.inference]
+        r"[rate_limiting.rules.global.inference]
            requests_per_minute = 1
-        "#,
+        ",
     );
     let cfg_file = write_config(&cfg);
     let gw = start_gateway(
@@ -392,9 +392,9 @@ async fn refill_clamps_at_capacity_after_many_idle_intervals() {
     let mock_port = start_canned_genai_upstream();
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.global.inference]
+        r"[rate_limiting.rules.global.inference]
            requests_per_minute = { capacity = 2, refill_rate = 1 }
-        "#,
+        ",
     );
     let cfg_file = write_config(&cfg);
     let gw = start_gateway(
@@ -541,9 +541,9 @@ async fn stale_clock_preserves_last_window_index() {
     let mock_port = start_canned_genai_upstream();
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.global.inference]
+        r"[rate_limiting.rules.global.inference]
            requests_per_minute = 10
-        "#,
+        ",
     );
     let cfg_file = write_config(&cfg);
     let gw = start_gateway(
@@ -643,9 +643,9 @@ async fn no_parser_route_with_token_rule_emits_skipped_no_usage_metric() {
     // post-consume branch behavior, not 429 enforcement.
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.global.inference]
+        r"[rate_limiting.rules.global.inference]
            tokens_per_minute = 1000
-        "#,
+        ",
     );
     let cfg_file = write_config(&cfg);
     let gw = start_gateway(
@@ -705,9 +705,9 @@ async fn no_parser_route_with_requests_rule_does_not_emit_skipped_metric() {
     let mock_port = start_mock_upstream();
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.global.inference]
+        r"[rate_limiting.rules.global.inference]
            requests_per_minute = 1000
-        "#,
+        ",
     );
     let cfg_file = write_config(&cfg);
     let gw = start_gateway(

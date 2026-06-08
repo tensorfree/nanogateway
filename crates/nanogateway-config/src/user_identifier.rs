@@ -181,11 +181,11 @@ mod tests {
         }
 
         let w: Wrapper = toml::from_str(
-            r#"
+            r"
             [items]
             alpha = 1
             beta = 2
-            "#,
+            ",
         )
         .expect("parse");
         assert_eq!(w.items.get("alpha"), Some(&1));

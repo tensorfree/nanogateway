@@ -32,7 +32,7 @@ use nanogateway_genai_types::{
     GenAiFinishReason, GenAiInputMessage, GenAiKnownFinishReason, GenAiKnownRole,
     GenAiOutputMessage, GenAiPart, GenAiRole, GenAiToolDefinition,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 pub use types::{
     OpenAIChatCompletionChunk, OpenAIChatCompletionsRequest, OpenAIChatCompletionsResponse,
     OpenAIChoice, OpenAIChoiceMessage, OpenAIChunkChoice, OpenAICompletionTokensDetails,
@@ -708,12 +708,6 @@ fn finish_reason_to_genai(s: &str) -> GenAiFinishReason {
     }
 }
 
-// Suppress an "unused import" when only the re-export is used.
-#[allow(dead_code)]
-fn _import_anchor_for_json_macro() -> Value {
-    json!(null)
-}
-
 // =============================================================================
 // Tests
 // =============================================================================
@@ -727,8 +721,13 @@ mod tests {
         loose_chat, loose_chat_response, opt_ok, unwrap_ok,
     };
     use nanogateway_genai_types::{GenAiKnownRole, GenAiPart, GenAiRole};
+    use serde_json::json;
 
     /// Build `Some(Fallible::Ok(v))` ergonomically inside test fixtures.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "ergonomic constructor for Option<Fallible<T>> test fixtures"
+    )]
     fn ok<T>(v: T) -> Option<Fallible<T>> {
         Some(Fallible::Ok(v))
     }
@@ -746,6 +745,10 @@ mod tests {
 
     /// Pull `Option<&T>` out of `Option<Fallible<T>>` for assertions that
     /// also need to handle the `None` case without panicking.
+    #[expect(
+        clippy::ref_option,
+        reason = "test helper borrows an Option field in place; callers pass &field"
+    )]
     fn ok_val<T>(o: &Option<Fallible<T>>) -> Option<&T> {
         o.as_ref().and_then(Fallible::as_ok)
     }
@@ -1202,7 +1205,7 @@ mod tests {
         let msgs = unwrap_ok(loose.value.messages.unwrap());
         match &msgs[0].role {
             GenAiRole::Custom(s) => assert_eq!(s, "alien"),
-            other => panic!("expected Custom, got {other:?}"),
+            other @ GenAiRole::Known(_) => panic!("expected Custom, got {other:?}"),
         }
     }
 
@@ -1378,7 +1381,9 @@ mod tests {
                     &json!({"type":"object","properties":{}})
                 );
             }
-            other => panic!("expected Function, got {other:?}"),
+            other @ GenAiToolDefinition::Generic { .. } => {
+                panic!("expected Function, got {other:?}")
+            }
         }
     }
 
@@ -1442,7 +1447,7 @@ mod tests {
                     r#type: ok("function".into()),
                     function: ok(OpenAIToolCallFunction {
                         name: ok("ping".into()),
-                        arguments: ok("".into()),
+                        arguments: ok(String::new()),
                     }),
                 }]),
                 ..Default::default()
@@ -1454,7 +1459,7 @@ mod tests {
         let msgs = loose.value.messages.unwrap().into_ok().unwrap();
         match &msgs[0].parts[0] {
             GenAiPart::ToolCall { arguments, .. } => {
-                assert_eq!(arguments, &Value::Null)
+                assert_eq!(arguments, &Value::Null);
             }
             other => panic!("expected ToolCall, got {other:?}"),
         }
@@ -1528,7 +1533,9 @@ mod tests {
         assert_eq!(tools.len(), 1);
         match &tools[0] {
             GenAiToolDefinition::Function { name, .. } => assert_eq!(name, "ok"),
-            other => panic!("expected Function, got {other:?}"),
+            other @ GenAiToolDefinition::Generic { .. } => {
+                panic!("expected Function, got {other:?}")
+            }
         }
     }
 
@@ -1948,7 +1955,7 @@ mod tests {
     fn streaming_invalid_chunk_json_doesnt_break_remainder() {
         let bytes = make_stream(&[
             r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":"a"}}]}"#,
-            r#"{ malformed garbage "#,
+            r"{ malformed garbage ",
             r#"{"choices":[{"index":0,"delta":{"content":"b"},"finish_reason":"stop"}]}"#,
             "[DONE]",
         ]);

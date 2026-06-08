@@ -71,6 +71,10 @@ pub(crate) mod test_helpers {
     };
 
     /// Extract `&T` from `Option<Fallible<T>>` or panic. Test-only convenience.
+    #[expect(
+        clippy::ref_option,
+        reason = "test helper borrows an Option field in place; callers pass &field"
+    )]
     pub(crate) fn opt_ok<T>(f: &Option<Fallible<T>>) -> &T {
         f.as_ref()
             .and_then(Fallible::as_ok)

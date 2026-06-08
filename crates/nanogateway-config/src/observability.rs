@@ -480,14 +480,14 @@ mod tests {
 
     #[test]
     fn deserialize_full_observability_section() {
-        let toml_str = r#"
+        let toml_str = r"
             [otlp.traces]
             enabled = true
             capture_content = false
             request_body_cap_bytes = 65536
             response_body_cap_bytes = 524288
             max_attribute_bytes = 131072
-        "#;
+        ";
         let cfg: ObservabilityConfig = toml::from_str(toml_str).expect("parse");
         assert_eq!(cfg.otlp.traces.enabled, Some(true));
         assert_eq!(cfg.otlp.traces.capture_content, Some(false));

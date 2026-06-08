@@ -93,6 +93,11 @@ impl OtlpTestCollector {
     /// started — point the gateway at [`traces_url`](Self::traces_url) with
     /// `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf`. For gRPC use
     /// [`start_grpc`](Self::start_grpc).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OTLP/HTTP receiver cannot bind a port or read its local
+    /// address.
     pub async fn start() -> Self {
         let captured: Arc<Mutex<Vec<ResourceSpans>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_headers: Arc<Mutex<Vec<HeaderMap>>> = Arc::new(Mutex::new(Vec::new()));
@@ -142,7 +147,12 @@ impl OtlpTestCollector {
     /// is bound. Only the gRPC server is started — point the gateway at
     /// [`grpc_endpoint`](Self::grpc_endpoint) with
     /// `OTEL_EXPORTER_OTLP_PROTOCOL=grpc`.
-    pub async fn start_grpc() -> Self {
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OTLP/gRPC receiver address is invalid or the listener
+    /// cannot bind a port or read its local address.
+    pub fn start_grpc() -> Self {
         let captured: Arc<Mutex<Vec<ResourceSpans>>> = Arc::new(Mutex::new(Vec::new()));
         let captured_headers: Arc<Mutex<Vec<HeaderMap>>> = Arc::new(Mutex::new(Vec::new()));
         let service = GrpcCollector {

@@ -368,11 +368,11 @@ mod tests {
     #[tokio::test]
     async fn pre_check_global_requests_rule_consumes_one() {
         let cfg = cfg_from(
-            r#"
+            r"
             enabled = true
             [rules.global.inference]
             requests_per_minute = 10
-            "#,
+            ",
         );
         let backend = SpyBackend::new();
         let mgr = RateLimitManager::new(backend, &cfg);
@@ -393,11 +393,11 @@ mod tests {
     #[tokio::test]
     async fn pre_check_token_pre_check_uses_zero_requested() {
         let cfg = cfg_from(
-            r#"
+            r"
             enabled = true
             [rules.global.inference]
             tokens_per_minute = 1000
-            "#,
+            ",
         );
         let backend = SpyBackend::new();
         let mgr = RateLimitManager::new(backend, &cfg);
@@ -412,11 +412,11 @@ mod tests {
     #[tokio::test]
     async fn pre_check_failure_maps_to_exceeded_with_capacity() {
         let cfg = cfg_from(
-            r#"
+            r"
             enabled = true
             [rules.global.inference]
             requests_per_minute = { capacity = 100, refill_rate = 10 }
-            "#,
+            ",
         );
         let backend = SpyBackend::new();
         backend.queue_consume_ok(vec![ConsumeReceipt {
@@ -450,11 +450,11 @@ mod tests {
     #[tokio::test]
     async fn pre_check_backend_error_fails_closed() {
         let cfg = cfg_from(
-            r#"
+            r"
             enabled = true
             [rules.global.inference]
             requests_per_minute = 10
-            "#,
+            ",
         );
         let backend = SpyBackend::new();
         backend.queue_consume_err(BackendError::Unavailable("conn refused".into()));
@@ -468,11 +468,11 @@ mod tests {
     #[tokio::test]
     async fn workspace_default_falls_back_when_no_rule() {
         let cfg = cfg_from(
-            r#"
+            r"
             enabled = true
             [defaults.workspaces.inference]
             requests_per_minute = 50
-            "#,
+            ",
         );
         let backend = SpyBackend::new();
         let mgr = RateLimitManager::new(backend, &cfg);
@@ -493,11 +493,11 @@ mod tests {
     #[tokio::test]
     async fn post_consume_force_consumes_actual_tokens() {
         let cfg = cfg_from(
-            r#"
+            r"
             enabled = true
             [rules.global.inference]
             tokens_per_minute = 1000
-            "#,
+            ",
         );
         let backend = SpyBackend::new();
         backend.queue_force_ok(vec![]);
@@ -517,11 +517,11 @@ mod tests {
     #[tokio::test]
     async fn post_consume_with_no_token_borrows_skips_call() {
         let cfg = cfg_from(
-            r#"
+            r"
             enabled = true
             [rules.global.inference]
             requests_per_minute = 10
-            "#,
+            ",
         );
         let backend = SpyBackend::new();
         let mgr = RateLimitManager::new(backend, &cfg);
@@ -582,7 +582,7 @@ mod tests {
         let err = mgr.pre_check(&ctx(None, &t), 0).await.unwrap_err();
         match err {
             RateLimitError::Exceeded(e) => {
-                assert_eq!(e.path, "rules.global.inference.requests_per_minute")
+                assert_eq!(e.path, "rules.global.inference.requests_per_minute");
             }
             _ => panic!("expected Exceeded"),
         }
@@ -765,11 +765,11 @@ mod tests {
     #[tokio::test]
     async fn lookup_capacity_falls_back_to_remaining_when_path_missing() {
         let cfg = cfg_from(
-            r#"
+            r"
             enabled = true
             [rules.global.inference]
             requests_per_minute = 100
-            "#,
+            ",
         );
         let backend = SpyBackend::new();
         backend.queue_consume_ok(vec![ConsumeReceipt {

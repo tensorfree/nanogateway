@@ -226,11 +226,11 @@ mod tests {
     #[test]
     fn global_only_fires_for_unauthenticated_request() {
         let cfg = cfg_from(
-            r#"
+            r"
             enabled = true
             [rules.global.inference]
             requests_per_minute = 100
-            "#,
+            ",
         );
         let t = llm("openai", None);
         let c = ctx(None, &t);
@@ -266,11 +266,11 @@ mod tests {
     #[test]
     fn workspace_default_fires_when_no_explicit_rule() {
         let cfg = cfg_from(
-            r#"
+            r"
             enabled = true
             [defaults.workspaces.inference]
             requests_per_minute = 50
-            "#,
+            ",
         );
         let t = llm("openai", None);
         let c = ctx(Some(("acme", "pk_test")), &t);
@@ -396,11 +396,11 @@ mod tests {
     #[test]
     fn storage_key_is_stable() {
         let cfg = cfg_from(
-            r#"
+            r"
             enabled = true
             [rules.global.inference]
             requests_per_minute = 100
-            "#,
+            ",
         );
         let t = llm("openai", None);
         let c = ctx(None, &t);
@@ -441,11 +441,11 @@ mod tests {
     #[test]
     fn storage_key_snapshot_for_tokens() {
         let cfg = cfg_from(
-            r#"
+            r"
             enabled = true
             [rules.global.inference]
             tokens_per_minute = 1000
-            "#,
+            ",
         );
         let t = llm("openai", None);
         let c = ctx(None, &t);
@@ -550,25 +550,25 @@ mod tests {
     #[test]
     fn storage_key_is_independent_of_capacity_and_refill_rate() {
         let shorthand = cfg_from(
-            r#"
+            r"
             enabled = true
             [rules.global.inference]
             requests_per_minute = 100
-            "#,
+            ",
         );
         let expanded_same_cap = cfg_from(
-            r#"
+            r"
             enabled = true
             [rules.global.inference]
             requests_per_minute = { capacity = 100, refill_rate = 25 }
-            "#,
+            ",
         );
         let expanded_other_cap = cfg_from(
-            r#"
+            r"
             enabled = true
             [rules.global.inference]
             requests_per_minute = { capacity = 999, refill_rate = 10 }
-            "#,
+            ",
         );
         let t = llm("openai", None);
         let c = ctx(None, &t);
@@ -591,11 +591,11 @@ mod tests {
     #[test]
     fn storage_key_changes_when_path_or_resource_or_interval_changes() {
         let base = cfg_from(
-            r#"
+            r"
             enabled = true
             [rules.global.inference]
             requests_per_minute = 100
-            "#,
+            ",
         );
         let renamed_path = cfg_from(
             r#"
@@ -605,18 +605,18 @@ mod tests {
             "#,
         );
         let other_resource = cfg_from(
-            r#"
+            r"
             enabled = true
             [rules.global.inference]
             tokens_per_minute = 100
-            "#,
+            ",
         );
         let other_interval = cfg_from(
-            r#"
+            r"
             enabled = true
             [rules.global.inference]
             requests_per_hour = 100
-            "#,
+            ",
         );
         let t = llm("openai", None);
         let base_key = applicable_buckets(&base, &ctx(None, &t))[0].storage_key();

@@ -1072,7 +1072,9 @@ mod tests {
                 assert_eq!(description.as_deref(), Some("Get weather"));
                 assert!(parameters.is_some());
             }
-            other => panic!("expected Function, got {other:?}"),
+            other @ GenAiToolDefinition::Generic { .. } => {
+                panic!("expected Function, got {other:?}")
+            }
         }
     }
 
@@ -1090,7 +1092,9 @@ mod tests {
                 assert_eq!(r#type, "googleSearch");
                 assert_eq!(name, "googleSearch");
             }
-            other => panic!("expected Generic, got {other:?}"),
+            other @ GenAiToolDefinition::Function { .. } => {
+                panic!("expected Generic, got {other:?}")
+            }
         }
     }
 
@@ -1196,7 +1200,7 @@ mod tests {
         let msgs = opt_ok(&loose.value.messages);
         match &msgs[0].finish_reason {
             GenAiFinishReason::Custom(s) => assert_eq!(s, "WEIRD_NEW_REASON"),
-            other => panic!("expected Custom, got {other:?}"),
+            other @ GenAiFinishReason::Known(_) => panic!("expected Custom, got {other:?}"),
         }
     }
 
@@ -1396,11 +1400,11 @@ mod tests {
         );
         match modality_for_mime(Some("text/plain")) {
             GenAiModality::Custom(s) => assert_eq!(s, "text"),
-            other => panic!("expected Custom('text'), got {other:?}"),
+            other @ GenAiModality::Known(_) => panic!("expected Custom('text'), got {other:?}"),
         }
         match modality_for_mime(None) {
             GenAiModality::Custom(s) => assert_eq!(s, "unknown"),
-            other => panic!("expected Custom('unknown'), got {other:?}"),
+            other @ GenAiModality::Known(_) => panic!("expected Custom('unknown'), got {other:?}"),
         }
     }
 }

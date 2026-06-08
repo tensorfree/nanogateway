@@ -83,14 +83,13 @@ impl GatewayContainer {
         let deadline = Instant::now() + timeout;
         let client = http_client();
         loop {
-            if Instant::now() >= deadline {
-                panic!(
-                    "gateway container {} did not pass /health within {:?}; logs:\n{}",
-                    self.id,
-                    timeout,
-                    self.dump_logs(),
-                );
-            }
+            assert!(
+                Instant::now() < deadline,
+                "gateway container {} did not pass /health within {:?}; logs:\n{}",
+                self.id,
+                timeout,
+                self.dump_logs(),
+            );
             if let Ok(resp) = client.get(self.url("/health")).send().await
                 && resp.status().is_success()
             {

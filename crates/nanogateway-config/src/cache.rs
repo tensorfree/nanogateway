@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_field() {
-        let res: Result<CacheConfig, _> = toml::from_str(r#"frobnicate = 1"#);
+        let res: Result<CacheConfig, _> = toml::from_str(r"frobnicate = 1");
         assert!(res.is_err());
     }
 
@@ -148,10 +148,10 @@ mod tests {
     #[test]
     fn empty_special_routes_means_no_caching() {
         let cfg: CacheConfig = toml::from_str(
-            r#"
+            r"
             enabled = true
             special_routes = []
-            "#,
+            ",
         )
         .expect("parse");
         assert_eq!(cfg.special_routes.as_deref().unwrap().len(), 0);
@@ -159,7 +159,7 @@ mod tests {
 
     #[test]
     fn rejects_zero_ttl_s() {
-        let res: Result<CacheConfig, _> = toml::from_str(r#"ttl_s = 0"#);
+        let res: Result<CacheConfig, _> = toml::from_str(r"ttl_s = 0");
         let err = res.expect_err("ttl_s = 0 should be rejected");
         assert!(
             err.to_string().contains("ttl_s"),
@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn backend_auto_default() {
-        let cfg: CacheConfig = toml::from_str(r#"enabled = true"#).expect("parse");
+        let cfg: CacheConfig = toml::from_str(r"enabled = true").expect("parse");
         assert_eq!(cfg.backend, CacheBackendKind::Auto);
     }
 }

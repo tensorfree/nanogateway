@@ -902,7 +902,9 @@ mod tests {
                 assert_eq!(description.as_deref(), Some("Get weather"));
                 assert_eq!(parameters.as_ref().unwrap(), &json!({"type":"object"}));
             }
-            other => panic!("expected Function, got {other:?}"),
+            other @ GenAiToolDefinition::Generic { .. } => {
+                panic!("expected Function, got {other:?}")
+            }
         }
     }
 
@@ -940,7 +942,9 @@ mod tests {
                     Some(&json!({"type":"approximate","city":"Paris"})),
                 );
             }
-            other => panic!("expected Generic, got {other:?}"),
+            other @ GenAiToolDefinition::Function { .. } => {
+                panic!("expected Generic, got {other:?}")
+            }
         }
     }
 
@@ -959,7 +963,9 @@ mod tests {
         let tools = ok(loose.value.tool_definitions.unwrap());
         match &tools[0] {
             GenAiToolDefinition::Function { name, .. } => assert_eq!(name, "f"),
-            other => panic!("expected Function, got {other:?}"),
+            other @ GenAiToolDefinition::Generic { .. } => {
+                panic!("expected Function, got {other:?}")
+            }
         }
     }
 

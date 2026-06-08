@@ -49,10 +49,10 @@ mod tests {
     #[test]
     fn full_override() {
         let config: GatewayConfig = toml::from_str(
-            r#"
+            r"
             global_outbound_http_timeout_ms = 60000
             global_outbound_http_read_timeout_ms = 5000
-            "#,
+            ",
         )
         .expect("parse");
         assert_eq!(config.global_outbound_http_timeout_ms, Some(60_000));

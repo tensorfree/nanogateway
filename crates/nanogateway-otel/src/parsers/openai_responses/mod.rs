@@ -266,7 +266,7 @@ fn classify_output_item(item: Value, parts: &mut Vec<GenAiPart>) {
         }),
         t if is_hosted_tool_call(t) => parts.push(convert_server_tool_call_part(t, &item)),
         t if is_hosted_tool_call_output(t) => {
-            parts.push(convert_server_tool_call_response_part(&item))
+            parts.push(convert_server_tool_call_response_part(&item));
         }
         other => {
             ParseErr::capture_with_context(
@@ -1106,7 +1106,9 @@ mod tests {
                 // double-tag on serialize.
                 assert!(!extra.contains_key("type"));
             }
-            other => panic!("expected Generic, got {other:?}"),
+            other @ GenAiToolDefinition::Function { .. } => {
+                panic!("expected Generic, got {other:?}")
+            }
         }
         // No parse error: image_generation is no longer treated as
         // unknown.

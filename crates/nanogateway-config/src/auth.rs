@@ -98,13 +98,13 @@ mod tests {
     #[test]
     fn full_override() {
         let config: AuthConfig = toml::from_str(
-            r#"
+            r"
             required = true
             [cache]
             enabled = false
             ttl_ms = 5000
             max_entries = 50
-            "#,
+            ",
         )
         .expect("parse");
         assert!(config.required);
@@ -116,10 +116,10 @@ mod tests {
     #[test]
     fn partial_cache_override_keeps_other_defaults() {
         let config: AuthConfig = toml::from_str(
-            r#"
+            r"
             [cache]
             ttl_ms = 250
-            "#,
+            ",
         )
         .expect("parse");
         assert!(!config.required);
@@ -137,10 +137,10 @@ mod tests {
     #[test]
     fn rejects_unknown_field_in_cache() {
         let err = toml::from_str::<AuthConfig>(
-            r#"
+            r"
             [cache]
             mystery = 1
-            "#,
+            ",
         )
         .unwrap_err();
         assert!(err.to_string().contains("mystery"));

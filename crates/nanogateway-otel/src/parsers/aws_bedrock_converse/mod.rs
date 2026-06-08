@@ -1260,7 +1260,9 @@ mod tests {
                 assert_eq!(description.as_deref(), Some("get current weather"));
                 assert!(parameters.as_ref().expect("schema").is_object());
             }
-            other => panic!("expected Function tool, got {other:?}"),
+            other @ GenAiToolDefinition::Generic { .. } => {
+                panic!("expected Function tool, got {other:?}")
+            }
         }
         // tool_choice round-trips as Value (`{auto:{}}`).
         assert!(opt_ok(&loose.value.tool_choice).get("auto").is_some());
@@ -1648,7 +1650,9 @@ mod tests {
                 let schema = parameters.as_ref().expect("schema present");
                 assert_eq!(schema.get("shape").and_then(Value::as_str), Some("raw"));
             }
-            other => panic!("expected Function tool, got {other:?}"),
+            other @ GenAiToolDefinition::Generic { .. } => {
+                panic!("expected Function tool, got {other:?}")
+            }
         }
     }
 
@@ -1676,7 +1680,9 @@ mod tests {
                     "expected cachePoint in extra: {extra:?}"
                 );
             }
-            other => panic!("expected Generic tool, got {other:?}"),
+            other @ GenAiToolDefinition::Function { .. } => {
+                panic!("expected Generic tool, got {other:?}")
+            }
         }
     }
 
@@ -2209,7 +2215,7 @@ mod tests {
         // dropping the event.
         let bytes = build_stream(&[
             ("messageStart", r#"{"role":"assistant"}"#),
-            ("messageStop", r#"NOT JSON AT ALL"#),
+            ("messageStop", r"NOT JSON AT ALL"),
         ]);
         let loose = loose_chat_response(parse_streaming_response(&bytes));
         assert!(
@@ -2234,7 +2240,7 @@ mod tests {
         // `InvalidJson` error with the event name in context.
         let bytes = build_stream(&[
             ("messageStart", r#"{"role":"assistant"}"#),
-            ("contentBlockStop", r#"NOT JSON"#),
+            ("contentBlockStop", r"NOT JSON"),
             ("messageStop", r#"{"stopReason":"end_turn"}"#),
         ]);
         let loose = loose_chat_response(parse_streaming_response(&bytes));

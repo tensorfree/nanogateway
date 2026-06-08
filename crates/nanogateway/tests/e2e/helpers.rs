@@ -34,7 +34,7 @@ pub fn http_client() -> TensorzeroHttpClient {
 /// If a header appears multiple times, values are joined with `, ` (HTTP semantics).
 fn header_json(headers: &HeaderMap) -> serde_json::Value {
     let mut map = serde_json::Map::new();
-    for (name, value) in headers.iter() {
+    for (name, value) in headers {
         let key = name.as_str().to_owned();
         let val = value.to_str().unwrap_or("").to_owned();
         map.entry(key)
@@ -1393,7 +1393,7 @@ fn parse_port_from_addr(addr: &str) -> Option<u16> {
 /// asserting request body shape, or distinguishing GET vs POST when a
 /// future test exercises a non-POST route).
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
+#[expect(dead_code)]
 pub struct CapturedRequest {
     pub path: String,
     pub method: String,
@@ -1659,7 +1659,7 @@ pub fn start_capturing_genai_mock() -> (u16, CapturedRequests) {
 /// with multi-value headers joined by `, ` (HTTP semantics).
 fn header_map_to_plain(headers: &HeaderMap) -> HashMap<String, String> {
     let mut out: HashMap<String, String> = HashMap::new();
-    for (name, value) in headers.iter() {
+    for (name, value) in headers {
         let key = name.as_str().to_ascii_lowercase();
         let val = value.to_str().unwrap_or("").to_owned();
         out.entry(key)
