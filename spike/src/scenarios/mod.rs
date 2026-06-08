@@ -1425,6 +1425,49 @@ impl Forwarder for HangingForwarder {
     }
 }
 
+/// **Prove budget RESERVES an estimate in-flight (R8 true reservation), not just gates settled
+/// spend.** Call A authenticates, reserves its per-call estimate, and parks at a *gated* dial
+/// (estimate HELD, not yet settled). While A is parked, call B's reservation would breach the cap —
+/// so B is rejected **402** even though no spend has settled yet. The old `current`-then-decide
+/// would have let B through (settled spend is still 0). `config` must set `[plugins.budget]` with a
+/// `micro_usd` cap and an `estimate_micro_usd` such that two in-flight estimates exceed the cap.
+pub async fn assert_budget_reserves_in_flight(config: &str) {
+    use crate::domain::names::RoutePath;
+    use crate::domain::request::{Body, Headers, Method, Request};
+    use std::sync::Arc;
+
+    let gw = Arc::new(build_gateway_with_env(config, crate::credentials::EnvSource::Process));
+    let make_req = || Request {
+        method: Method::Post,
+        path: RoutePath::new("/v1/proxy/anthropic/v1/messages"),
+        query: None,
+        headers: Headers::from_iter([("tensorzero-api-key", "sk-alice")]),
+        body: Body::text(r#"{"model":"claude-opus-4-8","messages":[]}"#),
+    };
+
+    // A: authenticates, reserves its estimate, and parks at the gated dial (estimate held).
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(GateForwarder { reached: reached.clone() });
+    let a = {
+        let gw = gw.clone();
+        let gate = gate.clone();
+        let req_a = make_req();
+        tokio::spawn(async move { gw.serve(req_a, &*gate).await })
+    };
+    reached.notified().await; // A reserved and is in flight (un-settled)
+
+    // B: a second in-flight estimate would breach the cap → 402, before anything settled.
+    let b = gw.serve(make_req(), &RecordingForwarder::returning(StatusCode(200), "ok")).await;
+    assert_eq!(
+        b.status,
+        StatusCode(402),
+        "budget: B must be 402 while A's estimate is HELD in-flight (settled spend is still 0), got {}",
+        b.status,
+    );
+    a.abort();
+    let _ = a.await;
+}
+
 /// A forwarder that SIGNALS when its dial is reached (so a concurrent test knows the request has
 /// passed admission and is *holding its slot* at the dial), then hangs until the task is aborted.
 struct GateForwarder {

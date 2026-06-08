@@ -38,6 +38,13 @@ pub struct BudgetConfig {
     pub micro_usd: u64,
     #[serde(default)]
     pub overrides: Vec<TenantBudget>,
+    /// Per-call cost ESTIMATE held at reserve, in micro-dollars (R8 true reservation). While a call
+    /// is in flight its estimate counts against the cap, so N concurrent calls can't each read
+    /// "under cap" and all proceed past it; `settle` reconciles the estimate to the real cost. `0`
+    /// (default) = no pre-hold — gate on already-settled spend only (the simple, racy-under-load
+    /// floor). Set it to your typical/max call cost to make the cap hold under concurrency.
+    #[serde(default)]
+    pub estimate_micro_usd: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -82,8 +89,12 @@ impl Middleware for BudgetReserve {
 
     async fn run(&self, ctx: &ActionContext) -> Result<Vec<Action>> {
         let Some(tenant) = tenant_of(ctx) else { return Ok(vec![]) };
-        let spent = self.meter.current(tenant, None);
-        if spent >= self.cfg.cap_for(tenant) as i64 {
+        let cap = self.cfg.cap_for(tenant) as i64;
+        // True reservation (R8): atomically HOLD this call's estimate against the cap. If holding it
+        // would breach the cap, it's refused and nothing is held — so N concurrent calls can't all
+        // read "under cap" and slip past (the stale-read race a `current`-then-decide had). `settle`
+        // reconciles the held estimate to the real cost post-dispatch.
+        if self.meter.reserve(tenant, self.cfg.estimate_micro_usd as i64, cap, None).is_err() {
             return Ok(vec![Action::gateway(ActionKind::Reactive(ReactiveAction::Reject {
                     status: StatusCode(402), // Payment Required — the spend cap is hit
                     reason: Reason::new(format!("budget exceeded for tenant '{tenant}'")),
@@ -93,9 +104,11 @@ impl Middleware for BudgetReserve {
     }
 }
 
-/// SETTLE — post-dispatch: add the real `pricing.cost` to the tenant's running spend.
+/// SETTLE — post-dispatch: reconcile the reserved estimate to the real `pricing.cost`.
 struct BudgetSettle {
     meter: Arc<dyn Meter>,
+    /// The same per-call estimate `reserve` held — settle refunds it and charges the actual cost.
+    estimate_micro_usd: u64,
 }
 
 #[async_trait]
@@ -118,10 +131,13 @@ impl Middleware for BudgetSettle {
 
     async fn run(&self, ctx: &ActionContext) -> Result<Vec<Action>> {
         let Some(tenant) = tenant_of(ctx) else { return Ok(vec![]) };
-        // The real spend the post-effect plane computed (`pricing.cost`). No cost (no rate / error
-        // answer) → nothing to settle.
-        let Some(cost) = ctx.extensions.get::<crate::pricing::Cost>() else { return Ok(vec![]) };
-        self.meter.add(tenant, cost.micro_usd as i64, None);
+        // Reconcile the reservation (R8): REFUND the held estimate and CHARGE the real cost in one
+        // adjustment — `actual - estimate`. A call with no cost (an error answer, no usage) still
+        // refunds its estimate (actual = 0), so a held estimate never leaks on the served path.
+        // (A call rejected by another gate AFTER reserve but before this post-effect runs is the
+        // residual leak — the same RAII-cleanup the admission slot solves; production step.)
+        let actual = ctx.extensions.get::<crate::pricing::Cost>().map(|c| c.micro_usd as i64).unwrap_or(0);
+        self.meter.add(tenant, actual - self.estimate_micro_usd as i64, None);
         // Carry the running spend as an observable value so audit / a test can read it.
         let spent = self.meter.current(tenant, None);
         Ok(vec![Action::gateway(
@@ -163,10 +179,11 @@ pub fn register(r: &mut crate::plugins::PluginRegistry) {
                 .plugin_config("budget")?
                 .ok_or_else(|| anyhow::anyhow!("[plugins.budget] requires a `micro_usd` cap"))?;
             let meter: Arc<dyn Meter> = Arc::new(InMemoryMeter::new());
+            let estimate_micro_usd = cfg.estimate_micro_usd; // shared by reserve (hold) + settle (reconcile)
             Ok(crate::plugins::PluginParts {
                 middlewares: vec![
                     Arc::new(BudgetReserve { meter: Arc::clone(&meter), cfg }),
-                    Arc::new(BudgetSettle { meter }),
+                    Arc::new(BudgetSettle { meter, estimate_micro_usd }),
                 ],
                 ..Default::default()
             })

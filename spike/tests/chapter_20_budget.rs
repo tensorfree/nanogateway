@@ -10,7 +10,37 @@
 //! (The third point — an in-flight cap that cancels a stream mid-flight — is the `Stream→Stream`
 //! frontier, deferred. Reserve/settle across pre- and post-dispatch rides existing seams today.)
 
-use spike::scenarios::execute_sequence;
+use spike::scenarios::{assert_budget_reserves_in_flight, execute_sequence};
+
+/// **True reservation: an in-flight estimate counts against the cap (R8).** Budget `1000µ$`, per-call
+/// `estimate = 600µ$`. Call A reserves 600 and parks in flight (un-settled); call B's reservation
+/// (another 600) would reach 1200 > 1000, so B is **402** — even though no spend has SETTLED yet. The
+/// old `current`-then-decide gated only settled spend, so two concurrent calls could both slip past
+/// the cap; the atomic `reserve` closes that race.
+#[tokio::test]
+async fn an_in_flight_estimate_counts_against_the_cap() {
+    let config = r#"
+[providers.anthropic]
+
+[users.alice]
+tenant      = "acme"
+credentials = { api-key = ["sk-alice"] }
+
+[plugins.apikey]
+[plugins.usage]
+[plugins.pricing]
+
+[[plugins.pricing.rates]]
+deployment      = "claude-opus-4-8@anthropic"
+input_per_mtok  = 15.0
+output_per_mtok = 75.0
+
+[plugins.budget]
+micro_usd          = 1000
+estimate_micro_usd = 600
+"#;
+    assert_budget_reserves_in_flight(config).await;
+}
 
 /// **Spend accumulates and the cap blocks pre-dispatch.** Budget = `1000µ$` for tenant `acme`; each
 /// `claude-opus-4-8` call costs `17×$15 + 5×$75 per Mtok = 630µ$` (the Chapter 6 rate). Call 1
