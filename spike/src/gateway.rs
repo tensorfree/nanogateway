@@ -27,7 +27,7 @@ use crate::core::runtime::context::{
     DispatchTrace, FanOutCandidate, FanOutTrace, RedispatchOnReject,
 };
 use crate::core::runtime::effector::{Annotations, Effector};
-use crate::core::runtime::routing::{NoRoutingState, RoutePlan, RoutingView};
+use crate::core::runtime::routing::{RoutePlan, RoutingState, RoutingView};
 use crate::core::runtime::executor::{Executor, LiveExecutor, RecordingExecutor, StepLog};
 use crate::core::runtime::middleware::Middleware;
 use crate::core::runtime::pipeline::Pipeline;
@@ -725,12 +725,15 @@ impl Gateway {
     /// routing state never had to be parked on `ActionContext`.
     async fn decide_route(&self, ctx: &ActionContext) -> Option<RoutePlan> {
         let request = ctx.request.as_ref()?;
+        // Empty live-state today; the type-map seam is ready for a health/cost/load capability to be
+        // inserted (the provider-capacity chapter) without changing this call site (R11).
+        let routing_state = RoutingState::default();
         let view = RoutingView {
             request,
             primary: ctx.upstream.as_ref(),
             model: ctx.model.as_ref(),
             identity: ctx.identity.as_ref(),
-            state: &NoRoutingState,
+            state: &routing_state,
         };
         for strategy in &self.routing {
             if let Some(plan) = strategy.route(&view).await {

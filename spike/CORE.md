@@ -60,9 +60,13 @@ different plane:
 - **`RoutingStrategy`** (`async fn(&RoutingView) -> Option<RoutePlan>`) — *where does this call go?*
   Gets a SCOPED `RoutingView` (resolved primary + request/identity + a live-state seam), NOT the
   full `ActionContext` — so live routing state (health/cost/load) never has to be parked on the
-  shared context where every other middleware would see it. Produces a `RoutePlan` (a fallback
-  `DispatchPlan` or a `FanOutPlan`); the kernel still owns the bounded loop / concurrent fan-out
-  and consumes those values exactly as before. `fallback` and `fanout` are `RoutingStrategy`s.
+  shared context where every other middleware would see it. The view's `state` is an **open
+  type-map** (`RoutingState`, the `Services` pattern — `get::<T>()`), NOT a marker trait: a future
+  health-/cost-aware strategy fetches a capability by type and a new one is an *inserted type*, so it
+  lands without editing the core contract or breaking existing strategies (R11). Produces a
+  `RoutePlan` (a fallback `DispatchPlan` or a `FanOutPlan`); the kernel still owns the bounded loop /
+  concurrent fan-out and consumes those values exactly as before. `fallback`/`fanout` are
+  `RoutingStrategy`s.
 - **`AdmissionController`** (`async fn(&Request) -> Admit`) — *is this request accepted AT ALL?* Runs
   in `serve` *before the pipeline and before identity*, and an `Accepted` controller may hand back a
   **slot** `serve` holds for the request's lifetime (released on `Drop` — RAII). `concurrency` (a

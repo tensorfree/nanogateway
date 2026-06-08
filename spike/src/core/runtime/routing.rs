@@ -19,6 +19,10 @@
 //! per-attempt accounting. We changed the PRODUCER (off the middleware plane, onto a scoped view),
 //! not the value the kernel consumes nor the kernel's consumption of it.
 
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use async_trait::async_trait;
 
 use super::context::{DispatchPlan, FanOutPlan};
@@ -52,21 +56,32 @@ pub struct RoutingView<'a> {
     /// an unauthenticated call.
     pub identity: Option<&'a Identity>,
     /// Live operational state a strategy may consult (health / cost / load / sticky affinity).
-    /// A STUB seam today (see [`RoutingState`]): the contract exists so a state-aware strategy
-    /// adds *without* parking its state on `ActionContext`.
-    pub state: &'a dyn RoutingState,
+    /// Empty today; the OPEN TYPE-MAP [`RoutingState`] is the seam.
+    pub state: &'a RoutingState,
 }
 
 /// Live operational state a routing strategy may consult — provider health, current cost, load,
-/// sticky-session affinity. **Intentionally empty today**: the seam, not the data. A future
-/// cost-/health-/capability-aware strategy adds methods here (and a backing service) without
-/// touching `ActionContext` or any other plugin's input — the reason routing is its own contract.
-pub trait RoutingState: Send + Sync {}
+/// sticky-session affinity. An **open type-map** (the same pattern as [`Services`](super::services::
+/// Services)), NOT a fixed trait: a state-aware strategy fetches a capability it understands BY TYPE
+/// (`view.state.get::<ProviderHealth>()`), and a NEW capability is a newly *inserted type* — it
+/// changes neither this contract nor any existing strategy. That's why the empty default is fine
+/// today and adding capacity-/health-awareness later (the provider-capacity chapter) won't reopen
+/// the core or break an implementor — the R11 fix for what was an empty marker trait.
+#[derive(Default)]
+pub struct RoutingState {
+    by_type: HashMap<TypeId, Arc<dyn Any + Send + Sync>>,
+}
 
-/// The empty live-state backend used until a state-aware strategy needs one. The default `state`
-/// in a [`RoutingView`] — present so the view shape is stable from day one.
-pub struct NoRoutingState;
-impl RoutingState for NoRoutingState {}
+impl RoutingState {
+    /// Insert a state capability (the composition root / a state service does this).
+    pub fn insert<T: Any + Send + Sync>(&mut self, value: Arc<T>) {
+        self.by_type.insert(TypeId::of::<T>(), value);
+    }
+    /// Fetch a state capability by type, or `None` if no backend provides it.
+    pub fn get<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.by_type.get(&TypeId::of::<T>()).and_then(|v| v.clone().downcast::<T>().ok())
+    }
+}
 
 /// A routing strategy: decide where a call goes. Contributed by a plugin via
 /// `PluginParts::routing`; the kernel runs the registered strategies at ONE defined point (after
@@ -80,4 +95,26 @@ pub trait RoutingStrategy: Send + Sync {
     /// strategy decides, and if none does, it's a plain single dispatch (Chapter 1). `async` so a
     /// strategy can consult live state (a health probe, a cost table) without blocking.
     async fn route(&self, view: &RoutingView<'_>) -> Option<RoutePlan>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(PartialEq, Debug)]
+    struct ProviderHealth(bool);
+
+    #[test]
+    fn routing_state_is_an_open_type_map() {
+        // R11: a state-aware strategy fetches a capability BY TYPE — adding one is an inserted type,
+        // not a trait edit. Empty default has nothing; an inserted capability round-trips by type.
+        let empty = RoutingState::default();
+        assert!(empty.get::<ProviderHealth>().is_none(), "empty state yields no capability");
+
+        let mut state = RoutingState::default();
+        state.insert(Arc::new(ProviderHealth(true)));
+        assert_eq!(state.get::<ProviderHealth>().as_deref(), Some(&ProviderHealth(true)));
+        // A capability the map doesn't hold is absent — never a panic.
+        assert!(state.get::<u32>().is_none());
+    }
 }
