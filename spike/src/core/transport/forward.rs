@@ -107,10 +107,36 @@ impl BodyStream {
     }
 }
 
+impl BodyStream {
+    /// Carry RAII `guard`s alongside the body so they live until the stream is fully drained,
+    /// errors, or is dropped — **not** merely until the headers are produced. The gateway uses this
+    /// to hold an admission slot (a concurrency permit) for the WHOLE response: a long SSE keeps
+    /// counting as in-flight until its last byte, not just until its first. The guard is opaque here
+    /// (`Send + 'static`) so transport stays decoupled from what's being held.
+    pub fn holding<G: Send + Unpin + 'static>(self, guard: G) -> Self {
+        Self::from_try_stream(Holding { inner: self, _guard: guard })
+    }
+}
+
 impl Stream for BodyStream {
     type Item = std::io::Result<Vec<u8>>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.inner.as_mut().poll_next(cx)
+    }
+}
+
+/// A body that owns a RAII guard for its lifetime — yields the inner stream's chunks unchanged and
+/// drops `_guard` when the stream ends or is dropped. (`BodyStream` is `Unpin`, so delegation is a
+/// simple `poll_next_unpin`.) See [`BodyStream::holding`].
+struct Holding<G> {
+    inner: BodyStream,
+    _guard: G,
+}
+
+impl<G: Send + Unpin> Stream for Holding<G> {
+    type Item = std::io::Result<Vec<u8>>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.inner.poll_next_unpin(cx)
     }
 }
 
@@ -129,6 +155,14 @@ impl Response {
     /// errors/rejections — there's no upstream whose headers to relay).
     pub fn unary(status: StatusCode, body: Vec<u8>) -> Self {
         Self { status, headers: Headers::default(), body: BodyStream::once(body) }
+    }
+
+    /// Hold a RAII `guard` for the response's whole body lifetime (see [`BodyStream::holding`]) —
+    /// the gateway attaches the admission slot here so the concurrency permit releases on body EOF,
+    /// not at headers.
+    pub fn hold<G: Send + Unpin + 'static>(mut self, guard: G) -> Self {
+        self.body = self.body.holding(guard);
+        self
     }
 }
 
@@ -247,11 +281,16 @@ impl Forwarder for HttpForwarder {
         }
         builder = builder.body(req.body.0.clone());
 
-        // Transport failures map to a 502 — a Forwarder never panics the request
-        // path, and an error is a status, never spliced into the body bytes.
+        // Transport failures map to a 502 — a Forwarder never panics the request path, and an error
+        // is a status, never spliced into the body bytes. The client gets a GENERIC message (R15):
+        // the raw error can carry internal hostnames/ports/TLS detail, so it's logged server-side and
+        // never echoed to the caller.
         let resp = match builder.send().await {
             Ok(r) => r,
-            Err(e) => return Response::unary(StatusCode(502), format!("upstream dial failed: {e}").into_bytes()),
+            Err(e) => {
+                eprintln!("[forward] upstream dial failed for {url}: {e}");
+                return Response::unary(StatusCode(502), b"upstream request failed".to_vec());
+            }
         };
 
         let status = StatusCode(resp.status().as_u16());

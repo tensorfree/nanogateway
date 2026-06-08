@@ -198,6 +198,23 @@ impl Gateway {
         prev: Option<&BuiltPlugins>,
         env: crate::credentials::EnvSource,
     ) -> anyhow::Result<Self> {
+        // R13: an ungoverned catch-all is a footgun (no auth/audit/limits on the passthrough), so
+        // it demands an explicit second acknowledgement — fail the build rather than silently run a
+        // raw open proxy. When legitimately enabled, mark it loudly at startup.
+        if let Some(host) = &cfg.catch_all {
+            if !cfg.allow_ungoverned_catch_all {
+                anyhow::bail!(
+                    "config: `catch_all = \"{}\"` runs an UNGOVERNED passthrough (no auth/audit/limits) \
+                     — set `allow_ungoverned_catch_all = true` to acknowledge, or remove `catch_all`",
+                    host.as_str()
+                );
+            }
+            eprintln!(
+                "[config] WARNING: ungoverned catch-all proxy ENABLED → unmatched routes forward verbatim to {} \
+                 with NO plugin chain (no auth, no audit, no limits)",
+                host.as_str()
+            );
+        }
         let resolver = ProviderResolver::from_mounts(&cfg.providers)?;
 
         // The gateway's own (business-domain) services. A plugin reads what it needs by type.
@@ -448,15 +465,15 @@ impl Gateway {
         let original = req;
         // ADMISSION — the earliest gate, BEFORE the pipeline and before identity (CONTROL-MODEL.md
         // §1). Each controller accepts (optionally handing back a slot) or rejects at the door. A
-        // rejection returns immediately; accepted slots (e.g. a concurrency permit) are HELD in
-        // `_admission_slots` for the rest of `serve` and released when it returns (RAII) — the one
-        // thing a fire-once middleware can't do. (Spike scope: the slot is held across `serve`
-        // including the dial; holding it until the streamed body fully drains is the production step.)
-        let mut _admission_slots: Vec<crate::core::runtime::admission::AdmissionSlot> = Vec::new();
+        // rejection returns immediately; accepted slots (e.g. a concurrency permit) are HELD for the
+        // dispatch AND attached to the returned body (`Response::hold`), so they release on the
+        // body's EOF/drop — not at headers (R3). A long SSE keeps counting as in-flight until its
+        // last byte. (RAII release; the one thing a fire-once middleware can't do.)
+        let mut admission_slots: Vec<crate::core::runtime::admission::AdmissionSlot> = Vec::new();
         for controller in &self.admission {
             match controller.admit(&original).await {
                 crate::core::runtime::admission::Admit::Accepted(slot) => {
-                    _admission_slots.extend(slot);
+                    admission_slots.extend(slot);
                 }
                 crate::core::runtime::admission::Admit::Rejected { status, reason } => {
                     return Response::unary(status, reason.as_str().as_bytes().to_vec());
@@ -467,6 +484,22 @@ impl Gateway {
         // (sequential fallback re-dispatches AND fan-out candidates). Per-attempt distinction is
         // the `attempt` index threaded into each governed attempt.
         let call_id = mint_call_id(&original.path);
+        // Run the (sequential or fan-out) dispatch, then HOLD the admission slot(s) to the body's
+        // EOF — not just to headers — so a long stream keeps counting as in-flight until its last
+        // byte (R3). For a unary error/rejection the body drains immediately, so the slot releases
+        // at once; there's no behavioral cost to always wrapping.
+        let response = self.dispatch_loop(original, forwarder, call_id).await;
+        if admission_slots.is_empty() {
+            response
+        } else {
+            response.hold(admission_slots)
+        }
+    }
+
+    /// The bounded re-dispatch loop (sequential fallback) + fan-out hand-off, AFTER admission. Split
+    /// out of `serve` so the admission slots `serve` holds can be attached to the RETURNED body (held
+    /// to EOF), rather than dropped when this returns at headers.
+    async fn dispatch_loop(&self, original: Request, forwarder: &dyn Forwarder, call_id: CallId) -> Response {
         let mut plan: Option<DispatchPlan> = None;
         let mut attempt_idx: usize = 0;
         // The decision trace — one record per attempt (target + upstream + outcome). Emitted on

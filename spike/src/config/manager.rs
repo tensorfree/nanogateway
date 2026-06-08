@@ -115,11 +115,20 @@ pub struct ConfigSnapshot {
     /// **Catch-all proxy** — `catch_all = "host.example.com"`. By default an unmatched route
     /// (no provider owns the prefix) is a **404**: the gateway only fronts providers it knows. Set
     /// this and an unmatched route is instead **forwarded verbatim** to `host` — the gateway acts
-    /// as a plain reverse proxy for everything else. Opt-in, because an ungoverned passthrough runs
-    /// NO plugin chain (no auth, no audit): it is a raw forward. Known-provider routes are
-    /// unaffected — they keep their full governed chain.
+    /// as a plain reverse proxy for everything else. Known-provider routes are unaffected — they
+    /// keep their full governed chain.
+    ///
+    /// Because that passthrough runs **NO plugin chain** (no auth, no audit, no limits) it is a raw,
+    /// **ungoverned** forward — a security footgun if enabled by accident. So it requires a SECOND,
+    /// explicit acknowledgement: [`allow_ungoverned_catch_all`](Self::allow_ungoverned_catch_all)
+    /// must be `true`, or the build fails (R13). A loud startup line marks it when enabled.
     #[serde(default)]
     pub catch_all: Option<crate::domain::names::Hostname>,
+    /// Required acknowledgement for [`catch_all`](Self::catch_all): the operator affirms that an
+    /// unmatched route is forwarded **ungoverned** (no auth/audit/limits). `catch_all` set without
+    /// this is a build error, never a silent ungoverned passthrough.
+    #[serde(default)]
+    pub allow_ungoverned_catch_all: bool,
 }
 
 /// A per-call composition refinement rule (FINDING F23) — **operator policy in

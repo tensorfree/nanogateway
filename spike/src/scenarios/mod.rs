@@ -1490,6 +1490,49 @@ pub async fn assert_concurrency_capped(config: &str) {
     );
 }
 
+/// **The admission slot is held until the response BODY drains — not just to headers (R3).** With
+/// `max = 1`, request A's `serve` returns (headers ready) but its streamed body is left UNDRAINED;
+/// while it's open, B must be rejected **503** — proving the slot rides the body, not the headers.
+/// Draining A's body frees the slot and a follow-up C is admitted. (No gating needed: holding the
+/// undrained `Response` is exactly the long-stream case.)
+pub async fn assert_concurrency_held_until_body_eof(config: &str) {
+    use crate::domain::names::RoutePath;
+    use crate::domain::request::{Body, Headers, Method, Request};
+    use std::sync::Arc;
+
+    let gw = Arc::new(build_gateway_with_env(config, crate::credentials::EnvSource::Process));
+    let make_req = || Request {
+        method: Method::Post,
+        path: RoutePath::new("/v1/proxy/anthropic/v1/messages"),
+        query: None,
+        headers: Headers::default(),
+        body: Body::text(r#"{"model":"claude-opus-4-8","messages":[]}"#),
+    };
+
+    // A: serve returns with headers + a body, which we deliberately DO NOT drain yet.
+    let resp_a = gw.serve(make_req(), &RecordingForwarder::returning(StatusCode(200), "streamed body")).await;
+    assert_eq!(resp_a.status, StatusCode(200), "concurrency: A should be served 200");
+
+    // B: A's body is still open → the slot is still held → B is rejected at the door.
+    let b = gw.serve(make_req(), &RecordingForwarder::returning(StatusCode(200), "ok")).await;
+    assert_eq!(
+        b.status,
+        StatusCode(503),
+        "concurrency: B must be 503 while A's response BODY is undrained (slot held to EOF, not headers), got {}",
+        b.status,
+    );
+
+    // Drain A's body to EOF → the held slot drops → C is admitted.
+    let _ = resp_a.body.collect().await;
+    let c = gw.serve(make_req(), &RecordingForwarder::returning(StatusCode(200), "ok")).await;
+    assert_eq!(
+        c.status,
+        StatusCode(200),
+        "concurrency: C should be admitted once A's body drained and freed the slot, got {}",
+        c.status,
+    );
+}
+
 /// A test upstream that yields one chunk then **errors mid-stream** — to prove a broken
 /// stream releases the observer (`done` is fired) and suppresses post-effect.
 struct ErroringForwarder;

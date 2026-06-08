@@ -73,7 +73,8 @@ expect: { reject: 404 }
 /// (LocalHttp/cassette don't apply — the synthetic catch-all host isn't a re-hostable provider.)
 #[tokio::test]
 async fn catch_all_forwards_any_path_without_providers() {
-    let config = "catch_all = \"catchall.local\"\n"; // NO [providers.*] — a standalone reverse proxy
+    // NO [providers.*] — a standalone reverse proxy. The ungoverned passthrough needs explicit ack.
+    let config = "catch_all = \"catchall.local\"\nallow_ungoverned_catch_all = true\n";
     let scenario = r#"
 request: { method: POST, path: /anything/at/all }
 expect:
@@ -90,6 +91,7 @@ expect:
 async fn catch_all_does_not_affect_known_providers() {
     let config = r#"
 catch_all = "catchall.local"
+allow_ungoverned_catch_all = true
 
 [providers.anthropic]
 "#;
@@ -99,6 +101,20 @@ expect: { forward: { host: api.anthropic.com, path: /v1/messages } }
 "#;
     decide(config, scenario).await;
     execute(Drive::InProcess, Upstream::Mock, config, scenario).await;
+}
+
+/// **An ungoverned `catch_all` without the explicit acknowledgement FAILS the build (R13).** A raw
+/// open proxy must never start by accident — `catch_all` set but `allow_ungoverned_catch_all`
+/// unset is a hard build error, not a silent passthrough.
+#[tokio::test]
+async fn catch_all_without_acknowledgement_refuses_to_build() {
+    let config = "catch_all = \"catchall.local\"\n"; // no allow_ungoverned_catch_all
+    let cfg: spike::config::manager::ConfigSnapshot = toml::from_str(config).expect("parses");
+    let built = spike::gateway::Gateway::from_config(&cfg);
+    assert!(
+        built.is_err(),
+        "an ungoverned catch_all without `allow_ungoverned_catch_all = true` must fail the build"
+    );
 }
 
 // ── Table stakes #2: extract the model from the body (a read, not a translation) ──
