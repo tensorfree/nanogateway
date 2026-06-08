@@ -8,13 +8,18 @@ Legend: 🔴 correctness/safety · 🟠 calcifying core shape · 🟣 architectu
 
 > **Status (live).** ✅ DONE: P0 entirely (R1 retarget-body, R2 three-views, R3 slot-to-EOF,
 > R4 loser-detach, R5 ingress-413); R6 (routing precedence + shadow detection); R7 (refine keystone
-> protection); R9 (shared `Attribution`); R11 (`RoutingState` type-map); R13 (catch_all guard);
-> R15 (generic 502). Plus two refactors the review surfaced: a generic **CEL vocabulary**
-> (`CelEnv`) and the shared **`Attribution`** value (a provenance field is now one edit, not
-> every-plugin). 🔶 REMAINING (large, chapter-sized — recommend their own focused efforts, they
-> overlap provider-capacity 2.1): **Meter v2** (true reservation + injectable clock + async store)
-> and **R10**'s scoped-lease plane (the honest-docs half is cheap; the after-auth lease plane is
-> the big part). R14 doc-drift folded into each fix's commit.
+> protection); R9 (shared `Attribution`); R10 (honest admission-scope docs); R11 (`RoutingState`
+> type-map); R13 (catch_all guard); R14 (doc-drift, folded per-commit); R15 (generic 502); and
+> **Meter v2** (R8 true atomic reservation + R12 injectable clock + A4 async-store note). Plus two
+> refactors the review surfaced: a generic **CEL vocabulary** (`CelEnv`) and the shared
+> **`Attribution`** value (a provenance field is now one edit, not every-plugin).
+>
+> 🔶 REMAINING — **ONE** item, deliberately deferred to its chapter: R10's **scoped-lease plane**
+> (per-tenant/model concurrency). The analysis (CONTROL-MODEL.md §3b) shows it needs a **3rd core
+> seam** (a post-auth `LeaseProvider` that returns a body-held slot) — it can't be a middleware
+> (leaks on stream-error) nor the pre-identity admission door. The `Meter` half is built; the seam
+> is the centerpiece of the **provider-capacity chapter (2.1)**, built deliberately there with its
+> own frozen-core documentation, not bolted on.
 
 ---
 

@@ -154,6 +154,33 @@ Cross-cutting *mechanisms* (used by all four, not chapters themselves): the **tr
 (subject × dimension × point). Don't build four bespoke limiters — build the budget abstraction + the
 admission point once, and parameterize. `bytes` is the seed already shipped (ch17 `guard` → 413).
 
+### 3b. Scoped in-flight limits need a 3rd core seam — a *post-auth lease plane* (R10, design)
+
+Global concurrency is `admission` (§1): pre-identity, request-spanning slot, RAII release — built.
+But **per-tenant / per-model concurrency** cannot ride it, and *cannot* be a `Middleware` either —
+this is a genuine gap the spike surfaced:
+
+- It needs the **resolved** subject (tenant/model), so it must run **after auth + resolve** — past
+  the pre-identity `admission` door.
+- It must hold a slot to **body-EOF with RAII** release, so it can't leak on a mid-stream error or a
+  dropped response — exactly why `admission` uses a slot, not a middleware.
+- A fire-once `Middleware` can't return a request-spanning slot; it gets `&ctx` (can't stash an RAII
+  guard); and an `Action` can't carry a non-`Serialize` guard. The acquire-pre-effect /
+  release-post-effect **middleware pair is wrong, not just partial**: post-effect is *suppressed* on
+  a stream error (so the release never fires → the gauge leaks), and a gate rejecting *after* acquire
+  leaks too. A leak-free release on every exit path requires the body-attached guard (`Response::hold`,
+  the R3 mechanism) — which only the kernel can attach.
+
+So the correct shape is a **`LeaseProvider`** seam (the 3rd deliberate core addition, after
+`RoutingStrategy` and `AdmissionController`): after the pipeline resolves identity+target, `serve`
+asks each provider `lease(&resolved) -> Option<Lease>` (a `Meter`-backed `reserve` on a
+`tenant:model` key against a cap → 503 if over), and **holds the returned `Lease` on the response
+body** exactly like an `AdmissionSlot`. The `Meter` reservation (§3, now atomic — R8) is the
+counter; the new seam is only *where the slot is acquired and held*. It's the centerpiece of the
+**provider-capacity chapter**, alongside per-provider pools and circuit-breaking — built deliberately
+there, with its own `core_is_frozen.rs` documentation, not bolted on. (The `Meter` half is done; this
+is the missing *plane*.)
+
 ---
 
 ## 4. In-flight observation = the general loop (managed agent rides it)
