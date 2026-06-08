@@ -287,6 +287,9 @@ async fn execute_request_leaf(
 /// - `Some(408)` → retry. The upstream says we took too long to send
 ///   the request; the next attempt may complete inside its budget.
 ///   OpenAI's, Cloudflare's, and most other SDKs treat 408 as retryable.
+/// - `Some(409)` → retry. A transient `409 Conflict` (lock timeout,
+///   idempotency-key race) can clear on a subsequent attempt; the OpenAI
+///   SDK retries 409 alongside 408 / 429 / 5xx.
 /// - `Some(429)` → retry. Rate limits are transient by definition.
 /// - `Some(5xx)` → retry. Server-side errors that may resolve on a
 ///   second try.
@@ -302,7 +305,7 @@ async fn execute_request_leaf(
 fn is_retryable_status(status_code: Option<u16>) -> bool {
     match status_code {
         None => true,
-        Some(408 | 429) => true,
+        Some(408 | 409 | 429) => true,
         Some(code) if (500..600).contains(&code) => true,
         Some(_) => false,
     }
@@ -885,6 +888,9 @@ mod tests {
         // 408 Request Timeout: retry (transient — the upstream says we
         // took too long, next attempt may complete in budget).
         assert!(is_retryable_status(Some(408)));
+        // 409 Conflict: retry (transient — lock timeout / idempotency-key
+        // race that can clear on a second attempt; matches OpenAI SDK).
+        assert!(is_retryable_status(Some(409)));
         // 429 Too Many Requests: retry (transient rate limit).
         assert!(is_retryable_status(Some(429)));
         // 5xx server errors: retry. Includes the 500 / 599 boundaries.
