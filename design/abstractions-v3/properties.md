@@ -42,19 +42,19 @@ Objects don't cross between Tenants by default. Cross-Tenant interactions go thr
 
 The architecture admits N Data plane instances per Tenant / per region without changing the Control plane's contract. Per-Tenant Pipeline shape is invariant; per-Tenant Middleware *composition* varies. Pipeline shape itself is global. *Elaborated:* [Behavior → Pipeline](behavior.md#pipeline), [Product → Component map](product.md#the-component-map).
 
-### Hot reload — Layer-granular, no restart
+### Hot reload — plugin-granular, no restart
 
-Layers can be added / removed / reconfigured without restarting the Data plane. This composes with [per-call Pipeline composition](#pipeline-composition-per-call-resolved): compositions are *versioned* naturally, in-flight calls snapshot the composition that existed when they entered (at Stages 0–2), and new calls pick up the new composition once a config change is applied. The pattern mirrors database **MVCC** — multiple composition versions coexist briefly, in-flight readers (calls) keep their version through completion, the old version is garbage-collected once refcount hits zero.
+Plugins can be added / removed / reconfigured without restarting the Data plane. This composes with [per-call Pipeline composition](#pipeline-composition-per-call-resolved): compositions are *versioned* naturally, in-flight calls snapshot the composition that existed when they entered (at Stages 0–2), and new calls pick up the new composition once a config change is applied. The pattern mirrors database **MVCC** — multiple composition versions coexist briefly, in-flight readers (calls) keep their version through completion, the old version is garbage-collected once refcount hits zero.
 
 **This is genuinely hard** — naming the moving parts explicitly so the implementation doesn't accidentally choose a shape that closes the door on later requirements:
 
-- **Config provider — abstracted, multi-source.** Config is sourced through a pluggable interface, not hardcoded to file / env / network. Multiple providers coexist on a single gateway: a file provider for static infra, a Control-plane API for per-Tenant policy and Layer enablement, an IdP sync for Group memberships, IaC for Workspace topology and Deployment definitions. Each provider has its own freshness profile (file = strongly consistent; IdP = eventually consistent with sync lag; Control plane = real-time push). The framework consumes a unified config view; provider differences are hidden behind the interface.
+- **Config provider — abstracted, multi-source.** Config is sourced through a pluggable interface, not hardcoded to file / env / network. Multiple providers coexist on a single gateway: a file provider for static infra, a Control-plane API for per-Tenant policy and Plugin enablement, an IdP sync for Group memberships, IaC for Workspace topology and Deployment definitions. Each provider has its own freshness profile (file = strongly consistent; IdP = eventually consistent with sync lag; Control plane = real-time push). The framework consumes a unified config view; provider differences are hidden behind the interface.
 - **Event-driven config flow.** Providers emit config-change events; the Pipeline composer + Capability DAG resolver subscribe. Not request-time polling, not periodic re-read — change events drive re-composition. This is what bounds the hot-reload latency: it's the time between a provider emitting and the swap completing, not the polling interval. **The static "no hot reload" case is a degenerate event stream of length 1** — a file provider reads the file at boot and emits exactly one event with the parsed config; no further emissions. There's no special path for static-config gateways; they're the same architecture with a one-element provider. This is what makes the abstraction non-speculative: the boring case fits cleanly, the hot-reload case is *more events on the same stream*.
-- **Composition rebuild on change.** A config event triggers re-resolution of the Capability DAG (per [Behavior → Plugin model](behavior.md#plugin-model--capability-dependencies-sketch)) and the per-route Pipeline composition. **Fail-fast at swap time:** if the new config produces an invalid DAG (missing or circular dependencies) or a Layer fails to load, the swap doesn't happen — the old composition stays in place and the error is surfaced. A bad config change never produces a half-loaded state.
+- **Composition rebuild on change.** A config event triggers re-resolution of the Capability DAG (per [Behavior → Plugin model](behavior.md#plugin-model--capability-dependencies-sketch)) and the per-route Pipeline composition. **Fail-fast at swap time:** if the new config produces an invalid DAG (missing or circular dependencies) or a Plugin fails to load, the swap doesn't happen — the old composition stays in place and the error is surfaced. A bad config change never produces a half-loaded state.
 - **In-flight call handling — snapshot semantics.** A call grabs its Pipeline composition *version* at Stage 0–2 and uses that version for the rest of the call. A config change that arrives mid-call doesn't affect the in-flight call; it only affects calls that enter Stages 0–2 *after* the swap. No mid-call composition mutation — that would re-introduce all the "did this Middleware run?" reasoning problems the per-call composition property exists to rule out.
 - **Per-Tenant atomicity.** Composition versioning is per-Tenant (or per-cell). A config change scoped to one Tenant doesn't affect other Tenants — their compositions keep running on their previous version. This bounds blast radius of bad changes.
-- **Generation tracking + garbage collection.** Old composition versions stay alive until refcount-zero (no in-flight calls reference them), then released. The framework owns this — Middlewares and Layers don't.
-- **Drain on Layer removal.** Removing a Layer (vs. reconfiguring one) requires that all in-flight calls using it complete first. The framework holds the old composition version until drain completes, then releases the Layer's resources.
+- **Generation tracking + garbage collection.** Old composition versions stay alive until refcount-zero (no in-flight calls reference them), then released. The framework owns this — Middlewares and Plugins don't.
+- **Drain on Plugin removal.** Removing a Plugin (vs. reconfiguring one) requires that all in-flight calls using it complete first. The framework holds the old composition version until drain completes, then releases the Plugin's resources.
 
 Each commitment above is a structural choice that the implementation has to admit from day one. Adding any of them later means re-architecting the config plane *and* the call lifecycle simultaneously — strictly worse than getting the shape right up front. *Elaborated:* [Behavior → Plugin model](behavior.md#plugin-model--capability-dependencies-sketch). **Open** for specific mechanism (which provider library, which event bus shape, exact refcount discipline) — the *interface* is committed.
 
@@ -64,11 +64,11 @@ The Middleware chain for a given call is **resolved** from `(route + Tenant + Wo
 
 ### Limited blast radius — failure containment
 
-A failure in any one Middleware, Layer, or Deployment must not cascade. Specifically: observability Middleware throwing is logged but doesn't halt the call; action Middleware throwing halts only the current call; per-Deployment circuit breakers contain Provider failures; Layer-load failures fail the gateway at boot rather than booting in a half-working state. *Elaborated:* [Behavior → How the two governance surfaces attach](behavior.md#how-the-two-governance-surfaces-attach), [Behavior → Plugin model](behavior.md#plugin-model--capability-dependencies-sketch).
+A failure in any one Middleware, Plugin, or Deployment must not cascade. Specifically: observability Middleware throwing is logged but doesn't halt the call; action Middleware throwing halts only the current call; per-Deployment circuit breakers contain Provider failures; Plugin-load failures fail the gateway at boot rather than booting in a half-working state. *Elaborated:* [Behavior → How the two governance surfaces attach](behavior.md#how-the-two-governance-surfaces-attach), [Behavior → Plugin model](behavior.md#plugin-model--capability-dependencies-sketch).
 
 ### Determinism
 
-At gateway start, Layer dependency resolution is a topological sort over the Capability DAG. Missing or circular dependencies fail-fast at boot. Middleware ordering within a Stage is strictly determined by the DAG; remaining tie-breaks use a deterministic hash of the Middleware name. Same configuration → same Pipeline composition, every time. *Elaborated:* [Behavior → Plugin model](behavior.md#plugin-model--capability-dependencies-sketch).
+At gateway start, Plugin dependency resolution is a topological sort over the Capability DAG. Missing or circular dependencies fail-fast at boot. Middleware ordering is strictly determined by the integer position (the Stage axis), then the Capability DAG (a consumer never precedes its provider); a same-position pair with no edge between them falls back to the Middleware **name** (lexicographic) — a stable order, not contractual. Same configuration → same Pipeline composition, every time. *Elaborated:* [Behavior → Plugin model](behavior.md#plugin-model--capability-dependencies-sketch).
 
 ### Performance — Rust, throughput with safety
 
@@ -78,21 +78,21 @@ Hot path written in Rust. Memory-safety + throughput together — not "fast but 
 
 How the system behaves under change — by whose hands, over time.
 
-### Pluggability — new features ship as new Layers
+### Pluggability — new features ship as new Plugins
 
-A new capability is a new Layer that declares its Middlewares (at Stages) and its Capabilities (provided + required). The framework resolves dependencies; the core doesn't change. *No feature should ever require editing the core to register itself.* This is the structural answer to the god-crate problem documented in [What's narrow](whats-narrow.md). *Elaborated:* [Behavior → Layer + Capability](behavior.md#layer--capability).
+A new capability is a new Plugin that declares its Middlewares (at Stages) and its Capabilities (provided + required). The framework resolves dependencies; the core doesn't change. *No feature should ever require editing the core to register itself.* This is the structural answer to the god-crate problem documented in [What's narrow](whats-narrow.md). *Elaborated:* [Behavior → Plugin + Capability](behavior.md#plugin--capability).
 
 ### Change locality — small feature change → small code change
 
 A bounded version of the **change amplification anti-pattern** (Ousterhout, *A Philosophy of Software Design*: *"a seemingly simple change requires modifications in many different places"*). The Lipschitz framing: `‖Δcode‖ ≤ L · ‖Δfeature‖` for a small `L`. Concretely the architecture has to admit:
 
-- *Adding a new auth scheme* → a new auth Layer; no edits to routing, rate-limit, audit Middlewares.
+- *Adding a new auth scheme* → a new auth Plugin; no edits to routing, rate-limit, audit Middlewares.
 - *Adding a new Wire Format* → a new entry in the Wire Format Registry + a Converter Middleware; nothing else.
 - *Adding a new Provider* → a new Provider definition + a `dispatch-to-<provider>` Middleware; routing Policies don't need to know it exists.
 - *Tightening a Workspace required-ness rule* → a config change, never a code change.
 - *Adding a new compliance regime* → a new cross-flavor Policy + a Workspace tree node; no Middleware additions.
 
-When a feature change ripples across more than 1–2 Layers and a config change, that's evidence the boundaries are wrong; treat it as an architectural smell, not a normal day.
+When a feature change ripples across more than 1–2 Plugins and a config change, that's evidence the boundaries are wrong; treat it as an architectural smell, not a normal day.
 
 ### Feature orthogonality — independent features, independent code changes
 
@@ -100,35 +100,37 @@ The directional companion to change locality. Locality says small features → s
 
 Concretely:
 
-- A team adding rate-limiting and a team adding a new Wire Format ship in different Layers and never touch the same files.
+- A team adding rate-limiting and a team adding a new Wire Format ship in different Plugins and never touch the same files.
 - Adding a new Compliance regime (Auth domain) does not require changes in Targets, Work, or Cost & Usage.
 - Tightening a fidelity stance (Targets) doesn't ripple into auth Middlewares.
 - Toggling a Workspace from optional to required is a config change in one tree; no other tree's behavior changes.
 
-When two "independent" features *do* end up touching the same code, that's evidence the domain boundaries are wrong — the features were coupled through a shared seam that shouldn't exist. The five concept domains ([Auth](auth.md), [Targets](targets.md), [Work](work.md), [Cost & Usage](cost-and-usage.md), [Behavior](behavior.md)) are the structural answer: orthogonal in concept space → orthogonal in code space. The Layers + Capabilities mechanism is how that orthogonality is preserved when multiple teams ship in parallel.
+When two "independent" features *do* end up touching the same code, that's evidence the domain boundaries are wrong — the features were coupled through a shared seam that shouldn't exist. The five concept domains ([Auth](auth.md), [Targets](targets.md), [Work](work.md), [Cost & Usage](cost-and-usage.md), [Behavior](behavior.md)) are the structural answer: orthogonal in concept space → orthogonal in code space. The Plugins + Capabilities mechanism is how that orthogonality is preserved when multiple teams ship in parallel.
 
 Together with [change locality](#change-locality--small-feature-change--small-code-change), this is the closest the architecture gets to *isometric* mapping from feature space to code space: small feature changes are small code changes, and independent feature changes are independent code changes. Magnitude and direction both preserved.
 
 ### Additivity — extend, don't modify
 
-A new feature is **added** as a new Layer, a new Policy, a new Middleware, a new Capability — never as a modification to existing ones. The **Open/Closed Principle** (Meyer): *open for extension, closed for modification.* Concretely:
+A new feature is **added** as a new Plugin, a new Policy, a new Middleware, a new Capability — never as a modification to existing ones. The **Open/Closed Principle** (Meyer): *open for extension, closed for modification.* Concretely:
 
-- New auth scheme → a new auth Layer added alongside the existing ones; the existing `auth-resolve` Middleware is not edited.
+- New auth scheme → a new auth Plugin added alongside the existing ones; the existing `auth-resolve` Middleware is not edited.
 - New Provider → a new Provider definition added + a new `dispatch-to-<provider>` Middleware; existing routing Middlewares aren't touched.
 - New compliance regime → a new Workspace tree (or new node) + a new Policy; existing Policies aren't rewritten.
 - New routing strategy → a new routing Policy registered at the routing Stage; existing routing Policies stay.
 
-Modifications are reserved for *correcting* an existing concept (a bug, a tightened invariant), never for extending it. The architectural value: every modification is a chance to break a customer; every addition isn't. Additive change keeps the *audit replay-ability* property (old behaviors persist alongside new ones — old audit records reference old Layers, which still exist) and keeps the *blast radius small* (a new Layer that's broken affects only callers who opted in to it).
+Modifications are reserved for *correcting* an existing concept (a bug, a tightened invariant), never for extending it. The architectural value: every modification is a chance to break a customer; every addition isn't. Additive change keeps the *audit replay-ability* property (old behaviors persist alongside new ones — old audit records reference old Plugins, which still exist) and keeps the *blast radius small* (a new Plugin that's broken affects only callers who opted in to it).
 
 This composes with [change locality](#change-locality--small-feature-change--small-code-change): bounded `L` means small features map to small code change; additivity means that small code change is *new code added*, not *existing code mutated*. Together they're the structural answer to *"why won't this codebase rot"* — features compose without entanglement, and the surface area that can break under change stays the size of the new code, not the size of the whole.
 
+The property only holds if the core has somewhere for a feature to attach *without* growing, and a way to catch a feature that grows it anyway. So the framework's closed enums (the `ContextUpdate`/`Action`/`Surface` shapes) are pinned by exhaustive matches — **adding a variant is a compile error** — and the seams a feature is *meant* to use are deliberately open instead: a new lifecycle position is an integer on the **Stage axis** (not a new enum variant), new context state rides `ContextUpdate::Extension` carrying the plugin's own typed value, and a new ordering dependency is a named Capability string. Adding a feature picks a Stage and contributes an Extension; it never edits the core's shape — and the build refuses to let it. *Demonstrated:* the spike's `core_is_frozen` guards (encapsulation grep + `frozen_enums`).
+
 ### Development scaling / parallelization
 
-Multiple teams ship Layers without merge-conflicting on the same files. The plugin model is the structural answer: a Layer is a unit of independent delivery. The thing every team merge-conflicts on today (the "god crate" — the core routing and initialization in the current implementation) goes away. *Elaborated:* [What's narrow](whats-narrow.md), [Behavior → Layer + Capability](behavior.md#layer--capability).
+Multiple teams ship Plugins without merge-conflicting on the same files. The plugin model is the structural answer: a Plugin is a unit of independent delivery. The thing every team merge-conflicts on today (the "god crate" — the core routing and initialization in the current implementation) goes away. *Elaborated:* [What's narrow](whats-narrow.md), [Behavior → Plugin + Capability](behavior.md#plugin--capability).
 
 ### Modularity + Flexibility
 
-The four data domains (Auth, Targets, Work, Cost & Usage) and the Behavior runtime are independent — each one can evolve (concepts added, attributes refined, default policies introduced) without the others tracking the change. Within Behavior, Layers are independent units; the Pipeline shape is the only thing they all share. Flexibility means: per-Tenant Middleware composition varies, per-Tenant Layer enablement varies, per-region Data planes vary — without changing the contract.
+The four data domains (Auth, Targets, Work, Cost & Usage) and the Behavior runtime are independent — each one can evolve (concepts added, attributes refined, default policies introduced) without the others tracking the change. Within Behavior, Plugins are independent units; the Pipeline shape is the only thing they all share. Flexibility means: per-Tenant Middleware composition varies, per-Tenant Plugin enablement varies, per-region Data planes vary — without changing the contract.
 
 ### Testability — `fn(State) → Action`
 
@@ -136,28 +138,28 @@ A Middleware is a function of typed Information Sources to Actions. No global st
 
 ### Simulation — scenarios are tests, tests are scenarios
 
-A **scenario** is a fixture call — synthetic Identity chain, current Tenant, Workspace memberships, requested Model, Wire Format, etc. — paired with an expected outcome (decision, audit envelope, Action tree). The unification this property commits to: **a scenario *is* a test, a test *is* a scenario** — one machinery, one harness, one fixture shape; just different authors.
+A **scenario** is a fixture call — synthetic Identity chain, current Tenant, Workspace memberships, requested Model, Wire Format, etc. — paired with an expected outcome (decision, audit envelope, Action tree). The unification this property commits to: **a scenario *is* a test, a test *is* a scenario** — one machinery, one fixture shape; just different authors.
 
 - **The gateway team writes scenarios** to test the gateway during development and on every PR. *"When a contractor on `bigcorp-eu` requests `gpt-5` from `dev`, the chain must reach `claude-haiku@bedrock-eu` because of the fallback Policy."* This is how we know the gateway works.
 - **Customers write scenarios** alongside their Policies, versioned with their config, **re-run automatically on every config change** they push. *"When my clinician in `phi` Compliance requests Claude Code, dispatch must go to a HIPAA-eligible Deployment and audit must route to the compliance SIEM."* This is how *they* know their config does what they intended. Failing scenarios block the config from being applied (or surface as warnings, per the customer's strictness setting).
-- **Same artifact shape, same harness, same simulator.** A scenario the gateway team wrote and one a customer wrote are indistinguishable at the framework level. Customer reports become directly executable; the gateway team's regression suite and the customer's CI-for-config are literally the same thing exposed to different audiences.
+- **Same artifact shape, the same machinery (the gateway run with a recording executor).** A scenario the gateway team wrote and one a customer wrote are indistinguishable at the framework level. Customer reports become directly executable; the gateway team's regression suite and the customer's CI-for-config are literally the same thing exposed to different audiences.
 
-This is high-leverage architecturally: we don't build "customer policy sandbox" as a separate product from "gateway test framework." One machinery serves both, and every improvement to the testing harness benefits both audiences. The customer gets *"my 47 scenarios still pass after this change"*; the gateway team gets *"every PR runs every customer-authored scenario in CI before merge"* (anonymized / opt-in, but the loop is closed).
+This is high-leverage architecturally: we don't build "customer policy sandbox" as a separate product from "gateway test framework." One machinery serves both, and every improvement to the testing machinery benefits both audiences. The customer gets *"my 47 scenarios still pass after this change"*; the gateway team gets *"every PR runs every customer-authored scenario in CI before merge"* (anonymized / opt-in, but the loop is closed).
 
-The architecture makes this nearly free because of the `fn(State) → Action` shape. Scenarios drive the gateway in **simulate mode** — same code paths, but Actions are *inspected* instead of executed (no real downstream call, no real audit write, no real Imperative side effects). The simulator produces what a real call would: resolved Pipeline composition, audit envelope, full Action tree (Reactive + would-be Imperative), to be diffed against the scenario's expected outcome.
+The architecture makes this nearly free because of the `fn(State) → Action` shape. Scenarios drive the gateway in **record mode** (the `decide` path) — same code paths, but Actions are *inspected* instead of executed (no real downstream call, no real audit write, no real Imperative side effects). The recording executor produces what a real call would: resolved Pipeline composition, audit envelope, full Action tree (Reactive + would-be Imperative), to be diffed against the scenario's expected outcome.
 
-**The structural commitment that has to be made up-front: Action *production* is separate from Action *execution*.** Middlewares produce Actions as values; an **Executor** interprets them (writes the audit record, calls the downstream, persists the Session, cancels a vendor session). The simulator is just an Executor that records instead of executing. Conflating production with execution — a Middleware that writes its own audit record inside its body — closes the door on this unification forever. Action-as-value is structural, not an implementation choice.
+**The structural commitment that has to be made up-front: Action *production* is separate from Action *execution*.** Middlewares produce Actions as values; an **Executor** interprets them (writes the audit record, calls the downstream, persists the Session, cancels a vendor session). The recording executor is just an Executor that records instead of executing. Conflating production with execution — a Middleware that writes its own audit record inside its body — closes the door on this unification forever. Action-as-value is structural, not an implementation choice.
 
 Two further uses fall out for free from the same machinery:
 
 - **Operators** validating config changes pre-deploy: run the customer's scenario suite against the new config before hot-reloading.
-- **Audit replay.** Given the audit envelope of a past call, reconstruct the Sources and re-run the Pipeline in simulate mode to verify the recorded decision.
+- **Audit replay.** Given the audit envelope of a past call, reconstruct the Sources and re-run the Pipeline in record mode to verify the recorded decision.
 
 All four uses — gateway tests, customer scenarios, pre-deploy validation, audit replay — are the same shape: *"given these Sources and this composition, what Actions should the gateway have produced?"*
 
 ## Migration properties
 
-These aren't runtime properties — they're properties of *how the architecture is delivered* from the current implementation to the new one. The current codebase ([whats-narrow.md](whats-narrow.md)) has a god crate, a config-centric model, no Layer mechanism, and no domain types for the concepts in this doc set. Getting from here to there without breaking the running gateway is its own architectural concern.
+These aren't runtime properties — they're properties of *how the architecture is delivered* from the current implementation to the new one. The current codebase ([whats-narrow.md](whats-narrow.md)) has a god crate, a config-centric model, no Plugin mechanism, and no domain types for the concepts in this doc set. Getting from here to there without breaking the running gateway is its own architectural concern.
 
 ### Domain model as source of truth — not configuration
 
@@ -173,7 +175,7 @@ Configuration is one *adapter* that populates the domain at boot — alongside o
 
 The anti-pattern to avoid: replacing pieces of the existing core in-place, PR by PR. Each PR makes the codebase neither fully old nor fully new; every step has to interoperate with both shapes; the migration drags on for quarters; test coverage drifts because tests are simultaneously asserting the old contract and the new one. This is the "Ship of Theseus" refactor — when you finally finish, you don't know whether it's still the same gateway.
 
-**The strategy:** build the new core *cleanroom* — a new crate (`nanogateway-core` or similar) where the domain types live, the Pipeline runs Middlewares with declared Information Sources, and the Layer + Capability mechanism is the only way to add behavior. The existing implementation's logic (auth resolution, rate limiting, routing, dispatch, Wire Format parsing) gets *ported* into the new core as Middlewares, one at a time, *behind* the new boundary. While porting is in progress, the old code still runs the gateway — the new core is built and tested independently until enough is ported that it can take over.
+**The strategy:** build the new core *cleanroom* — a new crate (`nanogateway-core` or similar) where the domain types live, the Pipeline runs Middlewares with declared Information Sources, and the Plugin + Capability mechanism is the only way to add behavior. The existing implementation's logic (auth resolution, rate limiting, routing, dispatch, Wire Format parsing) gets *ported* into the new core as Middlewares, one at a time, *behind* the new boundary. While porting is in progress, the old code still runs the gateway — the new core is built and tested independently until enough is ported that it can take over.
 
 The key discipline: **the new core is never in a half-state inside the running gateway.** It either runs everything or runs nothing. Old code still serves traffic until the new core is ready to fully replace it; the cutover is a single step (per traffic shape, per Tenant cell) rather than an erosion.
 
@@ -193,7 +195,7 @@ Both strategies have real costs; the choice isn't obvious in general. Honestly:
 
 *Cons:* higher upfront investment with no customer-visible delivery for the duration; the **second-system effect** (Brooks) — rebuild teams freed from constraints tend to overdesign; cutover concentrates risk into one moment; **two codebases** to maintain in parallel for the duration (the old one still needs bug fixes); easy to underestimate scope — "just rewrite the core" expands into auth + routing + dispatch + observability + audit; stakeholder pressure when leadership sees no externally visible progress for months; if momentum stalls, you're left with two half-finished implementations.
 
-**Why cleanroom is the right call here.** The deciding factor is that the *domain model itself* is the asset — not specific Middlewares, not specific config shapes. The doc set establishes the ubiquitous language; the architecture's value comes from having it in code with clean bounded contexts; that *cannot* be done by in-place migration because the existing code's seams are exactly the thing we're trying to escape. The current implementation's friction ([whats-narrow.md](whats-narrow.md)) is structural — god crate, monolithic core, no Layer mechanism — and in-place refactor would have to fight those seams every PR. The cost of cleanroom (upfront investment + second-system risk + cutover risk) is real but bounded; the cost of in-place migration is unbounded because *the destination becomes negotiable as you go.*
+**Why cleanroom is the right call here.** The deciding factor is that the *domain model itself* is the asset — not specific Middlewares, not specific config shapes. The doc set establishes the ubiquitous language; the architecture's value comes from having it in code with clean bounded contexts; that *cannot* be done by in-place migration because the existing code's seams are exactly the thing we're trying to escape. The current implementation's friction ([whats-narrow.md](whats-narrow.md)) is structural — god crate, monolithic core, no Plugin mechanism — and in-place refactor would have to fight those seams every PR. The cost of cleanroom (upfront investment + second-system risk + cutover risk) is real but bounded; the cost of in-place migration is unbounded because *the destination becomes negotiable as you go.*
 
 The mitigation strategy for cleanroom's cons is part of the architecture's commitment: ship the core incrementally *behind a stable boundary* (so it's testable end-to-end before cutover), keep the doc set as the contract (so the rebuild team is constrained by the same language the strategy speaks), cut over per-traffic-shape rather than all-at-once (so risk is amortized), and run the new core in shadow mode against production traffic before any cutover (so behavior parity is verified empirically, not assumed).
 
@@ -211,10 +213,10 @@ The migration sequence starts with a single, narrow PR: **introduce all the doma
 - `Model`, `Provider`, `WireFormat`, `WireFormatKind`, `ModelDeployment`, `CapabilityMatrix`
 - `Task`, `Session`
 - `Tag`, `CostCategory`
-- `InformationSource`, `Policy`, `Action`, `Middleware`, `Stage`, `Pipeline`, `Layer`, `Capability`
+- `InformationSource`, `Policy`, `Action`, `Middleware`, `Stage`, `Pipeline`, `Plugin`, `Capability`
 - `AuthorshipChain`, `DelegationChain`, `Spawn`, `Stewardship`
 
-The PR is large in line count, near-zero in behavior change: the existing gateway still runs through the existing code; the new types compile, have basic constructor / accessor tests, and nothing else. **Reviewable as a vocabulary commit, not a logic commit.** Subsequent PRs migrate one Layer at a time onto the new types, behind the cleanroom boundary.
+The PR is large in line count, near-zero in behavior change: the existing gateway still runs through the existing code; the new types compile, have basic constructor / accessor tests, and nothing else. **Reviewable as a vocabulary commit, not a logic commit.** Subsequent PRs migrate one Plugin at a time onto the new types, behind the cleanroom boundary.
 
 This PR is the inflection: before it, the codebase has no domain model; after it, the ubiquitous language exists in code. Every subsequent PR can reference these types instead of inventing local shapes.
 

@@ -1,153 +1,180 @@
-# Glossary — the ubiquitous language
+# Glossary - the ubiquitous language
 
-The shared vocabulary of nanogateway, one place. Every important domain name
-with a one-line definition and where it lives. Grouped by bounded context.
-`†` = deliberately simplified or deferred in the spike (see the note inline).
+The shared vocabulary of the spike. Terms are grouped by bounded context and point
+to where they live in code. `†` means simplified or deferred in the spike.
 
-The rule the whole codebase obeys: **the concept layer never leaks
-implementation** ([[separate-concepts-from-implementation]]) and **no leaf value
-is a naked primitive** — every one is a newtype ([[no-naked-primitives]]).
+The rule: concepts do not leak implementation, and leaf values are not naked
+primitives. Identifiers and domain names have their own types.
 
----
+## A. Identity and Auth - who or what is acting
 
-## A. Identity & Auth — *who/what is acting* (`domain/auth.rs`)
+Code: `domain/auth.rs`, `auth/`, `plugins/apikey.rs`, `plugins/idp.rs`, `plugins/authorize.rs`.
 
 | Term | Meaning |
-|------|---------|
-| **Identity** | The unit of who/what acts: a human, service account, or agent. Carries its authorship chain (static), max scope, and memberships. |
-| **AccountType** | What kind of Identity: `User` \| `ServiceAccount` \| `Agent`. |
-| **Authorship** | The *static, immutable* chain — who **created** this Identity (`created_by`, `instance_of`, `spawned_by`). Bottoms out at a human. |
-| **DelegationChain** | The *dynamic, per-call* chain — who is **invoking** this call on whose behalf (RFC 8693 on-behalf-of). One Principal + ordered Actors. |
-| **Principal** | The root of the delegation chain — the Identity authority is read from. Authorization reads the **Principal only**, never the Actors. |
-| **Actor** | One link acting on behalf of the Principal; each Actor's Scope must be ⊆ its parent's (monotonic attenuation). |
-| **Scope** | A capability scope: a permission set + workspace set. Shrinks (never grows) down the chain. |
+| --- | --- |
+| **Identity** | The durable unit that acts: user, service account, or agent. Carries authorship, scope, roles, and memberships. |
+| **Execution Context** | The per-call resolved identity facts returned by `AuthService`: identity plus resolved memberships/roles/attributes. |
+| **AccountType** | Identity kind: user, service account, or agent. |
+| **Authorship** | Static chain: who created or spawned this identity. Rooted at a human in the full design. |
+| **DelegationChain** | Dynamic per-call RFC 8693 on-behalf-of chain: one Principal plus ordered Actors. |
+| **Principal** | The authority-bearing root of the delegation chain. Authorization reads this authority. |
+| **Actor** | A caller acting on behalf of the Principal. Actors may attenuate authority, never expand it. |
+| **Scope** | Capability set and workspace set. Actor scope must be a subset of its parent. |
+| **AuthService** | Domain service that resolves credentials to identities, owns JIT provisioning, key lifecycle, and directory override. |
+| **IdentityStore** | Persistence port behind `AuthService`. The spike uses in-memory; production can use Postgres behind the same trait. |
+| **AuthzEngine** | Shared authorization service for data-plane and management-plane targets. |
 
-> Two chains on purpose: **Authorship** (authored-by, static) and **Delegation**
-> (acting-as, dynamic) — the basis for complete auditability
-> ([[auditability-and-control]]). `† Group` (WHO-flavor, from the IdP) and
-> `† Data Boundary` (WHERE-flavor jurisdiction) are full-design concepts the
-> spike folds into Workspace memberships for now.
+## B. Tenant and Workspace - structural boundaries
 
-## B. Tenancy & Workspace — *the structural boundaries* (`domain/auth.rs`)
-
-| Term | Meaning |
-|------|---------|
-| **Tenant** | The hard outer boundary — one per customer. Carries name + attributes (tier, compliance, jurisdiction). Nothing crosses it. |
-| **Workspace** | A node in a gateway-owned hierarchical tree categorizing work (the WHAT axis). A Tenant has one or more trees. |
-| **WorkspaceKind** | The tree a node belongs to: `Project` \| `Environment` \| `Compliance` \| `Criticality` \| `Custom`. |
-| **WorkspaceState** | A node's operational state: `Active` \| `Throttled` \| `Frozen`. `†` full design has 6 (adds Provisional/Incident/Archived). |
-
-## C. Targets & Routing — *what the call addresses* (`domain/targets.rs`, `domain/provider.rs`)
+Code: `domain/auth.rs`.
 
 | Term | Meaning |
-|------|---------|
-| **Provider** | A hosted upstream that exposes Models/tools over Wire Formats. A **kind** (code: `LlmProvider`, `McpServer`) that can be **mounted** as an instance via config. |
-| **Model** | A model artifact identified by its *intrinsic capabilities* (context window, tools, vision, …) — what the caller wants to talk to. |
-| **CapabilityMatrix** | The typed capability facts of a Model (`has_tools`, `has_vision`, `structured_output`, `max_context`). Input to Translation. |
-| **ModelDeployment** | A named `(Model, Provider, WireFormat)` triple — the concrete addressable thing dispatch routes to. |
-| **WireFormat** | The on-the-wire encoding paired with the Domain it implies (e.g. Anthropic Messages JSON ⇒ `LlmCall`). |
-| **TrafficKind** | What a call *is*, the governance axis: `LlmCall` \| `ToolCall` \| `AgentApi` \| `A2aMessage`. Rides on the Wire Format (the doc's "Wire Format kind" / "traffic shape"). *Named `TrafficKind`, not `Domain`, so it doesn't collide with the DDD bounded-context sense of "domain."* |
-| **Target** | The cross-cutting per-call key every middleware reads without branching on traffic shape: `Llm{deployment}` \| `McpTool{upstream, tool}`. |
-| **TargetKey** | The stable string of a Target for rate-limit / audit / metric dimensions (`llm:<id>`, `mcp:<upstream>:<tool>`). |
-| **Upstream** | The resolved relay destination of a `Forward`: provider + host + SDK-native path. |
-| **Route / RouteMount / MountSource / RouteTable** | A path a Provider or Layer projects onto the gateway surface (`RouteMount` = path+domain); `RouteTable::resolve` detects path conflicts across sources. |
-| **TranslationVerdict / FidelityGap / Severity** | The outcome of cross-Model translation fidelity: `Proceed` \| `ProceedWithDegradation` \| `RejectAndFallBack`, plus the per-feature gaps (`Soft`/`Hard`). `†` referenced, not yet exercised. |
+| --- | --- |
+| **Tenant** | The hard customer boundary. Nothing crosses it by accident. |
+| **Workspace** | Gateway-owned node for organizing work along the WHAT axis. |
+| **WorkspaceKind** | Workspace tree type: project, environment, compliance, criticality, custom. |
+| **WorkspaceState** | Operational state of a workspace. The spike keeps the shape small. |
+| **Group** † | IdP-flavored WHO grouping. Folded into roles/memberships in the spike. |
+| **Data Boundary** † | Jurisdiction/compliance WHERE concept. Deferred. |
 
-## D. Transport — *how bytes move* (`domain/transport.rs`, `core/transport/`)
+## C. Targets and Routing - what the call addresses
+
+Code: `domain/targets.rs`, `domain/provider.rs`, `providers/`, `plugins/resolve.rs`,
+`core/runtime/routing.rs`.
 
 | Term | Meaning |
-|------|---------|
-| **Transport** | The complete set of facts a proxy needs to relay: protocol × per-side streaming shape (`HTTP_UNARY`, `HTTP_SSE`, `GRPC_BIDI`, `STDIO`, …). |
-| **Protocol** | The wire protocol carrying bytes: `Http` \| `Grpc` \| `Stdio`. |
-| **Side** | One direction's shape: `Simplex` (unary) \| `Stream`. Streaming is per-side, detected from the request — not a Provider-level fact. |
-| **Forwarder** | The seam that *executes* a `Forward`: `forward(req, upstream) → Response`. `HttpForwarder` is the live HTTPS client; `RecordingForwarder` the test double. |
+| --- | --- |
+| **Provider** | Code-owned upstream kind mounted by config. LLM providers, MCP servers, and future agent runtimes all fit this concept. |
+| **Provider instance** | A configured provider name, base URL override, and route projection. |
+| **Model** | Model artifact/capability identity. |
+| **ModelDeployment** | Concrete provider/model/wire-format address in the full design. |
+| **Upstream** | The resolved wire destination: provider, host, SDK-native path, and wire format. |
+| **Target** | Uniform governance key: LLM target, MCP tool target, management target in authz. Cross-cutting plugins read this instead of branching on traffic shape. |
+| **TargetKey** | Stable string form for audit/rate-limit/metrics, such as `mcp:github:create_issue`. |
+| **RouteMount** | A provider or plugin-provided HTTP surface. Route conflicts are config/build errors. |
+| **RoutingStrategy** | Plugin contribution that chooses a `RoutePlan` from a scoped `RoutingView`. Used by fallback and fan-out. |
+| **RoutePlan** | Engine-consumed routing value: sequential fallback or fan-out. The engine executes; the plugin only proposes. |
+| **DispatchPlan** | Ordered fallback candidates for sequential re-dispatch. |
+| **FanOutPlan** | Concurrent candidates plus reconciliation strategy. |
+| **Reconciliation** | How fan-out becomes one answer: collect-all, first-success, and future quorum/all-settled. |
 
-## E. Call & Response — *the canonical request/reply* (`domain/unified.rs`, `domain/request.rs`)
+## D. Transport - how bytes move
 
-| Term | Meaning |
-|------|---------|
-| **Request** | The raw inbound HTTP fact: method, path, headers, body (opaque bytes). What a passthrough reads. |
-| **UnifiedCall** | The wire-format-agnostic canonical request (kind, model, messages, tool, max_tokens). Materializes only when translation runs. |
-| **CallKind** | `LlmInference` \| `ToolCall`. |
-| **Message / ToolInvocation** | A turn (`role`+`content`) / a tool call (`name`+`arguments`) inside a UnifiedCall. |
-| **UnifiedResponse** | The canonical reply: `Single(SingleResponse)` (one JSON) \| `Stream(Vec<Delta>)` (SSE). One type, both shapes. |
-| **Delta / SingleResponse** | A streamed chunk / a single-shot response with token counts. |
-
-## F. Cost & Usage — *attribution* (`domain/cost.rs`)
-
-| Term | Meaning |
-|------|---------|
-| **Usage** (= TokenUsage) | The canonical enrichment fact the pipeline attaches: `tokens_in`, `tokens_out`, `tokens_cached`. Not part of the call body. |
-| **Tags** | Client-supplied **advisory** attribution (`TagKey → TagValue`) — below the trust line. |
-| **Dimension** (`DimensionKey`/`Value`) | A bounded-cardinality audit/metric dimension — above the trust line. |
-| **Annotation** (`AnnotationKey`) | A per-call note a middleware leaves in context (e.g. pricing). |
-
-## G. Work — *units of activity* (`domain/work.rs`)
+Code: `domain/transport.rs`, `core/transport/`.
 
 | Term | Meaning |
-|------|---------|
-| **Task** | A user-initiated logical unit of work — the cost/audit rollup unit. Has an owner, workspace, and lifecycle. |
-| **Session** | One agent's bounded execution within a Task; can nest (one `parent`). The state rollup unit. |
-| **TaskLifecycle / SessionLifecycle** | The state machines (`Pending→Active→Completed/Failed/Cancelled`; sessions add `Provisional`/`Idle`). |
+| --- | --- |
+| **Transport** | Physical byte movement facts: protocol and streaming shape. |
+| **Forwarder** | Execution seam for a `Forward`: request plus upstream becomes response. |
+| **HttpForwarder** | Live HTTP implementation. |
+| **RecordingForwarder** | Test double that records attempted dials and returns scenario responses. |
+| **Response** | Status, headers, and `BodyStream`. The gateway preserves wire facts unless a transformer applies. |
 
-## H. Pipeline & Architecture — *the runtime a plugin plugs into* (`core/runtime/`) — **FROZEN**
+## E. Call and Response - canonical request/reply
 
-| Term | Meaning |
-|------|---------|
-| **Stage** | The invariant per-call sequence (`Ingress → AuthResolve → ScopeResolve → WorkSetup → PreDispatchPolicy → Routing → Translate → PreDispatch → Dispatch → ResponseStream → AuditEmit`). A plugin declares which Stage it attaches to. |
-| **Middleware** | The atomic unit of pluggable behavior: reads the context at its Stage, returns `Vec<Action>`. Declares `stage`, `surface`, `category`, and the Sources it `reads`. |
-| **Category / Surface** | Operator-facing tags: Category (`Policy`/`Enrichment`/`Transform`/`Dispatch`/`Observability`) and Surface (`Observability` = non-blocking \| `Action` = may block \| `Both`). |
-| **Layer** | A plugin = a bundle of Middlewares. Declares the Capabilities it `provides` and `requires`; that's what the Composer wires. |
-| **Capability** | A string-named dependency edge between Layers (e.g. `TARGET_RESOLVED`, `USAGE_EXTRACTED`). The Composer resolves them into an order — no hard-coded sequence. |
-| **Composer / Composition** | Builds the per-route ordered Middleware chain from config (DAG + priority), then **refines** it per call (drop rules). |
-| **ActionContext** | The per-call carrier. Read-only inside a Middleware; the Executor applies `ContextUpdate`s between invocations. |
-| **SourceKind** | The typed set of Information Sources a Middleware may read (Identity, Target, UnifiedCall, Usage, …) — declared, then verified. |
-| **Extensions / ContextValue** | The open, `TypeId`-keyed context state that lets a plugin carry its own typed value without a core edit (F20). |
-| **Action** | What a Middleware produces. `ActionKind` = `Context(ContextUpdate)` \| `Reactive(ReactiveAction)` \| `Imperative(ImperativeAction)`. |
-| **ReactiveAction** | Shapes *this* call: `Reject{status,reason}` \| `Fulfill{response}` \| `RewriteCall` \| `Forward{upstream}` \| `Continue`. |
-| **ImperativeAction** | Changes *external* state (authority-laden): `EmitAudit` \| `CancelSession` \| `PersistSession`. |
-| **ContextUpdate** | Populates the context for downstream Middlewares (Target, Usage, AuthorizationDecision, Annotation, Extension, …). |
-| **DelegationSource** | Per-Action provenance — `CustomerPolicy{name, authored_by}` \| `GatewayDefault{rule}` — the audit-replay anchor. |
-| **Shortcut** | A plugin that produces the one *terminal* ReactiveAction (Reject \| Fulfill \| Forward) and ends the decision. Cache / replay / mock are Shortcuts. |
-| **Executor / ExecOutcome** | Applies Actions. `LiveExecutor` performs effects for real; `RecordingExecutor` records them without executing. Returns `Continue` \| `Halt{status,reason}`. |
-| **Pipeline / PipelineOutcome** | Runs Stages × Middlewares × Executor for one call; yields `status` + optional `reason`. |
-
-## I. Policy & Authorization — *decision rules* (`core/runtime/policy.rs`, `behavior.md`)
+Code: `domain/request.rs`, `domain/unified.rs`, `wire/`.
 
 | Term | Meaning |
-|------|---------|
-| **Policy** | A pure decision rule over Information Sources producing a verdict. Kinds: Allow/Deny, Choice, Annotation. |
-| **Verdict** | `Allow` \| `Deny{reason}`. |
-| **AuthorizationDecision** | The verdict + `policy_name` + `authorized_by`; produced by `authorize`, consumed by audit. |
-| **PolicyRule / ContextPredicate** | A customer-authored rule (Cedar-shape): `name`, `when` (predicate over the context), `verdict`, `authored_by/at`. |
+| --- | --- |
+| **Request** | Raw inbound HTTP fact: method, path, headers, body. |
+| **WireFormatAdapter** | Encoding adapter that can extract model/usage and translate to/from `UnifiedCall` and `UnifiedResponse`. |
+| **UnifiedCall** | Canonical translation pivot. It exists when translation or observability needs parsed call structure; passthrough can remain byte-native. |
+| **UnifiedResponse** | Canonical response pivot for translated/observed responses. |
+| **TranslationVerdict** | Translation result: exact, degraded, or reject before upstream because a hard gap exists. |
+| **ResponseTransformer** | Plugin plane that rewrites the answer before delivery. Translation and sanitize use this. |
 
-## J. Recorder / VCR — *record & replay* (`vcr/`, plugin in `layers/recorder.rs`)
+## F. Cost, Usage, Tags, and Audit
 
-| Term | Meaning |
-|------|---------|
-| **Cassette** | One recorded request→response, plus metadata. Keyed by `CassetteKey = {tenant}/{label}/{run}`. |
-| **label** | The caller's stable name for a recorded call (the `vcr-cassette` tag). |
-| **run** | A dimension on the key so the *same* call can be recorded many times and replayed deterministically per run (defaults to `default`). |
-| **drift** | The integrity check at replay: if the inbound request ≠ what was recorded under the key, replay **refuses** (never serves a stale hit). |
-| **FixtureStore** | The pluggable cassette backend (`MemoryFixtureStore` \| `FileFixtureStore`) — one backend of the shared store/cache seam. |
-| **Mode** | The recorder's `record` \| `replay`, from `[plugins.recorder]`. |
-
-## K. Config — *the gateway as a value* (`config/provider.rs`)
+Code: `domain/cost.rs`, `usage/`, `pricing/`, `otel/`, `plugins/usage.rs`,
+`plugins/pricing.rs`, `plugins/audit.rs`, `plugins/tags.rs`.
 
 | Term | Meaning |
-|------|---------|
-| **ConfigProvider / ConfigSnapshot** | The pluggable config source and the immutable snapshot it yields (enabled plugins, provider mounts, priority overrides, refine rules, per-plugin config). |
-| **GatewayDelta** | A delta merged onto a baseline snapshot (used by scenarios + per-Tenant override): `enable` union, provider append, priority overlay, refine append. |
-| **RefineRule** | A per-call composition refinement (`when_role` → `drop`) — operator policy that shortens the chain for some calls (F23). |
-| **ProviderMount** | A config reference to a Provider kind by name, optionally overriding its `base_url` (kind vs instance, F30). |
-| **Services** | The typed, `TypeId`-keyed DI registry the composition root fills and plugins fetch from (F19) — e.g. the `FixtureStoreHandle`. |
+| --- | --- |
+| **Usage** | Domain token usage value. |
+| **UsageValue** | Plugin-owned `ContextValue` wrapper for usage on the open extension seam. Kind: `usage.value/v1`. |
+| **Cost** | Priced usage value, currently emitted as `pricing.cost`. |
+| **Tags** | Client-supplied advisory attribution labels. Unbounded and below the trust line. |
+| **Dimensions** | Bounded-cardinality audit/metric fields above the trust line. |
+| **AuditRecord** | Replayable record of identity, target, dimensions, and chains. |
+| **ContextValue** | Typed extension value with `{ kind, value }` JSON projection for scenarios/audit. |
 
-## L. Newtype index — *no naked primitives* (`domain/names.rs` unless noted)
+## G. Work - units of activity
 
-`CallId` · `RoutePath` · `PolicyName` · `Reason` · `TenantName` · `Hostname` ·
-`ToolName` · `LayerName` · `DimensionKey`/`DimensionValue` · `AnnotationKey` ·
-`TagKey`/`TagValue` · `WorkspaceKindName` · `StatusCode` · `MaxTokens` ·
-`Priority` (`core/runtime/stage.rs`) · and every entity id —
-`IdentityId` `TenantId` `WorkspaceId` (`auth.rs`), `ModelId` `ProviderId`
-`WireFormatId` `DeploymentId` `UpstreamId` (`targets.rs`), `TaskId` `SessionId`
-(`work.rs`).
+Code: `domain/work.rs`.
+
+| Term | Meaning |
+| --- | --- |
+| **Task** | User-initiated logical unit of work and future rollup unit. |
+| **Session** | One bounded agent execution within a task; can nest. |
+| **Lifecycle** | State machines for tasks and sessions. Simplified in the spike. |
+
+## H. Runtime - the frozen framework a plugin plugs into
+
+Code: `core/runtime/`.
+
+| Term | Meaning |
+| --- | --- |
+| **Stage** | Open integer lifecycle axis. Named constants define the common path, but a new lifecycle position is not a new enum variant. |
+| **Middleware** | Atomic decision unit: reads `ActionContext`, returns `Vec<Action>`, declares stage/surface/category/capabilities/reads. |
+| **Plugin** | Feature module that registers `PluginParts`. A plugin may contribute middleware, routes, effectors, transformers, selectors, or routing strategies. |
+| **PluginParts** | The value returned by a plugin builder: all runtime/control-plane contributions from that plugin. |
+| **Capability** | String-named dependency edge. Core capabilities are `core.*`; feature capabilities live with the feature. |
+| **Composer** | Builds ordered per-route middleware compositions using capability DAG plus route applicability. |
+| **Composition** | The middleware chain selected for a route and refined per call. |
+| **ActionContext** | Per-call carrier. Middleware reads it; executor applies `ContextUpdate`s between middleware invocations. |
+| **SourceKind** | Closed set of core information sources a middleware may declare it reads. Plugin-specific state uses `Extensions`. |
+| **Extensions** | TypeId-keyed open map for plugin-owned `ContextValue`s. |
+| **Action** | A value produced by middleware: context update, reactive action, or imperative action. |
+| **ContextUpdate** | Populates downstream context. New feature state uses `ContextUpdate::Extension`. |
+| **ReactiveAction** | Shapes the current call: reject, resolve, rewrite, forward, fulfill, fetch recording, continue. |
+| **ImperativeAction** | External side effect: audit, session persistence/cancel, or plugin-owned custom effect. |
+| **Effector** | Execution-plane plugin part that fulfills shortcut terminals, such as cassette replay. |
+| **Selector** | Reconciliation plugin part that picks one answer among collected fan-out candidates. |
+| **Executor** | Applies actions in live or recording mode. |
+| **Services** | Type-keyed dependency-injection bag for shared services. |
+
+## I. Policy and Authorization
+
+Code: `core/runtime/policy.rs`, `auth/authz.rs`, `plugins/authorize.rs`.
+
+| Term | Meaning |
+| --- | --- |
+| **Policy** | Pure decision rule over context facts. |
+| **Verdict** | Allow or deny with reason. |
+| **AuthorizationDecision** | Typed decision value recorded for downstream consumers such as audit. |
+| **AuthzTarget** | Target shape passed to `AuthzEngine`: LLM, MCP tool, management resource/action. |
+| **CEL rule** | Spike policy expression language for authz, timeout, credentials, and similar rules. |
+
+## J. Recorder and Cassettes
+
+Code: `plugins/recorder.rs`, `cassette.rs`, `tests/fixtures/cassettes/`.
+
+| Term | Meaning |
+| --- | --- |
+| **Cassette** | Recorded request/response fixture, scrubbed for CI review. |
+| **CassetteStore** | Record/replay backend. The spike supports memory and filesystem shapes. |
+| **Recorder plugin** | Middleware plus effector that records successful responses or fulfills a cassette hit. |
+| **Shortcut** | Terminal action served without dialing upstream, such as `FetchRecording`. |
+
+## K. Config and Reload
+
+Code: `config/`, `server.rs`, `gateway.rs`.
+
+| Term | Meaning |
+| --- | --- |
+| **ConfigManager** | Source of config snapshots. File and watched-file are current forms; DB/GitOps can implement the same trait. |
+| **ConfigSnapshot** | Immutable config generation. |
+| **Plugin fingerprint** | Plugin-declared string used to decide whether a plugin instance can be reused across hot reload. |
+| **MVCC** | In-flight calls hold their generation while a new config can serve new calls. |
+| **RouteBundle** | Plugin-owned management route subtree mounted by the server. |
+
+## L. Newtype index
+
+Code: `domain/names.rs` unless noted.
+
+`CallId`, `RoutePath`, `PolicyName`, `Reason`, `TenantName`, `Hostname`,
+`ToolName`, `PluginName`, `MiddlewareName`, `DimensionKey`, `DimensionValue`,
+`AnnotationKey`, `TagKey`, `TagValue`, `WorkspaceKindName`, `StatusCode`,
+`MaxTokens`, plus entity ids in their bounded contexts:
+`IdentityId`, `TenantId`, `WorkspaceId`, `ModelId`, `ProviderId`,
+`WireFormatId`, `DeploymentId`, `UpstreamId`, `TaskId`, `SessionId`.

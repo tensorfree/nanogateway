@@ -78,17 +78,17 @@ newtype_string! {
 newtype_string! {
     /// An MCP tool name (e.g. `list_issues`). Distinct from a string so
     /// tool-allowlist policies cannot accidentally match against `PolicyName`
-    /// or `LayerName`.
+    /// or `PluginName`.
     ToolName
 }
 newtype_string! {
-    /// The name a Layer registers under. Used in config + Composer.
-    LayerName
+    /// The name a plugin registers under. Used in config + Composer.
+    PluginName
 }
 newtype_string! {
     /// A middleware's name — the unit that appears in an evaluated chain (the
-    /// request's path through the plugin DAG). Distinct from `LayerName`: one
-    /// Layer can contribute several middlewares (e.g. `recorder` →
+    /// request's path through the plugin DAG). Distinct from `PluginName`: one
+    /// plugin can contribute several middlewares (e.g. `recorder` →
     /// `recorder-replay` / `recorder-record`).
     MiddlewareName
 }

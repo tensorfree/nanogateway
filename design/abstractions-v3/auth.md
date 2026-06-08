@@ -412,13 +412,28 @@ The User-as-steward case is the explicit exception (e.g., regulated environments
 
 *Peer terminology:* AWS IAM User / Role / Service Account (the User-vs-Service-Account split, plus IAM Role for assumed identities), Microsoft Entra User + Service Principal, OAuth `sub` + `act` claims (RFC 8693), Kerberos S4U2Self / S4U2Proxy.
 
+## Execution Context — what a call resolves to
+
+Everything above — Tenant, Group, Data Boundary, Workspace, Identity — is *structure*. The **Execution Context** is the **resolved, per-call bundle** of that structure: the one object a single call operates under, produced once at the call's start and read by everything downstream. It is the concrete noun for what the rest of this doc calls "the trusted auth context."
+
+**An Execution Context binds, for one call:** the **Identity** (the delegation chain — Principal + Actors), the current **Tenant** context, the resolved current nodes in each enabled **Group / Workspace / Data Boundary** tree (the WHO / WHAT / WHERE), and the Identity's **attributes**. Authority is read from the Principal slot ([commitment #4](#delegation-chain--the-dynamic-side-of-identity)); the memberships and attributes are the gateway-authoritative WHAT/WHERE, not whatever a credential claimed.
+
+**Auth is two phases over this object, and they are distinct:**
+
+- **Authentication *resolves* it.** A credential (an API key, an IdP token, an mTLS cert) is turned into an Execution Context — **resolve-or-absent**: a missing or invalid credential leaves it unresolved, but authentication itself **never rejects**. *Who* established the credential (the authenticator) is separate from *what* the Context contains: the credential gives a subject; the gateway's **directory** is authoritative for the memberships/roles/attributes (the WHO→WHAT step) — for a *known* subject it **overrides** whatever the credential claimed. **Adapters vary in behavior here:** a *stored-credential* adapter (API key) only **looks the subject up**; an *external-assertion* adapter (IdP) may **JIT-provision** an unknown subject on first contact and **seed its initial memberships/roles from the assertion's claims** (the claim-mapping *is* a provisioning policy), after which the directory is authoritative. What's uniform is the *shape* produced and the authorization written over it — not what each adapter does to populate it.
+- **Authorization *consumes* it.** Policy decides — per target, per endpoint — by reading the Execution Context. "Reject when absent" is one policy among many, not something baked into authentication. (See [Behavior → authentication resolves, authorization decides](behavior.md#plugin--capability).)
+
+**Resolution is expensive, so the Execution Context is the cacheable unit.** Turning a subject into the full Context means a directory lookup (aggregating memberships across trees). It is cached keyed by the credential; because the directory is the single writer, a change to a user invalidates precisely. (Distributed deployments invalidate via the directory's change feed.)
+
+**Implementation is open** — the realization (a struct carried in-process, a signed token, a row) is not the concept. What's load-bearing: a call resolves to *one* Execution Context, it is the trusted basis for every enforcement decision, and it grows as the model grows (today a single Identity; tomorrow the full delegation chain) without changing what consumes it.
+
 ## The trust line — enforced vs. advisory
 
 The single most important rule in the Auth domain:
 
 **Anything in the trusted auth context can be enforced. Client-supplied data on the call cannot.**
 
-The *trusted auth context* is the set of facts the gateway receives from the customer's auth integration when a credential authenticates: Tenant + typed attributes (incl. Jurisdictional Boundary anchor), Group memberships + IdP-mapped attributes (WHO), Processing Boundary if a Workspace declares one, Workspace memberships across all enabled trees (WHAT), Identity (including delegation chain). Plus the dispatch-side context the gateway resolves from configured Providers / Models / Deployments / Wire Formats. All of it is established before the gateway accepts a call and stays trustworthy for that call's lifetime.
+The *trusted auth context* — the **Execution Context** above — is the set of facts the gateway receives from the customer's auth integration when a credential authenticates: Tenant + typed attributes (incl. Jurisdictional Boundary anchor), Group memberships + IdP-mapped attributes (WHO), Processing Boundary if a Workspace declares one, Workspace memberships across all enabled trees (WHAT), Identity (including delegation chain). Plus the dispatch-side context the gateway resolves from configured Providers / Models / Deployments / Wire Formats. All of it is established before the gateway accepts a call and stays trustworthy for that call's lifetime.
 
 The *call payload* — the client-supplied content (body, headers, Tags when over HTTP) — is exactly that, client-supplied. Useful for attribution, rollup, advisory policies, dashboards. Not for enforcement.
 

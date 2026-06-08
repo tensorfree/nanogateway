@@ -1,12 +1,14 @@
 # Chapter 1 — the gateway `main` boots: a passthrough.
 #
-# The factory (`Gateway::from_config`) builds whatever this enables. Chapter 1
-# enables ONE plugin — `relay` — which resolves the route to an upstream and
-# forwards. Later chapters add plugins here; the engine and `main` never change.
+# The factory (`Gateway::from_config`) builds whatever this configures. There is
+# no `enable` list — a plugin is on because its `[plugins.<name>]` block exists.
+# Chapter 1 configures NONE: `resolve` + `relay` are the automatic floor (resolve
+# the route to an upstream, then forward). Later chapters add `[plugins.<name>]`
+# blocks here as they're written — and each shows exactly how much a new plugin costs.
 #
 # Loaded by the FileConfigProvider as a one-event stream; the same architecture
 # handles hot-reload (`SPIKE_CONFIG_WATCH=1` → more events on the same stream).
 
-# Mount a provider — one line. Vendor facts (host, transport, SDK paths) live in
-# code; config only names WHICH provider, with an optional `base_url` override.
+# Mount a provider — one line. The gateway owns its whole `/v1/proxy/anthropic/**`
+# subtree; vendor facts (host, modeled routes) live in code, not config.
 [providers.anthropic]

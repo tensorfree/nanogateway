@@ -24,6 +24,7 @@ This file is the short index: a one-screen summary of each major section, linkin
   - [Work](work.md) — what's happening
   - [Cost & Usage](cost-and-usage.md) — how usage is grouped and rolled up
   - [Behavior](behavior.md) — how the gateway decides (the middleware-pipeline domain)
+  - [Dispatch](dispatch.md) — how the gateway *executes* the decision (the dispatch kernel, effect kinds, fan-out + reconciliation, governed re-dispatch — "Forwarder is one effect, not the spine")
 - [**Request lifecycle**](lifecycle.md) — how all five domains compose for a single call (sessioned LLM-call traffic, with a vendor-managed-runtime contrast)
 - [**Architectural properties**](properties.md) — what the new architecture must satisfy by design (auditability, change locality, orthogonality, additivity, hot reload, multi-tenancy, blast radius, …)
 - [**Tool-call governance**](tool-governance.md) — why tool/MCP governance is a first-class priority equal to LLM governance, and how it lands in the choice between adopting standards (RFC 8693 + Cedar + SPIFFE) and differentiating on architectural commitments
@@ -129,11 +130,11 @@ The Behavior domain is *how the gateway acts at runtime*. The data domains gave 
 
 **Stages** are points in the Pipeline; the Stage sequence is invariant across traffic shapes. Middlewares register at Stages. Different shapes (LLM call vs managed-agent submission vs MCP tool call) get different Middleware compositions at the same Stages — same Pipeline shape, different attachments and different mechanism mixes (direct vs indirect observability + control).
 
-**Layers + Capabilities** are the plugin model. A Layer bundles Middlewares; Capabilities are declared dependencies between Layers. The framework resolves the dependency graph at startup and assembles the Pipeline. This is the structural answer to the god-crate problem documented in [whats-narrow](whats-narrow.md): new features ship as new Layers, never by editing the core.
+**Plugins + Capabilities** are the plugin model. A Plugin bundles Middlewares; Capabilities are declared dependencies between Plugins. The framework resolves the dependency graph at startup and assembles the Pipeline. This is the structural answer to the god-crate problem documented in [whats-narrow](whats-narrow.md): new features ship as new Plugins, never by editing the core.
 
 **Observability and action planes** attach to Middlewares: observability Middlewares read sources and write to observability sinks (never blocking); action Middlewares produce Reactive or Imperative Actions (may block). Co-located in Direct traffic; structurally separate in Indirect.
 
-→ [Full Behavior domain](behavior.md) (Information Source / Policy / Action / Middleware / Stage / Pipeline / Layer / Capability — plus how the data-side commitments concretely constrain Behavior, a Behavior view of the lifecycle, and the plugin-model sketch)
+→ [Full Behavior domain](behavior.md) (Information Source / Policy / Action / Middleware / Stage / Pipeline / Plugin / Capability — plus how the data-side commitments concretely constrain Behavior, a Behavior view of the lifecycle, and the plugin-model sketch)
 
 ---
 
@@ -148,7 +149,7 @@ The docs are at different depths — read them depending on what you're trying t
 | See whether the concept model handles real cases | [Auth](auth.md) — specifically the [worked scenarios](auth.md#worked-scenarios--pushing-the-concepts-end-to-end) (contractor across two Tenants, autonomous agent gone wrong, HIPAA workflow). These are the falsification tests. |
 | Understand the Identity / agent-authority model in depth | [Auth → Identity](auth.md#identity). Two chains (authorship + delegation) + stewardship + spawn-authority. TL;DR at the top of the section if you want the headline before diving in. |
 | Understand what the gateway dispatches to, and translation | [Targets](targets.md). Four concepts (Model / Provider / Wire Format / Model Deployment) + the Translation section (three layers; fidelity-Policy accounting). |
-| Understand how it actually runs per call | [Behavior](behavior.md) (Information Source / Policy / Action / Middleware / Stage / Pipeline / Layer / Capability) + the [request lifecycle](lifecycle.md) walkthrough (one call from spawn-authority to audit envelope). |
+| Understand how it actually runs per call | [Behavior](behavior.md) (Information Source / Policy / Action / Middleware / Stage / Pipeline / Plugin / Capability) + the [request lifecycle](lifecycle.md) walkthrough (one call from spawn-authority to audit envelope). |
 | See why the current implementation needs a rewrite | [What's narrow](whats-narrow.md). |
 | See what ships when, mapped to the phases | [Sequencing](sequencing.md). |
 | Understand the Indirect-AI market — who's shipping what, who's buying, where the governance gap is | [Indirect landscape](indirect-landscape.md). |
@@ -160,7 +161,7 @@ The docs are at different depths — read them depending on what you're trying t
 - **[Product](product.md)** — deep. Strategy bundle is share-ready.
 - **[Auth](auth.md)** — deep. The biggest concept doc, with three worked scenarios. Heavy if you read end-to-end; sectioned for skimming.
 - **[Targets](targets.md)** — deep. Five concepts including Translation as a structural mechanism.
-- **[Behavior](behavior.md)** — substantive, but reads more *settled* than it is — the Stage list and plugin/Layer/Capability model are a *direction*, not a locked spec.
+- **[Behavior](behavior.md)** — substantive, but reads more *settled* than it is — the Stage list and plugin/Plugin/Capability model are a *direction*, not a locked spec.
 - **[Work](work.md)** / **[Cost & Usage](cost-and-usage.md)** — short. Concept-level definitions are there; worked examples and depth haven't caught up to the rest of the bundle.
 - **[Lifecycle](lifecycle.md)** — substantive pedagogical walkthrough; deep in the weeds for strategy readers, valuable for engineering onboarding.
 - **[What's narrow](whats-narrow.md)** — short. Names the constraints in the current implementation; share internally, not externally.
@@ -189,7 +190,7 @@ Most open questions in the per-domain "Open questions" sections are *implementat
 - **Workspace conditional required-ness scope** — which of Provider / Model / Deployment can required-ness condition on.
 - **Cross-tree and cross-flavor relationships** — which the framework ships, and how custom Workspace kinds participate.
 - **Stewardship default at creation** — User vs Team; structural consequence is whether stewardship is collective by default or individual.
-- **Plugin / Layer / Capability mechanism** — hot-reload boundaries, per-Tenant Pipeline variation, distribution.
+- **Plugin / Plugin / Capability mechanism** — hot-reload boundaries, per-Tenant Pipeline variation, distribution.
 
 ## What's needed next, outside the docs
 

@@ -45,6 +45,8 @@ pub fn synthetic_context(target: Target) -> ActionContext {
         messages: vec![Message { role: "user".into(), content: "ping".into() }],
         tool: None,
         max_tokens: None,
+        tools: Vec::new(),
+        response_format: None,
     });
     ctx
 }
@@ -61,6 +63,7 @@ pub fn identity(id: &str, tenant: &str) -> Identity {
             workspaces: BTreeSet::new(),
         },
         roles: BTreeSet::new(),
+        attributes: Default::default(),
     }
 }
 

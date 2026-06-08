@@ -1,0 +1,53 @@
+# Dogfood — the whole spine in one runtime config: auth + authz + credentials.
+#
+# Run it:   SPIKE_META=dogfood.meta.toml cargo run
+# Then:     curl -s http://127.0.0.1:8787/v1/proxy/anthropic/v1/messages \
+#             -H 'tensorzero-api-key: sk-dev' -H 'anthropic-version: 2023-06-01' \
+#             -d '{"model":"claude-haiku-4-5-20251001","max_tokens":16,
+#                  "messages":[{"role":"user","content":"What is the capital of Japan?"}]}'
+#
+# You authenticate with a GATEWAY key (`sk-dev`); the gateway injects ITS OWN real
+# Anthropic key (loaded from ~/Development/.env) and you never send the provider key.
+
+# ── Providers ────────────────────────────────────────────────────────────────
+[providers.anthropic]
+[providers.openai]
+
+# ── The user directory (who can call) ──────────────────────────────────────────
+# In production this is a real store / IdP; here it's seeded from config.
+[users.dev]
+tenant      = "local"
+roles       = ["engineer", "admin"]
+workspaces  = ["engineering/platform", "prod"]      # named, nested
+credentials = { api-key = ["sk-dev"] }
+
+[users.guest]
+tenant      = "local"
+credentials = { api-key = ["sk-guest"] }
+
+# ── Authentication: callers prove who they are with a gateway key ──────────────
+[plugins.apikey]
+
+# ── Authorization (CEL over identity × target × request) ───────────────────────
+# Opus is restricted to engineers; everything else is open to any authenticated (or
+# anonymous) caller. Anyone non-engineer hitting opus gets 403; no key → 401.
+[[authz.rules]]
+provider = "anthropic"
+model    = "claude-opus-4-8"
+cel      = '"engineer" in identity.roles'
+
+# The gateway's OWN management API (mint/revoke keys) requires the admin role.
+[[authz.rules]]
+resource = "api-key"
+cel      = '"admin" in identity.roles'
+
+# ── Credentials (Layer C): the gateway holds the upstream keys ─────────────────
+# Values come from the environment (loaded from ~/Development/.env by the meta).
+# The caller never sees these.
+[[credentials]]
+provider = "anthropic"
+env      = "ANTHROPIC_API_KEY"
+
+[[credentials]]
+provider = "openai"
+env      = "OPENAI_API_KEY"

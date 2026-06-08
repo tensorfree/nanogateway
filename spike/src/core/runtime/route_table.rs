@@ -2,7 +2,7 @@
 //! conflicts at config-processing time. Pure; testable without any HTTP router.
 //!
 //! FINDING F12: route existence is a *projection* of Providers (F4) plus
-//! control-plane Layers — i.e. **many independent sources mount onto one
+//! control-plane plugins — i.e. **many independent sources mount onto one
 //! surface**. Collisions (two providers claiming `/v1/llm`) are inevitable and
 //! must fail-fast at boot, with both sources named — same discipline as the
 //! Capability DAG. The Composer must NOT silently last-write-wins into a map.
@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use crate::domain::names::RoutePath;
 use crate::domain::provider::RouteMount;
 
-/// Who mounted a route — a Provider id or a Layer name. Named so conflict
+/// Who mounted a route — a Provider id or a plugin name. Named so conflict
 /// errors can point at *both* colliding sources.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountSource(pub String);
@@ -109,7 +109,8 @@ mod tests {
     use crate::domain::targets::TrafficKind;
 
     fn mount(path: &str, traffic_kind: TrafficKind) -> RouteMount {
-        RouteMount { path: RoutePath::new(path), traffic_kind }
+        use crate::domain::provider::RouteMatch;
+        RouteMount { path: RoutePath::new(path), traffic_kind, match_kind: RouteMatch::Exact }
     }
 
     #[test]
@@ -138,7 +139,7 @@ mod tests {
 
     #[test]
     fn provider_vs_control_layer_conflict_is_caught() {
-        // A control-plane Layer mounting a path a Provider already claimed.
+        // A control-plane plugin mounting a path a Provider already claimed.
         let err = RouteTable::resolve([
             (MountSource::provider("provider-a"), vec![mount("/v1/llm", TrafficKind::LlmCall)]),
             (MountSource::layer("admin-api"), vec![mount("/v1/llm", TrafficKind::LlmCall)]),

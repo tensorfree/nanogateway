@@ -22,11 +22,11 @@ A Model may be unknown to the gateway on tier-3 managed-agent traffic where the 
 
 ## Provider
 
-A hosted upstream service that exposes some Models over some Wire Formats. Has a hostname, credential mechanism, **region**, and the set of Wire Formats it speaks. A Provider doesn't "have" a single Wire Format — most major Providers speak several (Bedrock alone speaks Converse + InvokeModel + several streaming variants).
+A hosted upstream service that exposes some Models over some Wire Formats. Has a hostname, credential mechanism, and the set of Wire Formats it speaks. A Provider doesn't "have" a single Wire Format — most major Providers speak several (Bedrock alone speaks Converse + InvokeModel + several streaming variants).
 
-**Region is a Provider attribute, not a separate dimension.** Bedrock-us-east-1 and Bedrock-eu-west-1 are two configured Providers, not "one Provider in two regions." This keeps the (Model, Provider, Wire Format) triple unambiguous: a Compliance-tree node requiring EU data residency picks Deployments whose Provider has `region ∈ EU`. No predicate gymnastics — region becomes a Provider-selection question.
+**There is no `Region` domain noun — it was deliberately deleted for precision.** A cloud region is an *infra detail* of where a Deployment runs (it surfaces in a hostname like `bedrock-runtime.eu-west-1.amazonaws.com`), not a first-class domain concept. The concept that actually drives policy is **Data Boundary / legal location** (jurisdiction, residency) — which is more precise than "region" (a region isn't a legal boundary; data-residency rules are). So a compliance node requiring EU residency keys on a Deployment's **Data Boundary**, not a `Provider.region` predicate. Configuring `bedrock-eu-west-1` as a distinct Provider still captures *where the call goes*; Data Boundary captures *what's legally allowed*. Keeping these separate is the whole point.
 
-A Provider is *separate from* the Model it hosts. Same Model on Anthropic and Bedrock is the same Model; the Providers differ in pricing, region, latency, Wire Formats, and feature availability.
+A Provider is *separate from* the Model it hosts. Same Model on Anthropic and Bedrock is the same Model; the Providers differ in pricing, latency, Wire Formats, and feature availability.
 
 *Examples.*
 - Anthropic — `api.anthropic.com`, Anthropic Messages, Claude family.
@@ -56,6 +56,35 @@ Each Wire Format has a **kind** that tells the framework which business-domain c
 The Bedrock pair is the canonical case for the Wire-Format dimension: same Model, same Provider, different Wire Format — Converse and InvokeModel parse / serialize / price differently, so they're different Deployments.
 
 **Registry over OpenAPI:** The gateway relies on a strict, internal **Wire Format Registry** rather than dynamically parsing vendor OpenAPI specs. Vendor specs are often inaccurate (especially around SSE streaming semantics) and fail to capture the semantic nuances the gateway needs (e.g., extracting tool calls, mapping error envelopes). The registry contains explicit parsers for the major protocols (OpenAI, Anthropic Messages, Bedrock Converse, GCP GenerateContent) and provides a generic `Pass-Through` wire format for everything else.
+
+### Contract
+
+A Wire Format adapter is the **single owner of every format-specific read or rewrite** of a call's bytes. Nothing else in the gateway may inspect a vendor body by guessing its JSON shape — a Middleware that needs a fact from the body asks the inbound format's adapter for it. The adapter exposes **two distinct classes of operation**, and conflating them is the recurring mistake this contract exists to prevent:
+
+| Class | Operations (pseudo-signatures) | Cost | When it runs |
+| --- | --- | --- | --- |
+| **Reads** (cheap, partial, lossless) | `extract_model(request_bytes) -> Model?` · `extract_usage(response_bytes) -> Usage?` · `extract_session_id(bytes) -> SessionId?` · `locate_tool_calls(response_bytes) -> [ToolCall]` · `response_frames(stream) -> [Frame]` | Reads **one fact**; never materializes a `UnifiedCall`; bounded, not proportional to a full parse | Any Stage that needs the fact (model at ingress/resolve; usage/tool-calls at response-stream) — **on every call**, including pure passthrough |
+| **Translation** (heavy, total) | `parse_request(bytes) -> UnifiedCall` · `serialize_request(call) -> bytes` · `parse_response(bytes) -> UnifiedResponse` · `serialize_response(resp) -> bytes` | Materializes the whole canonical call/response | **Only** at the `translate` Stage, **only** when inbound ≠ outbound Wire Format |
+
+**Reads are not translation.** "Byte-blind passthrough" means *no translation runs* — it does **not** mean the gateway can't read. A read (`extract_model`) is allowed on a passthrough call; a `parse_request` is not. A Middleware on the hot path uses reads, never translation.
+
+**Altitude — which format, when.** A call has up to two Wire Formats, resolved at different Stages and never assumed equal:
+
+| Direction | Determined by | Resolved at | Used for |
+| --- | --- | --- | --- |
+| **Inbound** | the `(ingress route, Provider)` the call arrived on | Stage 0 / ingress | reads on the **request** (e.g. `extract_model`), and the inbound side of any translation |
+| **Outbound** | the picked **Model Deployment** (its Wire Format) | Stage 6 / routing | reads on the **response**, and the outbound side of translation |
+
+So a request's model is read via the **inbound** format *before* routing exists. A Middleware must never reach for "the provider's wire format" as if a Provider had one — a Provider speaks several ([Provider](#provider)); the binding is per **Deployment** (outbound) or per **ingress route** (inbound), never per Provider.
+
+**One format = one request shape.** Each distinct request/response shape is its **own** Wire Format, even within one Provider: OpenAI Chat Completions, OpenAI Responses, and OpenAI **Embeddings** are three Wire Formats, not one (see the [Deployment examples](#model-deployment)). A read is defined per-format — `extract_model` on an Embeddings body is the Embeddings adapter's job, not the Chat adapter's, even though both happen to carry `model` at the top level today.
+
+**Pass-Through** is the explicit "no modeled format" adapter: **every read returns `?` (unknown)**, and translation is unavailable. A Pass-Through call relays bytes verbatim and can still be governed by Identity/Workspace/Target-keyed Middlewares (which read no body), but never by body-reading ones.
+
+**Invariants.**
+- A read **never mutates** the bytes and **never fails the call** — `?` (unknown) is a normal result, not an error.
+- A read **never requires a full parse** — if implementing one forces materializing the whole `UnifiedCall`, the operation is mis-placed (it's translation wearing a read's signature).
+- The inbound and outbound formats are **independent**; code that assumes they're equal is a bug the moment cross-format routing is configured.
 
 ## Translation
 
@@ -140,6 +169,10 @@ In Direct traffic these two coincide visually (the route where the customer hits
 
 Route-shaped configuration (URL patterns, header forwarding rules, body-size limits, allow/deny lists) is implementation of the HTTP ingress. The [Behavior](behavior.md) domain will pick up routing-as-verb (selecting Deployments at dispatch time) once the data side is stable.
 
+**Ingress implementation note — subtree ownership (passthrough).** In the HTTP deployment, a configured Provider OWNS a whole subtree: `/v1/proxy/<provider>/**`. The gateway forwards *every* path under it (stripping the `/v1/proxy/<provider>` prefix to recover the provider-native path) and never validates the sub-path — an unknown route is the *provider's* 404, not the gateway's (the only 404 the gateway itself makes is an unknown *provider*). Separately, a Provider *models* a few of those routes — the ones whose Wire Format it knows, so it can `extract_model`/`extract_usage` there; "modeled" is a read-capability map, **not** an allow-list of what's served. This is a transport-layer implementation choice (consistent with "Ingress is not a concept"), not a new domain noun.
+
+**Ingress implementation note — two roots: data plane vs control plane.** Provider subtrees are the *data plane* — proxied LLM traffic the gateway forwards. A Plugin's **management surface** is the *control plane*, rooted at the mirror convention `/api/v1/plugins/<plugin>/**`. A Plugin OWNS its management subtree exactly as a Provider owns its proxy subtree; the server mounts it and answers it **locally** — the gateway *authors* the response (mint a key, list recordings), nothing is forwarded. The two roots never overlap, so routing stays unambiguous: anything under `/api/v1/plugins/**` is control plane; everything else falls to the proxy chain. The leading `/api` root is itself a signal — *the gateway's own surface* — distinct from `/v1/proxy/...`, *traffic it forwards*. Like provider subtree ownership, this is a transport-layer implementation choice, not a new domain noun. (See [Behavior → Plugin + Capability](behavior.md#plugin--capability) for the plugin-contribution model.)
+
 ## User stories the Targets domain has to support
 
 1. **"Send my Claude traffic to Bedrock instead of Anthropic for the EU compliance."** Routing Policy redirects calls with Workspace `region=eu` from `claude-opus-4-7@anthropic` to `claude-opus-4-7@bedrock-converse` in an EU region.
@@ -189,6 +222,8 @@ If Bedrock had also been down, the chain would have moved to Vertex — another 
 **What this exercises.** Per-Deployment health as a first-class attribute (rate limits, circuit-breaker state, latency observation — all attaching to Deployment, not Provider or Model). The Model is the same throughout the fallback; what changes is Provider + Wire Format, *which is exactly the independent-variance the four-concept model commits to.* The customer's Identity, Workspace, and Policy decisions don't change as the fallback fires — only the Deployment selection.
 
 **What would break this.** If Deployment weren't a named concept and the routing instead carried `(Model, Provider, Wire Format)` ad-hoc tuples, per-target health, breaker state, and SLA tracking would have nowhere to attach. With a named Deployment, the fallback chain is just an ordered list of Deployment identifiers; every Deployment has its own observability and policy attachment.
+
+**Two halves, kept apart — selection vs dispatch.** This scenario is the *selection* half: a routing Choice Policy *proactively* preferring the first healthy Deployment from the chain. The *reactive* half — when an attempt actually fails at dispatch (a 5xx, a deadline, a fidelity reject the target can't express) — belongs to [Dispatch](dispatch.md), which **re-runs the whole governed pipeline** for the next target (its own credential, translation, timeout, accounting), not a side request to another URL. Fallback is therefore *not* merely "pick the next healthy Deployment"; the selected order is dispatched as governed re-dispatch, and each attempt is billed and audited as a distinct governed call. The spike implements the reactive half (`spike/tour/10-fallback.md`); proactive health-based selection is the routing Policy described here.
 
 ### Scenario 3 — Cross-Model translation with honest fidelity accounting
 

@@ -31,11 +31,24 @@ pub enum AccountType {
     Agent,
 }
 
+impl AccountType {
+    /// The stable wire/policy string (matches the `snake_case` serde form). One
+    /// definition so the CEL value and the config form can't drift apart.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AccountType::User => "user",
+            AccountType::ServiceAccount => "service_account",
+            AccountType::Agent => "agent",
+        }
+    }
+}
+
 /// A capability scope — what the holder is allowed to do.
 ///
 /// Per `competition/identity-authz.md` → RFC 8693 attenuation: authority shrinks
 /// monotonically along the chain. Each Actor's scope must be a *subset* of its
-/// Principal's scope. Enforced as a type-level invariant by `Identity::add_actor`.
+/// Principal's scope. Enforced at runtime by [`DelegationChain::add_actor`], which
+/// returns `Err` on any attempt to amplify (see its unit tests).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scope {
     /// Permission set. `["*"]` is the universal scope (humans / blueprints typically).
@@ -186,6 +199,41 @@ pub struct Identity {
     /// rate-limit. The plugins being bypassed never see roles (FINDING F23).
     #[serde(default)]
     pub roles: std::collections::BTreeSet<String>,
+    /// The **open attribute bag** (auth.md → Identity "Attributes"): typed metadata
+    /// that isn't membership — `tier`, `team`, `locale`, contractor flag, anything
+    /// relevant to policy. Like `roles`, it's produced by the configured auth plugin
+    /// and read by policy (`authorize` CEL keys on `identity.attributes[...]`).
+    #[serde(default)]
+    pub attributes: std::collections::BTreeMap<String, String>,
+}
+
+/// The **resolved, cacheable per-call auth context** — the combination of a
+/// principal Identity and its resolved memberships/roles/attributes. This is what
+/// an authenticator resolves a credential *to*, what the Auth service **caches**
+/// (keyed by user, so a directory change invalidates exactly one entry), and the
+/// unit the gateway carries for a call.
+///
+/// Today `Identity` already aggregates WHO (id/tenant) + WHAT (memberships/roles/
+/// attributes), so an `ExecutionContext` holds one `Identity`. It is the **named
+/// seam** the model grows into: the [delegation chain](#) (principal + actors) and
+/// expanded Workspace-node data will live here, so callers depend on
+/// `ExecutionContext`, not a bare `Identity`. Keeping the type now means that
+/// growth doesn't ripple through every signature.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionContext {
+    pub identity: Identity,
+}
+
+impl ExecutionContext {
+    pub fn of(identity: Identity) -> Self {
+        Self { identity }
+    }
+
+    /// The authority-anchoring principal (today the sole Identity; later the
+    /// delegation chain's Principal per commitment #4).
+    pub fn identity(&self) -> &Identity {
+        &self.identity
+    }
 }
 
 /// A Tenant — the structural root. Hard outer boundary.

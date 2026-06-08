@@ -19,7 +19,7 @@ pub type Tags = BTreeMap<TagKey, TagValue>;
 /// Token usage — the canonical enrichment extracted from a response.
 ///
 /// Wire-format-specific extraction (each Provider reports usage differently)
-/// is the `extract-usage` Middleware's job; it normalizes into this one type.
+/// is the `usage` Middleware's job; it normalizes into this one type.
 /// Downstream Middlewares (`pricing`, `attribution`, `audit`) consume `Usage`
 /// without knowing which vendor produced it — that's the enrichment contract.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

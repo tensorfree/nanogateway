@@ -24,17 +24,30 @@ use crate::domain::targets::Upstream;
 
 // Body lives in `domain` (the request's wire-bytes); still read as `forward::Body`.
 pub use crate::domain::request::Body;
+// Headers are the same typed map on the way in and the way out — a faithful relay
+// returns the upstream's response headers (content-type, request-id, …) verbatim.
+pub use crate::domain::request::Headers;
 
 /// A response body delivered as a sequence of byte chunks — one for a unary
 /// response, many for an SSE stream. The gateway never buffers the whole body
 /// unless a consumer asks (via [`BodyStream::collect`]).
 pub struct BodyStream {
-    inner: Pin<Box<dyn Stream<Item = Vec<u8>> + Send>>,
+    // Chunks carry a `Result`: a mid-stream upstream failure is a real `Err`, propagated
+    // to the client (the connection breaks) — NOT swallowed into a clean EOF that would
+    // serve a truncated body as a 200, the worst failure mode for an LLM relay.
+    inner: Pin<Box<dyn Stream<Item = std::io::Result<Vec<u8>>> + Send>>,
 }
 
 impl BodyStream {
-    /// Wrap any chunk stream.
+    /// Wrap an **infallible** chunk stream (a replay, a mock, a canned body) — each chunk
+    /// is `Ok`. The producer can't fail, so there's nothing to propagate.
     pub fn from_stream(s: impl Stream<Item = Vec<u8>> + Send + 'static) -> Self {
+        Self { inner: Box::pin(s.map(Ok)) }
+    }
+
+    /// Wrap a **fallible** chunk stream (the real upstream relay, the post-effect tee) —
+    /// a mid-stream `Err` flows to the client instead of a silent truncation.
+    pub fn from_try_stream(s: impl Stream<Item = std::io::Result<Vec<u8>>> + Send + 'static) -> Self {
         Self { inner: Box::pin(s) }
     }
 
@@ -55,45 +68,57 @@ impl BodyStream {
     }
 
     /// Drain the stream into bytes — what a *consumer* does when it needs the
-    /// whole body (a test assertion). Production streaming never calls this.
+    /// whole body (a test assertion). Production streaming never calls this. Stops at the
+    /// first error, returning the bytes that arrived (a consumer that cares inspects the
+    /// stream directly).
     pub async fn collect(mut self) -> Vec<u8> {
         let mut out = Vec::new();
         while let Some(chunk) = self.inner.next().await {
-            out.extend_from_slice(&chunk);
+            match chunk {
+                Ok(b) => out.extend_from_slice(&b),
+                Err(_) => break,
+            }
         }
         out
     }
 
     /// Drain the stream **preserving chunk boundaries** — what the recorder does to
     /// capture a response faithfully, so replay re-streams the same events (not one
-    /// flattened blob). The dual of [`from_chunks`].
+    /// flattened blob). The dual of [`from_chunks`]. Stops at the first error.
     pub async fn collect_chunks(mut self) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         while let Some(chunk) = self.inner.next().await {
-            out.push(chunk);
+            match chunk {
+                Ok(b) => out.push(b),
+                Err(_) => break,
+            }
         }
         out
     }
 }
 
 impl Stream for BodyStream {
-    type Item = Vec<u8>;
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Vec<u8>>> {
+    type Item = std::io::Result<Vec<u8>>;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.inner.as_mut().poll_next(cx)
     }
 }
 
-/// What the gateway returns to the client: a status + a streaming body. Not
-/// `Clone` (a live stream isn't) — collect it if you need the bytes twice.
+/// What the gateway returns to the client: a status, the upstream's response
+/// **headers** (relayed verbatim — content-type, request-id, rate-limit, …), and
+/// a streaming body. Not `Clone` (a live stream isn't) — collect it if you need
+/// the bytes twice.
 pub struct Response {
     pub status: StatusCode,
+    pub headers: Headers,
     pub body: BodyStream,
 }
 
 impl Response {
-    /// A unary response from status + bytes (the common non-streaming case).
+    /// A unary response from status + bytes, no headers (gateway-originated
+    /// errors/rejections — there's no upstream whose headers to relay).
     pub fn unary(status: StatusCode, body: Vec<u8>) -> Self {
-        Self { status, body: BodyStream::once(body) }
+        Self { status, headers: Headers::default(), body: BodyStream::once(body) }
     }
 }
 
@@ -109,6 +134,7 @@ pub trait Forwarder: Send + Sync {
 /// it can hand out a fresh stream each call.)
 pub struct RecordingForwarder {
     status: StatusCode,
+    headers: Headers,
     chunks: Vec<Vec<u8>>,
     dialed: Mutex<Vec<Upstream>>,
 }
@@ -118,19 +144,17 @@ impl RecordingForwarder {
     pub fn returning(status: StatusCode, body: impl AsRef<str>) -> Self {
         Self {
             status,
+            headers: Headers::default(),
             chunks: vec![body.as_ref().as_bytes().to_vec()],
             dialed: Mutex::new(Vec::new()),
         }
     }
 
-    /// A fake upstream that returns a multi-chunk (SSE-shaped) stream — one chunk
-    /// per element — to exercise streaming relay + faithful record/replay.
-    pub fn returning_stream(status: StatusCode, chunks: &[&str]) -> Self {
-        Self {
-            status,
-            chunks: chunks.iter().map(|c| c.as_bytes().to_vec()).collect(),
-            dialed: Mutex::new(Vec::new()),
-        }
+    /// Give the canned response a header (e.g. `content-type: text/event-stream`)
+    /// so a test can assert the relay returns it. Chainable.
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers = self.headers.iter().chain(std::iter::once((name, value))).collect();
+        self
     }
 
     /// Everything the gateway asked to relay (in order). Empty means the request
@@ -144,7 +168,11 @@ impl RecordingForwarder {
 impl Forwarder for RecordingForwarder {
     async fn forward(&self, _req: &Request, upstream: &Upstream) -> Response {
         self.dialed.lock().unwrap().push(upstream.clone());
-        Response { status: self.status, body: BodyStream::from_chunks(self.chunks.clone()) }
+        Response {
+            status: self.status,
+            headers: self.headers.clone(),
+            body: BodyStream::from_chunks(self.chunks.clone()),
+        }
     }
 }
 
@@ -156,7 +184,18 @@ pub struct HttpForwarder {
 
 impl Default for HttpForwarder {
     fn default() -> Self {
-        Self { client: reqwest::Client::new() }
+        // A connect timeout so a black-holed upstream can't hang the relay forever. NOTE:
+        // no overall request timeout — LLM streams are long-lived, so a blanket timeout
+        // would kill legitimate completions; the right control is an idle/first-byte
+        // timeout, not a total one.
+        // TODO(prod-client): connection pool sizing, retries/backoff, idle-stream timeout,
+        // and per-provider TLS/proxy config all belong here — they ride behind the
+        // `Forwarder` seam (this struct), so adding them touches nothing else.
+        let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .unwrap_or_default();
+        Self { client }
     }
 }
 
@@ -181,7 +220,16 @@ fn reqwest_method(m: Method) -> reqwest::Method {
 #[async_trait]
 impl Forwarder for HttpForwarder {
     async fn forward(&self, req: &Request, upstream: &Upstream) -> Response {
-        let url = format!("https://{}{}", upstream.host.as_str(), upstream.path.as_str());
+        // The origin is `https://<host>` by default; a re-host (`base_url`) may
+        // carry its OWN scheme (`http://vllm.internal`, or a localhost test mock),
+        // in which case we honor it verbatim instead of forcing https.
+        let host = upstream.host.as_str();
+        let origin = if host.contains("://") { host.to_string() } else { format!("https://{host}") };
+        // Relay the resolved path AND the caller's query string verbatim.
+        let url = match &req.query {
+            Some(q) => format!("{origin}{}?{}", upstream.path.as_str(), q),
+            None => format!("{origin}{}", upstream.path.as_str()),
+        };
 
         let mut builder = self.client.request(reqwest_method(req.method), &url);
         for (name, value) in req.headers.iter() {
@@ -197,8 +245,25 @@ impl Forwarder for HttpForwarder {
         };
 
         let status = StatusCode(resp.status().as_u16());
-        // Stream chunks straight through as they arrive — no buffering.
-        let body = resp.bytes_stream().map(|chunk| chunk.map(|b| b.to_vec()).unwrap_or_default());
-        Response { status, body: BodyStream::from_stream(body) }
+        // Capture the upstream's response headers BEFORE `bytes_stream` consumes
+        // the response — relay them verbatim (UTF-8 values; the rare non-text
+        // header is skipped, same as ingress). content-type rides along, so SSE
+        // stays SSE to the client.
+        let headers: Headers = resp
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str(), v)))
+            .collect();
+        // Stream chunks straight through as they arrive — no buffering. A mid-stream
+        // transport error becomes a real `Err` chunk: it propagates to the client and
+        // breaks the body, rather than ending in a clean EOF that would serve a
+        // truncated-but-200 response (the worst failure mode for an LLM relay). The
+        // status line is already on the wire by then, so the signal IS the broken stream.
+        let body = resp.bytes_stream().map(|chunk| {
+            chunk
+                .map(|b| b.to_vec())
+                .map_err(|e| std::io::Error::other(format!("upstream stream error mid-body: {e}")))
+        });
+        Response { status, headers, body: BodyStream::from_try_stream(body) }
     }
 }

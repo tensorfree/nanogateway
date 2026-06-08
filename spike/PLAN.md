@@ -1,5 +1,10 @@
 # Spike plan — v3 architecture in minimum code
 
+> Historical planning artifact. This was the pre-implementation sketch and uses older
+> names such as `Layer`, `pipeline/`, and `simulator/`. The current architecture guide is
+> `README.md`, `CORE.md`, `ADDING.md`, `GLOSSARY.md`, and the tour. Keep this file as
+> rationale, not as current API.
+
 This is the planning artifact for the spike. Three review passes before any code gets written.
 
 ## Goal
@@ -113,7 +118,7 @@ spike/
 │   │
 │   ├── pipeline/                    — Behavior runtime
 │   │   ├── mod.rs
-│   │   ├── stage.rs                 — Stage enum, ordering
+│   │   ├── stage.rs                 — Stage (open integer axis), ordering
 │   │   ├── context.rs               — ActionContext (the per-call carrier)
 │   │   ├── action.rs                — Action, ContextUpdate, ReactiveAction, ImperativeAction, DelegationSource
 │   │   ├── policy.rs                — Policy types (AllowDeny, Choice, Annotation), Verdict, AuthorizationDecision

@@ -1,241 +1,278 @@
-# Chapter 2 — Auth
+# Chapter 2 — Identity
 
-← [Back to tour](README.md) · Prev: [Passthrough](01-passthrough.md)
+[← Tour home](README.md) · Prev: [Passthrough](01-passthrough.md) · Next: [Delegation](03-delegation.md) · **Tests:** [`tests/chapter_2.rs`](../tests/chapter_2.rs)
 
-> Chapter 1 forwarded the caller's own key, blindly. Fine for one developer,
-> unacceptable for anyone else. Chapter 2 makes the gateway **know who is
-> calling** — and lets you *declare who may call, in config, and prove it before
-> you ship.*
+> Chapter 1 forwarded the caller's own key, blindly. Chapter 2 makes the gateway **know who is
+> calling** and **whether they may** — and gets right, first, the thing most "auth" gets wrong:
+> **authentication is not authorization.**
 
-## Declare who may call — one rule
+## Intro
 
-You decide who gets in by writing a rule. A rule is a **CEL** expression that
-reads the inbound request and returns an **Identity** — or `null` to turn the
-caller away:
+**What we look at.** Turning a credential into a *who* (**authentication**), then deciding what that
+who may do (**authorization**) — with *many* ways to log in (an API key, an IdP token, …) but **one**
+policy engine over all of them.
 
-```toml
-# scenarios/chapter-2/single.toml — no `enable`: the [plugins.auth] block turns
-# auth on (resolve + relay are the automatic floor).
-[providers.anthropic]
+**Concepts introduced:**
+- **Plugin vs Service** — the spike's split for every stateful capability (recurs in credentials,
+  usage, budgets). One **`AuthService`**, many thin authenticator **plugins**.
+- **Execution Context / Identity** — the resolved *who + what* a call carries.
+- **CEL authorization** — one rule language over `(identity, target, request)`, run identically
+  across the data plane *and* the gateway's own management routes.
+- **The keystone capability** — `authorize` can't exist without an authenticator (build fails).
 
-[plugins.auth]
-mode = "any"
-
-[[plugins.auth.rules]]
-name = "api-key"
-cel = '''
-"x-api-key" in request.headers && request.headers["x-api-key"] == "sk-alice"
-  ? {"id": "alice", "tenant": "acme", "roles": ["user"]}
-  : null
-'''
-```
-
-A request carrying `x-api-key: sk-alice` is now **`alice`** — id, tenant, roles,
-all set by your rule, and readable by every plugin downstream. A request without
-it gets **401** before anything is forwarded. That's the whole contract:
-
-> **Auth is a function `request → Identity`, and you write it — in CEL.**
-
-*(Reading a key out of a header is a **toy**, not production auth. Its real job is
-to introduce CEL, the language the gateway evaluates the chain in. Every later
-policy — routing, limits, budgets — is the same shape: a CEL rule over typed
-context.)*
-
-## One rule, then two — `any` and `all`
-
-Real gateways accept more than one credential. Add a rule and pick how they
-combine with `mode`:
-
-- **`any`** (OR) — present *any* accepted credential. The first rule that
-  authenticates wins; the rest don't run.
-- **`all`** (AND) — *every* rule must authenticate (an API key **and**, say, a
-  tenant header); their roles are unioned onto one Identity. A declining rule
-  rejects the call.
-
-```toml
-# scenarios/chapter-2/all.toml — two factors, both required
-[plugins.auth]
-mode = "all"
-
-[[plugins.auth.rules]]
-name = "api-key"
-cel = '''"x-api-key" in request.headers && request.headers["x-api-key"] == "sk-alice"
-  ? {"id": "alice", "tenant": "acme", "roles": ["user"]} : null'''
-
-[[plugins.auth.rules]]
-name = "tenant"
-cel = '''"x-tenant" in request.headers
-  ? {"id": "alice", "tenant": request.headers["x-tenant"], "roles": ["tenant-verified"]} : null'''
-```
-
-This isn't just a flag — it **changes the chain the gateway runs**. That's the
-heart of the chapter; Part 2 shows it.
-
-## Attach it globally — or to one provider
-
-Auth attaches wherever you put its config, and *where the table sits* sets its
-**reach**:
-
-```toml
-# Global — applies to every provider:
-[plugins.auth]
-
-# Scoped — applies to anthropic's routes ONLY (openai stays open):
-[providers.anthropic.plugins.auth]
-```
-
-Those are the **same plugin, the same config shape** — the second is just nested
-under a provider. Under the scoped form, a credential-less call to `…/anthropic/…`
-is rejected while `…/openai/…` forwards untouched: openai's chain never had an
-auth step at all.
-
-The mount carries a **generic `plugins` map** — it names no plugin. So the day you
-attach a *rate limiter* to one provider it's the identical move (`[providers.x
-.plugins.rate-limit]`), and **Models and Deployments will take the same
-`.plugins.<name>` sub-table** in later chapters. One attach mechanism, everywhere.
-
-## ⭐ Prove it before you ship
-
-[Chapter 1's differentiator](01-passthrough.md#-the-differentiator--validate-your-gateway-before-you-ship)
-holds — now for auth. An auth config is just more chain, so a scenario asserts it
-the same way: hand the gateway a request, check the **terminal Action** *and* the
-**resolved chain**. These are real files, run by the **same harness as Chapter 1**:
-
-```yaml
-# scenarios/chapter-2/any.yaml  (run against any.toml)
-- name: admin token matches → a DIFFERENT chain
-  request:
-    method: POST
-    path: /v1/proxy/anthropic/v1/messages
-    headers: { x-admin-token: root }
-  expect:
-    forward: { host: api.anthropic.com, path: /v1/messages }
-    chain: ["resolve", "auth:admin", "relay"]   # api-key declined silently; admin authenticated
-```
-
-`tests/chapter_2.rs` builds the gateway from each `.toml` and runs its `.yaml` in
-both lenses — **Internal** (the decision + the chain, no server) and **External**
-(`serve` through a recording forwarder; the 401 dials nothing, the forward dials
-once). So you can prove, before shipping: *the right credential forwards, the
-wrong one 401s, two-factor really needs two factors, openai really stays open.*
-**No other gateway lets you test an auth-policy change as the real code path.**
-
-## What you can build right now
-
-- ✅ Authenticate callers by any rule you can express over the request — header,
-  path, method — and reject everyone else with a clean 401.
-- ✅ Accept multiple credentials (`any`) or require multiple factors (`all`).
-- ✅ Stamp every authenticated call with an **Identity** (id, tenant, roles) the
-  rest of the chain reads.
-- ✅ Require auth everywhere, or only in front of specific providers — the same
-  knob you'll later point at a Model or Deployment.
-- ✅ Gate every auth change behind the scenario suite — before production.
+**Why it matters (architecture + product).** Conflating authn and authz is the classic mistake —
+keep them apart and you can add a new *way to log in* (your IdP) without touching a single
+authorization rule. **Product:** enterprises authenticate agents via their IdP, so there's **no
+API-key to mint, hand out, or track** — exactly the direction the ecosystem is moving (Anthropic and
+others issue short-lived OAuth/JWT tokens to agents). Architecturally, this is the first chapter
+where the **chain depends on identity** and where a **Service** stands behind the plugins.
 
 ---
 
-## Part 2 — Under the hood: how auth changes the chain
+## Part 1 — what it does
 
-*Part 1 was the **what**. This is the **how**, mapped back to the
-[design docs](../../design/abstractions-v3/README.md).*
+### Start from the scenarios (this is the product)
 
-### Auth is a Stage; each rule is a Middleware
-
-[Chapter 1's mechanism](01-passthrough.md#the-one-mechanism-a-chain-of-middlewares)
-was one invariant: the gateway is a **Pipeline of Middlewares** at named
-**Stages**. Auth is nothing new — Middlewares at the **`AuthResolve`** Stage
-(which runs before `Dispatch`, where `relay` lives). One CEL rule becomes one
-Middleware `auth:<rule>`; it evaluates its expression against `ctx.request` and
-emits an **Identity** into the context (the [Information Source](../../design/abstractions-v3/behavior.md#information-source)
-everything downstream reads), or declines. A trailing `auth-gate` rejects 401 when
-nothing authenticated.
-
-```
-POST /v1/proxy/anthropic/v1/messages   (x-api-key: sk-alice)
-  │
-  ▼  Stage::AuthResolve   auth:api-key   CEL(request) → {id: alice, …}  → Identity set
-  │                       auth-gate      Identity present → pass
-  ▼  Stage::Dispatch      relay          Forward { api.anthropic.com }   ← terminal
-  ▼  serve                executes the Forward
+```yaml
+# ① Authenticate — a key resolves WHO; the call still forwards (authn ENRICHES, never blocks)
+request: { method: POST, path: /v1/proxy/anthropic/v1/messages, headers: { tensorzero-api-key: sk-alice } }
+expect:
+  actions:
+    - resolve: { provider: anthropic }
+    - enrich:  { id: alice, tenant: acme, roles: [engineer] }   # ← the proof WHO was resolved
+    - forward: { host: api.anthropic.com, path: /v1/messages }
 ```
 
-### The dynamic chain — the point of the chapter
+**② Authorize** — a restricted model (rule: `provider=anthropic model=claude-opus-4-8 cel='identity.id
+== "alice"'`). bob **authenticates fine** but the rule denies him — `enrich` fires, *then* `reject`.
+authn ≠ authz in one trace:
 
-Each rule is its own Middleware, and the recorded **chain** is "the Middlewares
-that fired, in order." So the chain is *data that depends on the request and the
-mode* — [per-call composition](../../design/abstractions-v3/behavior.md#pipeline-composition-is-per-call-resolved-not-universal),
-not a fixed list every call walks:
+```yaml
+request: { method: POST, path: /v1/proxy/anthropic/v1/messages,
+           headers: { tensorzero-api-key: sk-bob }, body: '{"model":"claude-opus-4-8"}' }
+expect:
+  reject: 403
+  actions:
+    - enrich: { id: bob }    # bob WAS authenticated…
+    - reject: 403            # …and authorization denied. (alice → forward; no key → 401.)
+```
 
-Every chain begins with the ingress `resolve` (omitted below to keep the focus on
-auth) and, on success, ends with `relay`:
+**③ A second authenticator (IdP)** — the *same* authorize rule judges a token identity unchanged;
+authorization is written **once**, only *how* the identity arrived differs.
 
-| Config | Request | Resolved chain (after `resolve`) |
+```yaml
+request: { headers: { authorization: "Bearer <jwt with sub=alice>" }, body: '{"model":"claude-opus-4-8"}' }
+expect:  { actions: [ { enrich: { id: alice } }, { forward: { host: api.anthropic.com, path: /v1/messages } } ] }
+```
+
+**④ Richer CEL** — the *whole call* (`identity` + `target` + `request`), not just the caller:
+
+```toml
+[[authz.rules]]  # cel = '"prod" in identity.memberships'                                    — workspace membership
+[[authz.rules]]  # cel = 'identity.attributes["contractor"] != "true" || target.model.startsWith("claude-haiku")'
+[[authz.rules]]  # cel = '!request.path.contains("/batches") || "admin" in identity.roles'   — path + role
+```
+
+**⑤ The gateway's own management routes**, guarded by the *same* engine + CEL (one mechanism, two
+planes — rule `'"admin" in identity.roles'`):
+
+```
+POST /api/v1/plugins/apikey/keys   (tensorzero-api-key: sk-admin)  →  200 {"key":"sk-…"}
+                                   (sk-engineer)                   →  403   # same engine, different rule
+```
+
+```yaml
+# ⑥ A cassette HIT is STILL gated by auth — replay is not a bypass
+request: { headers: { tensorzero-api-key: sk-alice, tensorzero-vcr: capital-of-japan } }
+expect:  { body: Tokyo }      # alice authorized → the recorded answer; an unauthorized caller is rejected, no replay
+```
+
+Every one is a real test in [`tests/chapter_2.rs`](../tests/chapter_2.rs) — 37 of them, the same
+*validate-before-ship* discipline from Chapter 1, now for **identity**: you define a user population
+and prove your auth policy behaves *before production*.
+
+> **⭐ Feature — IdP auth, no keys to track.** Authenticate agents with your existing IdP's
+> short-lived tokens; the gateway maps claims → Identity. No API-key minting/rotation/leakage. And
+> the *same* authorization rules apply whether the caller used a key or a token.
+
+### The concept that runs through it all: Plugin vs Service
+
+This is the spike's split for **every stateful capability** (credentials, usage, budgets all follow
+it). The two have different jobs:
+
+```mermaid
+flowchart TD
+  req[request: a key, or a Bearer token] --> ak["apikey<br/><i>plugin (thin)</i>"]
+  req --> idp["idp<br/><i>plugin (thin)</i>"]
+  ak -- "resolve(AuthKey)" --> svc
+  idp -- "resolve + JIT-provision" --> svc
+  subgraph svc ["AuthService — owns domain logic + state, behind ports"]
+    store[("IdentityStore<br/>the directory")]
+    cache[("context cache")]
+  end
+  ak --> ec["Execution Context<br/>(one shape, however you logged in)"]
+  idp --> ec
+  ec --> authz["authorize — ONE engine (CEL)<br/>data plane AND management plane"]
+```
+
+- A **Service** stands on its own: it owns the domain logic, the **state**, and its **ports** (the
+  `AuthService` holds the directory + a cache behind traits). It exposes an **internal API** (a Rust
+  trait) that plugins call, and — for control-plane operations — the gateway exposes that API as
+  **management routes** *using the exact same tooling as any route* (so authz guards them like
+  anything else; §⑤).
+- A **Plugin** is the thin middleware that **depends on a Service** (typed DI:
+  `deps.services.require::<AuthService>()`), turns its result into chain Actions, and may **contribute
+  its own gateway API** (the apikey plugin adds `POST/DELETE /keys`).
+
+**Two plugins, one Service.** `apikey` and `idp` are different *adapters* over the **one**
+`AuthService` — and each produces the **same** Execution Context shape, which is exactly why
+authorization is written once. Adding an authentication method is **a new plugin, not a new
+service**, and the authz engine + directory + every rule stay untouched.
+
+> They differ only in how they relate to the directory: `apikey` is **stored** — it looks the
+> subject up (the user must exist). `idp` is **external-assertion** — it can JIT-create a user on
+> first login and seed roles from claims, after which the directory is authoritative (WHO from the
+> token, WHAT from the directory).
+
+### Service-first — and "static config" is a real backend
+
+The directory is a **Service**, accessed through an `IdentityStore` **port**. The spike's backend is
+**in-memory, seeded from `[users]`** — and that's not a toy: it's a *static-config backend* of a real
+service interface (a production deployment swaps in a Postgres store behind the same port). Seeding
+from config **is state ingestion** — you preload the population, then validate policy against it:
+
+```toml
+[users.alice]
+tenant       = "acme"
+roles        = ["engineer"]
+workspaces   = ["engineering/platform", "prod"]       # named, NESTED nodes (a child implies its parents)
+attributes   = { tier = "premium", team = "infra" }   # open metadata bag
+credentials  = { api-key = ["sk-alice"], oidc = [] }  # keyed by KIND — one user, many credentials
+
+[plugins.apikey]    # an authenticator adapter on the service
+[plugins.idp]       # a second one — same service, same Execution Context shape
+```
+
+> **⭐ State ingestion as a test/validation primitive.** Because the in-memory backend is seeded from
+> config, a scenario can stand up *any* population — "alice the premium contractor in `prod`" — and
+> assert the policy, with no DB and no live IdP. Every Service in later chapters ships the same:
+> an in-memory backend you can pre-seed (so multi-request and existing-state tests are cheap).
+
+### Authorization — one engine, the whole call, both planes
+
+`authorize` is **public-by-default** on the data plane (a target with no rule is open; a restricted
+one admits only identities whose **CEL** rule passes) and **deny-by-default** on the management plane
+(the mirror). The rule is CEL over `identity` (the resolved context — `id`, `tenant`, `roles`,
+`memberships`, `attributes[…]`), `target` (provider + model, model optional + `*` glob), and
+`request` (method + path). Compiled once at build — a bad expression fails the boot. Rules **compose
+with AND** (allowlists without a separate mode) and the gate **fails closed** (model-scoped policy +
+undeterminable model → reject, never silently public).
+
+The matrix (each a test):
+
+| Request to `claude-opus-4-8` | authenticator | `authorize` | Outcome |
+| --- | --- | --- | --- |
+| `tensorzero-api-key: sk-alice` | resolves **alice** | rule passes | **forward** |
+| `tensorzero-api-key: sk-bob` | resolves **bob** | rule fails | **403** |
+| `Authorization: Bearer <alice jwt>` | `idp` resolves **alice** | *same* rule passes | **forward** |
+| no credential | resolves nothing | restricted, no identity | **401** |
+| any/no credential, a *public* model | (n/a) | no rule matches | **forward** |
+
+> **The keystone.** `authorize` **requires** the `auth-context-resolved` capability `apikey`/`idp`
+> **provide**. Configure `authorize` with no authenticator and the gateway **refuses to build** — the
+> Chapter-1 "never run an invalid config" guarantee, now with a consumer. (`idp_empty_shared_secret_refuses_to_build`.)
+
+And the management plane is the *same engine*: minting a key authenticates the caller → Execution
+Context, then asks the shared `AuthzEngine` to authorize a `Management { resource: "api-key", action }`
+target. Same CEL grammar (`'"admin" in identity.roles'`, `'identity.id == "alice"'`), per-`(resource,
+action)` granularity ("engineers may create keys, only admins delete"). One mechanism, two planes —
+only the *target shape* differs.
+
+### The console adapts to the plugins, too
+
+A plugin that contributes an **API** should contribute its **UI** — else additivity stops at the
+backend. The console is a *projection of the active plugin set*: an IdP-only deployment shows no
+api-key panel; turn `apikey` on and a key-management panel appears. SOTA leads (not yet built):
+**module federation / micro-frontends** (each plugin ships a UI bundle the shell mounts), **schema-
+driven UI** (auto-render forms from each route's OpenAPI/JSON-Schema — the key panel falls out of
+`POST /keys`), or a **plugin manifest** declaring console contributions. (Tracked in
+[`CONTROL-PLANE-PLAN.md`](../CONTROL-PLANE-PLAN.md).)
+
+### What you can build right now
+
+✅ Authenticate with API keys **or** your IdP (JWT), same authz over both ·
+✅ define & validate a user population before production (state-seeded directory) ·
+✅ public-by-default data plane, deny-by-default management plane, one CEL engine ·
+✅ gate on the whole call — identity × target × request ·
+✅ a misconfigured auth gateway **won't start** ·
+✅ mint/revoke keys over guarded management routes.
+
+---
+
+## Part 2 — under the hood
+
+*The shape, not the detail — ports, the one engine, where each level is tested.*
+
+### Ports-and-adapters: the Service is testable without the gateway
+
+```mermaid
+flowchart LR
+  subgraph service ["AuthService (src/auth/)"]
+    resolve["resolve / provision / bind / revoke"]
+    resolve --> isp["IdentityStore (port)"]
+    resolve --> csp["ContextCache (port)"]
+  end
+  isp -.-> mem["InMemoryStore<br/>(seeded from [users])"]
+  isp -.-> pg["Postgres<br/>(production)"]
+  csp -.-> memc["in-memory"]
+  csp -.-> redis["Redis<br/>(production)"]
+```
+
+The service exposes **one** adapter-agnostic op the authenticators call — `resolve(AuthKey, …)` — and
+never names a credential type. An authenticator implements `AuthCredential` (produce an `AuthKey`)
+and that's all the service needs; adding one changes nothing in the service. Authorization is a
+single shared `AuthzEngine` both planes call as `decide(identity, target, request)`.
+
+### Where each level is tested
+
+| Level | What | Example |
 | --- | --- | --- |
-| 1 rule | good key | `[auth:api-key, relay]` |
-| 1 rule | no key | `[auth-gate]` → **401** |
-| 2 rules, `any` | key matches | `[auth:api-key, relay]` — 2nd rule dropped out |
-| 2 rules, `any` | only admin token | `[auth:admin, relay]` — *different* path |
-| 2 rules, `all` | both factors | `[auth:api-key, auth:tenant, relay]` |
-| 2 rules, `all` | one factor | `[auth:api-key, auth:tenant]` → **401** |
+| **Service** (in-process) | resolve, directory-override/JIT, cache hit/invalidate, bind/revoke | `src/auth/service.rs` unit tests |
+| **Adapter** (in-process) | mint → authenticate → revoke round-trip | `src/plugins/apikey.rs` |
+| **`decide`** | the Enrich + authorize Actions, the plan | `authorize_allows_…`, `authorize_denies_…`, `idp_*` |
+| **`execute` grid** | the served outcome across Drive×Upstream | `authorized_call_forwards_across_the_grid`, `denied_…`, `anonymous_…` |
+| **management (OverHttp)** | the mint/revoke routes + engine guard | `admin_mints_a_key`, `management_authz_is_action_scoped` |
+| **cassette** | an authenticated real call, frozen; a HIT still gated | `cassette_authenticated_real_call`, `cassette_hit_does_not_bypass_auth` |
+| **build-negative** | a misconfig refuses to start | `idp_empty_shared_secret_refuses_to_build` |
 
-Under `any`, once a rule authenticates the later rules see an Identity already set
-and step aside — the path shortens. Under `all`, every rule runs and a decline
-rejects. That divergence is the **dynamic evaluation of the chain**, and every row
-is a scenario in `scenarios/chapter-2/`.
-
-### Is `request → Identity` general enough?
-
-The *shape* is right; the word "request" is what to question. Auth is really
-**`inbound facts → Identity`**. In Chapter 2 (Direct HTTP) the inbound facts *are*
-the request — method, path, headers — so the CEL namespace is literally `request`,
-and that's honest. The generalization is the *input*, not the signature: under
-Indirect traffic the inbound carries its claims differently (a vendor event, an
-agent-API submission), but the function still maps *whatever arrived* to an
-Identity. We keep `request` as the Chapter-2 instance and don't over-build; the
-Identity it produces is already the full [two-chain auth model](../../design/abstractions-v3/auth.md)
-— the toy only fills the single-principal case.
-
-### Per-provider attach = a generic plugin map, scoped at build time
-
-Attaching a plugin to *one* provider rests on two pieces, both deliberately
-generic:
-
-1. **The config is an opaque per-mount `plugins` map** — `[providers.<name>.plugins
-   .<plugin>]`, the same shape as the top-level `[plugins.<plugin>]`. The mount
-   names no plugin, so attaching a new plugin per-provider never edits a shared
-   struct (the god-struct the [plugin architecture](../../design/abstractions-v3/whats-narrow.md)
-   exists to avoid).
-2. **[`Middleware::applies_to_route`](../../design/abstractions-v3/behavior.md#layer--capability)** —
-   the middleware-grained twin of `Layer::applies_to_route`. The Composer consults
-   it while assembling each route's chain, so a provider-scoped rule is simply
-   *absent* from other providers' chains.
-
-Why *build time* and not a runtime drop? Composition refinement (the mechanism that
-drops, say, rate-limit for a super-admin) runs **after** `AuthResolve` — too late
-to keep an auth Middleware from running. So route scoping is decided when the chain
-is built. The guard test confirms the addition names no plugin, so the **frozen
-core stays frozen**. This is the one attach point Models and Deployments reuse.
-
-### Where roles go next
-
-The Identity an auth rule produces carries **roles**, and roles are exactly what
-operator policy keys on to *reshape the chain* — a `[[refine]]` rule can drop a
-downstream plugin for a given role (a super-admin bypassing rate-limit). Chapter 2
-has no downstream gate to drop yet, so that thread picks up when one arrives — but
-the roles are already real, set by your CEL.
-
-### The map — where each piece is specified
+### The map
 
 | Piece | Spec | In the spike |
 | --- | --- | --- |
-| Identity (two chains, scope, roles) | [auth.md](../../design/abstractions-v3/auth.md) | `domain/auth.rs` |
-| AuthResolve Stage · per-call composition | [behavior.md](../../design/abstractions-v3/behavior.md) | `layers/auth.rs`, `core/runtime/` |
-| Per-provider attach (route-scoped middleware) | [behavior.md → Layer/Capability](../../design/abstractions-v3/behavior.md#layer--capability) | `core/runtime/{middleware,composer}.rs`, `providers/mod.rs` |
-| Every decision is replayable to its source | [behavior.md → Action](../../design/abstractions-v3/behavior.md#action) | `DelegationSource` on each auth Action |
+| Authn / authz split · Execution Context | [auth.md](../../design/abstractions-v3/auth.md) | `src/auth/`, `src/plugins/{apikey,idp,authorize}.rs` |
+| AuthService (store + cache ports) | [auth.md](../../design/abstractions-v3/auth.md#execution-context--what-a-call-resolves-to) | `src/auth/service.rs` |
+| CEL over identity × target × request | [behavior.md](../../design/abstractions-v3/behavior.md) | `src/auth/authz.rs` |
+| Keystone capability edge | [behavior.md](../../design/abstractions-v3/behavior.md#plugin--capability) | `core.auth-context-resolved` |
+| Management plane (same engine) | [targets.md](../../design/abstractions-v3/targets.md#ingress-not-a-concept) | `src/plugins/apikey.rs` routes |
 
-## What's missing — and what's next
+## From spike to production
 
-The caller is now authenticated, but the gateway still forwards the **caller's own
-upstream key**. The next step is to stop that for good: have the gateway **hold the
-upstream credential** itself, so the caller authenticates to *us* and never sees the
-provider's key. That's **credentials** — where the Identity you just built starts
-doing real work.
+| Stubbed here | Production build | Behind the seam |
+| --- | --- | --- |
+| in-memory directory (seeded from `[users]`) | **Postgres** `IdentityStore` (SCIM sync, the real user/team source) | the `IdentityStore` port — `resolve` doesn't change |
+| in-memory context cache | **Redis** (multi-replica, with the service's precise invalidation) | the `ContextCache` port |
+| HS256 shared-secret IdP backend | **JWKS / RS256**, `exp`/`aud`/`iss` validation, multiple issuers | the IdP backend trait (`shared-secret` is one kind) |
+| no console | the **plugin-aware UI** (micro-frontend / schema-driven) | the plugin's API + a manifest |
+
+**The architecture consequence.** Each is a backend behind a trait the gateway already depends on — a
+directory team builds the Postgres store, a platform team the Redis cache, a security team the
+JWKS backend, **in parallel**, none touching `authorize` or each other. The whole authorization
+surface — the engine, the CEL, every rule, both planes — is **written once and never revisited** as
+authentication methods multiply. That "authz is singular, authn is plural" payoff is the chapter's
+argument for the rebuild.
+
+## Next
+
+A real call is rarely one actor — a human talks to an agent, which calls a tool, which spawns another
+agent. Next the gateway carries the **full chain of who acted for whom** across every hop, while
+authority stays anchored on the human: **[Chapter 3 — Delegation →](03-delegation.md)**.

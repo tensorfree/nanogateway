@@ -43,7 +43,7 @@ Three options, in increasing strategic ambition:
 - **Delegated-control with per-Action delegation-source recording** — every Action records *which customer Policy authorized it*, when authored, by whom.
 - **Audit-replay back to the policy that authorized each decision** — *"this call fired because Policy P (authored 2026-03-12) said: prefer cheapest Model meeting quality bar Q."*
 - **Five concept domains organized by bounded context**, not by wire protocol.
-- **Per-call Pipeline composition** + **MVCC-style hot reload** + **scenarios-are-tests-are-scenarios simulator**.
+- **Per-call Pipeline composition** + **MVCC-style hot reload** + **scenarios-are-tests-are-scenarios** (tests run the real gateway, not a simulator).
 
 **Cost:** this is what the v3 docs commit to. The work is shipping the commitments, not designing them.
 
@@ -89,13 +89,45 @@ What must ship in Phase 1 to make Option C real:
 2. **Domain types in `nanogateway-core`** that admit the standards:
     - `Identity` carries RFC 8693-shaped Principal+Actor.
     - `Action` records `DelegationSource` (which customer Policy authorized it, when, by whom).
-    - `AuthorizationDecision` is a typed shape consumed by audit + simulator.
+    - `AuthorizationDecision` is a typed shape consumed by audit + scenarios.
 
 3. **A Cedar (or Cedar-shape) policy evaluator** in the Behavior runtime, attached as a Middleware at the authorization Stage. Customer-authored Cedar policies (or our Cedar-shaped DSL compiled to Cedar) drive the per-action authorization decision.
 
-4. **MCP support shipped as Layers in the v3 architecture**, not as a parallel runtime. The same Pipeline, the same `ActionContext`, the same RFC 8693 + Cedar substrate that handles LLM authorization handles tool-call authorization. *Rate-limit Middleware reads `Target::McpTool` directly; no `mcp-rate-limit` Middleware exists.*
+4. **MCP support shipped as Plugins in the v3 architecture**, not as a parallel runtime. The same Pipeline, the same `ActionContext`, the same RFC 8693 + Cedar substrate that handles LLM authorization handles tool-call authorization. *Rate-limit Middleware reads `Target::McpTool` directly; no `mcp-rate-limit` Middleware exists.*
 
 5. **Scenarios that exercise tool-call governance specifically.** YAML fixtures asserting *"when contractor Alice calls `github::list_issues`, the call is allowed via Policy P, audit records both chains + delegation source."* Per [properties.md → simulation](properties.md#simulation--scenarios-are-tests-tests-are-scenarios).
+
+### Contract (proven in the spike — Chapter 13)
+
+The claims above are not aspirational; the spike implements them against a *frozen* core (`core_is_frozen.rs` stays green — the core gains nothing). The seams that carry tool governance:
+
+| Seam | Interface | Who owns it |
+| --- | --- | --- |
+| **Resolve** a tool call | `mcp` plugin (INGRESS) parses `tools/call` → `ContextUpdate::Target(Target::McpTool { upstream, tool })` + `ContextUpdate::UnifiedCall { tool: Some(ToolInvocation { name, arguments }) }` | plugin; rides existing context seams (no new `ContextUpdate` variant) |
+| **Authorize** it | `authorize` builds the `AuthzTarget` from traffic *shape* — `McpTool { server, tool, args }` vs `Llm { provider, model }` — and calls the **same** `AuthzEngine::decide`; the same `evaluate` (CEL over `identity`/`target`/`request`), the same `Deny → Reject` | plugin + shared engine |
+| **Argument-level policy** (the moat) | a rule scopes `server` (+ optional `tool`); its CEL reads `target.args.*` (the tool's `arguments` projected to CEL). `create_issue` allowed iff `target.args.repo == "acme/sandbox"` | `AuthzEngine` (an `McpTool` scope + a JSON→CEL projection; `evaluate` unchanged) |
+| **Cross-cutting key** | `Target::key()` → `mcp:{server}:{tool}` (uniform with `llm:{deployment}`); a rate-limit / audit middleware dimensions on it with **no traffic-shape branch** | `domain::targets` |
+| **Dispatch** | the **same** `Forward` terminal + `Forwarder` seam — an MCP client is just another transport. There is deliberately **no MCP wire adapter**: tool bytes ride the byte-blind forwarder | core (unchanged) |
+
+The default is **data-plane public**: an unruled tool is allowed (like an unruled model); authentication precedence holds (a ruled tool with no identity → 401, not 403). The only non-core touch is `active_plugins` turning `authorize` on for a `server`-scoped rule — a config derivation, not a core edit.
+
+## Competitive landscape (mid-2026)
+
+A scan of ~25 MCP-governing gateways across three clusters — MCP-native security gateways (ToolHive, Lasso, MCP Defender, Pomerium, Obot, MintMCP, Permit.io), infra / service-mesh players (Solo agentgateway/kgateway, Kong AI Gateway, IBM ContextForge, Docker MCP Gateway, Azure APIM, Traefik), and LLM-gateway incumbents adding MCP (LiteLLM, Bifrost, Portkey, TrueFoundry, Higress, Cloudflare, AWS Bedrock AgentCore, Lunar MCPX). The relevant findings for *our* positioning:
+
+**Table stakes (nearly universal — do not differentiate here).** A single endpoint fronting many MCP servers; per-identity **tool allow/deny with `tools/list` filtering** (hide unauthorized tools); OAuth 2.1 inbound; **upstream credential injection** (a token vault so the client never holds the secret); per-tool-call audit logging (tool name + arguments); SIEM export; rate limiting. Everyone *logs* arguments; almost nobody *gates* on them.
+
+**Differentiator #1 — argument-level policy is rare.** Of the field, only **ToolHive** (Cedar `arg_` prefix), **AWS AgentCore** (Cedar schema auto-derived from tool definitions + Lambda interceptors), **LiteLLM** (`allowed_params` allow-listing), and partially **TrueFoundry** (ABAC + input guardrails) gate on tool-call *arguments* at all. Kong, Solo, Pomerium, Traefik, Azure APIM, IBM, Cloudflare, Portkey, MintMCP, and Permit.io are **tool-name level only** — Kong's documented workaround is to split one capability into several narrow tools; Permit.io is coarser than its brand (trust-tiers). Our `target.args.*` CEL (the Contract above) sits with the strongest two.
+
+**Differentiator #2 — unified governance is "same key," not "same engine."** Among LLM-gateway-origin products (LiteLLM, Bifrost, Portkey, TrueFoundry, Higress) "unified" means *consolidation* — the same virtual key and dashboard cover both planes, often without documented parity of rate-limit/cost/policy. Security-origin products (Cloudflare Zero-Trust, AWS Cedar+IAM, Kong ACLs) keep tools on a separate plane *by design*. Our claim is stronger and structurally enforced: the *same* `AuthzEngine`/CEL/`Forward`-`Forwarder` literally governs both, proven by `core_is_frozen.rs` staying green when MCP landed (Chapter 13 in the spike). Nobody else makes the frozen-core argument.
+
+**Differentiator #3 — replayable, tamper-evident audit is open whitespace.** *No* scanned product ships audit with a verifiable replay / tamper-evidence mechanism (Solo's "cryptographic audit trails" is marketing). This is exactly the delegated-control + audit-replay moat (`auditability-and-control.md`) — and the spike's Chapter 14 assembles the two-chain record onto a sink port, with the durable/WORM destination as the remaining work. This is the differentiator to invest in, not feature-breadth.
+
+**Policy-engine note.** **Cedar** is what the serious authz players chose (ToolHive, Solo, AWS), specifically for its argument-level ergonomics; **no OPA/Rego** for MCP appears in the field; **CEL** appears only in Solo's *LLM* path. Our CEL-for-tools choice is uncommon but defensible — Cedar is the comparison a technical evaluator will make, and warrants a deliberate one-pager (CEL gives us one expression language across identity/target/args/request and the data plane; the gap vs Cedar is a formal schema + automated-reasoning analysis, not expressiveness).
+
+**Gaps the field has that we don't (note, don't necessarily build).** Bidirectional content DLP on tool I/O — pre-*and*-post inspection of args/results (Lasso, TrueFoundry, Cloudflare); our `sanitize` (spike Ch12) is response-side regex only. Tool-poisoning / server-reputation scanning (Lasso, MCP Defender). Per-server container isolation + egress control (ToolHive, Docker). "Code Mode" — sandboxed code execution against tool schemas instead of dumping all tool defs into context (~90% token savings), shipped independently at Cloudflare and Bifrost and becoming a standard capability.
+
+**Net.** Our moat is the intersection: **argument-level policy + a structurally-unified engine + replayable audit**, none of which any single competitor combines. The risk named below — commoditization to "another good MCP gateway" — is real only if we compete on feature-breadth instead of that intersection.
 
 ## What this changes elsewhere in the doc set
 
@@ -112,7 +144,7 @@ The decision-tree, restated:
 - **If the team will actually build v3:** Option C lands and we win. Standards + architectural commitments + credible Phase 1.
 - **If the team won't actually build v3:** Option C collapses to Option A. We adopt standards (good), the architectural commitments don't ship (bad), the moat evaporates. We become *"another good standards-compliant MCP gateway"* — likely a worse one than ToolHive, because they're 12 months ahead on the standards integration.
 
-The strategic choice between A, B, and C is genuinely the choice between *"trust the team will build v3"* and *"the team won't."* The MCP RFC under review is the first test of which world we're in. If it ships as a parallel runtime (current proposal), Option C is already off the table — the architectural commitments aren't compatible with parallel-runtime MCP support. If it ships as Layers in the unified Pipeline reading the same `ActionContext`, Option C is the path forward.
+The strategic choice between A, B, and C is genuinely the choice between *"trust the team will build v3"* and *"the team won't."* The MCP RFC under review is the first test of which world we're in. If it ships as a parallel runtime (current proposal), Option C is already off the table — the architectural commitments aren't compatible with parallel-runtime MCP support. If it ships as Plugins in the unified Pipeline reading the same `ActionContext`, Option C is the path forward.
 
 **Worth deciding which world we're in before locking positioning publicly,** because what we say to customers, candidates, design partners, and the board depends on the answer.
 

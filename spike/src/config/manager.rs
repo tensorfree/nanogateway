@@ -25,8 +25,8 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::names::LayerName;
-use crate::core::runtime::stage::Priority;
+use crate::domain::names::PluginName;
+use crate::core::runtime::stage::Stage;
 use crate::providers::ProviderMounts;
 
 /// The pluggable config source. `Send` so it can be boxed and injected into
@@ -43,19 +43,14 @@ pub trait ConfigManager: Send {
 /// `Composition`s downstream; old snapshots are released when no in-flight
 /// calls reference them (MVCC, per properties.md → Hot reload).
 ///
-/// **Config structure:** the top level declares the *set* of enabled plugins
-/// (`enable`) and the *set* of mounted providers (`providers`). Ordering is NOT
-/// here — Stage priority + the Capability DAG own it (see `pipeline::stage`).
-/// The `plugins` map carries *per-plugin* config — each Layer reads its own
-/// slice via `LayerName` lookup, mirroring `vcr-plugin.md`'s `[plugins.vcr]`.
+/// **Config structure:** there is **no `enable` list**. A plugin is on because
+/// it's *configured* — its `[plugins.<name>]` block exists (global) or its
+/// `[providers.<p>.plugins.<name>]` block exists (scoped). The active set is
+/// DERIVED from presence ([`ConfigSnapshot::active_plugins`]); `resolve` + `relay`
+/// are the automatic floor the gateway adds on top. Ordering is NOT config's
+/// job — Stage priority + the Capability DAG own it (see `pipeline::stage`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConfigSnapshot {
-    /// The **set** of enabled plugins (matching `layers::instantiate`). FINDING
-    /// F6/F-stage: this is a SET, not an ordered chain — list order is
-    /// meaningless. Each plugin declares its Stage; Stage priority orders it,
-    /// the Capability DAG breaks ties. Config never sequences middlewares.
-    #[serde(default)]
-    pub enable: Vec<LayerName>,
     /// **Mounted providers** — a map of `[providers.<name>]` tables (empty body
     /// = all defaults; add `base_url` to re-host). The route surface is a
     /// PROJECTION of these (FINDING F4): each provider contributes
@@ -65,13 +60,13 @@ pub struct ConfigSnapshot {
     #[serde(default)]
     pub providers: ProviderMounts,
     /// **Priority overrides** — `{ "rate-limit" = 450 }`. A plugin declares its
-    /// DEFAULT position via `Middleware::stage()` (rate-limit → PreDispatchPolicy
+    /// DEFAULT position via `Middleware::stage()` (rate-limit → PreEffectPolicy
     /// = 400); the operator may override the effective priority here to reorder
     /// it among its peers. This is *subordinate to the Capability DAG*: an
     /// override can never place a consumer before its provider — the DAG is the
     /// hard constraint, priority only decides among independent, ready plugins.
     #[serde(default)]
-    pub priority: HashMap<LayerName, Priority>,
+    pub priority: HashMap<PluginName, Stage>,
     /// **Per-call composition refinement rules** (FINDING F23) — OPERATOR
     /// POLICY, not plugin code. "A super-admin bypasses rate-limit" is a config
     /// rule here, never a hardcoded check inside the rate-limit plugin. After
@@ -79,15 +74,52 @@ pub struct ConfigSnapshot {
     /// middlewares from this call's chain.
     #[serde(default)]
     pub refine: Vec<RefineRule>,
-    /// Per-plugin config sections. Each Layer that needs config reads its own
-    /// slice by `LayerName`. The value is opaque; each Layer deserializes it
+    /// Per-plugin config sections. Each plugin that needs config reads its own
+    /// slice by `PluginName`. The value is opaque; each plugin deserializes it
     /// into its typed config struct (`RateLimitConfig`, etc.).
     ///
     /// Why opaque-then-typed: lets new plugins ship with no edit to this file
     /// (additivity property). The `[plugins.*]` block accepts arbitrary
-    /// subkeys; each Layer owns its parser.
+    /// subkeys; each plugin owns its parser.
     #[serde(default)]
-    pub plugins: HashMap<LayerName, serde_yaml::Value>,
+    pub plugins: HashMap<PluginName, serde_yaml::Value>,
+    /// **The user directory** — `[users.<id>]` entries the Auth service's in-memory
+    /// store is seeded from. A first-class, shared concept (not a plugin): a scenario
+    /// DEFINES its user population here, and any authenticator (`apikey`, `idp`)
+    /// resolves against it. (In production the directory lives in the Postgres store;
+    /// this block is the in-memory backend's source of truth.)
+    ///
+    /// A **BTreeMap** (not HashMap): plugins fingerprint over `cfg.users`, and
+    /// serde serializes a map in iteration order — only a sorted map gives a
+    /// *deterministic* fingerprint, so an unchanged directory doesn't look
+    /// "changed" on reload (matching `ProviderMounts`).
+    #[serde(default)]
+    pub users: std::collections::BTreeMap<String, crate::auth::UserSpec>,
+    /// **The Auth subsystem's own config** — `[auth.cache]` selects the resolved-
+    /// context cache backend (`memory` now; `redis`/multi-layer later), like every
+    /// other backend. Built by the composition root, owned by the `AuthService`.
+    #[serde(default)]
+    pub auth: crate::auth::AuthConfig,
+    /// **The authorization policy** — `[[authz.rules]]`. A flat rule list the
+    /// composition root compiles into the shared `AuthzEngine`, which guards **both**
+    /// planes (proxy `Llm` targets and management `Management` targets). First-class
+    /// gateway policy, not a plugin's private config.
+    #[serde(default)]
+    pub authz: crate::auth::AuthzConfig,
+    /// **Upstream credentials** — `[[credentials]]` rules mapping a scope (provider +
+    /// optional CEL) to a secret env var. A flat list (TOML array-of-tables); the
+    /// composition root builds the shared `Credentials` service from these —
+    /// separate from auth (Chapter 2).
+    #[serde(default)]
+    pub credentials: Vec<crate::credentials::CredentialRuleConfig>,
+    /// **Catch-all proxy** — `catch_all = "host.example.com"`. By default an unmatched route
+    /// (no provider owns the prefix) is a **404**: the gateway only fronts providers it knows. Set
+    /// this and an unmatched route is instead **forwarded verbatim** to `host` — the gateway acts
+    /// as a plain reverse proxy for everything else. Opt-in, because an ungoverned passthrough runs
+    /// NO plugin chain (no auth, no audit): it is a raw forward. Known-provider routes are
+    /// unaffected — they keep their full governed chain.
+    #[serde(default)]
+    pub catch_all: Option<crate::domain::names::Hostname>,
 }
 
 /// A per-call composition refinement rule (FINDING F23) — **operator policy in
@@ -102,52 +134,64 @@ pub struct RefineRule {
     pub when_role: String,
     /// Middleware names to drop from the chain when the role is present.
     #[serde(default)]
-    pub drop: Vec<LayerName>,
-}
-
-/// A **delta** layered on top of a baseline snapshot — what a scenario (or a
-/// per-Tenant override) ADDS. The point of F-delta: never re-list the baseline.
-/// A scenario that wants VCR says `enable = ["vcr-record"]`, not the whole
-/// chain. Ordering is absent here too — Stage priority owns it.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct GatewayDelta {
-    /// Extra plugins to turn on (union with the baseline set).
-    #[serde(default)]
-    pub enable: Vec<LayerName>,
-    /// Extra providers to mount (unioned onto the baseline; a same-named entry
-    /// overrides the baseline mount).
-    #[serde(default)]
-    pub providers: ProviderMounts,
-    /// Priority overrides this delta applies (overlaid on the baseline).
-    #[serde(default)]
-    pub priority: HashMap<LayerName, Priority>,
-    /// Refinement rules this delta adds (appended to the baseline).
-    #[serde(default)]
-    pub refine: Vec<RefineRule>,
-    /// Per-plugin config the delta's plugins need (overlaid on the baseline).
-    #[serde(default)]
-    pub plugins: HashMap<LayerName, serde_yaml::Value>,
+    pub drop: Vec<PluginName>,
 }
 
 impl ConfigSnapshot {
-    /// Merge a [`GatewayDelta`] onto this baseline → a full snapshot. `enable`
-    /// is a SET union (dedup); providers append (deduped); plugins overlay. No
-    /// ordering is computed — that's the pipeline's job from Stage priority.
-    pub fn with_delta(&self, d: &GatewayDelta) -> ConfigSnapshot {
-        let mut enable = self.enable.clone();
-        for l in &d.enable {
-            if !enable.contains(l) {
-                enable.push(l.clone());
+    /// The set of plugins to instantiate, **derived from presence** — there is
+    /// no `enable` list. A plugin is on because its `[plugins.<name>]` block
+    /// exists (global) or its `[providers.<p>.plugins.<name>]` block exists
+    /// (scoped). Deduped; order is irrelevant — Stage priority + the Capability
+    /// DAG sequence the chain. The `resolve` + `relay` floor is NOT here: the
+    /// gateway adds it via [`with_floor`](Self::with_floor) on the product path,
+    /// so governance fixtures that drive the `Composer` directly stay floor-free.
+    pub fn active_plugins(&self) -> Vec<PluginName> {
+        let mut layers: Vec<PluginName> = Vec::new();
+        let configured = self
+            .plugins
+            .keys()
+            .chain(self.providers.iter().flat_map(|(_, m)| m.plugins.keys()));
+        for name in configured {
+            if !layers.contains(name) {
+                layers.push(name.clone());
             }
         }
-        let mut providers = self.providers.clone();
-        providers.merge(&d.providers); // union by name; delta overrides baseline
-        let mut priority = self.priority.clone();
-        priority.extend(d.priority.iter().map(|(k, v)| (k.clone(), *v)));
-        let mut refine = self.refine.clone();
-        refine.extend(d.refine.iter().cloned());
-        let mut plugins = self.plugins.clone();
-        plugins.extend(d.plugins.iter().map(|(k, v)| (k.clone(), v.clone())));
-        ConfigSnapshot { enable, providers, priority, refine, plugins }
+        // The data-plane `authorize` middleware is enabled by the presence of any
+        // **data-plane** authz rule — an **Llm** rule (`provider`) OR an **MCP tool**
+        // rule (`server`). The SAME proxy-side enforcer governs both traffic shapes
+        // (it builds the matching `AuthzTarget` per call); only the rule's scope
+        // differs. Authorization rules live in top-level `[authz]`, not under
+        // `[plugins]`, so this is how the enforcer turns on. (Management-only rule
+        // sets need no proxy middleware; the route guards apply the same engine.)
+        if self.authz.rules.iter().any(|r| r.provider.is_some() || r.server.is_some()) {
+            let authorize = PluginName::new("authorize");
+            if !layers.contains(&authorize) {
+                layers.push(authorize);
+            }
+        }
+        // Likewise, `[[credentials]]` rules (top-level) enable the `credentials`
+        // plugin — the upstream-key injector.
+        if !self.credentials.is_empty() {
+            let credentials = PluginName::new("credentials");
+            if !layers.contains(&credentials) {
+                layers.push(credentials);
+            }
+        }
+        layers
     }
+
+    /// Return a clone with the named plugins forced ON by *presence* (an empty
+    /// config block) when not already configured. The gateway applies the
+    /// automatic `resolve` + `relay` floor this way — without ever writing an
+    /// `enable` list, and without the `Composer` knowing those names.
+    pub fn with_floor(&self, names: &[&str]) -> ConfigSnapshot {
+        let mut next = self.clone();
+        for name in names {
+            next.plugins
+                .entry(PluginName::new(*name))
+                .or_insert(serde_yaml::Value::Null);
+        }
+        next
+    }
+
 }

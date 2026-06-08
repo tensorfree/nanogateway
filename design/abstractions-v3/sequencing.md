@@ -19,7 +19,7 @@ What follows is the build-order view, with the value-narrative phases (and their
 
 **What we ship.** A defensible Phase 1 product that wins on governance + table-stakes translation, with the architecture shaped right for everything to come.
 
-- **Architecture rewrite.** Control plane separated from Data plane. Plugin / Layer / Capability model enough to support new features without core edits ([whats-narrow.md](whats-narrow.md)).
+- **Architecture rewrite.** Control plane separated from Data plane. Plugin / Plugin / Capability model enough to support new features without core edits ([whats-narrow.md](whats-narrow.md)).
 - **Universal translation, narrow but honest.** OpenAI Chat Completions + Anthropic Messages + Bedrock Converse + GCP GenerateContent as a starting set. Wire Format Registry + Model capability matrices as data. Fidelity-accounting Policy in place even if the matrix is narrow.
 - **Auth core.** Tenant + Group + Workspace + Data Boundary + Identity (with delegation + authorship chains). Stewardship can ship slightly later. Spawn-authority gate at Stage −1.
 - **Cost & Usage attribution.** Per-call attribution row + at least one default Cost Category. Budgets enforceable at Workspace level.
@@ -42,7 +42,7 @@ What follows is the build-order view, with the value-narrative phases (and their
 - **Stewardship.** Bob-leaves problem solved (orphan detection + per-Tenant reassignment policy).
 - **Indirect traffic — agent-API governance.** Anthropic Managed Agents, OpenAI Threads/Runs. Observability-on-event-stream + action-on-agent-API submissions, the two-governance-surfaces pattern in production.
 - **Cross-flavor relationships.** Compliance ↔ Data Boundary and similar enforcement, framework-shipped for reserved kinds.
-- **Multi-Tenant Pipeline variation.** Per-Tenant Layer enablement + per-Tenant Middleware configuration.
+- **Multi-Tenant Pipeline variation.** Per-Tenant Plugin enablement + per-Tenant Middleware configuration.
 
 **What this is enough for.** A customer who hit silent quality regressions at OpenRouter / LiteLLM and wants honest translation. A customer who needs to govern managed-agent traffic. A customer who's outgrown per-Tenant friction with the v1 architecture.
 

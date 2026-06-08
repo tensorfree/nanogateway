@@ -22,10 +22,11 @@ use std::collections::HashMap;
 
 use std::sync::Arc;
 
-use crate::domain::auth::{Identity, IdentityId, Workspace};
+use crate::domain::auth::{DelegationChain, Identity, IdentityId, Workspace};
 use crate::domain::names::{
     AnnotationKey, CallId, DimensionKey, DimensionValue, PolicyName, Reason, StatusCode,
 };
+use crate::domain::secret::Secret;
 use crate::domain::targets::{DeploymentId, ModelId, Target, TranslationVerdict, Upstream};
 use crate::domain::unified::{UnifiedCall, UnifiedResponse};
 use crate::domain::work::{Session, Task};
@@ -79,6 +80,16 @@ pub struct Action {
     pub middleware: &'static str,
 }
 
+impl Action {
+    /// A gateway-originated Action from middleware `name`: fills the `delegation_source`
+    /// (`gateway_default(name)`) and `middleware` (`name`) tail every plugin otherwise repeats —
+    /// so a plugin writes `Action::gateway(kind, "x")` instead of spelling both fields (and the
+    /// name twice). The standard constructor for a plugin's own Actions.
+    pub fn gateway(kind: ActionKind, name: &'static str) -> Self {
+        Self { kind, delegation_source: DelegationSource::gateway_default(name), middleware: name }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum ActionKind {
@@ -98,6 +109,11 @@ pub enum ContextUpdate {
     /// Carries the *whole* Identity — fixes the latent bug where ID-only
     /// updates would no-op against an empty Option slot.
     Identity(Identity),
+    /// The per-call delegation chain — *who's acting for whom* (one Principal +
+    /// an ordered Actor chain, RFC 8693 nested `act`). Produced by `delegation`;
+    /// authorization still reads the **Principal** (commitment #4), the full chain
+    /// is carried for audit. A generic auth-domain value, like `Identity`.
+    DelegationChain(DelegationChain),
     Workspace(Workspace),
     Target(Target),
     DispatchTarget(DeploymentId),
@@ -111,9 +127,6 @@ pub enum ContextUpdate {
     AuthorizationDecision(AuthorizationDecision),
     UnifiedCall(UnifiedCall),
     UnifiedResponse(UnifiedResponse),
-    /// Enrichment: token usage extracted from the response. Produced by
-    /// `extract-usage`; consumed by `pricing` + `audit`.
-    Usage(crate::domain::cost::Usage),
     /// Free-form annotations from Annotation Policies (pricing, tagging, etc.).
     Annotation { key: AnnotationKey, value: serde_json::Value },
     /// Set a **typed, non-core plugin value** in the context's Extensions map
@@ -149,18 +162,44 @@ pub enum ReactiveAction {
     Reject { status: StatusCode, reason: Reason },
     /// **Fulfill** — terminate by *serving a response* (a cache hit, a VCR
     /// replay, a canned mock). Sets `ctx.unified_response`; the call continues
-    /// (audit, usage still run) but the Dispatch Stage is skipped — a response
+    /// (audit, usage still run) but the Effect Stage is skipped — a response
     /// already exists. The success short-circuit, distinct from `Reject`. No
     /// core knowledge of any plugin: cache / replay / mock all produce this.
     Fulfill { response: UnifiedResponse },
     /// Modify the in-flight UnifiedCall (translation, header injection, etc.).
     RewriteCall(UnifiedCall),
+    /// **RewriteRequest** — mutate the raw OUTBOUND request's headers before
+    /// effect. Non-terminal. The credentials plane uses it to inject the gateway's
+    /// upstream key (`set_headers`) and strip the caller's inbound credential
+    /// (`remove_headers`) so it never leaks upstream. Generic header ops — the core
+    /// names no plugin; anticipated by `context.rs`. The executor applies it to
+    /// `ctx.request`, and `serve` forwards the mutated request.
+    ///
+    /// Header VALUES are [`Secret`] — they serialize as an audit-safe **hint** (`…eway`,
+    /// last-4) into the decision trace + audit, so injecting a credential can never leak
+    /// the plaintext (yet the hint still says *which* key); the executor calls
+    /// `.expose()` to put the real value on the wire. `source` is audit-safe provenance
+    /// (WHICH credential + WHY it matched, e.g. `"ANTHROPIC_API_KEY (scope: tenant ==
+    /// \"acme\")"`) — `None` for a non-credential rewrite.
+    RewriteRequest {
+        set_headers: Vec<(String, Secret)>,
+        remove_headers: Vec<String>,
+        /// Optional new OUTBOUND body. Rewriting the body is as generic as rewriting headers
+        /// (translation re-serializes the call into the target's format; credentials only
+        /// touch headers, so they leave this `None`). The executor applies it to
+        /// `ctx.request.body`; `serve` forwards the result. Not a `Secret` — a request body
+        /// isn't a credential. Keeps the wire-format work in the plugin, not the core.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        set_body: Option<Vec<u8>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
     /// **Forward** the call to an upstream Provider — the happy path (this is
     /// what a passthrough produces). Carries the resolved `Upstream` (provider +
     /// host + SDK path) to relay to.
     Forward { upstream: Upstream },
     /// **FetchRecording** — terminate by serving a previously-stored raw response
-    /// (a replay/cache **Shortcut**). The Dispatch Stage is skipped and no upstream
+    /// (a replay/cache **Shortcut**). The Effect Stage is skipped and no upstream
     /// is dialed; the executor fetches the bytes from whatever store produced this
     /// key. The `key` is an **opaque string owned by the plugin that emitted the
     /// action** — core attaches no meaning to it (it never names a concrete store).

@@ -1,0 +1,199 @@
+
+
+• Yes. The roadmap is strong, but I’d add these blind spots before calling the spike architecturally complete.
+
+  1. Durable Effects
+  Async post-effect is the biggest reliability gap. The spike proves latency separation, but enterprise gateways need a durable effect path: graceful drain, retries, idempotency keys, backpressure, and failure policy. Usage rows, recordings,
+  audit, billing, and OTEL export cannot just be detached tasks forever.
+
+  2. Control Plane
+  You already have the right config philosophy, but the spike should model config snapshots as a first-class control-plane concern: versioned snapshots, validation, diff, rollback, staged rollout, and hot reload. This also catches the plugin-
+  route hot-reload issue.
+
+  3. Traffic Management
+  Timeout is only one piece. Add routing/fallback/retry/circuit breaker/load shedding as a chapter. The old code has some of this, but tangled. The spike should prove traffic policy can live as plugins/services without infecting core.
+
+  4. Failure Semantics
+  Every plugin/service needs explicit fail-open/fail-closed behavior. Examples: auth backend down, rate-limit store down, pricing store down, OTEL exporter down, credential resolver down, cancellation API down. Enterprise users care about
+  predictable degradation.
+
+  5. Capability Negotiation
+  Translation needs more than UnifiedCall. Add provider capability checks and TranslationVerdict: exact, lossy, unsupported. This matters for tools, reasoning, multimodal, JSON mode, cache hints, streaming usage, and provider-specific fields.
+
+  6. Streaming Control Plane
+  Streaming cancel is not just post-effect. You need an in-flight stream guard plane: parse chunks, accumulate usage/cost/signals, cancel upstream when policy trips, and emit a clear downstream outcome.
+
+  7. Plugin Governance
+  The spike has plugin composition, but future product needs plugin lifecycle rules: manifests, capability names, dependency constraints, versioning, ordering conflicts, first-wins/last-wins rules, and compatibility tests.
+
+  8. Enterprise Audit/Redaction
+  Secrets are well handled, but content is another problem. Add explicit redaction/sampling policy for request bodies, responses, traces, cassettes, audit events, and provider errors. “Can this tenant safely record this?” should be testable.
+
+  9. Multi-Tenant Boundaries
+  Auth/delegation exists, but add hard tenant isolation cases: store keys scoped by tenant/workspace, no cross-tenant cassette/session/pricing leakage, delegated actor limits, admin route authorization.
+
+  10. Compatibility/Parity Harness
+  For porting old code, add a parity suite: old behavior fixtures become spike cassettes/scenarios. That gives you a concrete migration argument instead of “trust the rewrite.”
+
+  The top three I would add soon are durable effects, control-plane snapshots/hot reload, and traffic management. Those are the places where gateway products usually become painful if the architecture is wrong.
+
+
+› all this should be in the spike?
+
+
+• Not full implementations. But yes, most should appear in the spike as thin architectural pressure tests.
+
+  The rule I’d use:
+
+  > If a feature could force a new core plane, new lifecycle stage, new service boundary, or new testing primitive, include a small chapter now. If it is just a production backend detail, leave it as a TODO behind a proven seam.
+
+  Must be in spike:
+
+  - Async/durable effects shape: prove response returns before post-effect, streaming is correct, and define drain/idempotency semantics.
+  - Streaming in-flight control: token/cost cancel during stream. This is a different plane from post-effect.
+  - Translation + capability verdicts: WireFormat <-> UnifiedCall/Response, exact/lossy/unsupported.
+  - Managed agents: observe/control split. This is the real architecture test.
+  - Store/service boundary: not full Postgres, but typed plugin stores behind injected services.
+  - Control-plane snapshots/hot reload: config source independence, versioned snapshot, route/plugin changes.
+  - Failure semantics: fake backend down cases for auth/rate-limit/usage/pricing/control commands.
+
+  Should be in spike, but can be minimal:
+
+  - rate limiting
+  - cost policy
+  - session aggregation
+  - traffic policy: retry/fallback/circuit breaker
+  - tenant isolation
+  - redaction policy for traces/cassettes/audit
+  - plugin conflict/precedence rules
+
+  Can stay out of spike:
+
+  - real production queues
+  - real Postgres schema
+  - real Redis/Valkey implementation details
+  - full provider coverage
+  - full admin UI/API
+  - complete OTEL exporter behavior
+  - polished customer CLI
+
+  So yes, the spike should cover all the scary architectural areas, but each only needs the smallest credible slice. The spike does not need to be production-complete. It needs to prove that the next hard feature lands as a plugin/service/test,
+  not as edits sprayed through the gateway.
+
+
+› Explain this codebase
+
+  gpt-5.5 xhigh fast · ~/Development/nanogateway
+
+
+
+› well, the whole proposition is that the plugin system should make it easy to add those...so a great exercise in itself
+
+
+• Yes. That is exactly the right exercise.
+
+  The spike should not end when it has “enough features.” It should end when it has proven this claim repeatedly:
+
+  > A materially new gateway capability can be added by composing plugins, services, typed extensions, and scenario tests, without reopening the core orchestration model.
+
+  That means the remaining chapters are not just product coverage. They are architecture stress tests.
+
+  Good stress-test set:
+
+  - Translation: proves provider semantic normalization and capability verdicts.
+  - Streaming cancel: proves in-flight control, not just pre-request or post-effect policy.
+  - Rate limiting: proves shared store/service injection and fail-closed semantics.
+  - Cost policy: proves decisions can depend on usage/pricing/session state.
+  - Session aggregation: proves multi-call context and plugin-owned state.
+  - Managed agents: proves observe/control separation across different surfaces.
+  - Control-plane hot reload: proves config/plugin topology can change without coupling to file config or server startup.
+  - Traffic policy: proves retry/fallback/circuit-breaker behavior does not become handler spaghetti.
+  - Redaction/cassette/audit policy: proves enterprise data-handling constraints are first-class.
+
+  The best outcome is not “look how many features the spike has.” It is:
+
+  > We kept adding hard features, and the core did not get dragged into them.
+
+  That is the architecture argument. Every new chapter is both a feature demo and a proof that the plugin system is not decorative.
+
+uld we do attack the central unproven claim (Tool/MCP governance).?
+  or it's separate and doesn't touch a lot of surface in terms of architecuyre?
+
+
+• I’m going to anchor this against the spike’s existing core vocabulary before answering, because Tool/MCP governance is exactly the kind of thing that can quietly force a new plane if the current vocabulary can’t express it.
+
+• Explored
+  └ Read context.rs, action.rs
+    Search enum Surface|enum Category|enum SourceKind|struct Surface|Surface::|Category::|SourceKind::|Tool|Mcp|MCP in spike
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+• There is already more MCP/tool pressure in the spike than I remembered: Target::McpTool, TrafficKind::ToolCall, AuthorizationDecision, and comments explicitly saying ActionContext is shared across LLM/MCP/A2A/vendor-agent traffic. I’m checking
+  the governance shape now, because the question is whether it is proven or just named.
+
+• Explored
+  └ Read unified.rs, policy.rs, targets.rs, mcp_tool.rs
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+• The current code has the nouns but I don’t yet see the hard governance behavior. I’m checking the chapter tests to see whether a tool call is actually authorized/denied/audited as a first-class flow, or whether MCP is only a forcing type in
+  the domain model.
+
+• Explored
+  └ Read authorize.rs
+    Search McpTool|ToolCall|mcp|tool|AuthorizationDecision|tool-governance|github in tests
+    Read chapter_8_translation.rs, github.rs
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+• The important finding from the code read: the domain has MCP/tool nouns, but the request-path auth middleware still authorizes only an LLM target built from provider + model. So Tool/MCP governance is not “done”; it is an excellent next stress
+  test.
+
+• Explored
+  └ Read targets.rs, authorize.rs, policy.rs, provider.rs
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+• Yes. I would attack it.
+
+  Tool/MCP governance is not separate if the gateway is meant to govern agentic systems. It touches the central architecture claim: can the same gateway policy/identity/audit/rate-limit machinery govern non-LLM traffic without becoming LLM-
+  handler spaghetti?
+
+  The spike already has the right nouns:
+
+  - spike/src/domain/targets.rs:142: Target::McpTool
+  - spike/src/domain/targets.rs:71: TrafficKind::ToolCall
+  - spike/src/domain/provider.rs:187: McpServer
+  - spike/src/core/runtime/policy.rs:26: (Identity chain, Action, Target, Args) -> Verdict
+
+  But it is not yet proven. The current request-path authorizer still explicitly builds only an LLM target:
+
+  spike/src/plugins/authorize.rs:51
+
+  let target = AuthzTarget::Llm {
+      provider,
+      model: ctx.model.as_ref().map(|m| m.0.clone()),
+  };
+
+  That is the exact pressure point. If Tool/MCP governance can be added by fixing target resolution/authz facts and adding an MCP provider/plugin/test, the architecture wins. If it needs new core stages/enums/special handler paths, the claim is
+  weaker.
+
+  I would make it a thin chapter:
+
+  1. github MCP provider exposes list_issues and create_issue.
+  2. Scenario calls /v1/proxy/github/... with a mock tool invocation.
+  3. Gateway resolves Target::McpTool { upstream: github, tool: create_issue }.
+  4. Policy denies create_issue for one identity, allows list_issues.
+  5. Audit/authorization extension records the verdict.
+  6. Same generic target.key() supports rate-limit/audit without LLM-specific branches.
+
+  Do not implement full MCP yet. Mock JSON-RPC or a fake in-process MCP client is enough. The purpose is not protocol fidelity; it is proving that tool governance is a first-class traffic shape.
+
+  So yes: this is a great spike chapter. It attacks a central unproven claim, and it should be small enough to show whether the architecture is real.
+
+─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+
+› Explain this codebase
+
+  gpt-5.5 xhigh fast · ~/Development/nanogateway

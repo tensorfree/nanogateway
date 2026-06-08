@@ -6,7 +6,7 @@
 //! only says `use = "github", at = "<path>"`; the tools and transport are facts
 //! the crate owns.
 
-use crate::domain::names::{Hostname, RoutePath, ToolName};
+use crate::domain::names::{Hostname, ToolName};
 use crate::domain::provider::{McpServer, Provider};
 use crate::domain::targets::ProviderId;
 use crate::domain::transport::Transport;
@@ -28,7 +28,6 @@ pub fn build() -> Box<dyn Provider> {
             .into_iter()
             .map(ToolName::new)
             .collect(),
-        sdk_paths: vec![RoutePath::new("/mcp")],
     })
 }
 

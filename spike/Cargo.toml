@@ -8,10 +8,11 @@ publish = false
 # spike, not production code. To run: cd spike && cargo run.
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "test-util"] }
 # The real inbound HTTP server — `main` boots the gateway on it; tests hit it
 # with an httprecorder/recorder forwarder. The gateway runs the SAME chain.
 axum = "0.8"
+tower = { version = "0.5", features = ["util"] } # ServiceExt::oneshot — dispatch a request into a per-reload management sub-router
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
@@ -30,4 +31,19 @@ chrono = { version = "0.4", features = ["serde"] }
 # Real upstream calls (HttpForwarder + the live examples). rustls so we don't
 # need a system OpenSSL; `stream` for reading SSE (`text/event-stream`) chunks.
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2"] }
+# Stable, wide content hash for persisted cassette keys (filesystem backend) —
+# `DefaultHasher` is neither version-stable nor wide enough for an on-disk key.
+sha2 = "0.10"
+# CEL — the expression language authorization rules are written in. An `authorize`
+# rule is a CEL predicate over the resolved `identity`, compiled once at build
+# (Chapter 2). A bad expression fails the boot, never a request.
 cel-interpreter = "0.10"
+# JWT validation for the `idp` authenticator. Chapter 2's first IdP backend is
+# HS256 shared-secret (hermetic — tests mint a token with the same secret); a
+# JWKS/RS256 backend is a later backend kind.
+jsonwebtoken = "9"
+# Unguessable api-key generation for the minting management route (Chapter 2).
+uuid = { version = "1", features = ["v4"] }
+# PII redaction in the `sanitize` response-transform (Chapter 12) — match emails/phones in the
+# answer before delivery. Already in the tree (transitive via cel); declared here as a direct dep.
+regex = "1"

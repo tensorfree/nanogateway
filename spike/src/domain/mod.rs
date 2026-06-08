@@ -13,6 +13,7 @@ pub mod cost;
 pub mod names;
 pub mod provider;
 pub mod request;
+pub mod secret;
 pub mod targets;
 pub mod transport;
 pub mod unified;
@@ -20,6 +21,6 @@ pub mod work;
 
 // Re-export the newtypes at the domain root for ergonomic imports.
 pub use names::{
-    AnnotationKey, CallId, DimensionKey, DimensionValue, Hostname, LayerName, PolicyName,
+    AnnotationKey, CallId, DimensionKey, DimensionValue, Hostname, PluginName, PolicyName,
     Reason, RoutePath, TagKey, TagValue, TenantName, ToolName, WorkspaceKindName,
 };

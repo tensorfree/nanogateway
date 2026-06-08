@@ -14,7 +14,7 @@
 //!     to zero and Rust frees it.
 //!
 //! TODO for the real implementation:
-//!   * Layer-drain on removal — track per-Layer refcounts so a Layer's
+//!   * plugin-drain on removal — track per-plugin refcounts so a plugin's
 //!     resources (DB connections, etc.) are released only after all calls
 //!     using it complete.
 //!   * Per-Tenant atomicity — a config change scoped to one Tenant should

@@ -6,15 +6,22 @@
 //! See `tour/` for the progressive walkthrough, `ACHIEVEMENTS.md` for the
 //! commitment→code→test map, and `ADDING.md` for how to extend it.
 
+pub mod auth;
 pub mod cassette;
+pub mod cel;
 pub mod config;
+pub mod credentials;
 pub mod domain;
-pub mod layers;
+pub mod plugins;
+pub mod pricing;
+pub mod meter;
 pub mod gateway;
 pub mod core;
+pub mod otel;
 pub mod providers;
+pub mod ratelimit;
 pub mod samples;
 pub mod scenarios;
 pub mod server;
-pub mod vcr;
+pub mod usage;
 pub mod wire;

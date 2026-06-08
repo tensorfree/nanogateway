@@ -104,12 +104,48 @@ impl LlmRequest {
         Request {
             method: Method::Post,
             path: RoutePath::new("/v1/proxy/anthropic/v1/messages"),
+            query: None,
             headers: Headers::from_iter([
                 ("x-api-key", api_key),
                 ("anthropic-version", "2023-06-01"),
                 ("content-type", "application/json"),
             ]),
             body: Body(self.anthropic_body(stream)),
+        }
+    }
+}
+
+/// A saved OpenAI embeddings request: model + the text to embed. The non-chat
+/// counterpart to [`LlmRequest`], proving the passthrough isn't Messages-specific.
+#[derive(Debug, Clone)]
+pub struct EmbeddingRequest {
+    pub model: ModelId,
+    pub input: String,
+}
+
+impl EmbeddingRequest {
+    pub fn to(model: impl Into<String>, input: impl Into<String>) -> Self {
+        Self { model: ModelId(model.into()), input: input.into() }
+    }
+
+    /// Render the OpenAI embeddings request body (`{model, input}`).
+    pub fn openai_body(&self) -> Vec<u8> {
+        let body = serde_json::json!({ "model": self.model.0, "input": self.input });
+        serde_json::to_vec(&body).expect("EmbeddingRequest serializes")
+    }
+
+    /// A full proxy [`Request`] for the OpenAI embeddings route — key relayed
+    /// passthrough-style. Drop it straight into `Gateway::serve`.
+    pub fn openai_proxy_request(&self, api_key: &str) -> Request {
+        Request {
+            method: Method::Post,
+            path: RoutePath::new("/v1/proxy/openai/v1/embeddings"),
+            query: None,
+            headers: Headers::from_iter([
+                ("authorization", format!("Bearer {api_key}").as_str()),
+                ("content-type", "application/json"),
+            ]),
+            body: Body(self.openai_body()),
         }
     }
 }
@@ -123,6 +159,12 @@ pub fn capital_of_japan() -> LlmRequest {
         .system("You are a terse geography expert. Answer in a single word.")
         .user("What is the capital of Japan?")
         .max_tokens(16)
+}
+
+/// A tiny embeddings probe — a NON-chat OpenAI endpoint, for the passthrough
+/// example that proves the relay isn't Messages/Chat-specific.
+pub fn embed_greeting() -> EmbeddingRequest {
+    EmbeddingRequest::to("text-embedding-3-small", "hello from the gateway")
 }
 
 /// A longer generation — worth streaming over SSE so the tokens arrive

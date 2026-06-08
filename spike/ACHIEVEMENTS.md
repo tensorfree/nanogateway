@@ -1,494 +1,291 @@
 # Spike — what it achieves, what it tests, *how* it tests it
 
-A faithful reading of the spike against the v3 design docs. For every architectural commitment, this doc names: **what** is demonstrated, **the code that demonstrates it** (`file:line` references where useful), **how it's tested** (unit test, scenario assertion, or `cargo run` runtime check), and **what's still stubbed**.
+A faithful reading of the spike against the v3 design docs. For every load-bearing
+commitment: **what** is demonstrated, **the code** that demonstrates it, and **how
+it's tested**. Honest about what's stubbed.
 
-The spike runs in three modes that together exercise the full architecture:
+The spike is built chapter by chapter (see the **[tour](tour/README.md)**). Each
+chapter adds **one plugin** to the *same* engine — and the headline claim is that the
+engine (and the test harness) never change to absorb it. **Eighteen chapters are green:**
+passthrough (`relay`), auth, delegation, credentials, usage, pricing, timeout, translation,
+OTEL, fallback, fan-out (best-of-N / first-of-N), sanitize, **tool/MCP governance**, **audit**,
+**rate-limit**, **multi-provider usage**, **guard**, and **tags** — the mid-stack ones ride a
+generic **dispatch kernel** (`run_attempt`) the engine grew to own re-dispatch + fan-out, *without*
+`serve` learning a single product name (see `BOUNDARY-CHAPTERS.md`). Chapter 13 is the
+architecture's central wager — a tool call governed by the **same** authz engine, CEL, and
+`Forward`/`Forwarder` seam as an LLM call — and Chapters 14–15 cash it in: **audit** assembles one
+replayable record per call (both chains) on the dormant `AUDIT_EMIT` seam, and **rate-limit** runs
+the literal falsification test (the *same* pre-dispatch middleware limits an LLM provider and an MCP
+tool server, no traffic-shape branch). Chapters 16–18 are the easy siblings of the early chapters —
+multi-provider usage (a second provider's accounting is one adapter method), a request guard, and
+advisory cost-attribution tags. Every one is proven additive by `tests/core_is_frozen.rs` staying
+green (the core gained **nothing**).
 
-- `cargo test` — unit tests on type-level invariants (Rust-internal correctness)
-- `cargo run` — boots the gateway, runs all scenarios through the `RecordingExecutor`, then runs the LiveExecutor demonstration to prove the production-vs-execution split is genuinely two paths
-- `cargo run` end-to-end output is **the spike's pass/fail signal** — 6 scenarios + 1 LiveExecutor demo, all asserting concrete postconditions
+## The verification surface
+
+`cargo test` is the pass/fail signal. The default suite is hermetic, live provider tests are
+`#[ignore]`, and they run the *real* gateway, not a simulator:
+
+| Suite | What it drives |
+| --- | --- |
+| `src/**` unit tests | type invariants + leaf components (`domain/auth`, `domain/secret`, `domain/provider`, `domain/request`, `cassette`, `core/runtime/{services,route_table,composer}`, `wire`) — plus reload and open-Stage-axis ordering tests |
+| `tests/chapter_1.rs` | passthrough across the test grid — decision, mock-executed, real-transport, record/replay, hot reload, negatives, and client-style cassette replay |
+| `tests/chapter_2.rs` | auth — CEL policy over resolved Identity, management routes, paired negatives, cassette auth gating, empty-secret build failure |
+| `tests/chapter_3_delegation.rs` | N-hop delegation chain — authority-on-Principal, privilege firewall, forged/malformed chains, delegated cassette |
+| `tests/chapter_4_credentials.rs` | gateway-owned upstream key injection, caller credential stripping, scoped credentials, secret redaction |
+| `tests/chapter_5_usage.rs` | post-effect usage extraction for unary/stream/cassette paths, async completion, mid-stream error behavior |
+| `tests/chapter_6_pricing.rs` | `cost = usage x rates`, capability edge, missing-rate behavior, cassette pricing |
+| `tests/chapter_7_timeout.rs` | CEL-selected deadline over target, whole-stream enforcement, paused-clock determinism, build negatives |
+| `tests/chapter_8_translation.rs` | universal OpenAI API, translation verdicts, response transform, real-answer cassette |
+| `tests/chapter_9_otel.rs` | Unified call/response to OpenInference-style span on the open extension seam |
+| `tests/chapter_10_fallback.rs` | whole-pipeline re-dispatch, per-attempt credentials/authz/timeout, fidelity reject, no fallback after bytes |
+| `tests/chapter_11_fanout.rs` | governed concurrent candidates, collect-all selection, first-success cancellation, failure trace |
+| `tests/chapter_12_sanitize.rs` | response redaction before delivery, raw answer preserved for billing, sanitize trace |
+| `tests/chapter_13_mcp.rs` | tool/MCP governance with same authz/CEL/forwarder as LLM traffic, including argument-level policy |
+| `tests/chapter_14_audit.rs` | replayable audit record with both chains and uniform target dimensions |
+| `tests/chapter_15_ratelimit.rs` | one limiter over LLM and MCP traffic; sequence harness for accumulated state |
+| `tests/chapter_16_multiprovider_usage.rs` | OpenAI usage extraction added at the adapter while usage/pricing plugins stay unchanged |
+| `tests/chapter_17_guard.rs` | pre-dispatch request guard and 413 behavior |
+| `tests/chapter_18_tags.rs` | advisory client tags carried as `tags.value/v1` |
+| `tests/wire_roundtrip.rs` | same-provider wire-to-Unified round trips |
+| `tests/core_is_frozen.rs` | encapsulation grep, frozen closed enums, capability namespace guard, context-value namespace guard |
+
+The chapter tests call the **same two functions the HTTP server runs**:
+`Gateway::evaluate` (resolve the chain → terminal Action, no side effects) and
+`Gateway::serve` (`evaluate`, then execute the Action against a `Forwarder`). The
+forwarder is a `RecordingForwarder` mock, so no network is touched; swap in the
+real `HttpForwarder` and the same test hits a live upstream. The `examples/` do
+exactly that as manual smoke tests.
 
 ## Headline properties — what the spike proves at a glance
 
-| Property | Demonstrated by | Mode |
+| Property | Demonstrated by | Tested by |
 | --- | --- | --- |
-| **String is not a type** | 15 named newtypes (`CallId`, `RoutePath`, `PolicyName`, `Reason`, `Hostname`, `TenantName`, `ToolName`, `LayerName`, `WorkspaceKindName`, `DimensionKey`, `DimensionValue`, `AnnotationKey`, `TagKey`, `TagValue`) + 3 enums (`WorkspaceKind`, `Region`, `TrafficShape`) — see `src/domain/names.rs` and `src/domain/{auth,targets}.rs`. Zero raw `String` fields at domain layer. | Compile-time |
-| **Capability attenuation is a type invariant** | 5 unit tests in `src/domain/auth.rs::tests` — including `broader_actor_is_rejected` | `cargo test` |
-| **Target enum is cross-cutting** | Scenario 3 + `rate_limit::tests::rejects_over_quota_for_mcp_using_same_code` (the load-bearing unit test) | Scenario + `cargo test` |
-| **MCP is a Layer, not a parallel runtime** | Scenarios 1+2 — different traffic shapes, same Pipeline, same `ActionContext`, different Middleware composition | Scenario |
-| **Action production ≠ Action execution** | LiveExecutor demo — `RecordingExecutor` records `CancelSession`; `LiveExecutor` applies it (postcondition: SessionRegistry transitions Active → Cancelled) | `cargo run` |
-| **DAG fail-fast at boot** | Observed during development: missing-Capability error halts boot. Also seen in hot-reload demo when capabilities are misconfigured. | `cargo run` |
-| **VCR record → replay round-trip** | Scenarios 5 + 6 — `vcr-record` persists a Cassette to `fixtures/bigcorp/...json`; `vcr-replay` reads it back; the same `UnifiedResponse` is materialized without the real dispatch running. **Plus 4 unit tests** on `vcr_replay` (mocked store, drift-check, missing-cassette, missing-label). | Scenario + `cargo test` |
-| **Per-call composition resolved at boot per route** | Scenarios 5 + 6 — `dispatch-llm` is in scenario 5's composition; **NOT** in scenario 6's (replay route). Verified by `middlewares_fired` assertion. | Scenario |
-| **Bidirectional WireFormat ↔ UnifiedCall** | `wire_format_demo()` in main.rs — real Anthropic Messages JSON parsed to `UnifiedCall`, round-tripped to SSE, round-tripped back, then reserialized via the OpenAI Chat Completions adapter. Three adapters (Anthropic, OpenAI, Passthrough). | `cargo run` |
-| **State injection across data domains (cross-Middleware)** | `pricing::tests::pricing_reads_both_dispatch_target_and_identity` — proves a Middleware can read from BOTH the Auth domain AND the Targets domain through `ActionContext`. | `cargo test` |
-| **Hot-reload via MVCC composition versioning** | `hot_reload_demo()` in main.rs — `WatchedFileConfigProvider` emits a new event when `config.yaml` changes; `Composer::build` produces a NEW `Arc<Composition>`; old Arc stays alive (in-flight calls would see the old composition). Verified by `Arc::ptr_eq` assertion. | `cargo run` |
-| **`fn(State) → Action` testability** | **18 unit tests** across 5 files — `domain/auth` (5), `rate_limit` (3), `authorize` (3), `pricing` (3), `vcr_replay` (4). All mock dependencies via synthetic `ActionContext`. | `cargo test` |
-
-## Verification surface — three layers
-
-The architecture is exercised at three layers, each verifying different commitments:
-
-### Layer 1 — Rust type system (compile-time)
-
-Things the compiler enforces every time the spike builds:
-
-- The five bounded contexts compile independently (`domain/auth.rs`, `domain/targets.rs`, etc.) — cross-context imports are explicit and few. Adding a new feature in one context cannot accidentally reach into another.
-- `Middleware` is a trait — `fn(&ActionContext) -> Vec<Action>`. Any implementation must satisfy this contract. There's no escape hatch — a Middleware that mutates global state can't compile.
-- `Action` is a value type (enum); `Executor` interprets it. The compiler enforces that production and execution are separate functions on separate types.
-- `Layer + Capability` declarations are static; the DAG resolves at boot before any call runs.
-
-If the spike compiles, these properties hold. Period.
-
-### Layer 2 — Unit tests (`cargo test`)
-
-`cargo test` runs **5 unit tests** in `src/domain/auth.rs` exercising the *capability-attenuation invariant*. This is the load-bearing type-level invariant from `competition/identity-authz.md`:
-
-```text
-running 5 tests
-test domain::auth::tests::narrower_actor_is_admitted ... ok
-test domain::auth::tests::equal_scope_actor_is_admitted ... ok
-test domain::auth::tests::broader_actor_is_rejected ... ok        ← the key test
-test domain::auth::tests::multi_hop_chain_must_narrow_at_each_step ... ok
-test domain::auth::tests::principal_universal_admits_any_actor ... ok
-```
-
-What `broader_actor_is_rejected` proves: a `DelegationChain` constructed with `Principal scope = {read}` and an Actor with `scope = {read, write}` is **rejected at construction**. The chain stays unchanged. This is the structural answer to the confused-deputy attack — an agent invoked by a low-authority Principal can never gain authority by virtue of its own credentials, because `add_actor` won't admit a broader scope into the chain.
-
-What `multi_hop_chain_must_narrow_at_each_step` proves: attenuation is per-step, not "against Principal." A 6-hop chain can only narrow further; a sub-sub-Actor can never re-broaden to a still-sub-Principal scope.
-
-### Layer 3 — End-to-end scenarios (`cargo run`)
-
-`cargo run` does two things:
-
-1. Boots the gateway: loads config via the `FileConfigProvider`, resolves the Capability DAG, fails fast if any Layer's requires don't resolve.
-2. Runs each YAML scenario under `RecordingExecutor`, then re-runs scenario 4 under `LiveExecutor` to prove execution actually works.
-
-Per-scenario assertions are exact-equality on `status` + `middlewares_fired` + optional `reason_contains`. The LiveExecutor demo asserts on a **postcondition** outside the call — the `SessionRegistry` actually transitioning a target Session from `Active` to `Cancelled`. That postcondition would not hold under RecordingExecutor; this is the test that production and execution are genuinely different paths.
+| **The gateway is one mechanism: a Pipeline of Middlewares, composed *per request*** | `gateway.rs::evaluate`, `core/runtime/{composer,pipeline}.rs` | every chapter scenario asserts the resolved `chain` + terminal Action |
+| **Decision ≠ execution — validate before you ship** | `evaluate` returns an Action value; `serve` executes it; `RecordingExecutor` vs `LiveExecutor` | `decide(config, scenario)` asserts the full Action trace with no server (`tests/chapter_1.rs`) |
+| **The core is frozen — it names no plugin** | `src/core/` knows `Stage`/`Action`/`Capability`, never `anthropic`/`recorder` | `tests/core_is_frozen.rs` (greps + fails on a forbidden name) |
+| **A string is not a type** | 15 string newtypes + `StatusCode`/`MaxTokens` (`domain/names.rs`); zero naked primitives | compile-time |
+| **Presence enables — no `enable` list; `resolve`+`relay` are the floor** | `Gateway::from_config` + `with_floor`; `ConfigSnapshot::active_plugins` | `tests/chapter_1.rs` — a passthrough config has no `[plugins.*]` block |
+| **Subtree routing — a provider owns `/v1/proxy/<name>/**`** | `domain/provider.rs::RouteMount::serves`, `providers::ProviderResolver` | `unknown_provider_is_the_only_gateway_404`, `unmodeled_subpath_still_forwards` |
+| **`resolve` EXTRACTS the model (read, not translation)** | `plugins/resolve.rs` delegates to the provider's `WireFormat` via the registry | `decide_resolves_and_forwards` (+ `wire::tests`) |
+| **A faithful relay — headers verbatim, body, query preserved** | `core/transport/forward.rs::Response`, `server.rs::to_axum`, the real `HttpForwarder` | `real_transport_in_process`, `real_transport_over_http`, `real_transport_preserves_method_and_query` |
+| **Record/replay is a chain plugin, not a side-car (F35)** | `plugins/recorder.rs` + `cassette.rs`; terminal `FetchRecording` served by an effector; cassettes are committed text fixtures | `recorder_replays_a_committed_real_cassette` (a real Anthropic call, replayed hermetically) |
+| **Hot reload — plugin-granular: rebuild only what changed, MVCC, fail-fast** | `Gateway::reload` diffs per-plugin config fingerprints, reuses unchanged instances (state and all) | `gateway::tests::reload_rebuilds_only_what_changed`, `gateway::tests::reload_moves_the_upstream` |
+| **A plugin is one file (additivity) — no `Layer` trait** | `plugins/mod.rs::PluginParts`; `inventory` self-registration | structural — `recorder` landed as one file, zero core edits |
 
 ## Achievement-by-achievement map
 
-For each architectural commitment from `PLAN.md`, what the spike achieves and how it's tested.
-
-### A1 — Identity carries two chains (Authorship + Delegation)
-
-**Achievement.** `Identity` is a Rust struct (`src/domain/auth.rs`) with an immutable `Authorship` field (with optional `instance_of` + `spawned_by` references for the blueprint-instance pattern) and `DelegationChain` is a separate type built from Principal+Actors. The two are independent.
-
-**Tested by.** Unit tests in `src/domain/auth.rs::tests` build `DelegationChain` values and verify the attenuation invariant. Scenarios populate Identities with `Authorship::human_root()` and the audit Middleware writes both chains into the audit record (`[audit] {..."authorship_chain":{"created_by":null,"identity":"alice@bigcorp"}...}` visible in the LiveExecutor demo output).
-
-**Stubbed.** Scenarios don't build multi-Actor chains; that's exercised at the type level in unit tests rather than at the scenario level. A scenario YAML that constructs an explicit Principal+Actor delegation chain (e.g. "Claude Code on behalf of Alice") would be a useful next addition.
-
-### A2 — Tenant + Workspace as separate concepts
-
-**Achievement.** `Tenant` and `Workspace` are distinct types (`src/domain/auth.rs`); cross-references are explicit (`Workspace::tenant: TenantId`). Identity carries `tenant: TenantId` + `memberships: Vec<WorkspaceId>` — the WHO/WHERE/WHAT split that auth.md commits to (collapsed here for spike simplicity; the real split into Group / DataBoundary / Workspace is TODO and explicitly noted in code).
-
-**Tested by.** Every scenario populates both; the audit dimensions include them (`"dimensions":{"workspace":"foo-dev","tenant":"bigcorp",...}`).
-
-### A3 — Model / Provider / WireFormat / ModelDeployment
-
-**Achievement.** All four exist as Rust types (`src/domain/targets.rs`). `ModelDeployment` is the named `(Model, Provider, WireFormat)` triple. `CapabilityMatrix` is a typed struct (minimal: `has_tools`, `has_vision`, `structured_output`, `max_context`) — sufficient to demonstrate that capabilities are *data* the framework reads, not narrative.
-
-**Tested by.** Scenarios reference `DeploymentId` directly (`deployment: claude-opus-4-7@anthropic`); routing reads `Target::Llm.deployment`; audit dimensions include the deployment key.
-
-**Stubbed.** No actual Model / Provider / WireFormat *registry* — these are referenced by string IDs without lookup. A real implementation would resolve IDs against a typed registry.
-
-### A4 — `Target` enum (load-bearing, cross-cutting key)
-
-**Achievement.** `Target` (`src/domain/targets.rs`) is a single enum with `Llm { deployment }` and `McpTool { upstream, tool }` variants. **The same `Target::key()` method gives a stable string for both** — used as the rate-limit bucket key, audit dimension, etc. New traffic shapes add new variants; cross-cutting Middlewares aren't edited.
-
-**Tested by.** This is the **load-bearing test** from `tool-governance.md`. Scenario `03-rate-limit-blocks-uniformly.yaml` is the proof:
-
-- Same `RateLimitMiddleware` code (`src/layers/rate_limit.rs`) is in the composition for both `/v1/llm` and `/v1/mcp` routes.
-- The MCP-route scenario sets `tags.rate-limit-state: over-quota`.
-- The rate-limit Middleware short-circuits with 429 — *without* knowing it's MCP. It reads `Target::key()` and decides.
-- Assertion: `status: 429`, `reason_contains: "rate limit exceeded"`, `middlewares_fired: [rate-limit]`.
-
-If `Target` were not the cross-cutting key, this scenario would require a parallel `mcp-rate-limit` Middleware. It doesn't.
-
-### A5 — Task + Session with lifecycle
-
-**Achievement.** `Task` + `Session` exist as types (`src/domain/work.rs`) with full lifecycle enums (`Pending → Active → Completed | Failed | Cancelled` for Task; similar for Session).
-
-**Tested by.** The LiveExecutor demo (`src/main.rs::live_executor_demo`) constructs a Session in `Active` state, runs the cross-session-cancel scenario through `LiveExecutor`, then **asserts the Session transitions to `Cancelled`**. This is a postcondition assertion outside the call — proving the lifecycle transition is observable via Imperative Action application.
-
-**Stubbed.** No Middleware in the Pipeline mints Tasks/Sessions during a normal call (the `WorkSetup` Stage is currently empty). In production this would be a `work-setup` Middleware at Stage 4.
-
-### A6 — Tag + trust-line concept
-
-**Achievement.** `Tags` are a `HashMap<String, String>` (`src/domain/cost.rs`) on `ActionContext`, populated from scenario `given.tags`. The audit Middleware's dimensions field only includes `tenant`, `identity`, `workspace`, `target` — *bounded-cardinality* values from the enforced auth context. Tags are *not* mixed in.
-
-**Tested by.** Scenarios populate tags (`rate-limit-state`, `cancel-session`); Middlewares read them; the audit dimensions only carry enforced fields.
-
-**Stubbed.** No explicit `TrustCeiling` typed marker per dimension. The architecture relies on convention: enforced fields are typed onto `ActionContext`'s structured slots; `Tags` is the catch-all advisory HashMap.
-
-### B1 — RFC 8693 Principal+Actor token shape
-
-**Achievement.** `DelegationChain` (`src/domain/auth.rs`) carries `principal: Actor` + `actors: Vec<Actor>`. Each Actor has its own `Scope`. This *is* the RFC 8693 wire shape — nested `act` claims map directly onto the Vec.
-
-**Tested by.** Unit tests in `domain::auth::tests` construct chains with multiple Actors. Audit envelope writes the chain shape (visible in LiveExecutor demo output).
-
-**Stubbed.** No actual JWT parsing — the chain is constructed in Rust directly. A real `auth-resolve` Middleware would parse an RFC 8693 token; the spike's `auth-resolve` is a placeholder.
-
-### B2 — Capability attenuation (the type-level invariant)
-
-**Achievement.** `DelegationChain::add_actor()` (`src/domain/auth.rs:118`) enforces `actor.scope.narrower_or_equal(parent_scope)`. Returns `anyhow::Error` on violation; the chain is unchanged.
-
-**Tested by.** **5 unit tests in `src/domain/auth.rs::tests`** — see Layer 2 above. The key test, `broader_actor_is_rejected`, demonstrates that a chain with `Principal scope={read}` rejects an Actor with `scope={read,write}`. This is the structural answer to the confused-deputy attack.
-
-This is the **most rigorously-tested architectural property in the spike** — five independent unit tests cover narrower-admitted, equal-admitted, broader-rejected, multi-hop monotonicity, and universal-Principal special case.
-
-### B3 — `AuthorizationDecision` as a typed Information Source
-
-**Achievement.** `AuthorizationDecision { verdict, policy, authorized_by }` (`src/pipeline/policy.rs`) is a typed Information Source produced by the `authorize` Middleware (`src/layers/authorize.rs`) via a `ContextUpdate(AuthorizationDecision)` Action. The audit Middleware reads `ctx.authorization_decision` and includes it in the audit record.
-
-**Tested by.** Every scenario goes through `authorize`. The LiveExecutor demo output shows the audit envelope carries the typed decision: `"authorization":{"authorized_by":"admin@bigcorp","policy":"allow-alice-llm","verdict":{"verdict":"allow"}}`.
-
-This is **two architectural commitments at once**: per-action authorization is data (not a log line), and the audit envelope records *which Policy authorized the call* (per `tool-governance.md` Phase 1 deliverable).
-
-### B4 — Cedar-shape Policy language
-
-**Achievement.** `PolicyRule { name, when: ContextPredicate, verdict, authored_by, authored_at }` (`src/pipeline/policy.rs`) is the spike's Cedar-shape representation. The `authorize` Middleware (`src/layers/authorize.rs`) has 3 hardcoded customer rules (`allow-alice-llm`, `allow-alice-list-issues`, `deny-contractor-frontier`) — these are what a Cedar source file would compile down to.
-
-**Tested by.** Scenarios 1, 2 match `allow-*` rules and proceed; the `deny-contractor-frontier` rule isn't exercised by current scenarios (could add a contractor scenario).
-
-**Stubbed.** No Cedar runtime — the spike implements a minimal predicate matcher. Real implementation would embed [Cedar's Rust crate](https://docs.rs/cedar-policy/).
-
-### B5 — Per-action authorization decision shape
-
-**Achievement.** `authorize` Middleware reads `(Identity, Target)` and produces `Verdict`. The Cedar-shape rules pattern-match on these inputs. Per `tool-governance.md`: the decision shape is `(Identity chain, Target, Args) → Verdict`.
-
-**Tested by.** Scenarios 1, 2 (Allow paths). The Deny path (the `deny-contractor-frontier` rule) is in code but no scenario exercises it; adding one would be ~30 lines of YAML.
-
-### B6 — Authority from Principal slot only (commitment #4)
-
-**Achievement.** `ActionContext::authorizing_identity()` (`src/pipeline/context.rs:73`) returns the *Principal* identity. The `authorize` Middleware reads this — never `observed_actor()`. The contract is encoded in method names: there's no `authorizing_actor()` because that would be wrong.
-
-**Tested by.** Structural — the method's return type and name make the architectural rule visible at the call site. Multi-Actor scenarios (where this rule materially distinguishes Principal from Actor for authorization purposes) are not yet exercised; this is a follow-on.
-
-### C1 — Stage sequence (invariant Pipeline shape)
-
-**Achievement.** `Stage` enum (`src/pipeline/stage.rs`) with 10 ordered variants. `Stage::ALL` is the iteration order. The Pipeline runner iterates this sequence for *every* call, regardless of traffic shape (`src/pipeline/pipeline.rs:32`).
-
-**Tested by.** Both LLM and MCP scenarios traverse the same Stage sequence. The order is enforced by the `PartialOrd` derive on Stage + `Stage::ALL` array.
-
-### C2 — Middleware trait (`fn(State) → Action`)
-
-**Achievement.** `Middleware` trait (`src/pipeline/middleware.rs`) — `async fn run(&self, ctx: &ActionContext) -> Result<Vec<Action>>`. Read-only `ctx`; returns Actions as values. Plus `stage()`, `surface()`, `reads()` for framework metadata.
-
-**Tested by.** 11 Layer implementations conform to this trait. The compiler enforces the shape; you cannot write a Middleware that mutates `ctx`.
-
-### C3 — `ActionContext` as the unified per-call carrier
-
-**Achievement.** `ActionContext` (`src/pipeline/context.rs`) carries Identity, Tenant, Workspace, Target, DispatchTarget, Task, Session, UnifiedCall, UnifiedResponse, TranslationVerdict, AuthorizationDecision, Tags, Annotations. **Same shape across LLM and MCP traffic** — only which fields are populated differs.
-
-**Tested by.** Scenarios 1+2 (LLM + MCP) build identical-shape ActionContext values; the same Middlewares read it; the audit envelope reads the same fields. The shape is the unified seam the user identified.
-
-### C4 — Action enum with three variants
-
-**Achievement.** `ActionKind` (`src/pipeline/action.rs:55`) has `Context(ContextUpdate)`, `Reactive(ReactiveAction)`, `Imperative(ImperativeAction)`. Every variant is exercised by at least one Layer.
-
-**Tested by.**
-- **ContextUpdate**: `authorize` produces `AuthorizationDecision`; `routing` produces `DispatchTarget`; `dispatch-llm/mcp` produce `UnifiedResponse`. Visible in scenarios 1-4.
-- **Reactive**: `rate-limit` produces `ShortCircuit` (scenario 3); `authorize` produces `Continue` (scenarios 1, 2, 4).
-- **Imperative**: `audit-emit` produces `EmitAudit` (all scenarios); `cross-session` produces `CancelSession` (scenario 4 + LiveExecutor demo).
-
-### C5 — Policy types (Allow/Deny, Choice, Annotation)
-
-**Achievement.** `Verdict` enum (`src/pipeline/policy.rs`) carries `Allow / Deny { reason }`.
-
-**Stubbed.** `Choice` and `Annotation` Policy *types* aren't explicit in code. Choice is implicit in routing (the `routing` Middleware "picks" a Deployment); Annotation is implicit in pricing (the `pricing` Middleware annotates with cost). For the spike that's enough to demonstrate the pattern; the real codebase would type each.
-
-### C6 — Layer trait
-
-**Achievement.** `Layer` trait (`src/pipeline/layer.rs`) — `name()`, `provides() -> Vec<Capability>`, `requires() -> Vec<Capability>`, `middlewares() -> Vec<Arc<dyn Middleware>>`, `applies_to_route(&RouteContext) -> bool`. 11 implementations.
-
-**Tested by.** The Composer (`src/pipeline/composer.rs::build`) reads Layer declarations to assemble per-route Middleware compositions. Boot succeeds iff Layers declare valid Capabilities.
-
-### C7 — Capability
-
-**Achievement.** `Capability(&'static str)` (`src/pipeline/layer.rs:22`) — a named string. Constants for the 7 capabilities the spike uses. Layers declare provides + requires; the Composer's DAG resolution links them.
-
-**Tested by.** Build-time: the Composer's `topo_sort_layers` resolves the DAG. If a required Capability has no provider, boot panics with `"layer X requires capability Y but no layer provides it"`. (We saw this fire during development when `TARGET_RESOLVED` had no provider — exactly the fail-fast architectural commitment.)
-
-### C8 — DAG resolution + fail-fast at boot
-
-**Achievement.** `topo_sort_layers` (`src/pipeline/composer.rs:148`) implements Kahn's algorithm. Missing requires → fail at `build()`. Circular deps → `"circular Capability dependency in Layer graph"`. Deterministic tie-break via Layer name lexicographic sort.
-
-**Tested by.**
-- We observed fail-fast during development (the missing `target-resolved` provider error stopped boot before any scenario ran).
-- Adding a unit test that asserts `Composer::build()` returns `Err` on missing requires would harden this — currently observed but not asserted.
-
-### C9 — Two governance surfaces (observability vs action)
-
-**Achievement.** `Surface` enum (`src/pipeline/middleware.rs:20`) with `Observability`, `Action`, `Both`. `Executor::handle_error` (`src/pipeline/executor.rs:48`) distinguishes: observability throw → logged, call continues; action throw → halt with 500.
-
-**Tested by.** Structural — the type system enforces that every Middleware declares a Surface. The behavioral test (an observability Middleware throwing not halting the call) is **not yet exercised by a scenario**. Adding a "broken-observability-middleware" scenario would close this gap.
-
-### D1 — Composer resolves per-call composition
-
-**Achievement.** `Composer::base_composition(route)` (`src/pipeline/composer.rs::108`) returns `Arc<Composition>` for a route — *precomputed at gateway boot*, not rebuilt per call. `Composer::refine(base, ctx)` is the Stages 1–2 refinement hook.
-
-**Tested by.** Every call resolves its composition via `Pipeline::run` (`src/pipeline/pipeline.rs:35`). Different routes resolve to different compositions — scenario 1 (`/v1/llm`) and scenario 2 (`/v1/mcp`) provably go through different Middleware sets (different `middlewares_fired` lists in the recorded Action stream).
-
-### D2 — No `if (not applicable) skip` inside Middleware bodies
-
-**Achievement.** Middlewares don't pattern-match on Target to decide whether to run — `applies_to_route` puts them in the chain only when applicable. `dispatch-llm` and `dispatch-mcp` carry `debug_assert!(matches!(...))` instead of runtime `if-skip` — invariant-asserting, not control-flow.
-
-**Tested by.** The `applies_to_route` declarations in `dispatch_llm.rs`, `dispatch_mcp.rs`, `routing.rs`, `pricing.rs` filter the per-route composition at boot. Cross-checked: scenario 2 (MCP) shows `dispatch-mcp` fired but `dispatch-llm` did *not* — it's not in that route's composition.
-
-**This is the architectural test from `tool-governance.md`**: cross-cutting Middlewares (rate-limit, authorize, audit) work *unchanged* across LLM and MCP; only dispatch + translate are surface-specific Layers that compose per-route.
-
-### D3 — Different traffic shapes get different compositions
-
-**Achievement.** Scenarios 1+4 (LLM) and 2+3 (MCP) provably go through different Middleware compositions, while sharing the same cross-cutting Middlewares (auth-resolve, authorize, rate-limit, audit).
-
-**Tested by.** Scenario assertions verify per-route `middlewares_fired` lists are different but share cross-cutting members.
-
-### E1 + E2 — Executor trait with Live + Recording implementations
-
-**Achievement.** `Executor` trait (`src/pipeline/executor.rs:36`) with `apply(ctx, action) -> ExecOutcome`. Two impls: `LiveExecutor` (writes audit to stdout, applies `CancelSession` to `SessionRegistry`) and `RecordingExecutor` (records all Actions for the simulator).
-
-**Tested by.** The LiveExecutor demonstration (`src/main.rs::live_executor_demo`) is the postcondition test:
-
-1. Pre-record a Session in `SessionRegistry` as `Active`.
-2. Run scenario 4 (cross-session-cancel) under `LiveExecutor`.
-3. **Assert the Session lifecycle is now `Cancelled`.**
-
-The same scenario under `RecordingExecutor` (in `cargo run`'s scenario suite) records the `CancelSession` Action but does *not* apply it — the Session stays `Active` in the RecordingExecutor's view. This is the test that **production and execution are genuinely separate paths**.
-
-This is the structural commitment that enables the simulator (and audit replay) — see properties.md → Simulation.
-
-### E3 — DelegationSource per Action
-
-**Achievement.** Every `Action` carries `delegation_source: DelegationSource { policy_name, authored_by, authored_at }` (`src/pipeline/action.rs:21`). Customer-authored Policies (the Cedar-shape rules in `authorize`) produce Actions whose delegation_source names the customer's Policy; gateway defaults are tagged `default:<name>`.
-
-**Tested by.** Visible in the LiveExecutor demo's audit output — every Action in the audit record carries a `delegation_source` with `policy_name`, `authored_by`, `authored_at`.
-
-The audit envelope additionally includes the resolved `AuthorizationDecision` as a typed field, naming the customer Policy that authorized the call: `"authorization":{"policy":"allow-alice-llm","verdict":{"verdict":"allow"},"authorized_by":"admin@bigcorp"}`.
-
-**Stubbed.** Scenarios assert `middlewares_fired` but don't yet pattern-match on audit record contents. Adding `expect.audit_contains: { policy: "allow-alice-llm" }` to scenarios would harden the test surface — easy follow-on.
-
-### F1 + F2 — ConfigProvider abstraction with one-event provider
-
-**Achievement.** `ConfigProvider` (`src/config/provider.rs`) — providers emit `ConfigSnapshot` values over a channel. `FileConfigProvider` (`src/config/file.rs`) reads `config.yaml` once and emits exactly one snapshot, then the channel closes.
-
-**Tested by.** `cargo run` boots through this path — receives the initial snapshot, builds the Composer, runs scenarios. Per `properties.md`: *"the static 'no hot reload' case is a degenerate event stream of length 1"* — and that's what the spike actually implements.
-
-**Stubbed.** `WatchedFileConfigProvider` (multi-event stream for hot reload) is a comment-only TODO. The interface is committed; the file-watcher implementation is mechanical.
-
-### F4 — MVCC composition versioning
-
-**Achievement.** `Arc<Composition>` is the version primitive. `Composer::base_composition(route)` returns an `Arc::clone()` to the caller — a call's reference outlives the call. New config produces a new Composer instance with new `Arc<Composition>`s; old in-flight calls retain their old Arc.
-
-**Tested by.** Structural — the `Arc` shape *is* the MVCC mechanism. The full demo (new config → swap → in-flight call uses old version) isn't actively triggered by the spike; the architectural seam is present.
-
-**Stubbed.** Per-Layer drain on Layer removal — documented as TODO in `src/config/version.rs`.
-
-### G1–G10 — 10 concrete Layers, one file each
-
-**Achievement.** 11 files in `src/layers/` (`auth_resolve`, `scope_resolve`, `authorize`, `rate_limit`, `routing`, `translation`, `dispatch_llm`, `dispatch_mcp`, `pricing`, `audit`, `cross_session`). Each is a self-contained Layer + Middleware impl + (where applicable) per-route filter.
-
-**Tested by.** Scenarios exercise specific Middlewares; `middlewares_fired` assertions verify which Middlewares ran per call.
-
-**The structural test (additivity).** Adding a 12th Layer would be: one new file in `src/layers/`, one new arm in `src/layers/mod.rs::instantiate`, and a config entry. **Zero edits to existing files.** This is the test from `properties.md` → Additivity / Pluggability.
-
-### G4 — Cross-cutting Middleware (rate-limit) works for LLM AND MCP
-
-**Achievement.** `RateLimitMiddleware` (`src/layers/rate_limit.rs`) reads `Target::key()` and decides — no pattern-match on `Target::Llm` vs `Target::McpTool`. The same Middleware code is in both the `/v1/llm` and `/v1/mcp` route compositions.
-
-**Tested by.** Scenario `03-rate-limit-blocks-uniformly.yaml` — an MCP tool call gets rate-limited by the same Middleware that would rate-limit an LLM call. Status 429, `reason_contains: "rate limit exceeded"`, `middlewares_fired: [rate-limit]`.
-
-**This is the load-bearing test from `tool-governance.md`.**
-
-### G9 — State injection across data domains (pricing)
-
-**Achievement.** `PricingMiddleware` (`src/layers/pricing.rs`) reads BOTH `DispatchTarget` (Deployment, from Targets domain) AND `Identity` (Tenant, from Auth domain) to compute the per-call price. The output is an `Annotation` ContextUpdate.
-
-**Tested by.** Scenarios 1 + 4 (LLM-only) fire pricing — observable as a `pricing` entry in the recorded Action stream. The annotation is keyed `pricing` with `deployment`, `tenant`, `price_per_1k_input`, `price_per_1k_output`.
-
-**The architectural property:** state can be injected across data-domain boundaries through the unified `ActionContext` — a Middleware reads from any populated Source, regardless of which domain it came from.
-
-### VCR — record / replay for CI testing
-
-**Achievement.** Two Layers + a `FixtureStore` trait demonstrate the full CI-testing pattern for LLM-backed code:
-
-- `src/vcr/cassette.rs` — typed `Cassette { schema_version, key, recorded_at, request: UnifiedCall, response: UnifiedResponse, metadata }`. No `serde_json::Value` escapes — the cassette is a fully typed value.
-- `src/vcr/store.rs` — `FixtureStore` trait + `MemoryFixtureStore` + `FileFixtureStore` impls. The architectural seam from `design/vcr-plugin.md` §3, adapted to the v3 Pipeline architecture.
-- `src/layers/vcr_replay.rs` — Layer at Stage `Dispatch`. **Replaces** the real dispatch when a route's `vcr_mode == Replay`. Reads cassette, emits recorded `UnifiedResponse` as ContextUpdate. Drift-check on the request shape (loud failure if the recorded request differs from the live one).
-- `src/layers/vcr_record.rs` — Layer at Stage `ResponseStream` (Surface::Observability). Real dispatch runs unchanged; this Layer observes the response and persists a Cassette to the store. Emits an Annotation marking "cassette recorded at this key."
-
-**Tested by.** Scenarios 5 + 6 — back-to-back round trip:
-
-1. Scenario 5 (`/v1/llm/record`, `vcr_mode: record`, tag `vcr-cassette: alice-summarize-design-doc`): asserts `dispatch-llm` AND `vcr-record` both fire (real dispatch runs; record observes). Side effect: `fixtures/bigcorp/alice-summarize-design-doc.json` is written.
-2. Scenario 6 (`/v1/llm/replay`, `vcr_mode: replay`, same tag): asserts `vcr-replay` fires AND `dispatch-llm` does **NOT** — the real dispatch Layer was filtered out of the composition by `applies_to_route` because `vcr_mode == Replay`. The recorded response materializes from the cassette.
-
-**The architectural test.** Per `design/vcr-plugin.md` §2: *"The gateway both records and replays."* The two scenarios prove the same Pipeline runs record and replay traffic; the dispatch Layer is what swaps. **No parallel runtime, no header-dispatching code path.** Same `ActionContext`, same audit envelope, same cross-cutting Middlewares.
-
-**The architectural property: per-call composition resolved per route.** Verify by inspecting both compositions:
-- Route `/v1/llm/record`: Composer includes `dispatch-llm` + `vcr-record`.
-- Route `/v1/llm/replay`: Composer **excludes** `dispatch-llm` + `vcr-record`; includes `vcr-replay`.
-
-The exclusion isn't a runtime branch — it's structural, determined at Composer build time. The dispatch Middleware never sees the call; it's not in the chain.
-
-**Cassette inspectability.** Cassettes are JSON files. `cat fixtures/bigcorp/alice-summarize-design-doc.json` shows the fully typed shape — request, response (stream variant), metadata, schema version. Commit to git for CI; review like any source file.
-
-**What this is for (the CI story).** From `design/vcr-plugin.md` §1 + §9: "LLM-backed tests are flaky, slow, and expensive: tokens cost money, providers rate-limit, jitter perturbs streaming, and model upgrades silently rewrite golden outputs." The dev machine records cassettes once; CI replays them. The spike's two scenarios + `fixtures/` directory are the complete demonstration of this loop.
-
-**Stubbed for the spike (vs. the full design):**
-- Header-driven mode selection (`X-Nanogateway-VCR-Run-Id` etc.) — spike uses config + tags.
-- Per-run-ID scoping (`{tenant}/{run_id}/{label}.json`) — spike uses `{tenant}/{label}.json`.
-- `re_record` mode + 409-on-conflict — spike overwrites silently.
-- `NANOGATEWAY_VCR_ALLOW_RECORD` env-var gate — spike has no gate.
-- Admin `DELETE /v1/cassettes/...` endpoint — out of scope.
-- Streaming inter-chunk timing capture (`max_chunk_delay_ms`) — spike records final Vec<Delta> only.
-- Request-hash drift-check via SHA-256 — spike uses structural equality on the typed `UnifiedCall`.
-
-The architectural seams (`FixtureStore` trait, mode enum, per-Layer applies_to_route filter, Stage-Dispatch vs Stage-ResponseStream Middleware split) are all in place. Everything stubbed above is implementation behind a settled interface.
-
-### H1 + H2 — Cross-session control
-
-**Achievement.** `SessionRegistry` (`src/layers/cross_session.rs`) — `Arc<RwLock<HashMap<SessionId, SessionLifecycle>>>` shared across calls. `CrossSessionMiddleware` produces `Imperative::CancelSession { session_id, reason }` based on the inbound call's tags.
-
-**Tested by — TWICE.**
-1. Scenario 4 under RecordingExecutor: asserts the `CancelSession` Action is *produced* (`middlewares_fired: [cross-session-cancel-on-tag]`).
-2. LiveExecutor demo in `main.rs`: pre-records a Session as `Active`, runs the scenario under `LiveExecutor`, **asserts the Session is now `Cancelled`**.
-
-The two tests together prove: production (Action emitted) and execution (Session state changed) are separate; the simulator only asserts on production, the live gateway asserts on consequence.
-
-### I1 + I3 — UnifiedCall + UnifiedResponse
-
-**Achievement.** `UnifiedCall` + `UnifiedResponse` (`src/domain/unified.rs`) — Wire-Format-agnostic canonical types. Both LLM and MCP traffic build a `UnifiedCall` at ingress and a `UnifiedResponse` at dispatch.
-
-**Tested by.** Scenarios populate `UnifiedCall` via `Scenario::build_context()`; dispatch Middlewares produce `UnifiedResponse::Stream` (LLM) or `UnifiedResponse::Single` (MCP).
-
-### I2 — Bidirectional WireFormat ↔ UnifiedCall
-
-**Achievement.** The *outbound* path is implemented: `wire/llm_stream.rs::mock_stream(UnifiedCall) -> Vec<Delta>`, `wire/mcp_tool.rs::mock_invoke(UnifiedCall) -> SingleResponse`.
-
-**Stubbed.** The *inbound* parser (Vendor WireFormat → UnifiedCall) is bypassed — scenarios construct `UnifiedCall` directly via `Scenario::build_context()`. A real implementation would have an `ingress-parse` Middleware at Stage 0 that reads raw bytes and produces a UnifiedCall.
-
-### J1, J2, J3 — Both wire shapes through the same Pipeline
-
-**Achievement.** Streaming (`UnifiedResponse::Stream`) and request-response (`UnifiedResponse::Single`) are two variants of the same response type. Both flow through the same Pipeline; only the Middleware composition at the dispatch Stage differs.
-
-**Tested by.** Scenarios 1, 4 (streaming, via `dispatch-llm`) and scenario 2 (request-response, via `dispatch-mcp`) both produce `UnifiedResponse` values via the same `pipeline::Pipeline::run`. The same audit Middleware reads the result regardless of which variant was produced.
-
-### K1–K4 — Scenarios are tests
-
-**Achievement.** YAML fixtures in `scenarios/` are loaded by `ScenarioRunner`, run through the Pipeline with `RecordingExecutor`, and diffed against `expect`. Same machinery a customer would use to validate their config; same machinery the gateway team uses to test.
-
-**Tested by.** `cargo run` runs all scenarios; passes show `✓`, failures show diffs.
-
-**The unification:** there is one harness (`simulator::runner::ScenarioRunner`), one Pipeline, one Composer. Scenarios written by anyone — gateway team or customer — drive the same machinery. The architectural test for this property is the existence of one harness, not two.
-
-### L1–L5 — Bounded contexts match the doc structure
-
-**Achievement.** Module layout mirrors the five concept domains:
-
-```
-src/
-├── domain/    auth, targets, work, cost, unified  (5 bounded contexts)
-├── pipeline/  Behavior runtime (the verbs)
-├── config/    Configuration adapter
-├── layers/    Concrete Layers (the plugins)
-└── simulator/ Scenario harness
-```
-
-**Tested by.** The compiler. Cross-context imports are visible at the `use` statements — adding a new Layer in `layers/foo.rs` that imports from `domain::auth` and `domain::targets` is fine; making `auth` depend on `targets` would be visible in `domain/auth.rs::use crate::domain::targets::...` and would signal a boundary violation in code review.
-
-## Composite achievements — properties that emerge from multiple commitments together
-
-Some architectural properties are *combinations* of the above commitments. Worth naming explicitly.
-
-### "Adding a new Wire Format requires zero edits to existing files"
-
-Composing **D2 (no skip-checks)** + **G4 (cross-cutting Middlewares read Target)** + **applies_to_route filtering**:
-
-To add a new Wire Format kind (e.g. `Agent-API` for Bedrock AgentCore submissions):
-1. Add an `Agent-API` variant to `WireFormatKind` (domain/targets.rs).
-2. Add a `Target::AgentApi { ... }` variant (domain/targets.rs).
-3. Implement `Target::key()` for the new variant.
-4. New `dispatch-agent-api` Layer file in `src/layers/`.
-5. Entry in `layers/mod.rs::instantiate`.
-6. Config entry.
-
-Existing files: **0 edits**. `rate-limit`, `authorize`, `audit`, `pricing` all keep working *unchanged* — they read `Target::key()` which now has a new variant. This is the architectural test from properties.md → Change locality + Additivity.
-
-### "The simulator is just an Executor that records instead of executes"
-
-Composing **C2 (Middleware = fn(State)→Action)** + **C4 (Action as value)** + **E1+E2 (Executor trait with two impls)**:
-
-The simulator (`ScenarioRunner`) and the live gateway differ in *one* dependency injection: which Executor is passed to `Pipeline::run`. Identical Pipeline. Identical Middlewares. Identical resolution. Different consequences.
-
-The LiveExecutor demo proves this empirically: the *same* scenario under RecordingExecutor leaves the SessionRegistry untouched (CancelSession recorded, not applied); under LiveExecutor, the registry transitions Active → Cancelled.
-
-### "Hot reload, when implemented, will use the same architecture as boot config"
-
-Composing **F1 (event-driven ConfigProvider)** + **F2 (one-event-is-degenerate-stream)** + **F4 (Arc as MVCC primitive)**:
-
-`FileConfigProvider` emits one event; the Composer rebuilds; calls grab `Arc<Composition>`. `WatchedFileConfigProvider` (TODO) emits N events on file change; the Composer rebuilds each time; new calls grab the new Arc; in-flight calls keep their old Arc until completion. Same architecture, more events.
-
-The boring case fits the abstraction; the architecturally-load-bearing case (hot reload) doesn't need a different code path. The spike's `FileConfigProvider` is the existence proof.
-
-## What this spike does NOT prove
-
-Honest about the boundaries:
-
-- **Production readiness.** Not benchmarked, not load-tested, no real persistence, no real backpressure.
-- **Real Cedar / SPIFFE integration.** Policy is a minimal predicate language; SPIFFE workload identity is a TODO comment.
-- **Full RFC 8693 token parsing.** The chain shape is correct; the wire format parser doesn't exist.
-- **Hot reload at runtime.** `WatchedFileConfigProvider` is a TODO; only the architectural seam is present.
-- **Per-Tenant Pipeline variation across many Tenants.** Spike runs single-Tenant; the Composer's `refine` is a no-op.
-- **Full inbound Wire Format parsing.** Scenarios construct `UnifiedCall` directly rather than parsing raw bytes.
-- **Real audit destination.** Audit writes to stdout in the LiveExecutor demo; production would ship to SIEM.
-- **Real concurrency semantics for MVCC GC.** Arc reference counting is the primitive; full Layer-drain semantics are TODO.
+### A — The single mechanism: compose, then run
+
+**Achievement.** The gateway has exactly one structural invariant: it is a Pipeline
+of Middlewares, and the chain is **constructed per request**, not a fixed filter
+list. `Gateway::evaluate` (`src/gateway.rs`) builds an `ActionContext`, asks the
+`Composer` for the route's composition, runs it through the `Pipeline`, and returns
+the terminal Action + the resolved chain + the full Action trace. `serve` does the
+same, then executes the terminal Action.
+
+**Tested by.** Every chapter scenario. At the decision level the scenario pins the
+terminal Action (`forward`/`reject`) *and*, when we want the deep view, the whole
+chain (`actions: [resolve{…}, forward{…}]`). In Chapter 1 the only input that
+shapes the chain is the path → `[resolve, relay]`; Chapter 2 makes it depend on
+config and credentials (`any` vs `all` resolve to *different* chains).
+
+### B — Decision separated from execution (validate before ship)
+
+**Achievement.** A Middleware reads typed inputs and returns Actions as *values*; a
+Reactive Action doesn't touch the world until an Executor runs it. `RecordingExecutor`
+applies `ContextUpdate`s (so the chain proceeds) but records would-be Reactive/Imperative
+Actions instead of performing them; `LiveExecutor` performs them. Same Middlewares
+either way (`src/core/runtime/executor.rs`).
+
+**Tested by.** The `decide` mode helper (`src/scenarios/mod.rs`) runs the
+real chain and asserts the Action trace with no server and no network. This is the
+differentiator: a scenario is the production code path, not a simulator.
+
+### C — The frozen core
+
+**Achievement.** The engine + transport live in `src/core/` and name no concrete
+plugin or provider. Adding a plugin is one new file that self-registers via
+`inventory`; the core doesn't change. (See **[CORE.md](CORE.md)**.)
+
+**Tested by.** `tests/core_is_frozen.rs` walks `src/core/` and fails if any file
+contains a forbidden token (a provider name like `anthropic`, or a quoted plugin
+name like `"recorder"`). This is the structural answer to the god-crate.
+
+### D — Domain model & no naked primitives
+
+**Achievement.** Every leaf identifier is a newtype (`src/domain/names.rs`: 15
+string newtypes via the `newtype_string!` macro, plus `StatusCode(u16)` and
+`MaxTokens(u32)`). `Headers` is a typed multimap (`domain/request.rs`). The concept
+layer never leaks implementation ([[separate-concepts-from-implementation]]).
+
+**Tested by.** Compile-time, plus unit tests in `domain/request.rs` (header
+multimap round-trips, scalar-or-array serde) and `domain/provider.rs` (route
+projection, subtree matching).
+
+### E — Config: presence enables, code ships the defaults
+
+**Achievement.** There is no `enable` list. A plugin is on because its config block
+exists — `[plugins.<name>]` (global) or `[providers.<p>.plugins.<name>]` (scoped),
+collected by `ConfigSnapshot::active_plugins`. On top, `resolve` + `relay` are the
+automatic floor (`Gateway::build` applies `with_floor`). A provider table with an
+empty body means "all vendor defaults"; one key (`base_url`) re-hosts it. Provider
+identity (host, transport, wire format, routes) is **code**, selected by the table
+key — config says only *which* provider and *where* (F13/F14).
+
+**Tested by.** Chapter 1's passthrough config is two empty provider tables and
+nothing else; the re-hosting case is `gateway::tests::reload_moves_the_upstream` (flip `base_url`, same
+request now forwards to the new host). Unknown provider key → a 404 naming the
+known providers (`providers/mod.rs::ProviderResolver`).
+
+### F — Subtree routing, and what counts as "modeled"
+
+**Achievement.** A provider **owns its whole `/v1/proxy/<name>/**` subtree**: the
+gateway forwards every path under it and **never validates one** — an unknown route
+is the *provider's* 404, exactly like a bad key. Separately, a provider **models** a
+few routes (where the gateway knows the wire format and can read the model). Modeling
+is "where we can read," not an allowlist of what's served (`domain/provider.rs`,
+`providers/mod.rs::strip_proxy_prefix`).
+
+**Tested by.** `unknown_provider_is_404` (the only 404 the gateway itself makes) and
+`unmodeled_subpath_still_forwards` (`/v1/messages/batches/abc` relays untouched).
+
+### G — `resolve` extracts; `relay` relays
+
+**Achievement.** `resolve` (`src/plugins/resolve.rs`, Stage `Ingress`) reads the
+provider from the path and the model from the body — and the model read **delegates
+to the provider's `WireFormat`** (a different interface than transport/routing): it
+takes the resolved upstream's `WireFormatId`, looks the adapter up in the injected
+`WireFormatRegistry`, and calls `extract_model`. A light read, never a full
+`parse_request` into a `UnifiedCall`; the byte-blind `Passthrough` format returns
+`None`. `relay` (`src/plugins/relay.rs`, Stage `Dispatch`) reads the resolved
+`Upstream` from context and emits the terminal `Forward` (or `Reject`). The
+dependency is DAG-enforced: `relay` requires the `UPSTREAM_RESOLVED` Capability that
+`resolve` provides, so dispatch can never run without ingress resolution.
+
+**Tested by.** `resolve_extracts_the_model` (Anthropic Messages),
+`openai_embeddings_a_different_endpoint` (a non-chat endpoint, model read through
+the embeddings format). The handoff is real: both executors apply
+`ReactiveAction::Resolve` to `ctx.upstream`/`ctx.model` before `relay` runs.
+
+### H — A faithful relay (the floor)
+
+**Achievement.** `Response { status, headers, body }` carries the upstream's response
+headers; `server.rs::to_axum` relays them verbatim (append, preserving repeats;
+skipping any the wire can't represent rather than panicking). The body streams
+through chunk-by-chunk (no buffering); the query string is preserved
+(`server.rs::to_domain`).
+
+**Tested by.** `real_transport_in_process` / `real_transport_over_http` — the real
+`HttpForwarder` to a localhost mock asserts the upstream received the request
+faithfully and the response (body + headers) was relayed back; and
+`real_transport_preserves_method_and_query` (the verb + `?query` survive verbatim).
+
+### I — Record/replay as a chain plugin (F35)
+
+**Achievement.** Because any Middleware may produce a *terminal* Action, the
+`recorder` (`src/plugins/recorder.rs`) produces `FetchRecording` on a cassette hit
+and the chain ends there — the core has no "replay mode." The cassette key is a
+SHA-256 over `(method, path, query, body)`; the store backend (`memory` |
+`filesystem`) is chosen by the config block, which is also the on-switch
+(`cassette.rs`). On a miss it tees the raw upstream response into the cassette
+(success only); errors are never cached. This is LLM CI testing as a *capability of
+the gateway you ship*, not a separate binary.
+
+**Tested by.** `recorder_replays_a_committed_real_cassette` — a cassette of a REAL
+Anthropic call (the model answered "Tokyo"), recorded once with a key and committed
+under `tests/fixtures/cassettes/` as reviewable JSON text, is replayed HERMETICALLY:
+the gateway serves the recorded response and dials nothing (no key, no network).
+Two `should_panic` negatives prove the matcher bites (a cassette hit must not dial;
+the replayed body must match).
+
+### J — Hot reload, day-one
+
+**Achievement.** Config arrives as an **event stream** from a `ConfigManager`
+(`src/config/`); a static file is a stream of length one. `GatewayServer`
+(`src/server.rs`) holds the live gateway in an `ArcSwap` and, on each event, rebuilds
+from the *previous* generation via `Gateway::reload` — which is **plugin-granular**:
+each plugin declares a config **fingerprint**, and reload reuses every instance whose
+fingerprint is unchanged, rebuilding only what changed. State survives because the
+*instance* survives (a plugin owns its own state — no side-bag). A request snapshots
+its generation via `ArcSwap::load` (MVCC); a config that fails to build is rejected
+and the previous generation keeps serving (fail-fast).
+
+**Tested by** (Rust unit tests in `gateway::tests` — reload is inherently
+multi-state, which the single-request grid can't model):
+`reload_rebuilds_only_what_changed` (change the recorder's config → only the recorder
+gets a new instance; change a provider → only `resolve` does — asserted via
+`Gateway::plugin_instances`) and `reload_moves_the_upstream` (push a re-hosting
+config; the same request now resolves to the new upstream — no restart).
+
+### L — A plugin is one file (additivity); the `Layer` trait is gone
+
+**Achievement.** There is no `Layer` runtime trait. A plugin is a `register` fn that
+contributes `PluginParts { middlewares, effectors }` (`src/plugins/mod.rs`); a
+Middleware carries its own `provides`/`requires` Capabilities, `stage`, and route
+applicability. The Composer does a middleware-level Capability-DAG topo-sort. Adding a
+plugin = a new file with an `inventory::submit!` — one `pub mod`, zero core edits.
+(See **[ADDING.md](ADDING.md)**.)
+
+**Tested by.** Structural: `recorder` is a single file (`src/plugins/recorder.rs`)
+that adds a middleware + an effector without touching the engine, and
+`tests/core_is_frozen.rs` guarantees the core stayed frozen while it did.
+
+**The honest lesson (and the fix).** Early chapters grew the engine *incrementally* —
+the post-effect plane (usage/pricing) was added by **editing** `stage.rs` / `pipeline.rs`
+/ `context.rs`, and `usage`/`delegation` added dedicated `ContextUpdate` variants. That
+is *encapsulation* (the core named no plugin) but **not additivity** (features touched
+core), and only encapsulation was guarded. So the core was **completed and frozen**:
+the **Stage** enum became an **open integer axis** (named constants — a new lifecycle
+position is an integer, never a variant); feature *state* now rides
+`ContextUpdate::Extension` + named Capabilities (`usage` was migrated off its variant);
+and `tests/core_is_frozen.rs` gained `frozen_enums` — exhaustive matches that make
+growing any closed core enum a **compile error**. Additivity is now *enforced*, a
+separate guard from encapsulation. The core is complete; it does not change again.
+
+### M — Structural audit: every Action carries its source
+
+**Achievement.** Every `Action` carries a `DelegationSource` (`core/runtime/action.rs`)
+— a gateway default or a customer policy — so nothing the gateway decides is silent;
+the audit trail is structural, not a log line. Two governance surfaces
+(`Surface::Observability` vs `Action`) mean an observability Middleware that throws is
+logged and the call continues, while an action Middleware halts it
+(`executor.rs::handle_error`). Chapter 1 only exercises the implicit `relay` delegation;
+the chain that records it is already the real one.
+
+## What this spike does NOT prove (honest gaps)
+
+Called out inline as `TODO` and tracked in **[FINDINGS.md](FINDINGS.md)**:
+
+- **`Fulfill` delivery.** Translation IS built (Chapter 8 — the `UnifiedCall` boundary,
+  `TranslationVerdict`, the response-transform plane). What's still stubbed is the
+  `ReactiveAction::Fulfill` terminal (serving a chain-produced typed response, e.g. a cache
+  hit): it answers `501` because delivering it needs the same outbound serialization the
+  transform plane already does for translation — wired when a cache plugin needs it.
+- **The judge / managed sub-calls.** Best-of-N's selector is deterministic
+  (`LongestBodySelector`); an LLM judge (and LLM sanitizer) — a model call configured as a
+  target and run as a *managed sub-call through the kernel* — is the next boundary step.
+- **`cost.total/v1` aggregation.** Fan-out bills each candidate (post-effect per candidate);
+  summing them into one cost record is not yet wired.
+- **Drain on plugin removal.** Reload is plugin-granular (only changed plugins rebuild;
+  see §J), but a *removed* plugin's instance drops on `Arc` refcount rather than an
+  explicit await-drain of its in-flight calls. The one remaining piece of FINDINGS F39.
+- **Header & method fidelity edges.** Non-UTF-8 header *values* are dropped at ingress
+  (`to_str().ok()`); an unmappable HTTP verb maps to `POST` rather than 405. Both are
+  fine for the documented LLM surface; fixes are scoped, not core changes.
+- **Production concerns.** No benchmarks, no real persistence, no backpressure. The
+  transport controls (pooling, TLS, retries, timeouts) live behind the `Forwarder`
+  seam but aren't built — the seam is what makes them a self-contained job.
 
 ## How to read the spike (for reviewers)
 
-If you have **30 minutes**:
+**30 minutes:**
+1. **[tour/01-passthrough.md](tour/01-passthrough.md)** — the engine, the frozen core, validate-before-ship, record/replay.
+2. `tests/chapter_1.rs` — a test is *write config, write a scenario, pick a level* (`decide`/`serve`/`over_http`).
+3. `src/gateway.rs` — `evaluate` (the chain) and `serve` (chain + execute).
+4. `src/core/runtime/{composer,executor}.rs` — DAG composition + production-vs-execution.
+5. **[CORE.md](CORE.md)** + `tests/core_is_frozen.rs` — what's frozen and why.
 
-1. `PLAN.md` — the three-pass plan + architectural commitments mapped to spike features.
-2. `src/domain/auth.rs` — read the unit tests in `mod tests` at the bottom. The capability-attenuation invariant is the type-level test of the most important authorization property.
-3. `src/pipeline/middleware.rs` — the `fn(State) → Action` trait.
-4. `src/pipeline/composer.rs` — DAG resolution + per-call composition.
-5. `src/pipeline/executor.rs` — LiveExecutor vs RecordingExecutor; the production-vs-execution split.
-6. `src/layers/rate_limit.rs` — the cross-cutting-Middleware test (works for both LLM and MCP unchanged).
-7. `scenarios/03-rate-limit-blocks-uniformly.yaml` — the load-bearing scenario.
-8. `cargo run` output — 4 scenarios pass + LiveExecutor demo proves SessionRegistry state change.
+**10 minutes:** items 1, 2, 5.
 
-If you have **10 minutes**: items 2, 6, 7 above.
-
-If you have **2 minutes**: `cargo test && cargo run`. Read the output. The 5 attenuation unit tests + 4 scenarios + 1 LiveExecutor demo are the spike's verification surface.
-
-## How to extend (for contributors)
-
-Adding a new Layer:
-1. Create `src/layers/<my_layer>.rs` (~50 lines, follow `rate_limit.rs` shape).
-2. Add `pub mod my_layer;` to `src/layers/mod.rs`.
-3. Add an arm to `instantiate()` in `src/layers/mod.rs`.
-4. Add `- my-layer` to `config.yaml`'s `layers:` list.
-5. `cargo run` — DAG resolves at boot, scenarios still pass.
-
-Existing files edited: **3** (`mod.rs`, `mod.rs::instantiate`, `config.yaml`). Existing logic edited: **0**.
-
-Adding a new scenario:
-1. Create `scenarios/05-my-scenario.yaml`.
-2. `cargo run` — runs and reports pass/fail.
-
-Adding a new capability-attenuation test:
-1. Add a `#[test]` function in `src/domain/auth.rs::mod tests`.
-2. `cargo test`.
-
-## What's next, structurally
-
-Targeted follow-ons that would close remaining gaps in the spike's coverage of the v3 docs:
-
-- **Scenario: multi-Actor delegation chain** — exercise B1, B6 at the scenario level (currently only at unit-test level).
-- **Scenario: contractor frontier denial** — the `deny-contractor-frontier` rule is in code but no scenario exercises the Deny path.
-- **Scenario: observability Middleware failure tolerance** — exercise C9 (non-blocking observability) at the scenario level.
-- **Unit test: DAG fail-fast** — assert `Composer::build()` returns Err on missing or circular dependencies.
-- **`WatchedFileConfigProvider` + hot-reload scenario** — close F3 + F4 + F5 with a working demo.
-- **Per-Tenant Pipeline variation demo** — exercise the `Composer::refine` hook with a real per-Tenant Layer enablement.
-- **Inbound Wire Format parser** — close I2 (bidirectional) by having an `ingress-parse` Middleware that builds `UnifiedCall` from raw bytes.
-
-Each is ~50–100 lines. None requires architectural change. The architecture is the asset; these would be coverage growth on top of it.
+**2 minutes:** `cargo test`. All green is the spike's verification surface — the same engine the HTTP server runs.

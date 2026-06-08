@@ -9,12 +9,14 @@
 use std::hint::black_box;
 use std::time::Instant;
 
+use spike::config::manager::ConfigSnapshot;
 use spike::gateway::Gateway;
 use spike::samples;
 
 #[tokio::main]
 async fn main() {
-    let gw = Gateway::with_providers(&["anthropic"]);
+    let cfg: ConfigSnapshot = toml::from_str("[providers.anthropic]\n").unwrap();
+    let gw = Gateway::from_config(&cfg).unwrap();
 
     // `evaluate` consumes the request (moved into the context — never cloned), so
     // pre-build the batch OUTSIDE the timed loop; only the chain evaluation is timed.

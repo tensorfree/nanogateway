@@ -7,8 +7,8 @@
 //! `use = "anthropic", at = "<path>"` (F13). Adding/removing a model is an edit
 //! *here*, in the vendor's own unit, not in every operator's config.
 
-use crate::domain::names::{Hostname, RoutePath};
-use crate::domain::provider::{LlmProvider, Provider};
+use crate::domain::names::Hostname;
+use crate::domain::provider::{LlmProvider, ModeledRoute, Provider};
 use crate::domain::targets::{DeploymentId, ModelDeployment, ModelId, ProviderId, WireFormatId};
 use crate::domain::transport::Transport;
 
@@ -31,7 +31,13 @@ pub fn build() -> Box<dyn Provider> {
         hostname: Hostname::new("api.anthropic.com"),
         transport: Transport::HTTP_SSE,
         deployments: catalog(),
-        sdk_paths: vec![RoutePath::new("/v1/messages")],
+        // The gateway owns all of `/v1/proxy/anthropic/**` and forwards it; it
+        // MODELS `/v1/messages` (reads the model via Anthropic Messages). Other
+        // Anthropic paths (`/v1/messages/batches`, `/v1/models`, …) still relay,
+        // just unmodeled.
+        modeled: vec![ModeledRoute::new("/v1/messages", "anthropic-messages")],
+        // Anthropic authenticates with `x-api-key: <key>`.
+        credential_schema: crate::domain::provider::CredentialSchema::header("x-api-key"),
     })
 }
 

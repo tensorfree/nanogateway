@@ -6,8 +6,8 @@
 //! `main.rs` are untouched. Different hostname, different wire format
 //! (OpenAI Chat Completions), different catalog; same mechanism.
 
-use crate::domain::names::{Hostname, RoutePath};
-use crate::domain::provider::{LlmProvider, Provider};
+use crate::domain::names::Hostname;
+use crate::domain::provider::{LlmProvider, ModeledRoute, Provider};
 use crate::domain::targets::{DeploymentId, ModelDeployment, ModelId, ProviderId, WireFormatId};
 use crate::domain::transport::Transport;
 
@@ -25,7 +25,17 @@ pub fn build() -> Box<dyn Provider> {
         hostname: Hostname::new("api.openai.com"),
         transport: Transport::HTTP_SSE,
         deployments: catalog(),
-        sdk_paths: vec![RoutePath::new("/v1/chat/completions")],
+        // The gateway owns all of `/v1/proxy/openai/**`. It MODELS two routes,
+        // each its OWN Wire Format (distinct request shapes): Chat Completions and
+        // Embeddings. Any other OpenAI path (`/v1/files/{id}`, `/v1/models`, …)
+        // still relays, just unmodeled — proving the gateway is neither Chat- nor
+        // LLM-specific.
+        modeled: vec![
+            ModeledRoute::new("/v1/chat/completions", "openai-chat-completions"),
+            ModeledRoute::new("/v1/embeddings", "openai-embeddings"),
+        ],
+        // OpenAI authenticates with `Authorization: Bearer <key>`.
+        credential_schema: crate::domain::provider::CredentialSchema::bearer(),
     })
 }
 

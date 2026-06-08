@@ -1,0 +1,13 @@
+# Meta-config for local dogfooding — the bootstrap. Run with:
+#   SPIKE_META=dogfood.meta.toml cargo run
+#
+# It says: serve here, load secrets from this .env (so credential injection works),
+# and read the runtime config from dogfood.toml — hot-reloading on change.
+
+addr     = "127.0.0.1:8787"
+env_file = "~/Development/.env"        # ANTHROPIC_API_KEY / OPENAI_API_KEY live here
+
+[config]
+source      = "watched-file"           # hot-reload dogfood.toml on save
+path        = "dogfood.toml"
+interval_ms = 500

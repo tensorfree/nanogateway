@@ -44,6 +44,14 @@ pub struct Upstream {
     pub provider: ProviderId,
     pub host: super::names::Hostname,
     pub path: super::names::RoutePath,
+    /// The provider's wire format, if it speaks one the gateway models. Carried
+    /// so `resolve` can delegate model extraction to that format's adapter; the
+    /// byte-blind relay ignores it. `None` for unmodeled/MCP backends.
+    pub wire_format: Option<WireFormatId>,
+    /// What the call IS (LLM call vs MCP tool call) — surfaced from the resolved
+    /// provider's route so traffic-shape-aware plugins (the `mcp` tool resolver) can
+    /// branch without re-deriving it. A generic resolved-target fact, not a plugin name.
+    pub traffic_kind: TrafficKind,
 }
 
 impl std::fmt::Display for Upstream {
@@ -82,45 +90,15 @@ impl TrafficKind {
     }
 }
 
-/// Spike-minimal capability matrix. The real type has many more fields
-/// (modalities, structured-output, thinking surface, max context, max output,
-/// vision, etc.). Sufficient here to demonstrate the Translation fidelity-gap
-/// shape.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CapabilityMatrix {
-    pub has_tools: bool,
-    pub has_vision: bool,
-    pub structured_output: StructuredOutput,
-    pub max_context: u32,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum StructuredOutput {
-    #[default]
-    None,
-    JsonBestEffort,
-    JsonSchemaEnforced,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Model {
-    pub id: ModelId,
-    pub capabilities: CapabilityMatrix,
-}
-
 // NOTE: `Provider` moved to `domain::provider` and became a kind-polymorphic
 // trait (LlmProvider | McpServer | …) per FINDINGS F3/F10. The old flat struct
 // here was vestigial. `Hostname` is still used by the new kinds.
-
-/// A Wire Format = an **encoding** (F2's second axis) tagged with the **TrafficKind**
-/// it implies. The `id` names the encoding (anthropic-messages, openai-chat-…);
-/// `domain` is what that encoding's calls *are*.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WireFormat {
-    pub id: WireFormatId,
-    pub traffic_kind: TrafficKind,
-}
+//
+// NOTE: the `Model` / `CapabilityMatrix` / `StructuredOutput` / `WireFormat` (struct)
+// types were defined here as the Translation fidelity-matrix representation but never
+// constructed — the spike's `translate` plugin computes fidelity gaps directly in its
+// `WireFormatAdapter::assess`, so the matrix types were vestigial and were removed.
+// `WireFormatId` / `WireFormatAdapter` / `WireFormatRegistry` (the live wire types) stay.
 
 /// The named `(Model, Provider, WireFormat)` triple — the operational primary.
 /// Routing picks Deployments; cost is per-Deployment; rate limits dimension on it.

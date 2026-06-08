@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use super::action::Action;
 use super::context::{ActionContext, SourceKind};
-use super::layer::RouteContext;
+use super::capability::{Capability, RouteContext};
 use super::stage::Stage;
 
 /// A Middleware's **category** — its *type* of behavior. Lets operator policy
@@ -39,7 +39,7 @@ pub enum Category {
     /// Rewrites the in-flight call (translation, header injection).
     Transform,
     /// Sends the call downstream, or serves a stored response.
-    Dispatch,
+    Effect,
     /// Reads + writes to sinks; never blocks (audit, record).
     Observability,
     /// Uncategorized — the default.
@@ -64,6 +64,19 @@ pub enum Surface {
 pub trait Middleware: Send + Sync {
     fn name(&self) -> &'static str;
     fn stage(&self) -> Stage;
+
+    /// Capabilities this Middleware **provides** to others (e.g. `resolve`
+    /// provides `UPSTREAM_RESOLVED`). The Composer's DAG orders a consumer after
+    /// its provider. Default: provides nothing.
+    fn provides(&self) -> Vec<Capability> {
+        vec![]
+    }
+    /// Capabilities this Middleware **requires** (e.g. `relay` requires
+    /// `UPSTREAM_RESOLVED`). Missing at boot → fail-fast. Default: requires nothing.
+    fn requires(&self) -> Vec<Capability> {
+        vec![]
+    }
+
     fn surface(&self) -> Surface;
 
     /// This Middleware's category — **required, no default** (FINDING F24). The
@@ -95,8 +108,8 @@ pub trait Middleware: Send + Sync {
     /// composition for this call — so the chain can shrink on resolved facts
     /// (e.g. a super-admin bypasses rate-limit → a shorter path). This is
     /// composition, not an `if-skip` in `run`: a dropped Middleware never runs.
-    /// Distinct from `Layer::applies_to_route` (route/compile-time); this is
-    /// per-call/runtime. Default: always applies.
+    /// Distinct from [`applies_to_route`](Self::applies_to_route)
+    /// (route/build-time); this is per-call/runtime. Default: always applies.
     fn applies_to_call(&self, _ctx: &ActionContext) -> bool {
         true
     }
@@ -105,16 +118,14 @@ pub trait Middleware: Send + Sync {
     /// hot-reload) when the per-route composition is assembled. Returning `false`
     /// keeps this Middleware out of that route's composition entirely.
     ///
-    /// This is the middleware-grained twin of [`Layer::applies_to_route`]: a
-    /// Layer can contribute *different* Middlewares to different routes — the
-    /// mechanism for **attaching a plugin to a specific provider** (and, later,
-    /// to a specific model / deployment) rather than globally. It is decided at
-    /// build time, NOT at refine time, because refinement runs *after* the
-    /// AuthResolve Stage — an auth Middleware scoped to one provider must be
-    /// absent from other providers' chains *before* it would ever run, not
-    /// dropped afterwards. Default: applies to every route.
-    ///
-    /// [`Layer::applies_to_route`]: super::layer::Layer::applies_to_route
+    /// This is the route-scoping mechanism: a plugin can contribute a Middleware
+    /// that applies to *some* routes only — how a plugin **attaches to a specific
+    /// provider** (and, later, to a specific model / deployment) rather than
+    /// globally. It is decided at build time, NOT at refine time, because
+    /// refinement (`applies_to_call`) runs *after* the AuthResolve Stage — an auth
+    /// Middleware scoped to one provider must be absent from other providers'
+    /// chains *before* it would ever run, not dropped afterwards. Default: applies
+    /// to every route.
     fn applies_to_route(&self, _route: &RouteContext<'_>) -> bool {
         true
     }

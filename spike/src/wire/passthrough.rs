@@ -13,9 +13,7 @@ use anyhow::Result;
 
 use super::format::WireFormatAdapter;
 use crate::domain::targets::WireFormatId;
-use crate::domain::unified::{
-    CallKind, Message, SingleResponse, UnifiedCall, UnifiedResponse,
-};
+use crate::domain::unified::{UnifiedCall, UnifiedResponse};
 
 pub struct Passthrough {
     id: WireFormatId,
@@ -34,46 +32,23 @@ impl Default for Passthrough {
 impl WireFormatAdapter for Passthrough {
     fn id(&self) -> &WireFormatId { &self.id }
 
-    fn parse_request(&self, bytes: &[u8]) -> Result<UnifiedCall> {
-        // Stash raw bytes as the single message content; no model parsing.
-        Ok(UnifiedCall {
-            kind: CallKind::LlmInference,
-            model: None,
-            messages: vec![Message {
-                role: "raw".into(),
-                content: String::from_utf8_lossy(bytes).into_owned(),
-            }],
-            tool: None,
-            max_tokens: None,
-        })
+    // Byte-blind by contract: a passthrough carries opaque bytes, it does NOT parse into the
+    // typed `UnifiedCall`/`UnifiedResponse` domain (module doc). Synthesizing a degenerate
+    // `UnifiedCall` (a fake `role:"raw"` message, `max_tokens: None`, …) would be a LIE — it
+    // would let a body-reading Middleware (translation, fidelity, capability matching) believe
+    // it had a parsed call when it has raw bytes. So these bail, exactly like `openai-embeddings`.
+    // In practice they're never reached: a byte-blind provider has `wire_format: None`, and every
+    // body-parsing plugin guards on `wire_format` being `Some` before fetching an adapter.
+    fn parse_request(&self, _bytes: &[u8]) -> Result<UnifiedCall> {
+        anyhow::bail!("passthrough is byte-blind: it carries opaque bytes, not a parsed UnifiedCall")
     }
-
-    fn serialize_request(&self, call: &UnifiedCall) -> Result<Vec<u8>> {
-        // Round-trip: the raw bytes live in messages[0].content.
-        Ok(call.messages.first().map(|m| m.content.as_bytes().to_vec()).unwrap_or_default())
+    fn serialize_request(&self, _call: &UnifiedCall) -> Result<Vec<u8>> {
+        anyhow::bail!("passthrough is byte-blind: nothing to serialize from UnifiedCall")
     }
-
-    fn parse_response(&self, bytes: &[u8]) -> Result<UnifiedResponse> {
-        Ok(UnifiedResponse::Single(SingleResponse {
-            content: serde_json::json!({ "raw": String::from_utf8_lossy(bytes) }),
-            tokens_in: 0,
-            tokens_out: 0,
-        }))
+    fn parse_response(&self, _bytes: &[u8]) -> Result<UnifiedResponse> {
+        anyhow::bail!("passthrough is byte-blind: it carries opaque bytes, not a parsed UnifiedResponse")
     }
-
-    fn serialize_response(&self, response: &UnifiedResponse) -> Result<Vec<u8>> {
-        match response {
-            UnifiedResponse::Stream(deltas) => Ok(deltas
-                .iter()
-                .map(|d| d.content.as_bytes())
-                .collect::<Vec<_>>()
-                .concat()),
-            UnifiedResponse::Single(s) => Ok(s
-                .content
-                .get("raw")
-                .and_then(|v| v.as_str())
-                .map(|s| s.as_bytes().to_vec())
-                .unwrap_or_default()),
-        }
+    fn serialize_response(&self, _response: &UnifiedResponse) -> Result<Vec<u8>> {
+        anyhow::bail!("passthrough is byte-blind: nothing to serialize from UnifiedResponse")
     }
 }

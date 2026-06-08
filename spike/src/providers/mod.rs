@@ -81,7 +81,7 @@ pub struct ProviderMount {
     /// it is a generic, opaque map, so adding a per-provider plugin never edits
     /// this struct. This is the attach point Models and Deployments reuse.
     #[serde(default)]
-    pub plugins: std::collections::HashMap<crate::domain::names::LayerName, serde_yaml::Value>,
+    pub plugins: std::collections::HashMap<crate::domain::names::PluginName, serde_yaml::Value>,
 }
 
 impl ProviderMount {
@@ -90,13 +90,6 @@ impl ProviderMount {
         Self::default()
     }
 
-    /// Mount but re-host at a different base URL (proxy / PrivateLink / mock).
-    pub fn re_hosted(host: impl Into<String>) -> Self {
-        Self {
-            base_url: Some(crate::domain::names::Hostname::new(host.into())),
-            ..Self::default()
-        }
-    }
 }
 
 /// The set of mounted providers — `[providers.<name>]` tables in config. A named
@@ -128,10 +121,6 @@ impl ProviderMounts {
         self.0.iter()
     }
 
-    /// Union another set on top — a same-named entry overrides this one.
-    pub fn merge(&mut self, other: &ProviderMounts) {
-        self.0.extend(other.0.iter().map(|(k, v)| (k.clone(), v.clone())));
-    }
 }
 
 impl FromIterator<(ProviderKey, ProviderMount)> for ProviderMounts {
@@ -140,7 +129,7 @@ impl FromIterator<(ProviderKey, ProviderMount)> for ProviderMounts {
     }
 }
 
-/// Literal construction: `ProviderMounts::from([("anthropic", ProviderMount::re_hosted("…"))])`.
+/// Literal construction: `ProviderMounts::from([("anthropic", ProviderMount::default())])`.
 impl<const N: usize> From<[(&str, ProviderMount); N]> for ProviderMounts {
     fn from(entries: [(&str, ProviderMount); N]) -> Self {
         entries
@@ -248,21 +237,56 @@ impl ProviderResolver {
         Ok(Self { providers })
     }
 
-    /// The upstream for a route, or `None` if no mounted provider serves it.
+    /// The upstream for a route, or `None` if **no provider owns the prefix**
+    /// (the only 404 the gateway itself produces — an unknown sub-path under a
+    /// KNOWN provider still resolves and forwards). The upstream path is the
+    /// request path with the `/v1/proxy/{id}` prefix stripped; the inbound Wire
+    /// Format is the provider's modeled lookup for that path (`None` → forward
+    /// unmodeled, no extraction).
     pub fn resolve(&self, route: &RoutePath) -> Option<Upstream> {
-        let provider = self.providers.iter().find(|p| p.routes().iter().any(|r| r.path == *route))?;
+        let provider = self.providers.iter().find(|p| p.routes().iter().any(|m| m.serves(route)))?;
+        let route_mount = provider.routes().into_iter().find(|m| m.serves(route))?;
+        let path = strip_proxy_prefix(route, provider.id().0.as_str());
+        let wire_format = provider.wire_format(&path);
         Some(Upstream {
             provider: provider.id().clone(),
             host: provider.hostname().clone(),
-            path: strip_proxy_prefix(route, provider.id().0.as_str()),
+            path,
+            wire_format,
+            traffic_kind: route_mount.traffic_kind,
+        })
+    }
+
+    /// Resolve a provider BY NAME (not by inbound route) → its canonical `Upstream`. This is
+    /// how a fallback target named `openai` becomes a concrete dial (`api.openai.com` +
+    /// `/v1/chat/completions` + its wire format) without an inbound path. `None` if no such
+    /// provider is mounted, or it models nothing (a byte-blind passthrough has no canonical path).
+    pub fn resolve_provider(&self, provider: &str) -> Option<Upstream> {
+        let p = self.providers.iter().find(|p| p.id().0 == provider)?;
+        let path = p.canonical_path()?;
+        let wire_format = p.wire_format(&path);
+        let traffic_kind = p.routes().first().map(|m| m.traffic_kind)?;
+        Some(Upstream {
+            provider: p.id().clone(),
+            host: p.hostname().clone(),
+            path,
+            wire_format,
+            traffic_kind,
         })
     }
 }
 
 /// `/v1/proxy/anthropic/v1/messages` + provider `anthropic` → `/v1/messages`.
+/// Anchored on the path-SEGMENT boundary: the stripped remainder must be empty or
+/// start with `/`, so `/v1/proxy/anthropic-eu/...` is never mis-stripped to
+/// `-eu/...` by the `anthropic` prefix. (Today's matching is exact, so this is
+/// belt-and-suspenders — but the strip must not be able to disagree with it.)
 fn strip_proxy_prefix(path: &RoutePath, provider: &str) -> RoutePath {
     let prefix = format!("/v1/proxy/{provider}");
-    RoutePath::new(path.as_str().strip_prefix(&prefix).unwrap_or(path.as_str()))
+    match path.as_str().strip_prefix(&prefix) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => RoutePath::new(rest),
+        _ => RoutePath::new(path.as_str()),
+    }
 }
 
 /// A provider module self-registers by submitting one of these (FINDING F18).

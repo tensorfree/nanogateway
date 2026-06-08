@@ -8,4 +8,5 @@
 
 pub mod file;
 pub mod manager;
+pub mod meta;
 pub mod version;
