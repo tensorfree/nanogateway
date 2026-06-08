@@ -29,14 +29,14 @@ frozen core. When the 50th feature costs like the 5th because the foundation doe
 you outrun a monolith where each feature edits the handler, the config, and the dispatch
 path at once.
 
-**Circuit breaking is the canonical stress test for this claim** (see the roadmap): breaker
-state lives behind a service / `RoutingState`, routing skips open deployments, dispatch and
-post-effect record the outcomes — and the core request handler stays unchanged. The same
-shape covers the rest of the enterprise checklist — resilience (timeout · retry+backoff ·
-fallback · breaker · health-aware routing · hedging · load-shed), isolation (per-tenant
-concurrency · bulkheads · bounded resources), governance, accounting, durable effects, a
-versioned control plane, and observability/audit. Each is one more additive unit, not a
-core rewrite. That additivity *is* the 10x.
+The roadmap stress test is bigger than regular gateway resilience. Resilience features
+like retry/backoff, fallback, circuit breaking, health-aware routing, hedging, bulkheads,
+and load-shedding all need live state, routing decisions, dispatch feedback, and
+observability. AI-gateway features add their own pressure: unified model APIs, provider
+translation, model/cost policy, prompt and response governance, tool/MCP authorization,
+managed-agent control, judge/refine workflows, semantic cache, usage/pricing, and
+OpenInference-style observability. If those land as additive units while the core request
+handler stays unchanged, the architecture is doing its job. That additivity *is* the 10x.
 
 ## Start with the tour
 
@@ -56,7 +56,7 @@ test-driven: scenario first, then concepts, then the seam that made the feature 
 | 9 | [OTEL](tour/09-otel.md) | `unified` `otel` | Export OpenInference-style observability from the same canonical call/response state. |
 | 10 | [Fallback](tour/10-fallback.md) | `fallback` | Re-dispatch through the whole pipeline on failure, proven by different credentials per attempt. |
 | 11 | [Fan-out](tour/11-fanout.md) | `fanout` `Selector` | Run governed candidates concurrently and reconcile them: best-of-N, first-of-N, future quorum. |
-| 12 | [Sanitize](tour/12-sanitize.md) | `sanitize` `ResponseTransformer` | Redact the answer before delivery while preserving the raw response for accounting. |
+| 12 | [Sanitize](tour/12-sanitize.md) | `sanitize` `ResponseTransformer` | Redact the answer before delivery and record the transform on the observe seam. |
 | 13 | [Tool / MCP governance](tour/13-mcp.md) | `mcp` | Govern tool traffic with the same authz/CEL/forwarder machinery as LLM traffic. |
 | 14 | [Audit](tour/14-audit.md) | `audit` | Emit replayable audit records with both authorship and delegation chains. |
 | 15 | [Rate-limit](tour/15-ratelimit.md) | `ratelimit` | Limit LLM and MCP traffic with the same middleware over a uniform target key. |
@@ -92,48 +92,21 @@ OPENAI_API_KEY=sk-...        cargo run --example openai_embeddings
 cargo run --release --example overhead
 ```
 
-## Files
+## How to read this spike
 
-```text
-spike/
-├── config.toml             - local boot config
-├── src/
-│   ├── main.rs             - choose ConfigManager, create GatewayServer, serve
-│   ├── gateway.rs          - Gateway: evaluate + serve + dispatch kernel
-│   ├── server.rs           - axum server, hot-swap, plugin route mounting
-│   ├── core/               - frozen runtime + transport framework
-│   │   ├── runtime/        - middleware/action/context/composer/executor/services
-│   │   └── transport/      - Forwarder seam and HTTP implementation
-│   ├── domain/             - typed vocabulary: auth, targets, request, cost, work
-│   ├── plugins/            - one file per plugin; each registers PluginParts
-│   ├── providers/          - provider identity and route projection
-│   ├── wire/               - wire-format adapters and registry
-│   ├── auth/               - AuthService, IdentityStore, AuthzEngine
-│   ├── credentials/        - upstream credential resolution
-│   ├── usage/              - usage values and sink port
-│   ├── pricing/            - pricing service
-│   ├── ratelimit/          - rate-limit service state
-│   ├── otel/               - span value and sink port
-│   ├── config/             - snapshots, config managers, MVCC notes
-│   ├── cassette.rs         - record/replay store
-│   ├── scenarios/          - decide/execute/fanout/sequence harness
-│   └── samples.rs          - typed prompts for examples
-├── examples/               - manual provider smoke tests
-├── tests/                  - chapter tests, wire roundtrip, frozen-core guards
-└── tour/                   - product + architecture walkthrough
-```
+Read the tour in order: [tour/README.md](tour/README.md).
 
-## Read order
+The chapter tests are the executable version of the tour: `tests/chapter_*.rs`. Each
+chapter adds one capability and should prove that the engine and harness did not need
+to learn that feature.
 
-1. [tour/01-passthrough.md](tour/01-passthrough.md) - the smallest gateway path.
-2. `tests/chapter_1.rs` - config + scenario + drive level.
-3. `src/gateway.rs` - the decision/execution split and dispatch kernel.
-4. `src/core/runtime/{middleware,composer,executor,context}.rs` - the frozen runtime contracts.
-5. [CORE.md](CORE.md) - what is frozen, what is open, and what the guards enforce.
-6. [ADDING.md](ADDING.md) - how to add a plugin without reopening the engine.
-7. [ACHIEVEMENTS.md](ACHIEVEMENTS.md) - what the spike currently proves.
-8. [ROADMAP.md](ROADMAP.md) - remaining stress tests.
-9. [MIGRATION-BRIEF.md](MIGRATION-BRIEF.md) - why this should replace the old root design.
+For reference:
+
+- [CORE.md](CORE.md) - what is frozen, what is open, and what the guards enforce.
+- [ADDING.md](ADDING.md) - how to add a plugin without reopening the engine.
+- [ACHIEVEMENTS.md](ACHIEVEMENTS.md) - what the spike currently proves.
+- [ROADMAP.md](ROADMAP.md) - remaining stress tests.
+- [MIGRATION-BRIEF.md](MIGRATION-BRIEF.md) - why this should replace the old root design.
 
 ## What this does not prove
 

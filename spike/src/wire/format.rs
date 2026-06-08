@@ -35,6 +35,16 @@ pub trait WireFormatAdapter: Send + Sync {
         None
     }
 
+    /// **Cheap field WRITE — the dual of [`extract_model`](Self::extract_model).** Rewrite the
+    /// body's model field to `model`, returning the new bytes. Used on a fallback/fan-out retarget
+    /// so the body the upstream RECEIVES carries the same model the gateway authorized, priced, and
+    /// traced — not the original request's model (R1). Same wire format only; a CROSS-format
+    /// retarget is the `translate` plane's job (it re-serializes the whole body). `None` if this
+    /// format can't do it (the byte-blind Passthrough, or a body it can't parse).
+    fn set_model(&self, _bytes: &[u8], _model: &ModelId) -> Option<Vec<u8>> {
+        None
+    }
+
     /// **The light-path read on the RESPONSE** — token usage, the twin of
     /// `extract_model`. Pull `Usage` out of the (full) response body without a full
     /// `parse_response`. Handles both shapes: a unary JSON body, and an accumulated

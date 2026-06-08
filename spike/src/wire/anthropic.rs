@@ -94,6 +94,13 @@ impl WireFormatAdapter for AnthropicMessages {
         v.get("model")?.as_str().map(|s| ModelId(s.to_string()))
     }
 
+    /// Rewrite the top-level `"model"` to the retargeted model — the dual of the read above (R1).
+    fn set_model(&self, bytes: &[u8], model: &ModelId) -> Option<Vec<u8>> {
+        let mut v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        v.as_object_mut()?.insert("model".to_string(), serde_json::Value::String(model.0.clone()));
+        serde_json::to_vec(&v).ok()
+    }
+
     /// Read token usage off the response — unary JSON or an accumulated SSE stream.
     /// Unary: `usage:{input_tokens, output_tokens, cache_read_input_tokens?}`.
     /// SSE: `message_start` carries `message.usage.input_tokens`; `message_delta`

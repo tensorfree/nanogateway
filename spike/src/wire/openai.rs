@@ -87,6 +87,13 @@ impl WireFormatAdapter for OpenAiChatCompletions {
         v.get("model")?.as_str().map(|s| ModelId(s.to_string()))
     }
 
+    /// Rewrite the top-level `"model"` to the retargeted model — the dual of the read above (R1).
+    fn set_model(&self, bytes: &[u8], model: &ModelId) -> Option<Vec<u8>> {
+        let mut v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        v.as_object_mut()?.insert("model".to_string(), serde_json::Value::String(model.0.clone()));
+        serde_json::to_vec(&v).ok()
+    }
+
     /// OpenAI reports usage as `{prompt_tokens, completion_tokens, (prompt_tokens_details.cached_tokens)}`
     /// — a DIFFERENT shape from Anthropic's `input_tokens`/`output_tokens`, which is exactly why this
     /// lives in the adapter (the read-capability twin of `extract_model`): the `usage` plugin stays
@@ -270,6 +277,13 @@ impl WireFormatAdapter for OpenAiEmbeddings {
     fn extract_model(&self, bytes: &[u8]) -> Option<ModelId> {
         let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
         v.get("model")?.as_str().map(|s| ModelId(s.to_string()))
+    }
+
+    /// Rewrite the top-level `"model"` to the retargeted model — the dual of the read above (R1).
+    fn set_model(&self, bytes: &[u8], model: &ModelId) -> Option<Vec<u8>> {
+        let mut v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        v.as_object_mut()?.insert("model".to_string(), serde_json::Value::String(model.0.clone()));
+        serde_json::to_vec(&v).ok()
     }
 
     fn parse_request(&self, _bytes: &[u8]) -> Result<UnifiedCall> {

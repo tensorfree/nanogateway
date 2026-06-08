@@ -84,4 +84,19 @@ mod tests {
         assert!(anthropic.extract_model(br#"{"messages":[]}"#).is_none());
         assert!(anthropic.extract_model(br#"{"model":123}"#).is_none());
     }
+
+    #[test]
+    fn set_model_is_the_dual_of_extract_model() {
+        // R1: rewrite the body's model (a retarget) and read it back — round-trips, other fields kept.
+        use crate::domain::targets::ModelId;
+        for id in ["anthropic-messages", "openai-chat-completions", "openai-embeddings"] {
+            let a = adapter(id);
+            let rewritten = a.set_model(br#"{"model":"old-model","extra":"keep-me"}"#, &ModelId("gpt-5".into())).unwrap();
+            assert_eq!(a.extract_model(&rewritten).unwrap().0, "gpt-5", "{id}: model should round-trip");
+            let v: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+            assert_eq!(v.get("extra").and_then(|x| x.as_str()), Some("keep-me"), "{id}: other fields preserved");
+        }
+        // Byte-blind Passthrough can't rewrite — opaque bytes.
+        assert!(adapter("passthrough").set_model(br#"{"model":"x"}"#, &ModelId("y".into())).is_none());
+    }
 }

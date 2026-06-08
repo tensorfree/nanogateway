@@ -65,9 +65,11 @@ expect:
     - host: api.anthropic.com           # attempt 1: the primary, with ITS key
       path: /v1/messages
       header: { x-api-key: "sk-ant-test" }
+      body_contains: '"model":"claude-opus-4-8"'   # primary: the body's own model, untouched
     - host: api.openai.com              # attempt 2: re-dispatched, with the FALLBACK's key
       path: /v1/chat/completions
       header: { authorization: "Bearer sk-oai-test" }
+      body_contains: '"model":"gpt-5"'   # R1: the BODY carries the RETARGETED model, not claude-opus-4-8
   extension:                            # DECISION trace: what the engine decided, per attempt
     kind: "core.dispatch-trace/v1"
     value:

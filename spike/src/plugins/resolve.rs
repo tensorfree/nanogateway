@@ -77,7 +77,35 @@ impl Middleware for ResolveMiddleware {
                 adapter.extract_model(&r.body.0)
             })
         });
-        Ok(vec![Action::gateway(ActionKind::Reactive(ReactiveAction::Resolve { upstream, model }), "resolve")])
+        let mut actions =
+            vec![Action::gateway(ActionKind::Reactive(ReactiveAction::Resolve { upstream: upstream.clone(), model: model.clone() }), "resolve")];
+        // R1 — keep the WIRE BODY coherent with the resolved target. On a fallback/fan-out retarget
+        // the dispatcher forces a NEW model, but the body still carries the ORIGINAL one — so the
+        // upstream would receive a body whose model disagrees with what authz/pricing/trace decided.
+        // When the resolved model differs from the body's, rewrite the body's model field via the
+        // target's adapter (a field write, the dual of `extract_model`). Same wire format only: a
+        // cross-format retarget is re-serialized by `translate` downstream (which overrides this).
+        if let (Some(model), Some(request), Some(fmt)) =
+            (model.as_ref(), ctx.request.as_ref(), upstream.wire_format.as_ref())
+        {
+            if let Ok(adapter) = self.formats.get(fmt) {
+                let body_model = adapter.extract_model(&request.body.0);
+                if body_model.as_ref() != Some(model) {
+                    if let Some(rewritten) = adapter.set_model(&request.body.0, model) {
+                        actions.push(Action::gateway(
+                            ActionKind::Reactive(ReactiveAction::RewriteRequest {
+                                set_headers: vec![],
+                                remove_headers: vec![],
+                                set_body: Some(rewritten),
+                                source: Some(format!("resolve:retarget model → {}", model.0)),
+                            }),
+                            "resolve",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(actions)
     }
 }
 
