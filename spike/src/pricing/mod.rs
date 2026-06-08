@@ -21,9 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::runtime::capability::Capability;
 use crate::core::runtime::context::ContextValue;
-use crate::domain::auth::IdentityId;
+use crate::domain::attribution::Attribution;
 use crate::domain::cost::Usage;
-use crate::domain::names::CallId;
 
 /// The capability `pricing` **provides** and `budget` **requires** — the edge that forces a
 /// budget's *settle* (which reads the `Cost`) to run after `pricing` computed it. Lives at the
@@ -140,9 +139,9 @@ impl PricingService {
 /// priced `Cost` alongside the `Usage` it came from).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CostRecord {
-    pub call_id: CallId,
-    pub identity: Option<IdentityId>,
-    pub tenant: Option<String>,
+    /// Who / what / which-call — the shared provenance (flattened; grown on `Attribution`).
+    #[serde(flatten)]
+    pub attribution: Attribution,
     pub deployment: String,
     pub usage: Usage,
     pub cost: Cost,

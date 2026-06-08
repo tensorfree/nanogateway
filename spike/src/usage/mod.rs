@@ -17,10 +17,8 @@ use serde::Serialize;
 
 use crate::core::runtime::capability::Capability;
 use crate::core::runtime::context::ContextValue;
-use crate::domain::auth::IdentityId;
+use crate::domain::attribution::Attribution;
 use crate::domain::cost::Usage;
-use crate::domain::names::CallId;
-use crate::domain::targets::ModelId;
 
 /// The capability `usage` **provides** and `pricing` **requires** — the dependency edge
 /// that forces `usage` to run before `pricing`. It lives HERE, at the usage feature
@@ -59,13 +57,10 @@ impl ContextValue for UsageValue {
 /// test asserts to "see the post-Forward action": the tokens, against the caller.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct UsageRecord {
-    pub call_id: CallId,
-    /// The resolved caller (when an auth plugin ran); `None` for an anonymous call.
-    pub identity: Option<IdentityId>,
-    pub tenant: Option<String>,
-    /// The model the call requested (extracted by `resolve`); `None` for a byte-blind
-    /// passthrough with no modeled format.
-    pub model: Option<ModelId>,
+    /// Who / what / which-call — the shared provenance (`call_id`, `attempt`, `identity`, `tenant`,
+    /// `model`). Flattened, so the wire row stays flat. Adding a dimension happens on `Attribution`.
+    #[serde(flatten)]
+    pub attribution: Attribution,
     pub usage: Usage,
 }
 

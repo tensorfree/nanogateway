@@ -95,13 +95,7 @@ impl Middleware for UsageMiddleware {
         let Some(usage) = adapter.extract_usage(&resp.body()) else { return Ok(vec![]) };
 
         // The attributed row — cashes in the identity/model the chain already resolved.
-        let record = UsageRecord {
-            call_id: ctx.call_id.clone(),
-            identity: ctx.identity.as_ref().map(|i| i.id.clone()),
-            tenant: ctx.identity.as_ref().map(|i| i.tenant.0.clone()),
-            model: ctx.model.clone(),
-            usage,
-        };
+        let record = UsageRecord { attribution: ctx.attribution(), usage };
 
         // TWO actions — the post-Forward decision trace: put `Usage` on the OPEN
         // Extensions map (read by pricing/audit downstream, by type) AND emit the record

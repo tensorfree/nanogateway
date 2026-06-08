@@ -45,6 +45,7 @@ expect:
   extension:
     kind: "audit.record/v1"
     value:
+      attempt: 0                       # the shared Attribution rides the row (call_id/attempt/…)
       delegation_chain: { principal: alice, actors: [] }
       authorship_chain: { identity: alice, created_by: null }
       dimensions: { provider: openai, model: gpt-5, traffic-kind: llm-call }

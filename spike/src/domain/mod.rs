@@ -8,6 +8,7 @@
 //! memberships; CostCategory is absorbed into Tag. The real codebase splits
 //! them per auth.md's three-flavors model.
 
+pub mod attribution;
 pub mod auth;
 pub mod cost;
 pub mod names;

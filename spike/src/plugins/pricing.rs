@@ -88,14 +88,7 @@ impl Middleware for PricingMiddleware {
         // No rate for this deployment → record usage without cost (don't guess).
         let Some(cost) = self.pricing.price(usage, &deployment) else { return Ok(vec![]) };
 
-        let record = CostRecord {
-            call_id: ctx.call_id.clone(),
-            identity: ctx.identity.as_ref().map(|i| i.id.clone()),
-            tenant: ctx.identity.as_ref().map(|i| i.tenant.0.clone()),
-            deployment,
-            usage: *usage,
-            cost,
-        };
+        let record = CostRecord { attribution: ctx.attribution(), deployment, usage: *usage, cost };
 
         Ok(vec![
             // Carry Cost as plugin-defined context state (F20) — audit/budget read it by

@@ -430,4 +430,18 @@ impl ActionContext {
     pub fn attempt_id(&self) -> String {
         format!("{}#{}", self.call_id, self.attempt)
     }
+
+    /// The resolved provenance of THIS attempt — who/what/which-call — as a single
+    /// [`Attribution`](crate::domain::attribution::Attribution) value. Every accounting/audit
+    /// row embeds this instead of re-extracting the fields, so a new provenance dimension is added
+    /// in ONE place (the `Attribution` type + here) and flows to every row without touching a plugin.
+    pub fn attribution(&self) -> crate::domain::attribution::Attribution {
+        crate::domain::attribution::Attribution {
+            call_id: self.call_id.clone(),
+            attempt: self.attempt,
+            identity: self.identity.as_ref().map(|i| i.id.clone()),
+            tenant: self.identity.as_ref().map(|i| i.tenant.0.clone()),
+            model: self.model.clone(),
+        }
+    }
 }

@@ -77,7 +77,7 @@ impl Middleware for AuditMiddleware {
         // core's dedicated audit action (routed to the audit destination by the executor).
         Ok(vec![
             mk(ActionKind::Context(ContextUpdate::Extension(Arc::new(AuditValue(record.clone()))))),
-            mk(ActionKind::Imperative(ImperativeAction::EmitAudit(record))),
+            mk(ActionKind::Imperative(ImperativeAction::EmitAudit(Box::new(record)))),
         ])
     }
 }
@@ -126,7 +126,7 @@ fn build_record(ctx: &ActionContext) -> AuditRecord {
     }
 
     AuditRecord {
-        call_id: ctx.call_id.clone(),
+        attribution: ctx.attribution(),
         delegation_chain,
         authorship_chain,
         // The per-Action policy trace is assembled at the decision-trace layer, not reachable from

@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use crate::domain::auth::{DelegationChain, Identity, IdentityId, Workspace};
 use crate::domain::names::{
-    AnnotationKey, CallId, DimensionKey, DimensionValue, PolicyName, Reason, StatusCode,
+    AnnotationKey, DimensionKey, DimensionValue, PolicyName, Reason, StatusCode,
 };
 use crate::domain::secret::Secret;
 use crate::domain::targets::{DeploymentId, ModelId, Target, TranslationVerdict, Upstream};
@@ -212,7 +212,9 @@ pub enum ReactiveAction {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "op", rename_all = "kebab-case")]
 pub enum ImperativeAction {
-    EmitAudit(AuditRecord),
+    // Boxed: `AuditRecord` is by far the largest variant (two chains + dimensions), so box it to
+    // keep `ImperativeAction` small.
+    EmitAudit(Box<AuditRecord>),
     /// Persist a Session for later resumption / replay.
     PersistSession(Session),
     /// **Custom** — an open imperative effect a plugin defines and performs itself
@@ -249,7 +251,10 @@ where
 /// consumer reads — no `serde_json::Value` escape hatches at this layer.
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditRecord {
-    pub call_id: CallId,
+    /// Who / what / which-call — the shared provenance (`call_id`, `attempt`, identity, tenant,
+    /// model). Flattened, so the audit row stays flat; a new dimension is added on `Attribution`.
+    #[serde(flatten)]
+    pub attribution: crate::domain::attribution::Attribution,
     pub delegation_chain: DelegationChainAudit,
     pub authorship_chain: AuthorshipChainAudit,
     /// Every Action that fired, with its DelegationSource — replayable.
