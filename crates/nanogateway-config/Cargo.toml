@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 http = { workspace = true }
+nanogateway-core = { path = "../nanogateway-core" }
 regex = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }

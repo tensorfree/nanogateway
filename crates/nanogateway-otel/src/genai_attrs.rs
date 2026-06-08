@@ -45,7 +45,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 ///    | `google_ai_studio` | `gcp.gemini` |
 ///    | `gcp_vertex` | `gcp.vertex_ai` |
 ///    | `aws_bedrock` | `aws.bedrock` |
-///    | `azure_openai` | `azure.ai.openai` |
+///    | `azure` | `azure.ai.inference` |
 ///    | `mistral` | `mistral_ai` |
 ///
 /// 3. The TOML key itself.
@@ -56,10 +56,19 @@ pub fn provider_name_for<'a>(toml_key: &'a str, override_value: Option<&'a str>)
     match toml_key {
         "openai" => "openai",
         "anthropic" => "anthropic",
+        // Microsoft Foundry. One Foundry resource serves the OSS/serverless
+        // catalog, partner models (Anthropic Claude), and the v1 OpenAI
+        // surface — all from the same inference endpoint, so they share one
+        // `azure` provider key. The OpenTelemetry GenAI semconv groups the
+        // whole Foundry catalog under `azure.ai.inference`; downstream
+        // consumers differentiate models via `gen_ai.request.model`. A
+        // standalone Azure OpenAI *Service* resource (a different endpoint)
+        // tags as `azure.ai.openai` via a provider-level `otel_provider_name`
+        // override rather than a built-in key.
+        "azure" => "azure.ai.inference",
         "google_ai_studio" => "gcp.gemini",
         "gcp_vertex" => "gcp.vertex_ai",
         "aws_bedrock" => "aws.bedrock",
-        "azure_openai" => "azure.ai.openai",
         "mistral" => "mistral_ai",
         other => other,
     }
@@ -194,7 +203,7 @@ mod tests {
         assert_eq!(provider_name_for("google_ai_studio", None), "gcp.gemini");
         assert_eq!(provider_name_for("gcp_vertex", None), "gcp.vertex_ai");
         assert_eq!(provider_name_for("aws_bedrock", None), "aws.bedrock");
-        assert_eq!(provider_name_for("azure_openai", None), "azure.ai.openai");
+        assert_eq!(provider_name_for("azure", None), "azure.ai.inference");
         assert_eq!(provider_name_for("mistral", None), "mistral_ai");
     }
 

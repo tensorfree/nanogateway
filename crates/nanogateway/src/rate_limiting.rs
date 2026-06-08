@@ -23,6 +23,7 @@ use http::StatusCode;
 use http::header::CONTENT_TYPE;
 use metrics::counter;
 use nanogateway_config::RateLimitingConfig;
+use nanogateway_core::Target;
 use nanogateway_rate_limiting::backend::valkey::ValkeyBackend;
 use nanogateway_rate_limiting::{
     Authenticated, RateLimitError, RateLimitManager, RequestContext, ResponseTokenUsage, Ticket,
@@ -73,7 +74,9 @@ pub fn init(
 /// manager + ticket the response-parse task needs to call [`post_consume`].
 pub type TicketHandle = (RateLimitRuntime, Ticket);
 
-/// Run the pre-request rate-limit check. Returns:
+/// Run the pre-request rate-limit check. The caller passes a [`Target`]
+/// (built directly at the call site so future kinds — MCP, embeddings —
+/// drop in without re-plumbing this signature). Returns:
 ///   - `Ok(None)` when rate limiting is disabled (no manager) — caller does nothing.
 ///   - `Ok(Some(handle))` when allowed — caller threads the handle to [`post_consume`].
 ///   - `Err(_)` when exceeded / backend unavailable — caller should translate
@@ -84,17 +87,12 @@ pub type TicketHandle = (RateLimitRuntime, Ticket);
 pub async fn pre_check(
     runtime: Option<RateLimitRuntime>,
     auth: Option<Authenticated<'_>>,
-    provider: &str,
-    model: Option<&str>,
+    target: &Target,
 ) -> Result<Option<TicketHandle>, RateLimitError> {
     let Some(manager) = runtime else {
         return Ok(None);
     };
-    let ctx = RequestContext {
-        auth,
-        provider,
-        model,
-    };
+    let ctx = RequestContext { auth, target };
     let now_micros = chrono::Utc::now().timestamp_micros();
     match manager.pre_check(&ctx, now_micros).await {
         Ok(ticket) => {
@@ -177,7 +175,8 @@ pub fn error_response(err: &RateLimitError) -> axum::response::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nanogateway_config::{Interval, Resource};
+    use nanogateway_config::Interval;
+    use nanogateway_core::Resource;
     use nanogateway_rate_limiting::backend::BackendError;
     use nanogateway_rate_limiting::{Exceeded, RateLimitError};
 

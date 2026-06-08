@@ -23,7 +23,8 @@
 //! `crates/nanogateway/tests/e2e/helpers.rs::valkey_url`). Each test runs on
 //! its own logical database to keep parallel `cargo test` runs isolated.
 
-use nanogateway_config::{Interval, Resource};
+use nanogateway_config::Interval;
+use nanogateway_core::Resource;
 use nanogateway_rate_limiting::backend::valkey::{ValkeyBackend, ValkeyConnectOptions};
 use nanogateway_rate_limiting::{BucketParams, ConsumeLabel, ConsumeRequest, RateLimitBackend};
 use redis::AsyncCommands;

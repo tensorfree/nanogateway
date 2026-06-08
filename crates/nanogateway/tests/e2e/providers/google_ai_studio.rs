@@ -79,14 +79,19 @@ async fn test_google_ai_studio_stream_generate_content_returns_tokyo() {
 }
 
 /// F1 SDK matrix cell for `google_ai_studio` (#273). Drives the
-/// `google_ai_studio_generate_simple` Python smoke through the matrix
-/// helper. All four cells (`builtin`, `builtin+stream`, `gateway-auth`,
-/// `dynamic`) are wired: AI Studio's `header`-kind credential composes
-/// cleanly with `dynamic::` so the dynamic cell self-supplies the
+/// `google_ai_studio_generate_simple` Python / TypeScript smokes
+/// through the matrix helper. All four cells (`builtin`,
+/// `builtin+stream`, `gateway-auth`, `dynamic`) are wired in both
+/// languages: AI Studio's `header`-kind credential composes cleanly
+/// with `dynamic::` so the dynamic cell self-supplies the
 /// `x-goog-api-key` via `nanogateway-dynamic-gemini_api_key`.
-fn google_ai_studio_sdk_cell(auth_mode: AuthMode, stream: bool) -> SdkCell<'static> {
+fn google_ai_studio_sdk_cell(
+    language: Language,
+    auth_mode: AuthMode,
+    stream: bool,
+) -> SdkCell<'static> {
     SdkCell {
-        language: Language::Python,
+        language,
         client_module: "google_ai_studio_generate_simple",
         gateway_subpath: "/v1/proxy/google_ai_studio",
         auth_mode,
@@ -108,23 +113,83 @@ fn google_ai_studio_sdk_cell(auth_mode: AuthMode, stream: bool) -> SdkCell<'stat
 }
 
 #[tokio::test]
-async fn test_google_ai_studio_sdk_matrix_builtin() {
-    run_sdk_cell(google_ai_studio_sdk_cell(AuthMode::Builtin, false)).await;
+async fn test_google_ai_studio_sdk_matrix_python_builtin() {
+    run_sdk_cell(google_ai_studio_sdk_cell(
+        Language::Python,
+        AuthMode::Builtin,
+        false,
+    ))
+    .await;
 }
 
 #[tokio::test]
-async fn test_google_ai_studio_sdk_matrix_builtin_stream() {
-    run_sdk_cell(google_ai_studio_sdk_cell(AuthMode::Builtin, true)).await;
+async fn test_google_ai_studio_sdk_matrix_python_builtin_stream() {
+    run_sdk_cell(google_ai_studio_sdk_cell(
+        Language::Python,
+        AuthMode::Builtin,
+        true,
+    ))
+    .await;
 }
 
 #[tokio::test]
-async fn test_google_ai_studio_sdk_matrix_gateway_auth() {
-    run_sdk_cell(google_ai_studio_sdk_cell(AuthMode::GatewayAuth, false)).await;
+async fn test_google_ai_studio_sdk_matrix_python_gateway_auth() {
+    run_sdk_cell(google_ai_studio_sdk_cell(
+        Language::Python,
+        AuthMode::GatewayAuth,
+        false,
+    ))
+    .await;
 }
 
 #[tokio::test]
-async fn test_google_ai_studio_sdk_matrix_dynamic() {
-    run_sdk_cell(google_ai_studio_sdk_cell(AuthMode::Dynamic, false)).await;
+async fn test_google_ai_studio_sdk_matrix_python_dynamic() {
+    run_sdk_cell(google_ai_studio_sdk_cell(
+        Language::Python,
+        AuthMode::Dynamic,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_google_ai_studio_sdk_matrix_typescript_builtin() {
+    run_sdk_cell(google_ai_studio_sdk_cell(
+        Language::TypeScript,
+        AuthMode::Builtin,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_google_ai_studio_sdk_matrix_typescript_builtin_stream() {
+    run_sdk_cell(google_ai_studio_sdk_cell(
+        Language::TypeScript,
+        AuthMode::Builtin,
+        true,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_google_ai_studio_sdk_matrix_typescript_gateway_auth() {
+    run_sdk_cell(google_ai_studio_sdk_cell(
+        Language::TypeScript,
+        AuthMode::GatewayAuth,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_google_ai_studio_sdk_matrix_typescript_dynamic() {
+    run_sdk_cell(google_ai_studio_sdk_cell(
+        Language::TypeScript,
+        AuthMode::Dynamic,
+        false,
+    ))
+    .await;
 }
 
 #[tokio::test]

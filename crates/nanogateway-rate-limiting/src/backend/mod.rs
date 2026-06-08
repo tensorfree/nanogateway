@@ -26,7 +26,8 @@
 pub mod valkey;
 
 use crate::align::AlignError;
-use nanogateway_config::{Interval, Resource};
+use nanogateway_config::Interval;
+use nanogateway_core::Resource;
 
 /// A single bucket update inside an atomic `consume` batch.
 #[derive(Debug, Clone)]
@@ -47,7 +48,7 @@ pub struct ConsumeRequest {
 /// inside [`ConsumeReceipt`] so the manager can translate a failure into a
 /// user-facing `RateLimitError::Exceeded`. The `path` is the tree path
 /// returned by [`crate::scope::MatchedBucket`] (e.g.
-/// `"rules.workspaces.acme.providers.openai.inference.requests_per_minute"`).
+/// `"rules.workspaces.acme.inference.providers.openai.requests_per_minute"`).
 #[derive(Debug, Clone)]
 pub struct ConsumeLabel {
     pub path: String,

@@ -1,6 +1,9 @@
 mod anthropic;
 mod assertions;
 mod aws_bedrock;
+mod azure_anthropic;
+mod azure_openai;
+mod azure_oss;
 mod baseten;
 mod fireworks;
 mod gcp_vertex;
@@ -8,4 +11,7 @@ mod google_ai_studio;
 mod mistral;
 mod openai;
 mod openrouter;
+mod sglang;
+mod together;
+mod vllm;
 mod xai;

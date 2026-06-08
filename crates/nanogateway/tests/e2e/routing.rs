@@ -36,8 +36,8 @@ async fn test_routing_request_strategy_dispatches_to_provider() {
             ]
 
             [routing.cheap_route]
-            special_route = "openai_v1_chat_completions"
-            strategy = {{ type = "request", provider = "mock", model = "gpt-5-mini" }}
+            strategy = {{ type = "request", provider = "mock",
+                          special_route = "openai_v1_chat_completions", model = "gpt-5-mini" }}
             "#
         )
         .as_bytes(),
@@ -86,9 +86,9 @@ async fn test_routing_fallback_strategy_dispatches_to_single_target() {
             ]
 
             [routing.fb_route]
-            special_route = "openai_v1_chat_completions"
             strategy = {{ type = "fallback", targets = [
-                {{ type = "request", provider = "mock", model = "gpt-5-mini" }},
+                {{ type = "request", provider = "mock",
+                   special_route = "openai_v1_chat_completions", model = "gpt-5-mini" }},
             ] }}
             "#
         )
@@ -136,8 +136,8 @@ async fn test_routing_entry_schema_mismatch_returns_400() {
             ]
 
             [routing.chat_only]
-            special_route = "openai_v1_chat_completions"
-            strategy = {{ type = "request", provider = "mock", model = "gpt-5-mini" }}
+            strategy = {{ type = "request", provider = "mock",
+                          special_route = "openai_v1_chat_completions", model = "gpt-5-mini" }}
             "#
         )
         .as_bytes(),

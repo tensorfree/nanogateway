@@ -105,9 +105,27 @@ async fn test_openai_responses_returns_tokyo() {
     );
 }
 
-fn openai_sdk_cell(auth_mode: AuthMode, stream: bool) -> SdkCell<'static> {
+// =============================================================================
+// SDK matrix cells
+// =============================================================================
+//
+// Drive the `openai_chat_simple` Python and TypeScript smokes through the
+// shared matrix helper, exercising the gateway's proxy path with the
+// native OpenAI SDK on the client side.
+//
+// Both OpenAI SDKs natively authenticate by sending `api_key` as
+// `Authorization: Bearer`. In the `builtin` cell the gateway resolves the
+// bearer from its own `OPENAI_API_KEY` and ignores the SDK's outbound key;
+// the `gateway-auth` cell's workspace-bearer check reads that same header.
+// The `dynamic` cell is wired in `proxy-dynamic.toml` (the `openai`
+// provider's credential is overridden to `dynamic::openai_api_key`), so
+// each smoke self-supplies the real key via the
+// `nanogateway-dynamic-openai_api_key` header and passes a fake `api_key`
+// to the SDK — see the smoke module docstrings for the rationale.
+
+fn openai_sdk_cell(language: Language, auth_mode: AuthMode, stream: bool) -> SdkCell<'static> {
     SdkCell {
-        language: Language::Python,
+        language,
         client_module: "openai_chat_simple",
         gateway_subpath: "/v1/proxy/openai/v1",
         auth_mode,
@@ -125,21 +143,332 @@ fn openai_sdk_cell(auth_mode: AuthMode, stream: bool) -> SdkCell<'static> {
 }
 
 #[tokio::test]
-async fn test_openai_sdk_matrix_builtin() {
-    run_sdk_cell(openai_sdk_cell(AuthMode::Builtin, false)).await;
+async fn test_openai_sdk_matrix_python_builtin() {
+    run_sdk_cell(openai_sdk_cell(Language::Python, AuthMode::Builtin, false)).await;
 }
 
 #[tokio::test]
-async fn test_openai_sdk_matrix_builtin_stream() {
-    run_sdk_cell(openai_sdk_cell(AuthMode::Builtin, true)).await;
+async fn test_openai_sdk_matrix_python_builtin_stream() {
+    run_sdk_cell(openai_sdk_cell(Language::Python, AuthMode::Builtin, true)).await;
 }
 
 #[tokio::test]
-async fn test_openai_sdk_matrix_gateway_auth() {
-    run_sdk_cell(openai_sdk_cell(AuthMode::GatewayAuth, false)).await;
+async fn test_openai_sdk_matrix_python_gateway_auth() {
+    run_sdk_cell(openai_sdk_cell(
+        Language::Python,
+        AuthMode::GatewayAuth,
+        false,
+    ))
+    .await;
 }
 
 #[tokio::test]
-async fn test_openai_sdk_matrix_dynamic() {
-    run_sdk_cell(openai_sdk_cell(AuthMode::Dynamic, false)).await;
+async fn test_openai_sdk_matrix_python_dynamic() {
+    run_sdk_cell(openai_sdk_cell(Language::Python, AuthMode::Dynamic, false)).await;
+}
+
+#[tokio::test]
+async fn test_openai_sdk_matrix_typescript_builtin() {
+    run_sdk_cell(openai_sdk_cell(
+        Language::TypeScript,
+        AuthMode::Builtin,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_sdk_matrix_typescript_builtin_stream() {
+    run_sdk_cell(openai_sdk_cell(
+        Language::TypeScript,
+        AuthMode::Builtin,
+        true,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_sdk_matrix_typescript_gateway_auth() {
+    run_sdk_cell(openai_sdk_cell(
+        Language::TypeScript,
+        AuthMode::GatewayAuth,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_sdk_matrix_typescript_dynamic() {
+    run_sdk_cell(openai_sdk_cell(
+        Language::TypeScript,
+        AuthMode::Dynamic,
+        false,
+    ))
+    .await;
+}
+
+// =============================================================================
+// LangChain SDK matrix cells
+// =============================================================================
+//
+// Drive the `openai_chat_langchain` Python and TypeScript smokes
+// through the shared matrix helper. LangChain's `ChatOpenAI` wraps the
+// OpenAI SDK, which sends `Authorization: Bearer <api_key>` natively —
+// the gateway-auth cell needs no header injection. For the `dynamic`
+// cell each smoke additionally injects
+// `nanogateway-dynamic-openai_api_key`, which `proxy-dynamic.toml`
+// substitutes into the upstream `Authorization` header.
+
+fn openai_langchain_cell(
+    language: Language,
+    auth_mode: AuthMode,
+    stream: bool,
+) -> SdkCell<'static> {
+    SdkCell {
+        language,
+        client_module: "openai_chat_langchain",
+        gateway_subpath: "/v1/proxy/openai/v1",
+        auth_mode,
+        stream,
+        required_env_vars: &["OPENAI_API_KEY"],
+        optional_env_vars: &[],
+        // Override the smoke's `Hello`-only default prompt so the response
+        // contains the `assert_substring` below.
+        client_extra_env: &[(
+            "NANOGATEWAY_PROMPT",
+            "What is the capital of Japan? Reply in one word.",
+        )],
+        dynamic_credential_env: Some("OPENAI_API_KEY"),
+        dynamic_filter_envs: &[],
+        assert_substring: "Tokyo",
+    }
+}
+
+#[tokio::test]
+async fn test_openai_langchain_matrix_python_builtin() {
+    run_sdk_cell(openai_langchain_cell(
+        Language::Python,
+        AuthMode::Builtin,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_langchain_matrix_python_builtin_stream() {
+    run_sdk_cell(openai_langchain_cell(
+        Language::Python,
+        AuthMode::Builtin,
+        true,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_langchain_matrix_python_gateway_auth() {
+    run_sdk_cell(openai_langchain_cell(
+        Language::Python,
+        AuthMode::GatewayAuth,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_langchain_matrix_python_dynamic() {
+    run_sdk_cell(openai_langchain_cell(
+        Language::Python,
+        AuthMode::Dynamic,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_langchain_matrix_typescript_builtin() {
+    run_sdk_cell(openai_langchain_cell(
+        Language::TypeScript,
+        AuthMode::Builtin,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_langchain_matrix_typescript_builtin_stream() {
+    run_sdk_cell(openai_langchain_cell(
+        Language::TypeScript,
+        AuthMode::Builtin,
+        true,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_langchain_matrix_typescript_gateway_auth() {
+    run_sdk_cell(openai_langchain_cell(
+        Language::TypeScript,
+        AuthMode::GatewayAuth,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_langchain_matrix_typescript_dynamic() {
+    run_sdk_cell(openai_langchain_cell(
+        Language::TypeScript,
+        AuthMode::Dynamic,
+        false,
+    ))
+    .await;
+}
+
+// =============================================================================
+// Vercel AI SDK matrix cells
+// =============================================================================
+//
+// Drive the `openai_chat_vercel_ai` TypeScript smoke through the shared
+// matrix helper. The Vercel AI SDK's `createOpenAI` factory builds a
+// provider pointed at our gateway base URL; its underlying HTTP client
+// sends `Authorization: Bearer <api_key>` natively, so the gateway-auth
+// cell needs no header injection. In the dynamic cell each smoke
+// additionally injects `nanogateway-dynamic-openai_api_key`, which
+// `proxy-dynamic.toml` substitutes into the upstream `Authorization`
+// header.
+
+fn openai_vercel_ai_cell(
+    language: Language,
+    auth_mode: AuthMode,
+    stream: bool,
+) -> SdkCell<'static> {
+    SdkCell {
+        language,
+        client_module: "openai_chat_vercel_ai",
+        gateway_subpath: "/v1/proxy/openai/v1",
+        auth_mode,
+        stream,
+        required_env_vars: &["OPENAI_API_KEY"],
+        optional_env_vars: &[],
+        client_extra_env: &[(
+            "NANOGATEWAY_PROMPT",
+            "What is the capital of Japan? Reply in one word.",
+        )],
+        dynamic_credential_env: Some("OPENAI_API_KEY"),
+        dynamic_filter_envs: &[],
+        assert_substring: "Tokyo",
+    }
+}
+
+#[tokio::test]
+async fn test_openai_vercel_ai_matrix_typescript_builtin() {
+    run_sdk_cell(openai_vercel_ai_cell(
+        Language::TypeScript,
+        AuthMode::Builtin,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_vercel_ai_matrix_typescript_builtin_stream() {
+    run_sdk_cell(openai_vercel_ai_cell(
+        Language::TypeScript,
+        AuthMode::Builtin,
+        true,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_vercel_ai_matrix_typescript_gateway_auth() {
+    run_sdk_cell(openai_vercel_ai_cell(
+        Language::TypeScript,
+        AuthMode::GatewayAuth,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_vercel_ai_matrix_typescript_dynamic() {
+    run_sdk_cell(openai_vercel_ai_cell(
+        Language::TypeScript,
+        AuthMode::Dynamic,
+        false,
+    ))
+    .await;
+}
+
+// =============================================================================
+// Mastra SDK matrix cells
+// =============================================================================
+//
+// Drive the `openai_chat_mastra` TypeScript smoke through the shared
+// matrix helper. Mastra is a TypeScript-only agent framework that
+// wraps the Vercel AI SDK underneath, so the on-the-wire shape is
+// identical to the `openai_chat_vercel_ai` cells — same
+// `Authorization: Bearer` from `@ai-sdk/openai`, same
+// `nanogateway-dynamic-openai_api_key` injection in the dynamic cell.
+// What this exercises beyond the Vercel cells is Mastra's `Agent`
+// wrapper around `provider(model)` and its `agent.generate()` /
+// `agent.stream()` surface.
+
+fn openai_mastra_cell(language: Language, auth_mode: AuthMode, stream: bool) -> SdkCell<'static> {
+    SdkCell {
+        language,
+        client_module: "openai_chat_mastra",
+        gateway_subpath: "/v1/proxy/openai/v1",
+        auth_mode,
+        stream,
+        required_env_vars: &["OPENAI_API_KEY"],
+        optional_env_vars: &[],
+        client_extra_env: &[(
+            "NANOGATEWAY_PROMPT",
+            "What is the capital of Japan? Reply in one word.",
+        )],
+        dynamic_credential_env: Some("OPENAI_API_KEY"),
+        dynamic_filter_envs: &[],
+        assert_substring: "Tokyo",
+    }
+}
+
+#[tokio::test]
+async fn test_openai_mastra_matrix_typescript_builtin() {
+    run_sdk_cell(openai_mastra_cell(
+        Language::TypeScript,
+        AuthMode::Builtin,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_mastra_matrix_typescript_builtin_stream() {
+    run_sdk_cell(openai_mastra_cell(
+        Language::TypeScript,
+        AuthMode::Builtin,
+        true,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_mastra_matrix_typescript_gateway_auth() {
+    run_sdk_cell(openai_mastra_cell(
+        Language::TypeScript,
+        AuthMode::GatewayAuth,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn test_openai_mastra_matrix_typescript_dynamic() {
+    run_sdk_cell(openai_mastra_cell(
+        Language::TypeScript,
+        AuthMode::Dynamic,
+        false,
+    ))
+    .await;
 }

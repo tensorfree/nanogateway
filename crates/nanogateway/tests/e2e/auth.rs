@@ -19,8 +19,9 @@ use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 
 use super::helpers::{
-    AuthGateway, http_client, nanogateway_bin, postgres_url, start_admin_only_gateway,
-    start_auth_gateway, start_auth_gateway_without_admin_key, start_mock_upstream, write_config,
+    AuthGateway, GatewayProcess, http_client, nanogateway_bin, postgres_url,
+    start_admin_only_gateway, start_auth_gateway, start_auth_gateway_with_env,
+    start_auth_gateway_without_admin_key, start_gateway, start_mock_upstream, write_config,
 };
 
 /// Build a per-test workspace name. Combines a process-wide atomic counter
@@ -787,5 +788,355 @@ async fn test_admin_key_without_postgres_fails_startup() {
     assert!(
         combined.contains("NANOGATEWAY_POSTGRES_URL"),
         "expected logs to mention NANOGATEWAY_POSTGRES_URL; stdout={stdout}; stderr={stderr}",
+    );
+}
+
+// =============================================================================
+// Header-matrix coverage for the Proxy-Authorization / Authorization design.
+// =============================================================================
+//
+// The gateway accepts gateway-issued bearer keys in either `Proxy-Authorization`
+// (preferred, RFC 9110 §11.7.1) or `Authorization` (fallback, single-header
+// convenience). Whichever slot is consumed by the auth middleware is stripped
+// from the request before forwarding upstream — so the gateway key never reaches
+// the provider, *and* `Authorization` can carry an upstream credential (OAuth
+// bearer, BYO API key) that flows through untouched when the provider has no
+// gateway-side credential configured.
+//
+// Six rows in the matrix, plus the inbound 400 foot-gun. Each test:
+//   1. Spins up a gateway with the relevant `auth.required` + provider-cred
+//      shape.
+//   2. Provisions a gateway key when `auth.required = true`.
+//   3. Issues a request through `/v1/proxy/mock/headers` (the mock echoes
+//      received headers as JSON).
+//   4. Asserts on the echoed upstream headers:
+//      - the right value reaches `authorization` / `x-api-key`;
+//      - `proxy-authorization` is never present upstream (hop-by-hop +
+//        middleware-consumed);
+//      - `authorization` upstream never carries an `sk-t0-…` value.
+
+const GW_KEY_PREFIX: &str = "sk-t0-";
+
+/// Convenience: build the proxy URL for the mock `/headers` echo route on
+/// whichever gateway flavor the test spun up.
+fn mock_headers_url(base: &str) -> String {
+    format!("{base}/v1/proxy/mock/headers")
+}
+
+/// Convenience: assert that an echoed-headers JSON object has no
+/// `proxy-authorization` (must always be stripped) and that any
+/// `authorization` value doesn't start with the gateway key prefix.
+fn assert_no_gateway_leak(echoed: &serde_json::Value) {
+    assert!(
+        echoed.get("proxy-authorization").is_none(),
+        "proxy-authorization must never reach upstream: {echoed}"
+    );
+    if let Some(auth) = echoed.get("authorization").and_then(|v| v.as_str()) {
+        let bearer = auth.strip_prefix("Bearer ").unwrap_or(auth);
+        assert!(
+            !bearer.starts_with(GW_KEY_PREFIX),
+            "gateway key leaked upstream in Authorization: {auth}"
+        );
+    }
+    if let Some(api_key) = echoed.get("x-api-key").and_then(|v| v.as_str()) {
+        assert!(
+            !api_key.starts_with(GW_KEY_PREFIX),
+            "gateway key leaked upstream in x-api-key: {api_key}"
+        );
+    }
+}
+
+/// Build a no-auth gateway whose mock provider injects a bearer credential
+/// sourced from `UPSTREAM_TOKEN` env. Used by case 1 (`auth.required=false`,
+/// gateway has cred) and case 3 fallback validations.
+fn start_no_auth_with_bearer_cred(mock_port: u16, token: &str) -> GatewayProcess {
+    let config_toml = format!(
+        r#"
+        [auth]
+        required = false
+
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        credentials = [{{ type = "bearer", source = "env::UPSTREAM_TOKEN" }}]
+        "#
+    );
+    let config = write_config(&config_toml);
+    let path = config.path().to_path_buf();
+    // `write_config` returns a `NamedTempFile` whose Drop deletes the file;
+    // leak it by `into_temp_path().keep()` so the path stays valid for the
+    // lifetime of the gateway subprocess. The test holds the gateway via a
+    // `Drop`-killing handle, so leaking the temp config is bounded.
+    let _ = config.into_temp_path().keep().expect("keep config");
+    start_gateway(Some(&path), vec![("UPSTREAM_TOKEN", token)])
+}
+
+/// Build a no-auth gateway whose mock provider has no credentials at all
+/// (BYO mode). Used by case 3.
+fn start_no_auth_byo(mock_port: u16) -> GatewayProcess {
+    let config_toml = format!(
+        r#"
+        [auth]
+        required = false
+
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        "#
+    );
+    let config = write_config(&config_toml);
+    let path = config.path().to_path_buf();
+    let _ = config.into_temp_path().keep().expect("keep config");
+    start_gateway(Some(&path), vec![])
+}
+
+/// Case 1: no client auth, gateway has upstream cred, `auth.required=false`.
+/// Expectation: gateway injects its configured bearer into upstream
+/// `Authorization`. No `proxy-authorization` upstream.
+#[tokio::test]
+async fn test_matrix_case1_no_auth_anonymous_with_gateway_cred() {
+    let mock_port = start_mock_upstream();
+    let gw = start_no_auth_with_bearer_cred(mock_port, "gateway-injected-token");
+
+    let resp = http_client()
+        .get(mock_headers_url(&gw.url("")))
+        .send()
+        .await
+        .expect("proxy GET");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let echoed: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(
+        echoed["authorization"], "Bearer gateway-injected-token",
+        "gateway must inject its configured upstream credential: {echoed}"
+    );
+    assert_no_gateway_leak(&echoed);
+}
+
+/// Case 2 (preferred): gw key in `Proxy-Authorization`, gateway has upstream
+/// cred, `auth.required=true`. Expectation: gw key validated, stripped,
+/// gateway-injected credential reaches upstream.
+#[tokio::test]
+async fn test_matrix_case2_proxy_authorization_with_gateway_cred() {
+    let extra = r#"credentials = [{ type = "bearer", source = "env::UPSTREAM_TOKEN" }]"#;
+    // `start_with` only forwards a custom admin secret; the upstream token
+    // is normally injected via the gateway subprocess env, which the
+    // existing helper supplies through `start_auth_gateway_with_env`. The
+    // auth tests above use `start_with` for simplicity; here we need the
+    // env passthrough, so we inline the equivalent setup.
+    let postgres_url = postgres_url();
+    let mock_port = start_mock_upstream();
+    let config_toml = base_config(mock_port, extra);
+    let gw = start_auth_gateway_with_env(
+        &config_toml,
+        &postgres_url,
+        "admin-secret-case2",
+        &[("UPSTREAM_TOKEN", "gateway-injected-token")],
+    );
+    let workspace = unique_workspace("case2-proxy-auth");
+    let (status, body) = create_key(&gw, json!({"workspace": workspace})).await;
+    assert_eq!(status, StatusCode::OK);
+    let gw_key = body
+        .get("api_key")
+        .and_then(|v| v.as_str())
+        .expect("api_key")
+        .to_owned();
+
+    let resp = http_client()
+        .get(gw.proxy_url("/v1/proxy/mock/headers"))
+        .header("Proxy-Authorization", format!("Bearer {gw_key}"))
+        .send()
+        .await
+        .expect("proxy GET");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let echoed: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(
+        echoed["authorization"], "Bearer gateway-injected-token",
+        "gateway-injected upstream cred must win: {echoed}"
+    );
+    assert_no_gateway_leak(&echoed);
+}
+
+/// Case 2-legacy: gw key in `Authorization` (single-header convenience),
+/// gateway has upstream cred, `auth.required=true`. Expectation: gw key
+/// validated via the `Authorization` fallback slot, stripped, gateway-injected
+/// credential reaches upstream.
+#[tokio::test]
+async fn test_matrix_case2_legacy_authorization_with_gateway_cred() {
+    let extra = r#"credentials = [{ type = "bearer", source = "env::UPSTREAM_TOKEN" }]"#;
+    let postgres_url = postgres_url();
+    let mock_port = start_mock_upstream();
+    let config_toml = base_config(mock_port, extra);
+    let gw = start_auth_gateway_with_env(
+        &config_toml,
+        &postgres_url,
+        "admin-secret-case2-legacy",
+        &[("UPSTREAM_TOKEN", "gateway-injected-token")],
+    );
+    let workspace = unique_workspace("case2-legacy");
+    let (status, body) = create_key(&gw, json!({"workspace": workspace})).await;
+    assert_eq!(status, StatusCode::OK);
+    let gw_key = body
+        .get("api_key")
+        .and_then(|v| v.as_str())
+        .expect("api_key")
+        .to_owned();
+
+    let resp = http_client()
+        .get(gw.proxy_url("/v1/proxy/mock/headers"))
+        .bearer_auth(&gw_key)
+        .send()
+        .await
+        .expect("proxy GET");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let echoed: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(
+        echoed["authorization"], "Bearer gateway-injected-token",
+        "gateway-injected upstream cred must win: {echoed}"
+    );
+    assert_no_gateway_leak(&echoed);
+}
+
+/// Case 3: client BYO upstream cred in `Authorization`, no gateway cred,
+/// `auth.required=false`. Expectation: client's `Authorization` passes
+/// through to upstream untouched.
+#[tokio::test]
+async fn test_matrix_case3_byo_authorization_passthrough_no_auth() {
+    let mock_port = start_mock_upstream();
+    let gw = start_no_auth_byo(mock_port);
+
+    let resp = http_client()
+        .get(mock_headers_url(&gw.url("")))
+        .bearer_auth("client-byo-upstream-token")
+        .send()
+        .await
+        .expect("proxy GET");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let echoed: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(
+        echoed["authorization"], "Bearer client-byo-upstream-token",
+        "BYO upstream credential must reach upstream: {echoed}"
+    );
+    assert_no_gateway_leak(&echoed);
+}
+
+/// Case 4: client BYO upstream cred in `Authorization` + gw key in
+/// `Proxy-Authorization`, no gateway cred, `auth.required=true`.
+/// Expectation: gw key validated and stripped; `Authorization` passes through.
+/// This is the OAuth pass-through scenario in microcosm.
+#[tokio::test]
+async fn test_matrix_case4_byo_with_gateway_auth() {
+    let postgres_url = postgres_url();
+    let mock_port = start_mock_upstream();
+    // `base_config` already produces an auth-on config with no provider cred.
+    let config_toml = base_config(mock_port, "");
+    let gw = start_auth_gateway(&config_toml, &postgres_url, "admin-secret-case4");
+    let workspace = unique_workspace("case4");
+    let (status, body) = create_key(&gw, json!({"workspace": workspace})).await;
+    assert_eq!(status, StatusCode::OK);
+    let gw_key = body
+        .get("api_key")
+        .and_then(|v| v.as_str())
+        .expect("api_key")
+        .to_owned();
+
+    let resp = http_client()
+        .get(gw.proxy_url("/v1/proxy/mock/headers"))
+        .header("Proxy-Authorization", format!("Bearer {gw_key}"))
+        .header("Authorization", "Bearer client-byo-upstream-token")
+        // OAuth-shaped companion header — Claude Code emits this when in
+        // real OAuth mode. Asserting it reaches upstream proves the gateway
+        // preserves the OAuth code-path signal even with auth required.
+        .header("anthropic-beta", "oauth-2025-04-20")
+        .send()
+        .await
+        .expect("proxy GET");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let echoed: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(
+        echoed["authorization"], "Bearer client-byo-upstream-token",
+        "BYO upstream cred must pass through when gateway has no cred: {echoed}"
+    );
+    assert_eq!(
+        echoed["anthropic-beta"], "oauth-2025-04-20",
+        "OAuth companion header must reach upstream unchanged: {echoed}"
+    );
+    assert_no_gateway_leak(&echoed);
+}
+
+/// Case 4': client BYO upstream cred + gw key, **gateway also has a cred
+/// configured**, `auth.required=true`. Expectation: gateway-injected cred
+/// wins (existing strip-then-inject semantics).
+#[tokio::test]
+async fn test_matrix_case4_prime_gateway_cred_overrides_client() {
+    let postgres_url = postgres_url();
+    let mock_port = start_mock_upstream();
+    let extra = r#"credentials = [{ type = "bearer", source = "env::UPSTREAM_TOKEN" }]"#;
+    let config_toml = base_config(mock_port, extra);
+    let gw = start_auth_gateway_with_env(
+        &config_toml,
+        &postgres_url,
+        "admin-secret-case4prime",
+        &[("UPSTREAM_TOKEN", "gateway-injected-token")],
+    );
+    let workspace = unique_workspace("case4prime");
+    let (status, body) = create_key(&gw, json!({"workspace": workspace})).await;
+    assert_eq!(status, StatusCode::OK);
+    let gw_key = body
+        .get("api_key")
+        .and_then(|v| v.as_str())
+        .expect("api_key")
+        .to_owned();
+
+    let resp = http_client()
+        .get(gw.proxy_url("/v1/proxy/mock/headers"))
+        .header("Proxy-Authorization", format!("Bearer {gw_key}"))
+        .header("Authorization", "Bearer client-byo-upstream-token")
+        .send()
+        .await
+        .expect("proxy GET");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let echoed: serde_json::Value = resp.json().await.expect("parse json");
+    assert_eq!(
+        echoed["authorization"], "Bearer gateway-injected-token",
+        "gateway-injected cred must override client BYO: {echoed}"
+    );
+    assert_no_gateway_leak(&echoed);
+}
+
+/// Inbound foot-gun: client authed via `Proxy-Authorization` but also
+/// pasted a real gateway key into `Authorization`. Without the foot-gun
+/// check, the gateway would forward `Authorization: Bearer sk-t0-…`
+/// upstream in BYO mode. The middleware must reject with 400.
+#[tokio::test]
+async fn test_inbound_400_when_gateway_key_in_authorization_with_proxy_authorization() {
+    let postgres_url = postgres_url();
+    let mock_port = start_mock_upstream();
+    let config_toml = base_config(mock_port, "");
+    let gw = start_auth_gateway(&config_toml, &postgres_url, "admin-secret-foot-gun");
+    let workspace = unique_workspace("foot-gun");
+    let (status, body) = create_key(&gw, json!({"workspace": workspace})).await;
+    assert_eq!(status, StatusCode::OK);
+    let gw_key = body
+        .get("api_key")
+        .and_then(|v| v.as_str())
+        .expect("api_key")
+        .to_owned();
+
+    let resp = http_client()
+        .get(gw.proxy_url("/v1/proxy/mock/headers"))
+        .header("Proxy-Authorization", format!("Bearer {gw_key}"))
+        // Same `sk-t0-` value also pasted into Authorization — the most
+        // common misconfiguration. Without the inbound rejection this value
+        // would leak upstream when the provider has no credential to inject.
+        .header("Authorization", format!("Bearer {gw_key}"))
+        .send()
+        .await
+        .expect("proxy GET");
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "foot-gun guard should reject with 401 (auth middleware), \
+         body: {:?}",
+        resp.text().await,
     );
 }

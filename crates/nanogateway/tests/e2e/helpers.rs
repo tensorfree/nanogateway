@@ -805,6 +805,99 @@ pub fn start_failing_stream_upstream() -> u16 {
     panic!("failing upstream did not start");
 }
 
+/// Starts a mock upstream that emits an OpenAI Chat Completions SSE stream
+/// with `chunk_delay_ms` between every chunk. Three text delta chunks then
+/// a final chunk with `finish_reason=stop`. Routes both `/v1/chat/completions`
+/// and `/v1/chat/completions/stream` so a `special_routes` declaration of
+/// either form picks the streaming parser path.
+///
+/// Used by the client-disconnect e2e tests: spaced-out chunks give the test
+/// client time to receive a few bytes from the gateway, then drop the
+/// response without reading the rest. The gateway's response-body tee
+/// observes that drop and flips `nanogateway.otel.client_disconnected` on
+/// the inner CLIENT span.
+pub fn start_slow_streaming_chat_completions_upstream(chunk_delay_ms: u64) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow stream upstream");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let handler = post(move || async move {
+        let chunk = |delta: serde_json::Value, finish_reason: Option<&'static str>| {
+            format!(
+                "data: {}\n\n",
+                serde_json::json!({
+                    "id": "chatcmpl-mock-slow",
+                    "object": "chat.completion.chunk",
+                    "model": "gpt-4o-slow",
+                    "choices": [{
+                        "index": 0,
+                        "delta": delta,
+                        "finish_reason": finish_reason,
+                    }],
+                })
+            )
+        };
+        let final_chunk = format!(
+            "data: {}\n\n",
+            serde_json::json!({
+                "id": "chatcmpl-mock-slow",
+                "object": "chat.completion.chunk",
+                "model": "gpt-4o-slow",
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "stop",
+                }],
+                "usage": {
+                    "prompt_tokens": 11,
+                    "completion_tokens": 4,
+                    "total_tokens": 15,
+                },
+            })
+        );
+        let chunks: Vec<Result<String, std::io::Error>> = vec![
+            Ok(chunk(
+                serde_json::json!({"role": "assistant", "content": "Hi "}),
+                None,
+            )),
+            Ok(chunk(serde_json::json!({"content": "slow "}), None)),
+            Ok(chunk(serde_json::json!({"content": "stream."}), None)),
+            Ok(final_chunk),
+            Ok("data: [DONE]\n\n".to_owned()),
+        ];
+        let stream =
+            stream::iter(chunks).throttle(std::time::Duration::from_millis(chunk_delay_ms));
+        (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            Body::from_stream(stream),
+        )
+    });
+
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", handler.clone())
+        .route("/v1/chat/completions/stream", handler);
+
+    listener
+        .set_nonblocking(true)
+        .expect("set_nonblocking on slow stream upstream");
+
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .expect("create runtime")
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("from_std");
+                axum::serve(listener, app).await.expect("serve");
+            });
+    });
+
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+            return port;
+        }
+    }
+    panic!("slow stream upstream did not start");
+}
+
 /// Starts a mock upstream that responds to `POST /v1/chat/completions` (and
 /// any other path, via the axum fallback) with a fixed status code, headers,
 /// and JSON body. Used by error-propagation tests to pin how the gateway
@@ -1211,8 +1304,24 @@ pub fn start_auth_gateway_with_env(
         }
     }
 
-    let proxy_port = proxy_port.expect("gateway did not log proxy listening address");
-    let admin_port = admin_port.expect("gateway did not log admin listening address");
+    let proxy_port = proxy_port.unwrap_or_else(|| {
+        panic!(
+            "gateway did not log proxy listening address\n\
+             --- gateway stdout ---\n{}\n\
+             --- gateway stderr ---\n{}",
+            captured_stdout.lock().unwrap().join("\n"),
+            captured_stderr.lock().unwrap().join("\n"),
+        )
+    });
+    let admin_port = admin_port.unwrap_or_else(|| {
+        panic!(
+            "gateway did not log admin listening address\n\
+             --- gateway stdout ---\n{}\n\
+             --- gateway stderr ---\n{}",
+            captured_stdout.lock().unwrap().join("\n"),
+            captured_stderr.lock().unwrap().join("\n"),
+        )
+    });
 
     AuthGateway {
         child,
@@ -1331,4 +1440,295 @@ fn parse_port_from_addr(addr: &str) -> Option<u16> {
             .parse()
             .ok()
     })
+}
+
+/// A single inbound request captured by [`start_capturing_genai_mock`].
+///
+/// `headers` is a `HashMap<String, String>` (not `HeaderMap`) so tests can
+/// assert with plain string equality. Header names are lowercased to match
+/// the HTTP convention. When a header appears more than once the values
+/// are comma-joined per HTTP semantics.
+///
+/// `method` and `body` are captured but not currently asserted on by any
+/// test — kept on the struct so the mock can grow into them later (e.g.
+/// asserting request body shape, or distinguishing GET vs POST when a
+/// future test exercises a non-POST route).
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct CapturedRequest {
+    pub path: String,
+    pub method: String,
+    pub headers: HashMap<String, String>,
+    pub body: serde_json::Value,
+}
+
+impl CapturedRequest {
+    /// Returns the header value (already lowercased name lookup).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+}
+
+/// Shared handle for inspecting requests after a CLI run completes.
+pub type CapturedRequests = Arc<Mutex<Vec<CapturedRequest>>>;
+
+/// Starts a mock upstream that returns canned realistic Anthropic Messages
+/// and OpenAI Responses bodies, and also captures every inbound request
+/// so the test can inspect what reached upstream.
+///
+/// Designed for the CLI mock tests in `claude_code.rs` and `codex_cli.rs`,
+/// which need to verify both that the CLI's request shape (auth headers,
+/// companion metadata headers) reaches upstream as expected AND that none
+/// of the gateway-private headers (`Proxy-Authorization`, raw `sk-t0-…`
+/// bearer in `Authorization`) leak through.
+///
+/// Routes covered:
+///
+/// - `POST /v1/messages` — Anthropic Messages, both non-streaming and SSE.
+///   The Claude Code CLI uses streaming by default.
+/// - `POST /v1/responses` — OpenAI Responses API (non-streaming and SSE).
+///   The Codex CLI uses this with `stream=true`.
+/// - `POST /v1/chat/completions` — fallback for any CLI variant that still
+///   uses the Chat Completions wire format.
+///
+/// Captures the inbound `HeaderMap` + JSON body + path on each request, in
+/// arrival order. Returns `(port, captures)` so callers can wait for the
+/// CLI to exit, then drain `captures.lock().unwrap()` for assertions.
+pub fn start_capturing_genai_mock() -> (u16, CapturedRequests) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind capturing mock");
+    let port = listener.local_addr().expect("local addr").port();
+    let captures: CapturedRequests = Arc::new(Mutex::new(Vec::new()));
+
+    // Anthropic /v1/messages — either JSON or SSE depending on `stream`.
+    let messages_captures = Arc::clone(&captures);
+    let messages_handler = post(move |headers: HeaderMap, body: axum::body::Bytes| {
+        let captures = Arc::clone(&messages_captures);
+        async move {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+            captures.lock().unwrap().push(CapturedRequest {
+                path: "/v1/messages".to_owned(),
+                method: "POST".to_owned(),
+                headers: header_map_to_plain(&headers),
+                body: parsed.clone(),
+            });
+
+            let model = parsed
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("claude-3-5-sonnet-mock")
+                .to_owned();
+            let stream_requested = parsed
+                .get("stream")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            if !stream_requested {
+                return Json(serde_json::json!({
+                    "id": "msg_capture-001",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": model,
+                    "content": [{"type": "text", "text": "Hello from the capturing mock."}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 12, "output_tokens": 6},
+                }))
+                .into_response();
+            }
+
+            // Anthropic SSE: full message-block lifecycle. Claude Code in
+            // `-p` mode reads this stream and prints the assembled text.
+            let chunks: Vec<Result<String, std::io::Error>> = vec![
+                Ok(format!(
+                    "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_capture-stream\",\"role\":\"assistant\",\"model\":\"{model}\",\"usage\":{{\"input_tokens\":12,\"output_tokens\":0}}}}}}\n\n",
+                )),
+                Ok("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n".to_owned()),
+                Ok("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n".to_owned()),
+                Ok("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" from the capturing mock.\"}}\n\n".to_owned()),
+                Ok("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n".to_owned()),
+                Ok("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":6}}\n\n".to_owned()),
+                Ok("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_owned()),
+            ];
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(stream::iter(chunks)),
+            )
+                .into_response()
+        }
+    });
+
+    // OpenAI /v1/responses — either JSON or SSE depending on `stream`. The
+    // Codex CLI streams by default.
+    let responses_captures = Arc::clone(&captures);
+    let responses_handler = post(move |headers: HeaderMap, body: axum::body::Bytes| {
+        let captures = Arc::clone(&responses_captures);
+        async move {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+            captures.lock().unwrap().push(CapturedRequest {
+                path: "/v1/responses".to_owned(),
+                method: "POST".to_owned(),
+                headers: header_map_to_plain(&headers),
+                body: parsed.clone(),
+            });
+
+            let model = parsed
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("gpt-5-mock")
+                .to_owned();
+            let stream_requested = parsed
+                .get("stream")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            if !stream_requested {
+                return Json(serde_json::json!({
+                    "id": "resp_capture-001",
+                    "object": "response",
+                    "created_at": 1_700_000_000,
+                    "model": model,
+                    "status": "completed",
+                    "output": [{
+                        "type": "message",
+                        "id": "msg_capture-001",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{
+                            "type": "output_text",
+                            "text": "Hello from the capturing mock.",
+                            "annotations": [],
+                        }],
+                    }],
+                    "usage": {
+                        "input_tokens": 11,
+                        "output_tokens": 9,
+                        "input_tokens_details": {"cached_tokens": 0},
+                        "output_tokens_details": {"reasoning_tokens": 0},
+                        "total_tokens": 20,
+                    },
+                }))
+                .into_response();
+            }
+
+            // OpenAI Responses streaming: emit a minimal lifecycle that
+            // produces an assembled output text. Codex reads the
+            // `response.completed` event with the final `response` object.
+            let response_body = serde_json::json!({
+                "id": "resp_capture-stream",
+                "object": "response",
+                "created_at": 1_700_000_000,
+                "model": model,
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "id": "msg_capture-stream",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{
+                        "type": "output_text",
+                        "text": "Hello from the capturing mock.",
+                        "annotations": [],
+                    }],
+                }],
+                "usage": {
+                    "input_tokens": 11,
+                    "output_tokens": 9,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                    "total_tokens": 20,
+                },
+            });
+            let chunks: Vec<Result<String, std::io::Error>> = vec![
+                Ok(format!(
+                    "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{response_body}}}\n\n"
+                )),
+                Ok(format!(
+                    "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{response_body}}}\n\n"
+                )),
+            ];
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(stream::iter(chunks)),
+            )
+                .into_response()
+        }
+    });
+
+    let chat_captures = Arc::clone(&captures);
+    let chat_handler = post(move |headers: HeaderMap, body: axum::body::Bytes| {
+        let captures = Arc::clone(&chat_captures);
+        async move {
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+            captures.lock().unwrap().push(CapturedRequest {
+                path: "/v1/chat/completions".to_owned(),
+                method: "POST".to_owned(),
+                headers: header_map_to_plain(&headers),
+                body: parsed.clone(),
+            });
+            let model = parsed
+                .get("model")
+                .and_then(|v| v.as_str())
+                .unwrap_or("gpt-4o-mini-mock")
+                .to_owned();
+            Json(serde_json::json!({
+                "id": "chatcmpl-capture-001",
+                "object": "chat.completion",
+                "created": 1_700_000_000,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "Hello from the capturing mock."},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18},
+            }))
+            .into_response()
+        }
+    });
+
+    let app = axum::Router::new()
+        .route("/v1/messages", messages_handler)
+        .route("/v1/responses", responses_handler)
+        .route("/v1/chat/completions", chat_handler);
+
+    listener
+        .set_nonblocking(true)
+        .expect("set_nonblocking on capturing mock");
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .expect("create runtime")
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("from_std");
+                axum::serve(listener, app).await.expect("serve");
+            });
+    });
+
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+            return (port, captures);
+        }
+    }
+    panic!("capturing mock did not start");
+}
+
+/// Convert an axum `HeaderMap` into a lowercase-keyed `HashMap<String, String>`
+/// with multi-value headers joined by `, ` (HTTP semantics).
+fn header_map_to_plain(headers: &HeaderMap) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    for (name, value) in headers.iter() {
+        let key = name.as_str().to_ascii_lowercase();
+        let val = value.to_str().unwrap_or("").to_owned();
+        out.entry(key)
+            .and_modify(|existing| {
+                existing.push_str(", ");
+                existing.push_str(&val);
+            })
+            .or_insert(val);
+    }
+    out
 }

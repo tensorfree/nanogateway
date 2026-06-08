@@ -29,6 +29,18 @@ the gateway no longer resolves ADC itself, so the client computes an
 OAuth2 access token from ADC and self-supplies it via the
 `nanogateway-dynamic-vertex_bearer` header. The token is short-lived
 but the test issues one request per cell so a single refresh suffices.
+
+In the `gateway-auth` cell the gateway runs with `auth.required = true`
+and expects a gateway-issued workspace bearer in `Authorization`. We
+can't inject that via `HttpOptions(headers=...)` the way the AI Studio
+smoke does: in Vertex mode the SDK unconditionally rewrites
+`Authorization` to `Bearer <ADC-token>` at request time (see
+`_request_once` in `google/genai/_api_client.py`), clobbering any
+header we set. Instead we hand the SDK a static bearer credential whose
+token *is* the workspace key, so the SDK emits
+`Authorization: Bearer <workspace-key>` itself. The gateway's auth
+middleware validates it, then re-signs the upstream hop with its own
+ADC — exactly like the builtin cell.
 """
 
 import os
@@ -38,6 +50,7 @@ import google.auth
 import google.auth.transport.requests
 from google import genai
 from google.genai.types import GenerateContentConfig, HttpOptions, ThinkingConfig
+from google.oauth2.credentials import Credentials
 
 from _harness.interface import TestConfig
 
@@ -71,6 +84,9 @@ class Client:
                 "`GOOGLE_CLOUD_PROJECT`/`GOOGLE_CLOUD_QUOTA_PROJECT`"
             )
         headers: dict[str, str] = {}
+        # `None` lets the SDK resolve ADC itself (builtin / dynamic
+        # upstream); the gateway-auth branch overrides it below.
+        sdk_credentials: Credentials | None = None
         if cfg.auth_mode == "dynamic":
             # Gateway is on `dynamic::vertex_bearer` — self-supply an
             # OAuth2 access token from ADC so the gateway can proxy it as
@@ -79,10 +95,18 @@ class Client:
             # well-inside the 1h token lifetime.
             creds.refresh(google.auth.transport.requests.Request())
             headers["nanogateway-dynamic-vertex_bearer"] = creds.token
+        elif cfg.auth_mode == "gateway-auth":
+            # Static bearer credential carrying the gateway-issued
+            # workspace key: the SDK's request-time `Authorization`
+            # rewrite (which we can't bypass via headers) then emits
+            # `Bearer <workspace-key>` for the auth middleware. See the
+            # module docstring for why headers alone don't work.
+            sdk_credentials = Credentials(token=cfg.api_key)
         self._client = genai.Client(
             vertexai=True,
             project=project,
             location=region,
+            credentials=sdk_credentials,
             http_options=HttpOptions(base_url=cfg.base_url, headers=headers or None),
         )
 

@@ -1,3 +1,8 @@
-crates/nanogateway/src/cli.rs @GabrielBianconi @virajmehta
-crates/nanogateway/src/router.rs @GabrielBianconi @virajmehta
-crates/nanogateway-config/ @GabrielBianconi @virajmehta
+# Internal
+.github/CODEOWNERS @GabrielBianconi @virajmehta
+.github/workflows/security.yml @GabrielBianconi @virajmehta
+
+# Public APIs
+crates/nanogateway/src/cli.rs @GabrielBianconi
+crates/nanogateway/src/router.rs @GabrielBianconi
+crates/nanogateway-config/ @GabrielBianconi

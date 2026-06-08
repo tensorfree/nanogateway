@@ -113,6 +113,13 @@ pub enum NanogatewayError {
 
     #[error("invalid upstream header value")]
     InvalidUpstreamHeader,
+    /// Outbound safety net: the final upstream headers carried a TensorZero
+    /// gateway key in a sensitive auth slot. The auth middleware should have
+    /// rejected this at inbound (see `tensorzero-auth::middleware`) and the
+    /// strip/inject logic should have removed it on the way out — hitting
+    /// this means a bug, not a user error.
+    #[error("internal: refused to forward TensorZero gateway key in `{header}` header upstream")]
+    GatewayKeyLeak { header: String },
     #[error("missing dynamic-credential header `{header_name}`")]
     MissingDynamicCredentialHeader { header_name: String },
     #[error("value of dynamic-credential header `{header_name}` is not valid HTTP-visible ASCII")]
@@ -125,6 +132,21 @@ pub enum NanogatewayError {
     AwsRegionUnresolved,
     #[error("failed to build response")]
     ResponseBuildFailed,
+}
+
+impl From<nanogateway_config::Denied> for NanogatewayError {
+    fn from(denied: nanogateway_config::Denied) -> Self {
+        use nanogateway_config::Denied;
+        match denied {
+            Denied::Workspace(workspace) => Self::WorkspaceNotAllowed { workspace },
+            Denied::Model(model) => Self::ModelNotAllowed { model },
+            Denied::Region(region) => Self::RegionNotAllowed { region },
+            Denied::Route { method, path } => Self::RouteNotAllowed {
+                method,
+                route: path,
+            },
+        }
+    }
 }
 
 impl NanogatewayError {
@@ -160,6 +182,7 @@ impl NanogatewayError {
             E::UpstreamEnvelope { status, .. } => *status,
             E::RoutingEntryTimeout { .. } => StatusCode::GATEWAY_TIMEOUT,
             E::InvalidUpstreamHeader
+            | E::GatewayKeyLeak { .. }
             | E::AwsSigningFailed
             | E::GcpAuthFailed
             | E::AwsRegionUnresolved
@@ -241,7 +264,8 @@ fn json_response(status: StatusCode, body: serde_json::Value) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nanogateway_config::{Interval, Resource};
+    use nanogateway_config::Interval;
+    use nanogateway_core::Resource;
     use nanogateway_rate_limiting::Exceeded;
 
     #[test]

@@ -13,6 +13,7 @@ aws-sigv4 = { workspace = true }
 aws-smithy-runtime-api = { workspace = true }
 aws-types = { workspace = true }
 http = { workspace = true }
+moka = { workspace = true, features = ["future"] }
 nanogateway-config = { path = "../nanogateway-config" }
 secrecy = { workspace = true }
 sha2 = "0.11"
