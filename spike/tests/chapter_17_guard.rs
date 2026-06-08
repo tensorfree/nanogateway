@@ -104,10 +104,11 @@ expect:
     execute(Drive::InProcess, Upstream::Mock, config, scenario).await;
 }
 
-/// **A CEL-scoped rule only guards matching requests.** A rule `cel =
+/// **A CEL-scoped rule only guards matching requests (by request shape).** A rule `cel =
 /// 'request.path.startsWith("/v1/proxy/openai")'` with a 50-byte cap rejects an oversized OpenAI
-/// request (413) but leaves an oversized Anthropic request alone (it forwards) — the guard's CEL
-/// vocabulary is the request itself (`request.path`/`method`/`body_bytes`), since it runs pre-auth.
+/// request (413) but leaves an oversized Anthropic request alone (it forwards). The `request.*`
+/// vocabulary is always available; this scopes by the route ADDRESS (see the next test for scoping
+/// by the resolved provider IDENTITY).
 #[tokio::test]
 async fn a_cel_scoped_rule_only_guards_matching_requests() {
     let config = r#"
@@ -130,6 +131,45 @@ expect:
     decide(config, openai).await;
 
     // Anthropic path, equally oversized → the rule does NOT apply → forwards.
+    let anthropic = r#"
+request:
+  method: POST
+  path: /v1/proxy/anthropic/v1/messages
+  body: '{"model":"claude-opus-4-8","messages":[{"role":"user","content":"this body is well past fifty bytes long for sure"}]}'
+expect:
+  forward: { host: api.anthropic.com, path: /v1/messages }
+"#;
+    decide(config, anthropic).await;
+}
+
+/// **A rule scoped by the RESOLVED provider — the honest way.** `cel = 'target.provider ==
+/// "openai"'` rejects an oversized OpenAI request (413) and forwards an equally-oversized Anthropic
+/// one. This is identity, not a path prefix: it can't be fooled by a `/v1/proxy/openai-decoy/…`
+/// lookalike, and it tracks the resolved upstream regardless of addressing scheme. Works because
+/// guard `requires(UPSTREAM_RESOLVED)` — the DAG orders it after `resolve`, still at the door
+/// (before auth/dispatch), so `target.provider` is populated.
+#[tokio::test]
+async fn a_provider_scoped_rule_guards_by_resolved_target() {
+    let config = r#"
+[providers.openai]
+[providers.anthropic]
+
+[[plugins.guard.rules]]
+cel            = 'target.provider == "openai"'
+max_body_bytes = 50
+"#;
+    // Resolves to provider `openai`, oversized → guarded → 413.
+    let openai = r#"
+request:
+  method: POST
+  path: /v1/proxy/openai/v1/chat/completions
+  body: '{"model":"gpt-5","messages":[{"role":"user","content":"this body is well past fifty bytes long for sure"}]}'
+expect:
+  reject: 413
+"#;
+    decide(config, openai).await;
+
+    // Resolves to provider `anthropic`, equally oversized → the rule does NOT apply → forwards.
     let anthropic = r#"
 request:
   method: POST

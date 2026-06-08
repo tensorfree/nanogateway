@@ -20,7 +20,7 @@ pub mod store;
 use serde::{Deserialize, Serialize};
 
 pub use authkey::{AuthCredential, AuthKey};
-pub use authz::{AuthzEngine, AuthzTarget, Decision, RequestFacts, RuleConfig};
+pub use authz::{authz_target, AuthzEngine, AuthzTarget, Decision, RequestFacts, RuleConfig};
 pub use cache::{CacheConfig, ContextCache, InMemoryCache};
 pub use directory::{seed_in_memory, UserSpec};
 pub use service::AuthService;

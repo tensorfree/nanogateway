@@ -8,12 +8,11 @@
 //! *policy* lives here. First chapter where config-CEL drives behavior beyond authz — and
 //! the first user of the core's in-flight-control primitive (cancel / budgets reuse it).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use cel_interpreter::{Context as CelContext, Program, Value as CelValue};
+use cel_interpreter::{Program, Value as CelValue};
 use serde::Deserialize;
 
 use crate::core::runtime::action::{Action, ActionKind, ContextUpdate};
@@ -66,15 +65,15 @@ impl Middleware for TimeoutMiddleware {
     }
 
     async fn run(&self, ctx: &ActionContext) -> anyhow::Result<Vec<Action>> {
-        // Need the resolved provider; the MODEL is optional. A byte-blind or malformed
-        // request whose model couldn't be extracted must still hit a provider-wide rule —
-        // so `target.model` is the empty string when absent, not a reason to skip.
-        let Some(up) = ctx.upstream.as_ref() else { return Ok(vec![]) };
-        let model = ctx.model.as_ref().map(|m| m.0.as_str()).unwrap_or("");
-        let target = target_cel(&up.provider.0, model);
+        // Need the resolved provider; the MODEL is optional. A byte-blind or malformed request
+        // whose model couldn't be extracted must still hit a provider-wide rule — the shared
+        // `target` builder gives `target.model` the empty string when absent, not a reason to skip.
+        if ctx.upstream.is_none() {
+            return Ok(vec![]);
+        }
+        let env = crate::cel::CelEnv::from_context(ctx);
         for rule in &self.rules {
-            let mut cel = CelContext::default();
-            cel.add_variable_from_value("target", target.clone());
+            let cel = env.context();
             match rule.program.execute(&cel) {
                 Ok(CelValue::Bool(true)) => {
                     // First match wins — set the deadline as a generic `Deadline` on the
@@ -88,16 +87,6 @@ impl Middleware for TimeoutMiddleware {
         }
         Ok(vec![]) // no rule matched → no deadline → the call runs untimed
     }
-}
-
-/// `target` — what's addressed, mirroring authz's vocabulary so one mental model spans both:
-/// `{kind:"llm", provider, model}`.
-fn target_cel(provider: &str, model: &str) -> CelValue {
-    let mut m: HashMap<String, CelValue> = HashMap::new();
-    m.insert("kind".to_string(), CelValue::from("llm"));
-    m.insert("provider".to_string(), CelValue::from(provider.to_string()));
-    m.insert("model".to_string(), CelValue::from(model.to_string()));
-    m.into()
 }
 
 /// Parse a spike-simple duration: `"30s"`, `"500ms"`, `"2m"`. (No `humantime` dep; a real

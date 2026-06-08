@@ -20,7 +20,7 @@ use axum::Router;
 
 use crate::config::manager::ConfigManager;
 use crate::core::transport::forward::{Forwarder, HttpForwarder, Response};
-use crate::domain::names::RoutePath;
+use crate::domain::names::{RoutePath, StatusCode};
 use crate::domain::request::{Body as ReqBody, Headers, Method, Request};
 use crate::gateway::Gateway;
 
@@ -133,13 +133,22 @@ async fn handle(State(app): State<AppState>, req: AxumRequest) -> AxumResponse {
         return dispatch_management(&app, req).await;
     }
     // Proxy traffic → the chain. Load the current gateway generation (hot-swap-safe).
-    let request = to_domain(req).await;
+    let request = match to_domain(req).await {
+        Ok(request) => request,
+        // Ingress rejected the request before the chain ever saw it (e.g. an
+        // over-cap body) — return that status cleanly, never a truncated forward.
+        Err(response) => return to_axum(response),
+    };
     let response = app.gateway.load().serve(request, &*app.forwarder).await;
     to_axum(response)
 }
 
 /// axum request → our domain `Request` (method, path, headers, body bytes).
-async fn to_domain(req: AxumRequest) -> Request {
+///
+/// Fallible at exactly one point: the body read. An over-cap (or failed) body is
+/// an ingress rejection (`413`), not a silently-truncated forward — so the result
+/// is `Result<Request, Response>` and the caller emits the rejection verbatim.
+async fn to_domain(req: AxumRequest) -> Result<Request, Response> {
     let method = map_method(req.method());
     let path = RoutePath::new(req.uri().path());
     // Preserve the query string verbatim — routing keys on the path, but the relay
@@ -157,12 +166,21 @@ async fn to_domain(req: AxumRequest) -> Request {
     );
     // Cap the buffered request body — `usize::MAX` is a memory-exhaustion DoS (a large or
     // slow upload buffers without bound). 32 MiB comfortably covers LLM payloads.
-    // TODO(ingress): a clean 413 on overflow (today an over-cap body reads as empty and
-    // would forward truncated), and streaming ingress instead of full buffering. Both ride
-    // the same `to_domain` seam.
+    // An over-cap (or otherwise failed) read is a clean `413` at the door: returning the
+    // truncated/empty bytes would forward a corrupt body as if it were the client's — the
+    // worst outcome (a silently-wrong upstream call). Streaming ingress instead of full
+    // buffering is the remaining TODO; it rides this same `to_domain` seam.
     const MAX_REQUEST_BODY: usize = 32 * 1024 * 1024;
-    let bytes = axum::body::to_bytes(req.into_body(), MAX_REQUEST_BODY).await.unwrap_or_default();
-    Request { method, path, query, headers, body: ReqBody(bytes.to_vec()) }
+    let bytes = match axum::body::to_bytes(req.into_body(), MAX_REQUEST_BODY).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return Err(Response::unary(
+                StatusCode(413),
+                b"request body exceeds the gateway's ingress limit".to_vec(),
+            ));
+        }
+    };
+    Ok(Request { method, path, query, headers, body: ReqBody(bytes.to_vec()) })
 }
 
 /// our streaming `Response` → axum response: status + the relayed upstream

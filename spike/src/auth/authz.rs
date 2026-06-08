@@ -16,7 +16,6 @@
 //! no matching rule is **denied** (mutating the gateway is private by default — you
 //! must be explicitly granted). Both are the safe default for their plane.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Result};
@@ -315,9 +314,9 @@ impl AuthzEngine {
         let Some(identity) = identity else {
             return Ok(Decision::Deny { status: StatusCode(401), reason: "authentication required".into() });
         };
-        let id_cel = identity_to_cel(identity);
-        let target_cel = target_to_cel(target);
-        let request_cel = request_to_cel(request);
+        let id_cel = crate::cel::identity(identity);
+        let target_cel = crate::cel::target(target);
+        let request_cel = crate::cel::request(&request.method, &request.path, None);
         for rule in applicable {
             let mut cel = CelContext::default();
             cel.add_variable_from_value("identity", id_cel.clone());
@@ -342,78 +341,25 @@ impl AuthzEngine {
     }
 }
 
-// ── CEL value builders (the namespaces a rule sees) ─────────────────────────────
-
-/// `identity` — the **full resolved ExecutionContext** (today an `Identity`):
-/// `{id, tenant, account_type, roles, memberships, attributes}`.
-fn identity_to_cel(id: &Identity) -> CelValue {
-    let mut m: HashMap<String, CelValue> = HashMap::new();
-    m.insert("id".to_string(), CelValue::from(id.id.0.clone()));
-    m.insert("tenant".to_string(), CelValue::from(id.tenant.0.clone()));
-    m.insert("account_type".to_string(), CelValue::from(id.account_type.as_str().to_string()));
-    let roles: Vec<CelValue> = id.roles.iter().map(|r| CelValue::from(r.clone())).collect();
-    m.insert("roles".to_string(), CelValue::List(Arc::new(roles)));
-    let memberships: Vec<CelValue> = id.memberships.iter().map(|w| CelValue::from(w.0.clone())).collect();
-    m.insert("memberships".to_string(), CelValue::List(Arc::new(memberships)));
-    let attributes: HashMap<String, CelValue> =
-        id.attributes.iter().map(|(k, v)| (k.clone(), CelValue::from(v.clone()))).collect();
-    m.insert("attributes".to_string(), attributes.into());
-    m.into()
-}
-
-/// `target` — what's addressed. `{kind}` plus the kind's fields, so one rule set can
-/// branch across planes: `Llm → {kind:"llm", provider, model}`, `Management →
-/// {kind:"management", resource, action}`.
-fn target_to_cel(target: &AuthzTarget) -> CelValue {
-    let mut m: HashMap<String, CelValue> = HashMap::new();
-    match target {
-        AuthzTarget::Llm { provider, model } => {
-            m.insert("kind".to_string(), CelValue::from("llm"));
-            m.insert("provider".to_string(), CelValue::from(provider.clone()));
-            m.insert("model".to_string(), CelValue::from(model.clone().unwrap_or_default()));
-        }
-        AuthzTarget::McpTool { server, tool, args } => {
-            m.insert("kind".to_string(), CelValue::from("mcp-tool"));
-            m.insert("server".to_string(), CelValue::from(server.clone()));
-            m.insert("tool".to_string(), CelValue::from(tool.clone()));
-            m.insert("args".to_string(), json_to_cel(args.as_value()));
-        }
-        AuthzTarget::Management { resource, action } => {
-            m.insert("kind".to_string(), CelValue::from("management"));
-            m.insert("resource".to_string(), CelValue::from(resource.clone()));
-            m.insert("action".to_string(), CelValue::from(action.clone()));
-        }
+/// The authz target for a *proxy-pipeline* call, by traffic SHAPE — the one classification both
+/// the `authorize` middleware and the generic [`CelEnv`](crate::cel::CelEnv) use, so `target.*`
+/// is identical wherever it's read. An MCP tool call (`ctx.target` is `McpTool`) →
+/// `AuthzTarget::McpTool { server, tool, args }` (args from the parsed `UnifiedCall.tool`);
+/// otherwise the proxy LLM call → `AuthzTarget::Llm { provider, model }`. (Management targets are
+/// built directly by the control-plane dispatcher, not from the pipeline context.)
+pub fn authz_target(ctx: &crate::core::runtime::context::ActionContext) -> Option<AuthzTarget> {
+    use crate::domain::targets::Target;
+    if let Some(Target::McpTool { upstream, tool }) = ctx.target.as_ref() {
+        let args = ctx
+            .unified_call
+            .as_ref()
+            .and_then(|c| c.tool.as_ref())
+            .map(|t| t.arguments.clone())
+            .unwrap_or_else(crate::domain::unified::ToolArguments::empty);
+        return Some(AuthzTarget::McpTool { server: upstream.0.clone(), tool: tool.as_str().to_string(), args });
     }
-    m.into()
-}
-
-/// Convert arbitrary JSON (an MCP tool's `arguments`) into a CEL value, so a rule can read
-/// `target.args.repo` etc. Recursive over the JSON shape; numbers map to int when integral.
-fn json_to_cel(v: &serde_json::Value) -> CelValue {
-    use serde_json::Value;
-    match v {
-        Value::Null => CelValue::Null,
-        Value::Bool(b) => CelValue::Bool(*b),
-        Value::Number(n) => match n.as_i64() {
-            Some(i) => CelValue::Int(i),
-            None => CelValue::Float(n.as_f64().unwrap_or(0.0)),
-        },
-        Value::String(s) => CelValue::from(s.clone()),
-        Value::Array(a) => CelValue::List(Arc::new(a.iter().map(json_to_cel).collect())),
-        Value::Object(o) => {
-            let m: HashMap<String, CelValue> =
-                o.iter().map(|(k, v)| (k.clone(), json_to_cel(v))).collect();
-            m.into()
-        }
-    }
-}
-
-/// `request` — `{method, path}`.
-fn request_to_cel(req: &RequestFacts) -> CelValue {
-    let mut m: HashMap<String, CelValue> = HashMap::new();
-    m.insert("method".to_string(), CelValue::from(req.method.clone()));
-    m.insert("path".to_string(), CelValue::from(req.path.clone()));
-    m.into()
+    let provider = ctx.upstream.as_ref().map(|u| u.provider.0.clone())?;
+    Some(AuthzTarget::Llm { provider, model: ctx.model.as_ref().map(|m| m.0.clone()) })
 }
 
 #[cfg(test)]

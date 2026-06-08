@@ -17,7 +17,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use async_trait::async_trait;
 
-use crate::auth::{AuthzEngine, AuthzTarget, Decision, RequestFacts};
+use crate::auth::{AuthzEngine, Decision, RequestFacts};
 use crate::core::runtime::action::{Action, ActionKind, ReactiveAction};
 use crate::core::runtime::capability::Capability;
 use crate::core::runtime::context::ActionContext;
@@ -54,7 +54,7 @@ impl Middleware for AuthorizeMiddleware {
         // the SAME `decide`, the SAME `(identity, target, request)` and `Deny → Reject` — a tool
         // call is governed by the identical machinery, not a parallel MCP-authz path. No resolved
         // target at all → nothing to authorize (a 404 already happened).
-        let Some(target) = build_authz_target(ctx) else {
+        let Some(target) = crate::auth::authz_target(ctx) else {
             return Ok(vec![]);
         };
         let request = request_facts(ctx);
@@ -63,28 +63,6 @@ impl Middleware for AuthorizeMiddleware {
             Decision::Deny { status, reason } => Ok(vec![Action::gateway(ActionKind::Reactive(ReactiveAction::Reject { status, reason: Reason::new(reason) }), "authorize")]),
         }
     }
-}
-
-/// The authz target for this call, by traffic shape. An MCP tool call (`ctx.target` is
-/// `McpTool`) → `AuthzTarget::McpTool { server, tool, args }` (args from the parsed
-/// `UnifiedCall.tool`). Otherwise the proxy LLM call → `AuthzTarget::Llm { provider, model }`.
-fn build_authz_target(ctx: &ActionContext) -> Option<AuthzTarget> {
-    use crate::domain::targets::Target;
-    if let Some(Target::McpTool { upstream, tool }) = ctx.target.as_ref() {
-        let args = ctx
-            .unified_call
-            .as_ref()
-            .and_then(|c| c.tool.as_ref())
-            .map(|t| t.arguments.clone())
-            .unwrap_or_else(crate::domain::unified::ToolArguments::empty);
-        return Some(AuthzTarget::McpTool {
-            server: upstream.0.clone(),
-            tool: tool.as_str().to_string(),
-            args,
-        });
-    }
-    let provider = ctx.upstream.as_ref().map(|u| u.provider.0.clone())?;
-    Some(AuthzTarget::Llm { provider, model: ctx.model.as_ref().map(|m| m.0.clone()) })
 }
 
 /// Build `RequestFacts` (method + path) for the `request` CEL namespace.
