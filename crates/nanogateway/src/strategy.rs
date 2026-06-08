@@ -35,7 +35,7 @@ use bytes::Bytes;
 use http::HeaderMap;
 use http::request::Parts;
 use nanogateway_aws::region_from_sigv4_auth_header;
-use nanogateway_config::{LiteralOrRegex, SpecialRouteKind, Strategy, is_allowed};
+use nanogateway_config::{LiteralOrRegex, SpecialRouteKind, Strategy};
 use tensorzero_auth::middleware::RequestApiKeyExtension;
 
 use crate::error::{NanogatewayError, RequestEntry};
@@ -119,7 +119,12 @@ pub async fn execute_routing_entry(
     let Some(entry) = state.config.routing.get(entry_name) else {
         return Err(NanogatewayError::ResponseBuildFailed);
     };
-    let entry_kind = entry.special_route;
+    // The kind passed downward is the *inbound* URL's schema kind. Each
+    // `Request` leaf re-checks that its resolved provider route's kind
+    // matches; mismatches surface as `RoutingEntrySchemaMismatch` (400).
+    // Once cross-schema translation lands, the leaf check becomes a lookup
+    // in the translation table keyed by `(inbound_kind, leaf_kind)`.
+    let entry_kind = inbound.kind;
     // Per-entry total-deadline budget bounding the full strategy walk
     // (every attempt, including future retries/fallbacks). Config validation
     // already caps `entry.timeout_ms` at `gateway.global_outbound_http_timeout_ms`,
@@ -221,14 +226,10 @@ async fn execute_request_leaf(
     let Some(provider) = state.config.providers.get(req.provider.as_str()) else {
         return WalkOutcome::Committed(NanogatewayError::ResponseBuildFailed.into_response());
     };
-    let wanted_name = req
-        .special_route
-        .as_deref()
-        .unwrap_or_else(|| entry_kind.as_str());
     let Some(matched_special_route_index) = provider
         .special_routes
         .iter()
-        .position(|sr| sr.effective_name() == wanted_name)
+        .position(|sr| sr.effective_name() == req.special_route.as_str())
     else {
         return WalkOutcome::Committed(NanogatewayError::ResponseBuildFailed.into_response());
     };
@@ -338,26 +339,10 @@ async fn dispatch_resolved_inner(
         .as_ref()
         .map(|ext| ext.key_info.workspace.as_str())
         .unwrap_or(UNAUTHENTICATED_WORKSPACE);
-    if !is_allowed(
-        workspace,
-        provider.workspace_allowlist.as_deref(),
-        provider.workspace_denylist.as_deref(),
-    ) {
-        return Err(NanogatewayError::WorkspaceNotAllowed {
-            workspace: workspace.to_owned(),
-        });
-    }
+    provider.check_workspace(workspace)?;
 
     // Model allowlist against the *resolved* model.
-    if !is_allowed(
-        model,
-        provider.model_allowlist.as_deref(),
-        provider.model_denylist.as_deref(),
-    ) {
-        return Err(NanogatewayError::ModelNotAllowed {
-            model: model.to_owned(),
-        });
-    }
+    provider.check_model(model)?;
 
     // Body vs URL rewrite. The gateway parses the inbound body upfront so
     // `parsed_body` is always present. URL-based schemas forward the body
@@ -464,16 +449,12 @@ async fn dispatch_resolved_inner(
     // allowlist/denylist to that region — AWS reconciliation feeds in
     // via `aws_region`, GCP Vertex resolves from the URL/default chain
     // inside `upstream_routing`. A denied region returns 403.
-    let routing = provider
-        .upstream_routing(
-            Some(matched_special_route_index),
-            &upstream_path,
-            aws_region.as_deref(),
-            aws_service_subdomain,
-        )
-        .map_err(|nanogateway_config::RegionNotAllowed { region }| {
-            NanogatewayError::RegionNotAllowed { region }
-        })?;
+    let routing = provider.upstream_routing(
+        Some(matched_special_route_index),
+        &upstream_path,
+        aws_region.as_deref(),
+        aws_service_subdomain,
+    )?;
     let hostname = routing.hostname;
 
     // Auth identity for the rate-limit key (the pre-check itself runs
@@ -481,6 +462,7 @@ async fn dispatch_resolved_inner(
     let rl_auth = request_api_key
         .as_ref()
         .map(|ext| nanogateway_rate_limiting::Authenticated {
+            organization: ext.key_info.organization.as_str(),
             workspace: ext.key_info.workspace.as_str(),
             api_key_public_id: ext.key_info.public_id.as_str(),
         });

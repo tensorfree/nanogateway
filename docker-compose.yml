@@ -13,14 +13,19 @@ services:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      SGLANG_API_KEY: ${SGLANG_API_KEY:-}
       BASETEN_API_KEY: ${BASETEN_API_KEY:-}
       FIREWORKS_API_KEY: ${FIREWORKS_API_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
       TOGETHER_API_KEY: ${TOGETHER_API_KEY:-}
+      VLLM_API_KEY: ${VLLM_API_KEY:-}
+      MODAL_KEY: ${MODAL_KEY:-}
+      MODAL_SECRET: ${MODAL_SECRET:-}
       XAI_API_KEY: ${XAI_API_KEY:-}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_MANTLE_API_KEY: ${AWS_MANTLE_API_KEY:-}
       AWS_REGION: ${AWS_REGION:-}
       GOOGLE_APPLICATION_CREDENTIALS: /app/gcp_jwt_key.json
       GOOGLE_CLOUD_PROJECT: ${GOOGLE_CLOUD_PROJECT:-}
@@ -32,6 +37,10 @@ services:
       AZURE_AI_FOUNDRY_HOSTNAME: ${AZURE_AI_FOUNDRY_HOSTNAME:-}
       AZURE_AI_FOUNDRY_DEPLOYMENT: ${AZURE_AI_FOUNDRY_DEPLOYMENT:-}
       AZURE_AI_FOUNDRY_API_VERSION: ${AZURE_AI_FOUNDRY_API_VERSION:-}
+      # Per-resource api-key for the `t0-dev-eastus2-resource` Foundry
+      # resource that hosts the Anthropic Claude and Kimi-K2.5 OSS
+      # deployments.
+      AZURE_EAST2_API_KEY: ${AZURE_EAST2_API_KEY:-}
       # When set, the gateway's reqwest client routes outbound provider calls
       # through the MITM cache (gated by the `e2e_tests` feature, which is on
       # for nextest archive builds). Default empty so `docker compose
@@ -43,6 +52,13 @@ services:
       # URL. The auth tests skip themselves when the var is unset, so this
       # only matters when the postgres service is up.
       NANOGATEWAY_POSTGRES_URL: ${NANOGATEWAY_POSTGRES_URL:-postgres://nanogateway:nanogateway@postgres:5432/nanogateway}
+      # The vendored `tensorzero-auth` crate's e2e tests use `#[sqlx::test]`,
+      # which reads `DATABASE_URL` to create a fresh per-test database against
+      # the same postgres service. Point at the same URL as
+      # `NANOGATEWAY_POSTGRES_URL` so both test suites share the instance.
+      # The `nanogateway` superuser created by the postgres image has
+      # `CREATEDB`, which `#[sqlx::test]` needs.
+      DATABASE_URL: ${DATABASE_URL:-postgres://nanogateway:nanogateway@postgres:5432/nanogateway}
       # Rate-limiting integration tests connect to the valkey service below
       # via this URL. Tests skip themselves when unset; the rate-limiting
       # crate's tests pin themselves to specific logical DBs (11–15), so the

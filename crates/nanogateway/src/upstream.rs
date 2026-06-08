@@ -46,8 +46,9 @@ use nanogateway_aws::{DeferredAwsField, ResolvedAwsCredential, sign_request};
 use nanogateway_cache::CacheEntry;
 use nanogateway_config::{
     CredentialResolution, DYNAMIC_HEADER_PREFIX, ProviderConfig, ResolvedCredentialKind,
-    credential_header as resolve_credential_header, is_route_allowed,
+    credential_header as resolve_credential_header,
 };
+use nanogateway_core::Target;
 use nanogateway_otel::{
     CapturedBody, Fallible, ParseSide, ResponseParser, UNKNOWN_OPERATION, finish_parse_errors,
     has_request_parser, inject_traceparent, inner_span_name, is_content_suppressed_in,
@@ -346,17 +347,9 @@ pub async fn send_attempt(
     // was written) or debit any `requests_per_X` bucket — there is no
     // refund path on the `Ticket` once `pre_check` consumes it, so the
     // ordering here is load-bearing.
-    if !is_route_allowed(
-        &parts.method,
-        &path_for_route_check,
-        provider.route_allowlist.as_deref(),
-        provider.route_denylist.as_deref(),
-    ) {
-        return Err(SendError::Internal(NanogatewayError::RouteNotAllowed {
-            method: parts.method.clone(),
-            route: path_for_route_check,
-        }));
-    }
+    provider
+        .check_route(&parts.method, &path_for_route_check)
+        .map_err(|denied| SendError::Internal(denied.into()))?;
 
     // Dynamic-credential validation — runs ahead of the cache lookup and
     // the rate-limit pre-check for the same load-bearing reason as the
@@ -467,7 +460,7 @@ pub async fn send_attempt(
     // (notably Google's) respond with PROTOCOL_ERROR.
     let mut upstream_headers = filter_proxy_headers(
         headers,
-        strip_auth_headers_for(state.config.auth.required, credentials),
+        strip_auth_headers_for(credentials),
         FilterDirection::InboundToUpstream,
     );
 
@@ -552,9 +545,21 @@ pub async fn send_attempt(
         http.request.method = %method,
         http.response.status_code = field::Empty,
         error.type = field::Empty,
+        key.organization = field::Empty,
+        key.workspace = field::Empty,
+        key.public_id = field::Empty,
     );
     if let Some(model) = url_extracted_model {
         inner_span.record("gen_ai.request.model", model);
+    }
+    // Caller identity for authenticated requests. `auth` is `None` when
+    // `auth.required = false` (BYO mode); we leave the fields empty in that
+    // case so trace consumers can distinguish authenticated vs BYO traffic
+    // via `has(key.public_id)`.
+    if let Some(auth) = auth.as_ref() {
+        inner_span.record("key.organization", auth.organization);
+        inner_span.record("key.workspace", auth.workspace);
+        inner_span.record("key.public_id", auth.api_key_public_id);
     }
 
     // ---- Request-body parsing (§6, §13) -----------------------------------
@@ -677,7 +682,8 @@ pub async fn send_attempt(
     // it can't debit `requests_per_X` or `tokens_per_X` buckets.
     if let CacheDecision::Hit(entry) = cache_decision {
         inner_span.record("nanogateway.cache.hit", true);
-        inner_span.record("http.response.status_code", entry.status);
+        // Cast to i64 — without it `u16` lands as a string attribute, not numeric.
+        inner_span.record("http.response.status_code", entry.status as i64);
         return Ok(SendOutcome::Cached(cache::response_from_hit(entry)));
     }
 
@@ -710,15 +716,17 @@ pub async fn send_attempt(
     // Centralizing this here (rather than in each handler) means each
     // leg of a future fallback/routing chain naturally gets its own
     // pre-check when the strategy executor calls `send_attempt` per
-    // attempt.
-    let rate_limit_ticket = rate_limiting::pre_check(
-        state.rate_limit.clone(),
-        auth,
-        provider_name,
-        model.as_deref(),
-    )
-    .await
-    .map_err(NanogatewayError::from)?;
+    // attempt. Each kind of request constructs its own `Target` here so
+    // future kinds (MCP tools, embeddings) drop in without re-plumbing
+    // `pre_check`'s signature.
+    let rate_limit_target = Target::Llm {
+        provider: provider_name.to_owned(),
+        model: model.clone(),
+    };
+    let rate_limit_ticket =
+        rate_limiting::pre_check(state.rate_limit.clone(), auth, &rate_limit_target)
+            .await
+            .map_err(NanogatewayError::from)?;
 
     // Inject credentials (insert overrides any matching downstream header).
     // The dynamic-header validation for Simple and AWS credentials already ran
@@ -777,6 +785,7 @@ pub async fn send_attempt(
             NanogatewayError::AwsRegionUnresolved
         })?;
         let signed = sign_request(
+            &state.aws_credentials_cache,
             aws_credential,
             region,
             method.as_str(),
@@ -827,6 +836,16 @@ pub async fn send_attempt(
     // sees nanogateway as its parent.
     inject_traceparent(&inner_span, &mut upstream_headers);
 
+    // Outbound safety net: belt-and-suspenders check that no TensorZero
+    // gateway key (`sk-t0-…`) is about to be forwarded in a sensitive auth
+    // header. The auth middleware should have rejected an inbound request
+    // with a gateway key in `Authorization` (when authed via the side
+    // header), and `strip_auth_headers_for` should have removed any inbound
+    // copy when injecting a configured credential. If a key gets here
+    // anyway, something is broken — refuse the request loudly rather than
+    // leak the key upstream.
+    reject_outbound_gateway_key_leak(&upstream_headers)?;
+
     let upstream_req = state
         .http_client
         .request(method.clone(), &upstream_url)
@@ -846,7 +865,8 @@ pub async fn send_attempt(
         })?;
 
     let status = upstream_resp.status();
-    inner_span.record("http.response.status_code", status.as_u16());
+    // Cast to i64 — without it `u16` lands as a string attribute, not numeric.
+    inner_span.record("http.response.status_code", status.as_u16() as i64);
     if status.is_server_error() {
         inner_span.record("otel.status_code", "ERROR");
         inner_span.record("error.type", status.as_str());
@@ -1570,26 +1590,80 @@ fn record_request_parts(
 
 /// The set of inbound auth headers to strip before forwarding upstream.
 ///
-/// Returns the full [`SENSITIVE_AUTH_HEADERS`] set in the default case —
-/// credential injection happens after the strip and uses `insert()`, so any
-/// inbound copy of an injected header would have been overwritten anyway.
+/// Returns the full [`SENSITIVE_AUTH_HEADERS`] set when the gateway has a
+/// real credential to inject: the inbound copy would be overwritten by the
+/// injection anyway, and stripping first ensures a legacy gateway bearer
+/// (`Authorization: Bearer sk-t0-…`) can't slip past credential injection
+/// when the configured credential targets a different header (e.g.
+/// `x-api-key`).
 ///
-/// BYO-key carve-out: when `auth.required = false` AND the provider injects no
-/// credential (empty set, or every entry a `type = "none"` no-op), returns an
-/// empty slice so the client's own auth headers pass through (local LLMs,
-/// OpenRouter-style BYO key, etc.).
+/// BYO-key carve-out: when the provider injects no credential at all —
+/// empty set, or every entry a `type = "none"` no-op — returns an empty
+/// slice so the client's own auth headers pass through. This is what
+/// makes BYO mode work (local LLMs, OpenRouter-style BYO key, OAuth
+/// pass-through) regardless of `auth.required`.
+///
+/// The decision does not depend on `auth.required`: the gateway-issued
+/// bearer (if any) reaches this function via the request headers but is
+/// authenticated and consumed by the auth middleware upstream of this
+/// strip; the only role this function plays in leak protection is keeping
+/// gateway-injected credentials from being shadowed by inbound copies.
+/// The `sk-t0-` outbound safety net in [`reject_outbound_gateway_key_leak`]
+/// is the load-bearing defense against accidentally forwarding a gateway
+/// key in a BYO pass-through.
 pub(crate) fn strip_auth_headers_for(
-    auth_required: bool,
     credentials: &[ProviderCredential],
 ) -> &'static [&'static str] {
     let no_credential = credentials
         .iter()
         .all(|c| matches!(c, ProviderCredential::Simple(ResolvedCredentialKind::None)));
-    if !auth_required && no_credential {
+    if no_credential {
         &[]
     } else {
         SENSITIVE_AUTH_HEADERS
     }
+}
+
+/// Outbound safety net: refuse to forward an outbound request whose
+/// sensitive auth headers carry a TensorZero gateway key (`sk-t0-…`).
+///
+/// Belt-and-suspenders for the inbound foot-gun check in
+/// `tensorzero-auth` middleware: if a `sk-t0-` value ever reaches the
+/// final outbound `HeaderMap`, it means either (a) middleware was bypassed,
+/// (b) the strip/inject logic is wrong, or (c) we shipped a new sensitive
+/// header without wiring it through. All three are bugs worth surfacing
+/// loudly rather than letting the gateway key leak to the upstream.
+///
+/// Iterates `get_all` for each sensitive header rather than `get`: in BYO
+/// pass-through mode `filter_proxy_headers` preserves duplicate inbound
+/// values via `append`, so a client could send (say) two `x-api-key`
+/// values where only the second is `sk-t0-…`. `get` would inspect only
+/// the first and miss the leak; `get_all` covers every value.
+pub(crate) fn reject_outbound_gateway_key_leak(
+    headers: &HeaderMap,
+) -> Result<(), NanogatewayError> {
+    for header in SENSITIVE_AUTH_HEADERS {
+        for value in headers.get_all(*header) {
+            let Ok(value_str) = value.to_str() else {
+                continue;
+            };
+            let bearer = value_str.strip_prefix("Bearer ").unwrap_or(value_str);
+            if bearer.starts_with(tensorzero_auth::key::KEY_PREFIX) {
+                tracing::error!(
+                    header = %header,
+                    "outbound request would have carried a TensorZero gateway key in a sensitive \
+                     auth header; refusing to forward. This indicates a bug in the auth middleware \
+                     or strip logic — the inbound check in `tensorzero-auth` should have rejected \
+                     this request, and `strip_auth_headers_for` should have removed the header \
+                     when injecting a configured credential."
+                );
+                return Err(NanogatewayError::GatewayKeyLeak {
+                    header: (*header).to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Headers that a proxy must not forward (RFC 7230 §6.1 hop-by-hop headers,
@@ -1698,6 +1772,7 @@ pub(crate) fn filter_proxy_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::HeaderValue;
     use secrecy::SecretString;
 
     fn header_map(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -1958,30 +2033,32 @@ mod tests {
         assert_eq!(entry.response_body, "dns lookup failed");
     }
 
+    /// BYO carve-out: no credentials means the client's auth headers must
+    /// pass through (local LLMs, OpenRouter-style BYO, OAuth pass-through).
+    /// Holds regardless of `auth.required` — the strip decision depends on
+    /// what the gateway will inject, not on how the caller authenticated.
     #[test]
     fn test_strip_auth_headers_for_byo_key_mode() {
-        // No credentials configured at all → BYO carve-out.
-        assert!(strip_auth_headers_for(false, &[]).is_empty());
-        // A set of only `none` no-ops → still BYO carve-out.
+        assert!(strip_auth_headers_for(&[]).is_empty());
         let none_creds = [ProviderCredential::Simple(ResolvedCredentialKind::None)];
-        assert!(strip_auth_headers_for(false, &none_creds).is_empty());
+        assert!(strip_auth_headers_for(&none_creds).is_empty());
     }
 
+    /// A real credential forces the strip — the gateway will inject and we
+    /// don't want inbound copies to shadow or duplicate it.
     #[test]
-    fn test_strip_auth_headers_for_strips_all_when_auth_required() {
+    fn test_strip_auth_headers_for_strips_when_credential_configured() {
         let creds = [ProviderCredential::Simple(ResolvedCredentialKind::Header {
             value: SecretString::from("secret"),
             header: "X-API-Key".to_owned(),
         })];
-        assert_eq!(strip_auth_headers_for(true, &[]), SENSITIVE_AUTH_HEADERS);
-        assert_eq!(strip_auth_headers_for(true, &creds), SENSITIVE_AUTH_HEADERS);
+        assert_eq!(strip_auth_headers_for(&creds), SENSITIVE_AUTH_HEADERS);
     }
 
+    /// BYO carve-out only applies when *every* entry is a no-op; a single
+    /// real credential in the set forces the full strip.
     #[test]
     fn test_strip_auth_headers_for_strips_when_any_real_credential() {
-        // BYO carve-out only applies when *every* entry is a no-op; a single
-        // real credential in the set forces the full strip even under
-        // `auth.required = false`.
         let creds = [
             ProviderCredential::Simple(ResolvedCredentialKind::None),
             ProviderCredential::Simple(ResolvedCredentialKind::Header {
@@ -1989,9 +2066,94 @@ mod tests {
                 header: "X-API-Key".to_owned(),
             }),
         ];
-        assert_eq!(
-            strip_auth_headers_for(false, &creds),
-            SENSITIVE_AUTH_HEADERS
+        assert_eq!(strip_auth_headers_for(&creds), SENSITIVE_AUTH_HEADERS);
+    }
+
+    /// Outbound safety net: a `sk-t0-…` value reaching the final outbound
+    /// headers (in any `SENSITIVE_AUTH_HEADERS` slot) is refused. Covers
+    /// both `Bearer`-prefixed (`Authorization`) and raw (`x-api-key`) forms.
+    #[test]
+    fn test_reject_outbound_gateway_key_leak_catches_bearer_form() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static(
+                "Bearer sk-t0-123456789012-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
         );
+        let err = reject_outbound_gateway_key_leak(&headers).expect_err("should refuse to forward");
+        assert!(matches!(err, NanogatewayError::GatewayKeyLeak { .. }));
+    }
+
+    #[test]
+    fn test_reject_outbound_gateway_key_leak_catches_raw_form_in_x_api_key() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-api-key",
+            HeaderValue::from_static(
+                "sk-t0-123456789012-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+        );
+        let err = reject_outbound_gateway_key_leak(&headers).expect_err("should refuse to forward");
+        assert!(matches!(err, NanogatewayError::GatewayKeyLeak { .. }));
+    }
+
+    #[test]
+    fn test_reject_outbound_gateway_key_leak_allows_non_gateway_values() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_static("Bearer sk-other"));
+        headers.insert("x-api-key", HeaderValue::from_static("sk-anthropic-key"));
+        headers.insert("x-goog-api-key", HeaderValue::from_static("AIzaSy-real"));
+        reject_outbound_gateway_key_leak(&headers).expect("non-gateway values must pass");
+    }
+
+    /// Empty header map and non-sensitive headers must not trip the check.
+    #[test]
+    fn test_reject_outbound_gateway_key_leak_ignores_unrelated_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-custom",
+            HeaderValue::from_static(
+                "sk-t0-123456789012-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+        );
+        reject_outbound_gateway_key_leak(&headers).expect("unrelated header must not trip");
+        reject_outbound_gateway_key_leak(&HeaderMap::new()).expect("empty map must pass");
+    }
+
+    /// Regression: in BYO pass-through mode `filter_proxy_headers`
+    /// preserves duplicate sensitive-header values via `append`, so the
+    /// safety net must inspect *every* value in a slot — not just the
+    /// first one `get` would return. A benign first value followed by a
+    /// gateway key would otherwise slip past the check.
+    #[test]
+    fn test_reject_outbound_gateway_key_leak_inspects_all_values_per_header() {
+        let mut headers = HeaderMap::new();
+        // First value is benign upstream credential; second carries the
+        // gateway key. `get` would only see the first.
+        headers.append("x-api-key", HeaderValue::from_static("real-anthropic-key"));
+        headers.append(
+            "x-api-key",
+            HeaderValue::from_static(
+                "sk-t0-123456789012-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+        );
+        let err = reject_outbound_gateway_key_leak(&headers).expect_err("should refuse to forward");
+        assert!(matches!(err, NanogatewayError::GatewayKeyLeak { .. }));
+
+        // Same shape for `Authorization`-with-Bearer.
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "authorization",
+            HeaderValue::from_static("Bearer real-oauth-token"),
+        );
+        headers.append(
+            "authorization",
+            HeaderValue::from_static(
+                "Bearer sk-t0-123456789012-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            ),
+        );
+        let err = reject_outbound_gateway_key_leak(&headers).expect_err("should refuse to forward");
+        assert!(matches!(err, NanogatewayError::GatewayKeyLeak { .. }));
     }
 }

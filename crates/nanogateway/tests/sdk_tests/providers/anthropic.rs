@@ -9,12 +9,10 @@
 //! strips that header and re-signs upstream with its own `ANTHROPIC_API_KEY`.
 //! Each smoke also injects an `Authorization: Bearer <api_key>` header so the
 //! gateway-auth cell's workspace-bearer check passes — the builtin cell sends
-//! the same header and the gateway ignores it when auth is not required.
-//!
-//! The `dynamic` cells exist but are flagged ignored: the matrix helper's
-//! `AuthMode::Dynamic` arm panics because the dynamic credential source isn't
-//! wired into the gateway yet. Once the source lands and the matching per-cell
-//! config is in place, flip the `ignored` column to `false`.
+//! the same header and the gateway ignores it when auth is not required. For
+//! the `dynamic` cell the smoke additionally injects
+//! `nanogateway-dynamic-anthropic_api_key`, which `proxy-dynamic.toml`
+//! substitutes into the upstream `x-api-key` header.
 
 use libtest_mimic::{Failed, Trial};
 
@@ -58,24 +56,22 @@ fn run_cell(language: Language, auth_mode: AuthMode, stream: bool) -> Result<(),
 }
 
 /// The Anthropic permutations of [`run_sdk_cell`]: the full cartesian product
-/// of language runner × auth mode × streaming. The `dynamic` cells are ignored
-/// until the dynamic credential source is wired into the matrix helper.
+/// of language runner × auth mode × streaming. The dynamic credential source
+/// is wired into the matrix helper (and `proxy-dynamic.toml`), so the
+/// `dynamic` cells run alongside the rest.
 pub fn trials() -> Vec<Trial> {
     let mut trials = Vec::new();
     for language in [Language::Python, Language::TypeScript] {
         for auth_mode in [AuthMode::Builtin, AuthMode::GatewayAuth, AuthMode::Dynamic] {
             for (stream_suffix, stream) in [("", false), ("_stream", true)] {
-                trials.push(
-                    Trial::test(
-                        format!(
-                            "providers::anthropic::{}_{}{stream_suffix}",
-                            language.name(),
-                            auth_mode.name(),
-                        ),
-                        move || run_cell(language, auth_mode, stream),
-                    )
-                    .with_ignored_flag(matches!(auth_mode, AuthMode::Dynamic)),
-                );
+                trials.push(Trial::test(
+                    format!(
+                        "providers::anthropic::{}_{}{stream_suffix}",
+                        language.name(),
+                        auth_mode.name(),
+                    ),
+                    move || run_cell(language, auth_mode, stream),
+                ));
             }
         }
     }

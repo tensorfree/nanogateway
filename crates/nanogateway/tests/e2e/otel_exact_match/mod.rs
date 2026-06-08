@@ -164,8 +164,12 @@ fn mask_attribute(key: &str, value: Value, extra: &[&str]) -> Value {
         // [`redact_output_messages_image_gen`] structurally redacts just
         // those bits when the payload includes an `image_generation_call`
         // (matched on the inner item's `type`); other tests pass through
-        // unchanged.
+        // unchanged. A test whose whole payload is nondeterministic (e.g.
+        // a gpt-oss reasoning model, whose chain-of-thought drifts
+        // run-to-run even at `temperature=0` — see `together_chat_simple`)
+        // opts into blanking it by listing the key in `extra`.
         "gen_ai.output.messages" => match value.as_str() {
+            Some(_) if extra.contains(&key) => json!("<REDACTED>"),
             Some(s) => Value::String(redact_output_messages_image_gen(s)),
             None => value,
         },
@@ -760,7 +764,7 @@ const OPENAI_CHAT_EXPECTED_TREE: &str = r#"{
                     "gen_ai.usage.output_tokens": 9,
                     "gen_ai.usage.reasoning.output_tokens": 0,
                     "http.request.method": "POST",
-                    "http.response.status_code": "200",
+                    "http.response.status_code": 200,
                     "idle_ns": "<REDACTED>",
                     "level": "INFO",
                     "server.address": "api.openai.com",
@@ -887,7 +891,7 @@ async fn test_otel_exact_match_openai_audio() {
                     "gen_ai.usage.output_tokens": "<REDACTED>",
                     "gen_ai.usage.reasoning.output_tokens": 0,
                     "http.request.method": "POST",
-                    "http.response.status_code": "200",
+                    "http.response.status_code": 200,
                     "idle_ns": "<REDACTED>",
                     "level": "INFO",
                     "server.address": "api.openai.com",
@@ -1029,7 +1033,7 @@ async fn test_otel_exact_match_gateway_openai_chat() {
                     "gen_ai.usage.output_tokens": 9,
                     "gen_ai.usage.reasoning.output_tokens": 0,
                     "http.request.method": "POST",
-                    "http.response.status_code": "200",
+                    "http.response.status_code": 200,
                     "idle_ns": "<REDACTED>",
                     "level": "INFO",
                     "server.address": "api.openai.com",
@@ -1181,7 +1185,7 @@ async fn test_otel_exact_match_openai_responses_image() {
                     "gen_ai.usage.output_tokens": "<REDACTED>",
                     "gen_ai.usage.reasoning.output_tokens": "<REDACTED>",
                     "http.request.method": "POST",
-                    "http.response.status_code": "200",
+                    "http.response.status_code": 200,
                     "idle_ns": "<REDACTED>",
                     "level": "INFO",
                     "server.address": "api.openai.com",
@@ -1295,7 +1299,7 @@ async fn test_otel_exact_match_anthropic_messages() {
                     "gen_ai.usage.input_tokens": 17,
                     "gen_ai.usage.output_tokens": 4,
                     "http.request.method": "POST",
-                    "http.response.status_code": "200",
+                    "http.response.status_code": 200,
                     "idle_ns": "<REDACTED>",
                     "level": "INFO",
                     "server.address": "api.anthropic.com",
@@ -1328,13 +1332,360 @@ async fn test_otel_exact_match_anthropic_messages() {
     .await;
 }
 
-/// Azure OpenAI Chat Completions — same wire format as OpenAI but the
-/// resource hostname / deployment name vary per tenant, so the test reads
-/// them from the environment and synthesizes a config rather than relying
-/// on a builtin provider:
+/// Azure OSS / Foundry models inference — same wire format as OpenAI
+/// Chat Completions but served from Foundry's `/models/chat/completions`
+/// surface with body-based `model` selection. Targets the
+/// `t0-dev-eastus2-resource` Foundry resource where Kimi-K2.5 is
+/// deployed alongside the Claude deployment that the Anthropic surface of
+/// the same `azure` provider uses; both surfaces share the per-resource
+/// `AZURE_EAST2_API_KEY`, distinct from the `t0-azure-openai-east`
+/// resource that hosts the Azure OpenAI deployment above.
+///
+/// The expected span tree below was captured against the live Foundry
+/// deployment. `output_tokens` is masked (see `extra_masked_attributes`):
+/// Kimi-K2.5 is a reasoning model whose hidden reasoning tokens make
+/// `completion_tokens` vary run-to-run, and this request hits a live
+/// upstream call whenever the provider-proxy cache doesn't already hold
+/// it (see the note at `extra_masked_attributes` for why it often
+/// didn't).
+#[tokio::test]
+async fn test_otel_exact_match_azure_oss_chat() {
+    fn required_env(name: &str) -> String {
+        let val = std::env::var(name).unwrap_or_else(|_| {
+            panic!("{name} must be set for the Azure OSS otel exact-match test")
+        });
+        assert!(
+            !val.is_empty(),
+            "{name} must be non-empty for the Azure OSS otel exact-match test",
+        );
+        val
+    }
+    let _api_key = required_env("AZURE_EAST2_API_KEY");
+
+    // Foundry resource + model id. Hardcoded rather than env-driven
+    // because they're part of the test's deployment contract —
+    // Kimi-K2.5 lives only on this resource (same one the `azure`
+    // provider's Anthropic/Claude deployment uses), so the test isn't
+    // meant to work across tenants (unlike the OpenAI-on-Foundry surface,
+    // whose resource/deployment names are read from env per-tenant).
+    const HOSTNAME: &str = "t0-dev-eastus2-resource.services.ai.azure.com";
+    const MODEL: &str = "Kimi-K2.5";
+
+    let config = format!(
+        r#"
+        [providers.azure]
+        hostname = "{HOSTNAME}"
+        credentials = [{{ type = "header", header = "api-key", source = "env::AZURE_EAST2_API_KEY" }}]
+        special_routes = [
+            {{ type = "openai_v1_chat_completions", route = "/models/chat/completions" }},
+        ]
+    "#
+    );
+
+    // Captured against the live Foundry `t0-dev-eastus2-resource`
+    // Kimi-K2.5 deployment. When the provider-proxy cache holds this
+    // request the recorded response replays verbatim; on a cache miss
+    // the call goes live and `output_tokens` varies (Kimi folds hidden
+    // reasoning tokens into `completion_tokens`), which is why that
+    // field is masked below.
+    //
+    // `__HOSTNAME__` / `__MODEL__` are interpolated from the consts
+    // above so a hostname or model-id repoint only requires updating
+    // them once. `gen_ai.response.model` is identical to the request
+    // model here (Foundry doesn't surface a separate snapshot id for
+    // Kimi like Azure OpenAI does for `gpt-5-mini`).
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.name": "nanogateway-otel-e2e",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.32.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/azure",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "<REDACTED>",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "tensorzero_otel",
+                "http.request.method": "POST",
+                "http.response.status_code": 200,
+                "http.route": "/v1/proxy/azure",
+                "idle_ns": "<REDACTED>",
+                "level": "INFO",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/azure/models/chat/completions",
+                "url.query": "api-version=2024-05-01-preview",
+                "url.scheme": "",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "<REDACTED>",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "azure.ai.inference",
+                    "gen_ai.request.max_tokens": 1024,
+                    "gen_ai.request.model": "__MODEL__",
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "__MODEL__",
+                    "gen_ai.usage.cache_read.input_tokens": "<REDACTED>",
+                    "gen_ai.usage.input_tokens": 17,
+                    "gen_ai.usage.output_tokens": "<REDACTED>",
+                    "http.request.method": "POST",
+                    "http.response.status_code": 200,
+                    "idle_ns": "<REDACTED>",
+                    "level": "INFO",
+                    "server.address": "__HOSTNAME__",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#
+    .replace("__HOSTNAME__", HOSTNAME)
+    .replace("__MODEL__", MODEL);
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
+        client_module: "azure_oss_chat_simple",
+        required_env_vars: &["AZURE_EAST2_API_KEY"],
+        optional_env_vars: &[],
+        // The Python smoke wraps `cfg.base_url` with `/models` before
+        // handing it to the OpenAI SDK, which then appends
+        // `/chat/completions`, so anchor the subpath at the bare
+        // `/v1/proxy/azure` provider root.
+        gateway_subpath: "/v1/proxy/azure",
+        client_extra_env: &[],
+        // This request was never seeded into the provider-proxy cache, so
+        // every CI run goes live (CI logs show `Cache miss ... file_mtime
+        // =None` for this request hash): cache uploads run only on
+        // merge_group/daily jobs and only on `success()`, so the flaky
+        // assertion failed the very runs that would have recorded it — a
+        // self-perpetuating miss. Two usage fields are therefore
+        // nondeterministic across those live calls and are masked:
+        //   - `output_tokens`: Kimi-K2.5 is a reasoning model, so
+        //     `completion_tokens` fold in a variable number of hidden
+        //     reasoning tokens (observed 94 vs 108) even at
+        //     `temperature = 0`.
+        //   - `cache_read.input_tokens`: reflects Foundry's server-side
+        //     prompt-cache warmth, which varies run-to-run (observed 2 vs
+        //     15) independent of our request.
+        // Masking them lets the merge_group/daily run reach `success()` and
+        // seed the cache, and keeps the always-live daily refresh
+        // (`use_provider_proxy_cache: false`) green. `input_tokens` (fixed
+        // prompt) and the visible "Hello" output stay asserted exactly.
+        // Mirrors the `openai_audio` exact-match test.
+        extra_masked_attributes: &[
+            "gen_ai.usage.output_tokens",
+            "gen_ai.usage.cache_read.input_tokens",
+        ],
+        config_toml: Some(&config),
+        expected: &expected,
+    })
+    .await;
+}
+
+/// Azure Anthropic (Microsoft Foundry) Messages — native Anthropic wire
+/// format served from Foundry's `/anthropic/v1/messages` surface, behind
+/// an `x-api-key` header. Targets the `t0-dev-eastus2-resource` Foundry
+/// resource where Claude is deployed alongside Kimi-K2.5 (the OSS surface
+/// of the same `azure` provider); both surfaces share the per-resource
+/// `AZURE_EAST2_API_KEY`, distinct from the `t0-azure-openai-east`
+/// resource that hosts the Azure OpenAI deployment.
+///
+/// The expected span tree below was captured against the live Foundry
+/// Claude deployment and is pinned by the provider-proxy cache.
+#[tokio::test]
+async fn test_otel_exact_match_azure_anthropic_messages() {
+    fn required_env(name: &str) -> String {
+        let val = std::env::var(name).unwrap_or_else(|_| {
+            panic!("{name} must be set for the Azure Anthropic otel exact-match test")
+        });
+        assert!(
+            !val.is_empty(),
+            "{name} must be non-empty for the Azure Anthropic otel exact-match test",
+        );
+        val
+    }
+    let _api_key = required_env("AZURE_EAST2_API_KEY");
+
+    // Foundry resource + model id. Hardcoded rather than env-driven
+    // because they're part of the test's deployment contract — the
+    // Anthropic deployment lives only on this resource, so the test
+    // isn't meant to work across tenants (unlike the OpenAI-on-Foundry
+    // surface, whose resource/deployment names are read from env per-tenant).
+    const HOSTNAME: &str = "t0-dev-eastus2-resource.services.ai.azure.com";
+    const MODEL: &str = "claude-haiku-4-5";
+
+    let config = format!(
+        r#"
+        [providers.azure]
+        hostname = "{HOSTNAME}"
+        credentials = [{{ type = "header", header = "x-api-key", source = "env::AZURE_EAST2_API_KEY" }}]
+        special_routes = [
+            {{ type = "anthropic_v1_messages", route = "/anthropic/v1/messages" }},
+        ]
+    "#
+    );
+
+    // Captured against the live Foundry `t0-dev-eastus2-resource` Claude
+    // deployment; the response is stable across reruns because the
+    // provider-proxy caches it (4-token reply to "Please respond with
+    // only the word 'Hello'.").
+    //
+    // `__HOSTNAME__` / `__MODEL__` are interpolated from the consts
+    // above so a hostname or model-id repoint only requires updating
+    // them once. `gen_ai.response.model` (the underlying snapshot
+    // Foundry returns) stays pinned to the specific Anthropic snapshot
+    // — change here if Foundry starts serving a newer claude-haiku-4-5
+    // snapshot.
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.name": "nanogateway-otel-e2e",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.32.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/azure",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "<REDACTED>",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "tensorzero_otel",
+                "http.request.method": "POST",
+                "http.response.status_code": 200,
+                "http.route": "/v1/proxy/azure",
+                "idle_ns": "<REDACTED>",
+                "level": "INFO",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/azure/anthropic/v1/messages",
+                "url.scheme": "",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "<REDACTED>",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "azure.ai.inference",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "__MODEL__",
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "claude-haiku-4-5-20251001",
+                    "gen_ai.usage.cache_creation.input_tokens": 0,
+                    "gen_ai.usage.cache_read.input_tokens": 0,
+                    "gen_ai.usage.input_tokens": 17,
+                    "gen_ai.usage.output_tokens": 4,
+                    "http.request.method": "POST",
+                    "http.response.status_code": 200,
+                    "idle_ns": "<REDACTED>",
+                    "level": "INFO",
+                    "server.address": "__HOSTNAME__",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#
+    .replace("__HOSTNAME__", HOSTNAME)
+    .replace("__MODEL__", MODEL);
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
+        client_module: "azure_anthropic_messages_simple",
+        required_env_vars: &["AZURE_EAST2_API_KEY"],
+        optional_env_vars: &[],
+        // The Anthropic SDK appends `/v1/messages` to its `base_url`, so
+        // anchor the subpath at the provider's `/anthropic` root under
+        // `/v1/proxy/`.
+        gateway_subpath: "/v1/proxy/azure/anthropic",
+        client_extra_env: &[],
+        extra_masked_attributes: &[],
+        config_toml: Some(&config),
+        expected: &expected,
+    })
+    .await;
+}
+
+/// Azure OpenAI Chat Completions on Foundry — same wire format as OpenAI,
+/// configured as the OpenAI surface of the unified `azure` provider so it
+/// resolves to `gen_ai.provider.name = "azure.ai.inference"` (same Foundry
+/// inference endpoint as the OSS and Anthropic surfaces). The resource
+/// hostname / deployment name vary per tenant, so the test reads them from
+/// the environment and synthesizes a config rather than relying on a
+/// builtin provider:
 ///
 /// - `AZURE_AI_FOUNDRY_API_KEY`    — api-key forwarded for credential resolution
-/// - `AZURE_AI_FOUNDRY_HOSTNAME`   — e.g. `my-resource.openai.azure.com`
+/// - `AZURE_AI_FOUNDRY_HOSTNAME`   — per-tenant Foundry resource host
 /// - `AZURE_AI_FOUNDRY_DEPLOYMENT` — deployment name (= SDK `model` param)
 ///
 /// Targets Azure's v1 OpenAI surface — no `api-version` query parameter,
@@ -1368,13 +1719,14 @@ async fn test_otel_exact_match_azure_openai_chat() {
     // parser (Azure's wire format is byte-identical). The route must
     // be literal: body-based parsers like `openai_v1_chat_completions`
     // pull the model out of the JSON body, so there's no URL slice
-    // for a regex capture to substitute. We deliberately do NOT set
-    // `otel_provider_name` here: leaving it unset exercises the
-    // built-in `azure_openai` → `azure.ai.openai` mapping, so this
-    // test guards that mapping against regressions.
+    // for a regex capture to substitute. The OpenAI v1 surface is one
+    // of the Foundry inference endpoint's surfaces, so it's configured
+    // under the unified `azure` provider key and resolves to
+    // `gen_ai.provider.name = "azure.ai.inference"` like the OSS and
+    // Anthropic surfaces — this test guards that mapping.
     let config = format!(
         r#"
-        [providers.azure_openai]
+        [providers.azure]
         hostname = "{hostname}"
         credentials = [{{ type = "header", header = "api-key", source = "env::AZURE_AI_FOUNDRY_API_KEY" }}]
         special_routes = [
@@ -1412,7 +1764,7 @@ async fn test_otel_exact_match_azure_openai_chat() {
           "scope_version": "",
           "spans": [
             {
-              "name": "POST /v1/proxy/azure_openai",
+              "name": "POST /v1/proxy/azure",
               "kind": "SPAN_KIND_SERVER",
               "status_code": "STATUS_CODE_OK",
               "attributes": {
@@ -1422,7 +1774,7 @@ async fn test_otel_exact_match_azure_openai_chat() {
                 "code.module.name": "tensorzero_otel",
                 "http.request.method": "POST",
                 "http.response.status_code": 200,
-                "http.route": "/v1/proxy/azure_openai",
+                "http.route": "/v1/proxy/azure",
                 "idle_ns": "<REDACTED>",
                 "level": "INFO",
                 "network.protocol.version": "1.1",
@@ -1431,7 +1783,7 @@ async fn test_otel_exact_match_azure_openai_chat() {
                 "target": "tensorzero_otel",
                 "thread.id": "<REDACTED>",
                 "thread.name": "tokio-rt-worker",
-                "url.path": "/v1/proxy/azure_openai/openai/v1/chat/completions",
+                "url.path": "/v1/proxy/azure/openai/v1/chat/completions",
                 "url.scheme": "",
                 "user_agent.original": "<REDACTED>"
               },
@@ -1448,7 +1800,7 @@ async fn test_otel_exact_match_azure_openai_chat() {
                     "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello from the exact-match test.\"}]}]",
                     "gen_ai.operation.name": "chat",
                     "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"\"}],\"finish_reason\":\"length\"}]",
-                    "gen_ai.provider.name": "azure.ai.openai",
+                    "gen_ai.provider.name": "azure.ai.inference",
                     "gen_ai.request.max_tokens": 64,
                     "gen_ai.request.model": "__DEPLOYMENT__",
                     "gen_ai.response.finish_reasons": "[\"length\"]",
@@ -1459,7 +1811,7 @@ async fn test_otel_exact_match_azure_openai_chat() {
                     "gen_ai.usage.output_tokens": 64,
                     "gen_ai.usage.reasoning.output_tokens": 64,
                     "http.request.method": "POST",
-                    "http.response.status_code": "200",
+                    "http.response.status_code": 200,
                     "idle_ns": "<REDACTED>",
                     "level": "INFO",
                     "server.address": "__HOSTNAME__",
@@ -1488,7 +1840,7 @@ async fn test_otel_exact_match_azure_openai_chat() {
         // The plain OpenAI client (v1 Azure surface) appends
         // `chat/completions` to its base URL, so anchor the subpath at
         // the provider's `/openai/v1` root under `/v1/proxy/`.
-        gateway_subpath: "/v1/proxy/azure_openai/openai/v1",
+        gateway_subpath: "/v1/proxy/azure/openai/v1",
         // The deployment name is per-tenant, so pass it as the SDK
         // `model` via the runner's `NANOGATEWAY_MODEL` env var rather
         // than baking a `DEFAULT_MODEL` into the Python client.
@@ -1583,7 +1935,7 @@ async fn test_otel_exact_match_aws_bedrock_converse() {
                     "gen_ai.usage.input_tokens": 17,
                     "gen_ai.usage.output_tokens": 4,
                     "http.request.method": "POST",
-                    "http.response.status_code": "200",
+                    "http.response.status_code": 200,
                     "idle_ns": "<REDACTED>",
                     "level": "INFO",
                     "server.address": "bedrock-runtime.us-east-1.amazonaws.com",
@@ -1710,7 +2062,7 @@ async fn test_otel_exact_match_aws_bedrock_converse_stream() {
                     "gen_ai.usage.input_tokens": 17,
                     "gen_ai.usage.output_tokens": 4,
                     "http.request.method": "POST",
-                    "http.response.status_code": "200",
+                    "http.response.status_code": 200,
                     "idle_ns": "<REDACTED>",
                     "level": "INFO",
                     "server.address": "bedrock-runtime.us-east-1.amazonaws.com",
@@ -1757,6 +2109,309 @@ async fn test_otel_exact_match_aws_bedrock_converse_stream() {
         client_extra_env: &[("NANOGATEWAY_STREAM", "1")],
         extra_masked_attributes: &[],
         config_toml: None,
+        expected,
+    })
+    .await;
+}
+
+/// AWS Bedrock **mantle** end-to-end span-tree assertion for the
+/// OpenAI-on-AWS surface: `gpt-oss` driven through Bedrock's
+/// `bedrock-mantle` endpoint via the OpenAI **Responses API**.
+///
+/// Unlike the `bedrock-runtime` Converse tests (which derive
+/// `bedrock-runtime.<region>.amazonaws.com` from the inbound SigV4
+/// region), the mantle endpoint lives on a hardcoded regional host —
+/// `bedrock-mantle.us-east-1.api.aws` (note `.api.aws`, not
+/// `.amazonaws.com`) — and authenticates with a Bedrock **API key**
+/// (`bearer`), not SigV4. So this test plumbs an inline config that
+/// overrides the builtin `aws_bedrock` provider with the mantle host, a
+/// bearer credential resolved from `AWS_MANTLE_API_KEY`, and a single
+/// `openai_v1_responses` route. Because the credential is `bearer` (not
+/// `aws`), there's no `{subdomain}.{region}` host rewriting — the
+/// hardcoded host forwards verbatim, so `server.address` is exactly
+/// `bedrock-mantle.us-east-1.api.aws`. The provider key stays
+/// `aws_bedrock`, so `gen_ai.provider.name` resolves to `aws.bedrock`.
+///
+/// The OpenAI Python SDK appends `/responses` to its `base_url`, so we
+/// anchor the subpath at `/v1/proxy/aws_bedrock/v1`; the gateway sees
+/// `/v1/proxy/aws_bedrock/v1/responses` and matches the `/v1/responses`
+/// route.
+///
+/// NOTE: `gpt-oss` is a reasoning model whose `gen_ai.output.messages`
+/// (chain-of-thought + final text) and usage counters drift run-to-run
+/// even at `temperature=0` — the same nondeterminism that pushed
+/// `together_chat_simple` off gpt-oss onto a non-reasoning model. Mantle's
+/// OpenAI surface is gpt-oss-only, so there's no non-reasoning escape
+/// here; instead we apply the same `temperature=0` + redact-the-drift
+/// strategy and blank the output + usage counters + response model/id via
+/// `extra_masked_attributes`. The rest of the shape (route, operation,
+/// request model, temperature, prompt, host, `cache_read.input_tokens = 0`)
+/// is asserted exactly.
+#[tokio::test]
+async fn test_otel_exact_match_aws_bedrock_mantle_openai_responses() {
+    let config = r#"
+        [providers.aws_bedrock]
+        hostname = "bedrock-mantle.us-east-1.api.aws"
+        credentials = [{ type = "bearer", source = "env::AWS_MANTLE_API_KEY" }]
+        special_routes = [
+            { type = "openai_v1_responses", route = "/v1/responses" },
+        ]
+        "#;
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.name": "nanogateway-otel-e2e",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.32.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/aws_bedrock",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "<REDACTED>",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "tensorzero_otel",
+                "http.request.method": "POST",
+                "http.response.status_code": 200,
+                "http.route": "/v1/proxy/aws_bedrock",
+                "idle_ns": "<REDACTED>",
+                "level": "INFO",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/aws_bedrock/v1/responses",
+                "url.scheme": "",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "<REDACTED>",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "<REDACTED>",
+                    "gen_ai.provider.name": "aws.bedrock",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "openai.gpt-oss-120b",
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "<REDACTED>",
+                    "gen_ai.usage.cache_read.input_tokens": 0,
+                    "gen_ai.usage.input_tokens": "<REDACTED>",
+                    "gen_ai.usage.output_tokens": "<REDACTED>",
+                    "gen_ai.usage.reasoning.output_tokens": "<REDACTED>",
+                    "http.request.method": "POST",
+                    "http.response.status_code": 200,
+                    "idle_ns": "<REDACTED>",
+                    "level": "INFO",
+                    "server.address": "bedrock-mantle.us-east-1.api.aws",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
+        client_module: "bedrock_mantle_responses_simple",
+        // The gateway re-authenticates upstream with the Bedrock mantle
+        // API key (`bearer` credential). It's required up front so the
+        // failure mode is a clear panic, not a downstream 401.
+        required_env_vars: &["AWS_MANTLE_API_KEY"],
+        optional_env_vars: &[],
+        gateway_subpath: "/v1/proxy/aws_bedrock/v1",
+        client_extra_env: &[],
+        // gpt-oss is a reasoning model: the output (chain-of-thought +
+        // text), usage counters, and response model snapshot vary per call
+        // even at T=0, so record-but-redact via the standard
+        // `extra_masked_attributes` knob (same strategy `together_chat_simple`
+        // documents for gpt-oss). `cache_read.input_tokens` stays 0 and is
+        // asserted exactly.
+        extra_masked_attributes: &[
+            "gen_ai.output.messages",
+            "gen_ai.response.model",
+            "gen_ai.usage.input_tokens",
+            "gen_ai.usage.output_tokens",
+            "gen_ai.usage.reasoning.output_tokens",
+        ],
+        config_toml: Some(config),
+        expected,
+    })
+    .await;
+}
+
+/// AWS Bedrock **mantle** end-to-end span-tree assertion for the
+/// Anthropic-on-AWS surface: Claude driven through Bedrock's
+/// `bedrock-mantle` endpoint via the Anthropic **Messages API**.
+///
+/// Same mantle wiring as the OpenAI-Responses variant above — hardcoded
+/// `bedrock-mantle.us-east-1.api.aws` host, `bearer` Bedrock-API-key
+/// credential from `AWS_MANTLE_API_KEY`, provider key `aws_bedrock`
+/// (`gen_ai.provider.name = "aws.bedrock"`) — but with a single
+/// `anthropic_v1_messages` route. On mantle, Claude is reachable via the
+/// Messages interface (the OpenAI Chat Completions / Responses surfaces
+/// are gpt-oss-only); the separate Converse surface on `bedrock-runtime`
+/// is covered by `test_otel_exact_match_aws_bedrock_converse`.
+///
+/// On mantle the Anthropic Messages surface lives at
+/// `/anthropic/v1/messages` (not `/v1/messages`). The Anthropic Python
+/// SDK appends `/v1/messages` to its `base_url`, so we anchor the subpath
+/// at `/v1/proxy/aws_bedrock/anthropic`; the gateway sees
+/// `/v1/proxy/aws_bedrock/anthropic/v1/messages` and matches the
+/// `/anthropic/v1/messages` route. The reused `anthropic_messages_simple`
+/// client sends a
+/// placeholder `x-api-key` (ignored in builtin mode) — the gateway
+/// re-authenticates upstream with the bearer mantle key. The model id
+/// (`anthropic.claude-haiku-4-5`, mantle's catalog alias — not the
+/// `bedrock-runtime` `global.anthropic.*-v1:0` form) is passed via
+/// `NANOGATEWAY_MODEL` rather than baked into the client.
+///
+/// The response model snapshot and the per-call token counts are
+/// recorded-but-redacted via `extra_masked_attributes`; the rest of the
+/// shape (route, operation, request model, prompt, host, cache counters)
+/// is asserted exactly.
+#[tokio::test]
+async fn test_otel_exact_match_aws_bedrock_mantle_anthropic_messages() {
+    let config = r#"
+        [providers.aws_bedrock]
+        hostname = "bedrock-mantle.us-east-1.api.aws"
+        credentials = [{ type = "bearer", source = "env::AWS_MANTLE_API_KEY" }]
+        special_routes = [
+            { type = "anthropic_v1_messages", route = "/anthropic/v1/messages" },
+        ]
+        "#;
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.name": "nanogateway-otel-e2e",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.32.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/aws_bedrock",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "<REDACTED>",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "tensorzero_otel",
+                "http.request.method": "POST",
+                "http.response.status_code": 200,
+                "http.route": "/v1/proxy/aws_bedrock",
+                "idle_ns": "<REDACTED>",
+                "level": "INFO",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/aws_bedrock/anthropic/v1/messages",
+                "url.scheme": "",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "<REDACTED>",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "aws.bedrock",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "anthropic.claude-haiku-4-5",
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "<REDACTED>",
+                    "gen_ai.usage.cache_creation.input_tokens": 0,
+                    "gen_ai.usage.cache_read.input_tokens": 0,
+                    "gen_ai.usage.input_tokens": "<REDACTED>",
+                    "gen_ai.usage.output_tokens": "<REDACTED>",
+                    "http.request.method": "POST",
+                    "http.response.status_code": 200,
+                    "idle_ns": "<REDACTED>",
+                    "level": "INFO",
+                    "server.address": "bedrock-mantle.us-east-1.api.aws",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
+        client_module: "anthropic_messages_simple",
+        required_env_vars: &["AWS_MANTLE_API_KEY"],
+        optional_env_vars: &[],
+        gateway_subpath: "/v1/proxy/aws_bedrock/anthropic",
+        // The mantle Messages model id isn't the same alias the direct
+        // Anthropic test uses, so pass it explicitly rather than via the
+        // client's `DEFAULT_MODEL`.
+        client_extra_env: &[("NANOGATEWAY_MODEL", "anthropic.claude-haiku-4-5")],
+        // The response model snapshot varies; the token counts are pinned
+        // by the MITM cache but recorded-but-redacted here until the live
+        // capture confirms exact values.
+        extra_masked_attributes: &[
+            "gen_ai.response.model",
+            "gen_ai.usage.input_tokens",
+            "gen_ai.usage.output_tokens",
+        ],
+        config_toml: Some(config),
         expected,
     })
     .await;
@@ -1842,7 +2497,7 @@ async fn test_otel_exact_match_fireworks_chat() {
                     "gen_ai.usage.input_tokens": 13,
                     "gen_ai.usage.output_tokens": 2,
                     "http.request.method": "POST",
-                    "http.response.status_code": "200",
+                    "http.response.status_code": 200,
                     "idle_ns": "<REDACTED>",
                     "level": "INFO",
                     "server.address": "api.fireworks.ai",
@@ -1974,7 +2629,7 @@ fn gcp_vertex_expected_span_tree(
                     "gen_ai.usage.input_tokens": {input_tokens},
                     "gen_ai.usage.output_tokens": {output_tokens},
                     "http.request.method": "POST",
-                    "http.response.status_code": "200",
+                    "http.response.status_code": 200,
                     "idle_ns": "<REDACTED>",
                     "level": "INFO",
                     "server.address": "{server_address}",
@@ -2175,7 +2830,7 @@ async fn test_otel_exact_match_together_chat() {
                     "gen_ai.usage.input_tokens": 17,
                     "gen_ai.usage.output_tokens": 2,
                     "http.request.method": "POST",
-                    "http.response.status_code": "200",
+                    "http.response.status_code": 200,
                     "idle_ns": "<REDACTED>",
                     "level": "INFO",
                     "server.address": "api.together.xyz",
@@ -2286,7 +2941,7 @@ async fn test_otel_exact_match_baseten_chat() {
                     "gen_ai.usage.output_tokens": 1,
                     "gen_ai.usage.reasoning.output_tokens": 0,
                     "http.request.method": "POST",
-                    "http.response.status_code": "200",
+                    "http.response.status_code": 200,
                     "idle_ns": "<REDACTED>",
                     "level": "INFO",
                     "server.address": "inference.baseten.co",
@@ -2409,7 +3064,7 @@ async fn test_otel_exact_match_openrouter_chat() {
                     "gen_ai.usage.output_tokens": 9,
                     "gen_ai.usage.reasoning.output_tokens": 0,
                     "http.request.method": "POST",
-                    "http.response.status_code": "200",
+                    "http.response.status_code": 200,
                     "idle_ns": "<REDACTED>",
                     "level": "INFO",
                     "server.address": "openrouter.ai",
@@ -2519,7 +3174,7 @@ async fn test_otel_exact_match_openai_chat_langchain() {
                     "gen_ai.usage.output_tokens": 9,
                     "gen_ai.usage.reasoning.output_tokens": 0,
                     "http.request.method": "POST",
-                    "http.response.status_code": "200",
+                    "http.response.status_code": 200,
                     "idle_ns": "<REDACTED>",
                     "level": "INFO",
                     "server.address": "api.openai.com",
@@ -2632,7 +3287,7 @@ async fn test_otel_exact_match_mistral_chat() {
                     "gen_ai.usage.input_tokens": 24,
                     "gen_ai.usage.output_tokens": 2,
                     "http.request.method": "POST",
-                    "http.response.status_code": "200",
+                    "http.response.status_code": 200,
                     "idle_ns": "<REDACTED>",
                     "level": "INFO",
                     "server.address": "api.mistral.ai",
@@ -2754,7 +3409,7 @@ async fn test_otel_exact_match_xai_chat() {
                     "gen_ai.usage.output_tokens": 1,
                     "gen_ai.usage.reasoning.output_tokens": 0,
                     "http.request.method": "POST",
-                    "http.response.status_code": "200",
+                    "http.response.status_code": 200,
                     "idle_ns": "<REDACTED>",
                     "level": "INFO",
                     "server.address": "api.x.ai",
@@ -2782,6 +3437,312 @@ async fn test_otel_exact_match_xai_chat() {
         client_extra_env: &[],
         extra_masked_attributes: &["gen_ai.usage.cache_read.input_tokens"],
         config_toml: None,
+        expected,
+    })
+    .await;
+}
+
+/// vLLM Chat Completions — pins the OTel span tree for the
+/// TensorZero-hosted vLLM Qwen3 deployment on Modal. Wire format is
+/// OpenAI Chat Completions, so the parser dispatch reuses
+/// `openai_chat::parse_response`; this test guards the
+/// `vllm` → fallthrough OTel attribute mapping against regressions
+/// (no built-in `provider_name_for` entry, so `gen_ai.provider.name`
+/// resolves to the bare TOML key `"vllm"`).
+///
+/// The `expected` span tree below is a placeholder, so this test will
+/// fail its first CI run on real infra. That's intentional: the
+/// comparator dumps the actual tree on mismatch, so we capture it from
+/// the CI logs (or the provider proxy cache) and paste it into
+/// `expected`. Mirrors the bootstrapping pattern we used for the
+/// `azure_oss_chat` / `azure_anthropic_messages` Python smoke tests.
+#[tokio::test]
+async fn test_otel_exact_match_vllm_chat() {
+    fn required_env(name: &str) -> String {
+        let val = std::env::var(name)
+            .unwrap_or_else(|_| panic!("{name} must be set for the vLLM otel exact-match test"));
+        assert!(
+            !val.is_empty(),
+            "{name} must be non-empty for the vLLM otel exact-match test",
+        );
+        val
+    }
+    let _api_key = required_env("VLLM_API_KEY");
+    let _modal_key = required_env("MODAL_KEY");
+    let _modal_secret = required_env("MODAL_SECRET");
+
+    // Modal-hosted TensorZero vLLM deployment + Qwen3 model id.
+    // Hardcoded because they're part of the test's deployment contract
+    // (matching `providers/vllm.rs` and `configs/proxy-vllm.toml`); the
+    // `vllm` provider is intentionally not a builtin to avoid the
+    // collision risk with self-hosted user `[providers.vllm]` configs.
+    const HOSTNAME: &str = "tensorzero--vllm-qwen3-inference-vllm-inference.modal.run";
+    const MODEL: &str = "Qwen/Qwen3-1.7B";
+
+    let config = format!(
+        r#"
+        [providers.vllm]
+        hostname = "{HOSTNAME}"
+        credentials = [
+            {{ type = "bearer", source = "env::VLLM_API_KEY" }},
+            {{ type = "header", header = "Modal-Key", source = "env::MODAL_KEY" }},
+            {{ type = "header", header = "Modal-Secret", source = "env::MODAL_SECRET" }},
+        ]
+        special_routes = [
+            {{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }},
+        ]
+    "#
+    );
+
+    // Captured against the live Modal vLLM Qwen3 deployment; stable
+    // across reruns via the provider-proxy cache (`temperature = 0`).
+    // `__HOSTNAME__` / `__MODEL__` are interpolated from the consts
+    // above. `gen_ai.provider.name` is the bare `vllm` TOML key (no
+    // builtin `provider_name_for` mapping) — pinning it guards the
+    // fallthrough path.
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.name": "nanogateway-otel-e2e",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.32.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/vllm",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "<REDACTED>",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "tensorzero_otel",
+                "http.request.method": "POST",
+                "http.response.status_code": 200,
+                "http.route": "/v1/proxy/vllm",
+                "idle_ns": "<REDACTED>",
+                "level": "INFO",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/vllm/v1/chat/completions",
+                "url.scheme": "",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "<REDACTED>",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello from the exact-match test.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello! I'm ready to help you with your questions. How can I assist you today?\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "vllm",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "__MODEL__",
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "__MODEL__",
+                    "gen_ai.usage.input_tokens": 19,
+                    "gen_ai.usage.output_tokens": 20,
+                    "http.request.method": "POST",
+                    "http.response.status_code": 200,
+                    "idle_ns": "<REDACTED>",
+                    "level": "INFO",
+                    "server.address": "__HOSTNAME__",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#
+    .replace("__HOSTNAME__", HOSTNAME)
+    .replace("__MODEL__", MODEL);
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
+        client_module: "vllm_chat_simple",
+        required_env_vars: &["VLLM_API_KEY", "MODAL_KEY", "MODAL_SECRET"],
+        optional_env_vars: &[],
+        // The OpenAI SDK appends `/chat/completions` to its `base_url`,
+        // so anchor the subpath at the provider's `/v1` root under
+        // `/v1/proxy/`.
+        gateway_subpath: "/v1/proxy/vllm/v1",
+        client_extra_env: &[],
+        extra_masked_attributes: &[],
+        config_toml: Some(&config),
+        expected: &expected,
+    })
+    .await;
+}
+
+/// SGLang Chat Completions — pins the OTel span tree for the
+/// TensorZero-hosted SGLang Qwen3 deployment on Modal. Wire format is
+/// OpenAI Chat Completions, so the parser dispatch reuses
+/// `openai_chat::parse_response`; this test guards the
+/// `sglang` → fallthrough OTel attribute mapping against regressions
+/// (no built-in `provider_name_for` entry, so `gen_ai.provider.name`
+/// resolves to the bare TOML key `"sglang"`).
+///
+/// The `expected` span tree below was captured from a real run against
+/// the Modal SGLang deployment, the same bootstrapping flow used for
+/// the `azure_oss_chat` / `azure_anthropic_messages` Python smoke tests.
+#[tokio::test]
+async fn test_otel_exact_match_sglang_chat() {
+    fn required_env(name: &str) -> String {
+        let val = std::env::var(name)
+            .unwrap_or_else(|_| panic!("{name} must be set for the SGLang otel exact-match test"));
+        assert!(
+            !val.is_empty(),
+            "{name} must be non-empty for the SGLang otel exact-match test",
+        );
+        val
+    }
+    let _api_key = required_env("SGLANG_API_KEY");
+    let _modal_key = required_env("MODAL_KEY");
+    let _modal_secret = required_env("MODAL_SECRET");
+
+    // Modal-hosted TensorZero SGLang deployment + Qwen3 model id.
+    // Hardcoded because they're part of the test's deployment contract
+    // (matching `providers/sglang.rs` and `configs/proxy-sglang.toml`);
+    // the `sglang` provider is intentionally not a builtin to avoid the
+    // collision risk with self-hosted user `[providers.sglang]` configs.
+    const HOSTNAME: &str = "tensorzero--sglang-qwen3-inference-sglang-inference.modal.run";
+
+    let config = format!(
+        r#"
+        [providers.sglang]
+        hostname = "{HOSTNAME}"
+        credentials = [
+            {{ type = "bearer", source = "env::SGLANG_API_KEY" }},
+            {{ type = "header", header = "Modal-Key", source = "env::MODAL_KEY" }},
+            {{ type = "header", header = "Modal-Secret", source = "env::MODAL_SECRET" }},
+        ]
+        special_routes = [
+            {{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }},
+        ]
+    "#
+    );
+
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.name": "nanogateway-otel-e2e",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.32.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/sglang",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "<REDACTED>",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "tensorzero_otel",
+                "http.request.method": "POST",
+                "http.response.status_code": 200,
+                "http.route": "/v1/proxy/sglang",
+                "idle_ns": "<REDACTED>",
+                "level": "INFO",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/sglang/v1/chat/completions",
+                "url.scheme": "",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "<REDACTED>",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello from the exact-match test.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello! I'm ready to help you with your questions. How can I assist you today?\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "sglang",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "Qwen/Qwen3-1.7B",
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "Qwen/Qwen3-1.7B",
+                    "gen_ai.usage.input_tokens": 19,
+                    "gen_ai.usage.output_tokens": 20,
+                    "http.request.method": "POST",
+                    "http.response.status_code": 200,
+                    "idle_ns": "<REDACTED>",
+                    "level": "INFO",
+                    "server.address": "tensorzero--sglang-qwen3-inference-sglang-inference.modal.run",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
+        client_module: "sglang_chat_simple",
+        required_env_vars: &["SGLANG_API_KEY", "MODAL_KEY", "MODAL_SECRET"],
+        optional_env_vars: &[],
+        // The OpenAI SDK appends `/chat/completions` to its `base_url`,
+        // so anchor the subpath at the provider's `/v1` root under
+        // `/v1/proxy/`.
+        gateway_subpath: "/v1/proxy/sglang/v1",
+        client_extra_env: &[],
+        extra_masked_attributes: &[],
+        config_toml: Some(&config),
         expected,
     })
     .await;

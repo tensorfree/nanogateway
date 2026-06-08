@@ -194,7 +194,7 @@ impl ValkeyBackend {
         }
 
         let mut out = Vec::with_capacity(raw.len());
-        for (row, req) in raw.into_iter().zip(requests.into_iter()) {
+        for (row, req) in raw.into_iter().zip(requests) {
             let (success, remaining, stale_clock) = parse_row(&row)?;
             out.push(ConsumeReceipt {
                 key: req.key,

@@ -24,7 +24,8 @@
 
 use super::helpers::{
     start_canned_genai_upstream, start_failing_stream_upstream, start_gateway, start_mock_upstream,
-    start_slow_mock_upstream, write_config, write_mock_provider_config,
+    start_slow_mock_upstream, start_slow_streaming_chat_completions_upstream,
+    start_status_mock_upstream, write_config, write_mock_provider_config,
 };
 use nanogateway_otel::test_collector::OtlpTestCollector;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
@@ -33,6 +34,7 @@ use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, Span};
 use prost::Message;
 use std::time::Duration;
+use tokio_stream::StreamExt;
 
 #[tokio::test]
 async fn test_otel_collector_self_check() {
@@ -1781,3 +1783,403 @@ async fn test_otel_aws_bedrock_converse_inference_emits_gen_ai_attributes() {
 // — it drives the existing Python `aws_bedrock_converse_simple` client
 // with `NANOGATEWAY_STREAM=1` against live Bedrock and asserts on the
 // entire span tree, matching the non-streaming variant's pattern.
+
+// =============================================================================
+// Proxy edge cases (early errors, upstream errors, client drops)
+// =============================================================================
+//
+// The tests below pin what OTel records when the proxy handler doesn't take
+// the happy path. They cover three buckets:
+//
+//   1. Early errors that fail before the inner CLIENT span is opened —
+//      unknown provider (404), invalid JSON body (400). Only the SERVER span
+//      from the top-level HTTP trace layer should land; no CLIENT span.
+//   2. Upstream non-2xx response on the proxy path — the gateway forwards
+//      the status verbatim, but the inner CLIENT span flips to ERROR with
+//      `http.response.status_code` set.
+//   3. Client disconnect (mid-stream and pre-response) — the response-body
+//      tee fires its Drop signal and `nanogateway.otel.client_disconnected`
+//      lands on the CLIENT span.
+
+/// OTLP SpanKind for SERVER spans (the top-level HTTP trace layer's span).
+/// Mirrors [`SPAN_KIND_CLIENT`] above so SERVER-targeted assertions read the
+/// same way.
+const SPAN_KIND_SERVER: i32 = 2;
+
+/// Find the first SERVER-kind span in the captured payloads. Mirrors
+/// [`first_client_span`] for the trace-context middleware's outer span.
+fn first_server_span(captured: &[ResourceSpans]) -> Option<&Span> {
+    captured
+        .iter()
+        .flat_map(|rs| rs.scope_spans.iter())
+        .flat_map(|ss| ss.spans.iter())
+        .find(|s| s.kind == SPAN_KIND_SERVER)
+}
+
+/// Find any CLIENT-kind span in the captured payloads. Used for "no CLIENT
+/// span" assertions on early-error paths (where `proxy_handler` returns
+/// before `send_attempt` opens the inner inference span).
+fn any_client_span_exists(captured: &[ResourceSpans]) -> bool {
+    captured
+        .iter()
+        .flat_map(|rs| rs.scope_spans.iter())
+        .flat_map(|ss| ss.spans.iter())
+        .any(|s| s.kind == SPAN_KIND_CLIENT)
+}
+
+/// POST `/v1/proxy/<unknown_provider>/...` with a JSON body.
+///
+/// `proxy_handler` looks up the provider name in `state.config.providers`,
+/// hits the `UnknownProvider` branch, and returns 404 *before* `send_attempt`
+/// ever runs — so the inner CLIENT span (the inference span) is never
+/// opened. Only the top-level HTTP trace layer's SERVER span should land in
+/// the OTLP export, carrying `http.response.status_code = 404`.
+///
+/// Body is harmless JSON: `UnknownProvider` fires before `proxy_handler`
+/// gets to body parsing, so the body shape is irrelevant on this path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_otel_proxy_unknown_provider_emits_server_span_404_no_client_span() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    // A bound mock upstream isn't strictly necessary (the gateway never
+    // dispatches for an unknown provider), but `start_gateway` doesn't
+    // require any provider configuration either — pass `None` for the
+    // config file and the gateway boots with only the built-in providers,
+    // none of which are named `fake_provider`.
+    let gw = start_gateway(None, collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/proxy/fake_provider/12341124341235"))
+        .header("Content-Type", "application/json")
+        .body(r#"{"foo": "bar"}"#)
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 404);
+    let body: serde_json::Value = resp.json().await.expect("envelope body must be JSON");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("unknown provider"),
+        "error.message should call out the unknown provider: {body}",
+    );
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(
+        collector.wait_for_spans(1, Duration::from_secs(5)).await,
+        "no spans received from gateway after unknown-provider request",
+    );
+    let captured = collector.captured_spans();
+
+    // SERVER span landed with the 404 status_code recorded as i64.
+    let server = first_server_span(&captured).unwrap_or_else(|| {
+        panic!("no SERVER-kind span in capture: {captured:#?}");
+    });
+    assert_eq!(
+        int_attr(&server.attributes, "http.response.status_code"),
+        Some(404),
+        "SERVER span must record the 404 it returned: {server:#?}",
+    );
+    assert_eq!(
+        string_attr(&server.attributes, "url.path"),
+        Some("/v1/proxy/fake_provider/12341124341235"),
+    );
+    assert_eq!(
+        string_attr(&server.attributes, "http.request.method"),
+        Some("POST"),
+    );
+
+    // No CLIENT span — `proxy_handler` returned `UnknownProvider` before
+    // `send_attempt` opened the inner inference span.
+    assert!(
+        !any_client_span_exists(&captured),
+        "no CLIENT span should be exported when the provider lookup fails: \
+         {captured:#?}",
+    );
+}
+
+/// POST `/v1/proxy/<known_provider>/...` with a non-JSON garbage body.
+///
+/// The provider lookup succeeds, but `proxy_handler` tries to parse the
+/// body as JSON before dispatching and hits `InvalidJsonBody` → 400.
+/// As with the unknown-provider case, this fails before `send_attempt`
+/// opens the inner CLIENT span, so only the SERVER span should land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_otel_proxy_invalid_json_body_emits_server_span_400_no_client_span() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_port = start_canned_genai_upstream();
+    // Need a configured provider with a special route so `proxy_handler`
+    // reaches the body-parse step. Without `special_routes` the request
+    // would forward verbatim without invoking JSON parsing.
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        special_routes = [{{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        // Genuinely not JSON — `serde_json::from_slice` rejects it before
+        // the model-allowlist or upstream-dispatch logic runs.
+        .body("this is not valid json {{{")
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 400);
+    let body: serde_json::Value = resp.json().await.expect("envelope body must be JSON");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("invalid JSON body"),
+        "error.message should call out the JSON parse failure: {body}",
+    );
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(
+        collector.wait_for_spans(1, Duration::from_secs(5)).await,
+        "no spans received from gateway after invalid-JSON request",
+    );
+    let captured = collector.captured_spans();
+
+    let server = first_server_span(&captured)
+        .unwrap_or_else(|| panic!("no SERVER-kind span in capture: {captured:#?}"));
+    assert_eq!(
+        int_attr(&server.attributes, "http.response.status_code"),
+        Some(400),
+        "SERVER span must record the 400 it returned: {server:#?}",
+    );
+    assert_eq!(
+        string_attr(&server.attributes, "url.path"),
+        Some("/v1/proxy/mock/v1/chat/completions"),
+    );
+
+    // No CLIENT span — the JSON parse fails before `send_attempt` opens
+    // the inner inference span.
+    assert!(
+        !any_client_span_exists(&captured),
+        "no CLIENT span should be exported when the request body is not \
+         valid JSON: {captured:#?}",
+    );
+}
+
+/// POST `/v1/proxy/mock/...` against an upstream that always returns
+/// 503. The proxy path forwards the upstream status verbatim to the
+/// client (no envelope rewrite — that's the gateway path's behavior).
+/// The inner CLIENT span must still record `http.response.status_code =
+/// 503` and flip to ERROR with `error.type` set, because the §8.1 inner
+/// span path does so for any 5xx upstream response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_otel_proxy_upstream_5xx_records_error_on_client_span() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    let mock_body = serde_json::json!({"error": "backend exploded"});
+    let (mock_port, _) = start_status_mock_upstream(503, vec![], mock_body.clone());
+    // `special_routes` + `otel_provider_name` so the matched route opens
+    // the inner CLIENT span and tags `gen_ai.provider.name`. Without a
+    // matched route the proxy still forwards, but `gen_ai.*` attrs from
+    // the parser pipeline never land — pinning them here proves the
+    // request-side parse ran before the upstream failure.
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "openai"
+        special_routes = [{{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "gpt-4o-error",
+            "messages": [{"role": "user", "content": "ping"}],
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    // Proxy path: upstream status passes through verbatim. The gateway-
+    // surface 503 envelope only fires for network errors, not for non-2xx
+    // upstream responses — see `proxy.rs`'s test
+    // `test_proxy_network_error_returns_envelope_503`.
+    assert_eq!(
+        resp.status(),
+        503,
+        "proxy path must forward the upstream status verbatim",
+    );
+    let echoed: serde_json::Value = resp.json().await.expect("read body");
+    assert_eq!(
+        echoed, mock_body,
+        "proxy path must forward the upstream body verbatim",
+    );
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(
+        collector.wait_for_spans(1, Duration::from_secs(5)).await,
+        "no spans received after upstream 5xx",
+    );
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    // The inner CLIENT span records the upstream status as i64 (matching
+    // the SERVER span shape) and is flipped to ERROR for any 5xx.
+    assert_eq!(
+        int_attr(&client.attributes, "http.response.status_code"),
+        Some(503),
+        "CLIENT span must record the upstream 503 as i64: {client:#?}",
+    );
+    // `send_attempt` records `error.type = status.as_str()`; `as_str` on
+    // a `StatusCode` is the 3-digit numeric code, not the canonical reason
+    // phrase — see http-1.x docs.
+    assert_eq!(
+        string_attr(&client.attributes, "error.type"),
+        Some("503"),
+        "CLIENT span must mark `error.type` with the upstream status string: {client:#?}",
+    );
+    // SDK exports `otel.status_code=ERROR` as the proto Status field rather
+    // than a string attribute. Status code 2 == ERROR per OTLP proto.
+    assert_eq!(
+        client.status.as_ref().map(|s| s.code),
+        Some(2),
+        "expected status.code=ERROR on CLIENT span for 5xx upstream: {client:#?}",
+    );
+
+    // Request-side parse still landed — body was small and JSON-valid, so
+    // `gen_ai.request.model` should be on the span even though the upstream
+    // call failed.
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.request.model"),
+        Some("gpt-4o-error"),
+        "request-side parse must populate `gen_ai.request.model` even when \
+         the upstream returns 5xx: {client:#?}",
+    );
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.provider.name"),
+        Some("openai"),
+    );
+
+    // Response-side parse should NOT have populated `gen_ai.response.*` —
+    // a 503 body isn't a valid provider response. Spot-check the most
+    // common keys to catch a regression that runs the response parser on
+    // error bodies.
+    assert!(
+        string_attr(&client.attributes, "gen_ai.response.id").is_none(),
+        "response-side attrs must NOT land for a 5xx upstream: {client:#?}",
+    );
+    assert!(
+        int_attr(&client.attributes, "gen_ai.usage.input_tokens").is_none(),
+        "usage attrs must NOT land for a 5xx upstream: {client:#?}",
+    );
+}
+
+/// Client opens a streaming response, reads the first chunk, then drops
+/// the response body before the upstream finishes streaming. The gateway's
+/// response-body tee observes the drop and fires its oneshot with
+/// `client_disconnected: true`, which the spawned parse-and-record task
+/// lifts onto the inner CLIENT span.
+///
+/// Uses [`start_slow_streaming_chat_completions_upstream`] so chunks are
+/// spaced out — the client has time to receive one chunk and disconnect
+/// before the rest arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_otel_proxy_client_disconnect_mid_stream_marks_client_span() {
+    let collector = OtlpTestCollector::start().await;
+    let traces_url = collector.traces_url();
+    // 200 ms between chunks → plenty of time for the client to drop after
+    // the first chunk but still well under the test's overall budget.
+    let mock_port = start_slow_streaming_chat_completions_upstream(200);
+    let config = write_config(&format!(
+        r#"
+        [providers.mock]
+        hostname = "127.0.0.1:{mock_port}"
+        use_tls = false
+        otel_provider_name = "openai"
+        special_routes = [{{ type = "openai_v1_chat_completions", route = "/v1/chat/completions" }}]
+        "#,
+    ));
+    let gw = start_gateway(Some(config.path()), collector_env(&collector, &traces_url));
+
+    let resp = crate::helpers::http_client()
+        .post(gw.url("/v1/proxy/mock/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "gpt-4o-disconnect",
+            "messages": [{"role": "user", "content": "stream please"}],
+            "stream": true,
+        }))
+        .send()
+        .await
+        .expect("request failed");
+    assert_eq!(resp.status(), 200);
+
+    // Read the first chunk so we know the gateway has started forwarding,
+    // then drop the response body without draining the rest. Dropping
+    // `resp` closes the underlying connection on the gateway side — the
+    // tee picks that up via its Drop impl and signals `client_disconnected`.
+    let mut stream = resp.bytes_stream();
+    let first_chunk = stream
+        .next()
+        .await
+        .expect("expected at least one chunk")
+        .expect("first chunk read");
+    assert!(!first_chunk.is_empty(), "first chunk should not be empty");
+    drop(stream);
+
+    // Wait long enough for the gateway to (a) try to send the next chunk,
+    // (b) observe the closed connection on the forward side, (c) drop the
+    // tee stream, (d) let the spawned record task record on the span.
+    // Two chunk-delays is generous.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    tokio::task::spawn_blocking(move || gw.shutdown_gracefully(Duration::from_secs(20)))
+        .await
+        .expect("shutdown task panicked");
+
+    assert!(
+        collector.wait_for_spans(1, Duration::from_secs(5)).await,
+        "no spans received after client disconnect",
+    );
+    let captured = collector.captured_spans();
+    let client = first_client_span(&captured)
+        .unwrap_or_else(|| panic!("no CLIENT-kind span in capture: {captured:#?}"));
+
+    // The tee's Drop fires `client_disconnected: true`, which the spawned
+    // record task lifts onto the CLIENT span.
+    assert_eq!(
+        bool_attr(&client.attributes, "nanogateway.otel.client_disconnected"),
+        Some(true),
+        "CLIENT span must carry `nanogateway.otel.client_disconnected = true` \
+         after a mid-stream client drop: {client:#?}",
+    );
+    // Request-side parse still ran — body was tiny.
+    assert_eq!(
+        string_attr(&client.attributes, "gen_ai.request.model"),
+        Some("gpt-4o-disconnect"),
+    );
+    // The upstream succeeded (status 200), so the CLIENT span is NOT
+    // marked as ERROR — a client-side disconnect is not an upstream error.
+    assert_eq!(
+        int_attr(&client.attributes, "http.response.status_code"),
+        Some(200),
+        "upstream returned 200; CLIENT span must reflect that even if the \
+         client dropped mid-stream: {client:#?}",
+    );
+}

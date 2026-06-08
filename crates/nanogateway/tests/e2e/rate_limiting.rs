@@ -83,9 +83,9 @@ async fn requests_per_minute_caps_burst_and_429s() {
     let mock_port = start_canned_genai_upstream();
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.global]
-           inference.requests_per_minute = 2
-        "#,
+        r#"[rate_limiting.rules.global.inference]
+           requests_per_minute = 2
+"#,
     );
     let cfg_file = write_config(&cfg);
     let gw = start_gateway(
@@ -148,8 +148,8 @@ async fn tokens_overdraw_then_next_request_429s() {
     // request 429s because pre-check sees balance ≤ 0.
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.global]
-           inference.tokens_per_minute = 1
+        r#"[rate_limiting.rules.global.inference]
+           tokens_per_minute = 1
         "#,
     );
     let cfg_file = write_config(&cfg);
@@ -208,9 +208,9 @@ async fn multi_rule_atomicity_no_partial_consume_on_exhaustion() {
     // across rules.
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.global]
-           inference.requests_per_minute = 1
-           providers."mock".inference.requests_per_minute = 100
+        r#"[rate_limiting.rules.global.inference]
+           requests_per_minute = 1
+           providers."mock".requests_per_minute = 100
         "#,
     );
     let cfg_file = write_config(&cfg);
@@ -253,7 +253,7 @@ async fn multi_rule_atomicity_no_partial_consume_on_exhaustion() {
         .await
         .expect("connect");
     let generous_key =
-        "nanogateway_rl:rules.global.providers.mock.inference.requests_per_minute:requests:minute";
+        "nanogateway_rl:rules.global.inference.providers.mock.requests_per_minute:requests:minute";
     let balance: String = redis::cmd("HGET")
         .arg(generous_key)
         .arg("balance")
@@ -319,8 +319,8 @@ async fn refill_brings_depleted_bucket_back_when_windows_have_elapsed() {
     let mock_port = start_canned_genai_upstream();
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.global]
-           inference.requests_per_minute = 1
+        r#"[rate_limiting.rules.global.inference]
+           requests_per_minute = 1
         "#,
     );
     let cfg_file = write_config(&cfg);
@@ -392,8 +392,8 @@ async fn refill_clamps_at_capacity_after_many_idle_intervals() {
     let mock_port = start_canned_genai_upstream();
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.global]
-           inference.requests_per_minute = { capacity = 2, refill_rate = 1 }
+        r#"[rate_limiting.rules.global.inference]
+           requests_per_minute = { capacity = 2, refill_rate = 1 }
         "#,
     );
     let cfg_file = write_config(&cfg);
@@ -447,9 +447,9 @@ async fn rejected_atomic_batch_still_persists_refill_on_other_buckets() {
     let mock_port = start_canned_genai_upstream();
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.global]
-           inference.requests_per_minute = 1
-           providers."mock".inference.requests_per_minute = { capacity = 10, refill_rate = 2 }
+        r#"[rate_limiting.rules.global.inference]
+           requests_per_minute = 1
+           providers."mock".requests_per_minute = { capacity = 10, refill_rate = 2 }
         "#,
     );
     let cfg_file = write_config(&cfg);
@@ -462,7 +462,7 @@ async fn rejected_atomic_batch_still_persists_refill_on_other_buckets() {
     let now_idx = current_minute_window_index();
     let tight_key = "nanogateway_rl:rules.global.inference.requests_per_minute:requests:minute";
     let relaxed_key =
-        "nanogateway_rl:rules.global.providers.mock.inference.requests_per_minute:requests:minute";
+        "nanogateway_rl:rules.global.inference.providers.mock.requests_per_minute:requests:minute";
     // tight: last index far in the future → intervals_elapsed < 0 → no refill.
     seed_bucket(&mut conn, tight_key, 0, now_idx + 10_000).await;
     // relaxed: 3 windows stale → refill would add 3 * 2 = 6 (under capacity 10).
@@ -541,8 +541,8 @@ async fn stale_clock_preserves_last_window_index() {
     let mock_port = start_canned_genai_upstream();
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.global]
-           inference.requests_per_minute = 10
+        r#"[rate_limiting.rules.global.inference]
+           requests_per_minute = 10
         "#,
     );
     let cfg_file = write_config(&cfg);
@@ -643,8 +643,8 @@ async fn no_parser_route_with_token_rule_emits_skipped_no_usage_metric() {
     // post-consume branch behavior, not 429 enforcement.
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.global]
-           inference.tokens_per_minute = 1000
+        r#"[rate_limiting.rules.global.inference]
+           tokens_per_minute = 1000
         "#,
     );
     let cfg_file = write_config(&cfg);
@@ -705,8 +705,8 @@ async fn no_parser_route_with_requests_rule_does_not_emit_skipped_metric() {
     let mock_port = start_mock_upstream();
     let cfg = config_toml(
         mock_port,
-        r#"[rate_limiting.rules.global]
-           inference.requests_per_minute = 1000
+        r#"[rate_limiting.rules.global.inference]
+           requests_per_minute = 1000
         "#,
     );
     let cfg_file = write_config(&cfg);
@@ -774,8 +774,8 @@ async fn dynamic_credential_failure_does_not_debit_requests_bucket() {
         [rate_limiting]
         enabled = true
 
-        [rate_limiting.rules.global]
-        inference.requests_per_minute = 1
+        [rate_limiting.rules.global.inference]
+        requests_per_minute = 1
         "#,
     );
     let cfg_file = write_config(&cfg);

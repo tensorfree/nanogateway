@@ -22,6 +22,8 @@ on:
         required: true
       OPENROUTER_API_KEY:
         required: true
+      SGLANG_API_KEY:
+        required: true
       BASETEN_API_KEY:
         required: true
       FIREWORKS_API_KEY:
@@ -32,15 +34,25 @@ on:
         required: true
       TOGETHER_API_KEY:
         required: true
+      VLLM_API_KEY:
+        required: true
+      MODAL_KEY:
+        required: true
+      MODAL_SECRET:
+        required: true
       XAI_API_KEY:
         required: true
       AWS_ACCESS_KEY_ID:
         required: true
       AWS_SECRET_ACCESS_KEY:
         required: true
+      AWS_MANTLE_API_KEY:
+        required: true
       GCP_JWT_KEY:
         required: true
       AZURE_AI_FOUNDRY_API_KEY:
+        required: true
+      AZURE_EAST2_API_KEY:
         required: true
       DOCKERHUB_LIMITED_TOKEN:
         required: true
@@ -58,7 +70,7 @@ env:
 jobs:
   test:
     name: Tests
-    runs-on: namespace-profile-tensorzero-1x2
+    runs-on: namespace-profile-tensorzero-2x4
     timeout-minutes: 30
     environment: e2e-tests
     permissions:
@@ -69,14 +81,19 @@ jobs:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      SGLANG_API_KEY: ${{ secrets.SGLANG_API_KEY }}
       BASETEN_API_KEY: ${{ secrets.BASETEN_API_KEY }}
       FIREWORKS_API_KEY: ${{ secrets.FIREWORKS_API_KEY }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
       TOGETHER_API_KEY: ${{ secrets.TOGETHER_API_KEY }}
+      VLLM_API_KEY: ${{ secrets.VLLM_API_KEY }}
+      MODAL_KEY: ${{ secrets.MODAL_KEY }}
+      MODAL_SECRET: ${{ secrets.MODAL_SECRET }}
       XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_MANTLE_API_KEY: ${{ secrets.AWS_MANTLE_API_KEY }}
       AWS_REGION: ${{ vars.AWS_REGION }}
       # Azure AI Foundry / Azure OpenAI exact-match test inputs. The
       # api-key is sensitive (secret); hostname / deployment are
@@ -86,6 +103,11 @@ jobs:
       AZURE_AI_FOUNDRY_API_KEY: ${{ secrets.AZURE_AI_FOUNDRY_API_KEY }}
       AZURE_AI_FOUNDRY_HOSTNAME: ${{ vars.AZURE_AI_FOUNDRY_HOSTNAME }}
       AZURE_AI_FOUNDRY_DEPLOYMENT: ${{ vars.AZURE_AI_FOUNDRY_DEPLOYMENT }}
+      # Separate Foundry resource (`t0-dev-eastus2-resource`) hosting the
+      # Anthropic Claude and Kimi-K2.5 OSS deployments; gets its own
+      # per-resource api-key rather than reusing AZURE_AI_FOUNDRY_API_KEY
+      # above (which belongs to the `t0-azure-openai-east` resource).
+      AZURE_EAST2_API_KEY: ${{ secrets.AZURE_EAST2_API_KEY }}
       # Host path to the GCP service-account JSON; mounted into the test container.
       # Project ID is extracted from the JSON below into GOOGLE_CLOUD_PROJECT.
       GCP_JWT_KEY_PATH: ${{ github.workspace }}/gcp_jwt_key.json
@@ -165,6 +187,22 @@ jobs:
         # container are owned by the runner user, keeping the R2 upload step
         # (which runs on the host) able to read them.
         run: DOCKER_UID=$(id -u) DOCKER_GID=$(id -g) docker compose --profile tests --profile provider-proxy run --rm -e NEXTEST_TEST_THREADS=16 test
+
+      - name: Dump kernel OOM evidence on failure
+        # Captures memory + container state at the moment of failure:
+        #   - `free -h`: host memory state
+        #   - `docker ps -a`: container exit codes
+        #   - `dmesg | tail -300`: the OOM-killer's record, if any —
+        #     names the killed PID, process, total RSS, and the
+        #     per-process candidate table preceding the kill line
+        if: failure()
+        run: |
+          echo "=== free -h ==="
+          free -h || true
+          echo "=== docker ps -a ==="
+          docker ps -a || true
+          echo "=== dmesg | tail -300 ==="
+          sudo dmesg | tail -300 || dmesg | tail -300 || true
 
       - name: Print docker compose logs on failure
         if: failure()

@@ -42,6 +42,17 @@ special_routes = [
 [providers.openai]
 credentials = [{ type = "bearer", source = "dynamic::openai_api_key" }]
 
+# --- Anthropic (`dynamic::anthropic_api_key`) ---
+#
+# Like OpenAI, none of Anthropic's `special_routes` carry per-route
+# credentials, so they inherit this provider-level credential. We override
+# only `credentials` and let deep-merge preserve `hostname` and
+# `special_routes` from defaults.toml. The credential kind is `header`
+# (`x-api-key`) rather than `bearer` to match Anthropic's native auth.
+
+[providers.anthropic]
+credentials = [{ type = "header", source = "dynamic::anthropic_api_key", header = "x-api-key" }]
+
 # Vertex's builtin credential is `type = "gcp"`, which #222 explicitly
 # rejects `dynamic::` for (GCP needs ADC-managed token refresh that one
 # inbound header can't carry). The dynamic cell sidesteps this by

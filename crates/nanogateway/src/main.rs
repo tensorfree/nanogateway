@@ -300,8 +300,15 @@ async fn main_inner(handle: ObservabilityHandle) -> ExitCode {
             pool: Some(runtime.pool.clone()),
             error_json: false,
             base_path: None,
-            // Use the default `Authorization` header for now
-            auth_header: None,
+            // Prefer `Proxy-Authorization` (RFC 9110 §11.7.1 — client→proxy
+            // auth, distinct from upstream auth) so `Authorization` stays
+            // free to carry the upstream credential when a client is doing
+            // BYO-key or OAuth pass-through. Fall back to `Authorization`
+            // so the simple one-header setup still works.
+            auth_headers: vec![
+                http::header::PROXY_AUTHORIZATION,
+                http::header::AUTHORIZATION,
+            ],
         });
         proxy_router =
             proxy_router.layer(from_fn_with_state(auth_state, tensorzero_auth_middleware));

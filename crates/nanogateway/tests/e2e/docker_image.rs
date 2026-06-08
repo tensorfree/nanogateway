@@ -146,8 +146,9 @@ fn resolve_host_port(id: &str) -> u16 {
 // `#[ignore]` keeps these out of the default e2e test binary: the rest of
 // the suite runs under `cargo nextest run` (see `Dockerfile.tests`) with no
 // `NANOGATEWAY_DOCKER_IMAGE` in scope, and unconditional inclusion would
-// panic those runs. The dedicated `gateway-image-tests` CI job invokes
-// `cargo test ... -- --ignored docker_image::` to opt in.
+// panic those runs. The dedicated `gateway-image-tests` CI job opts in by
+// running the pre-built test image with `--run-ignored all -E
+// 'test(docker_image)'` appended to its nextest ENTRYPOINT.
 
 #[tokio::test]
 #[ignore = "post-build: requires NANOGATEWAY_DOCKER_IMAGE pointing at a built gateway image"]

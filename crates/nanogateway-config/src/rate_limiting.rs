@@ -15,14 +15,16 @@
 //!     └── api_keys                → global api-key default
 //! ```
 //!
-//! Within any *bucket set* the keys are nested by `providers.<p>.models.<m>`,
-//! and the leaf entries live under `inference.*`:
+//! Within any *bucket set* the keys are nested by Target kind (`inference` today,
+//! more later). Inside a Target subtree the structure depends on the kind;
+//! for `inference` it's `providers.<p>.models.<m>`, with the bucket leaves
+//! (`requests_per_*` / `tokens_per_*`) at each level:
 //!
 //! ```toml
-//! [rate_limiting.rules.global]
-//! inference.requests_per_minute = 100
-//! providers."openai".inference.tokens_per_hour = 1_000_000
-//! providers."openai".models."gpt-5-mini".inference.requests_per_day = 10
+//! [rate_limiting.rules.global.inference]
+//! requests_per_minute = 100
+//! providers."openai".tokens_per_hour = 1_000_000
+//! providers."openai".models."gpt-5-mini".requests_per_day = 10
 //! ```
 //!
 //! ## Backend
@@ -38,12 +40,16 @@
 //! (fail-closed).
 
 use crate::auth::AuthConfig;
+use nanogateway_core::{Resource, Target};
 use serde::Deserialize;
 use serde::de::Error as _;
 use std::collections::HashMap;
 
 /// Reserved sub-key names that cannot be used as workspace, api-key,
 /// provider, or model names anywhere in the tree.
+///
+/// `inference` is the Target-kind segment; `providers`, `models` are LLM-subtree
+/// structural keys; `api_keys` is the per-workspace defaults sub-table.
 pub const RESERVED_SUB_KEYS: &[&str] = &["inference", "providers", "models", "api_keys"];
 
 /// TOML shape for `[rate_limiting]`.
@@ -98,15 +104,16 @@ pub struct RateLimitingDefaults {
 }
 
 /// `[rate_limiting.defaults.workspaces]` is a dual-purpose node: its direct
-/// children `inference` / `providers` form a [`BucketSet`] applied to any
-/// workspace without an explicit `rules.workspaces.<ws>` entry; any other
-/// direct child is treated as a workspace name carrying per-workspace api-key
-/// defaults. [`Deserialize`] is implemented manually to split the flattened
-/// on-disk layout into the two halves.
+/// children that are Target-kind names (`inference`, future kinds) form a
+/// [`BucketSet`] applied to any workspace without an explicit
+/// `rules.workspaces.<ws>` entry; any other direct child is treated as a
+/// workspace name carrying per-workspace api-key defaults. [`Deserialize`]
+/// is implemented manually to split the flattened on-disk layout into the
+/// two halves.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct WorkspaceDefaults {
-    /// Default workspace bucket set (from `inference.*` / `providers.*`
-    /// direct children).
+    /// Default workspace bucket set (from kind-named direct children like
+    /// `inference`).
     pub bucket_set: BucketSet,
 
     /// Per-workspace api-key default entries (other direct children).
@@ -122,137 +129,170 @@ pub struct PerWorkspaceDefaults {
     pub api_keys: BucketSet,
 }
 
-/// Recursive bucket set: top-level inference buckets plus per-provider /
-/// per-model sub-rules.
+/// Bucket set keyed by [`Target`] kind. Each kind's sub-table holds the
+/// buckets that match requests of that kind. Today only `inference` is supported;
+/// future variants slot in as siblings.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BucketSet {
-    /// Top-level inference buckets at this scope.
+    /// Buckets that meter `Target::Llm` requests.
     #[serde(default)]
-    pub inference: InferenceBuckets,
-
-    /// Per-provider sub-rules.
-    #[serde(default)]
-    pub providers: HashMap<String, ProviderBucketSet>,
+    pub inference: LlmBuckets,
 }
 
 impl BucketSet {
-    pub fn is_empty(&self) -> bool {
-        self.inference.is_empty() && self.providers.is_empty()
-    }
-}
-
-/// One provider entry inside a [`BucketSet`].
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProviderBucketSet {
-    /// Provider-scoped inference buckets.
-    #[serde(default)]
-    pub inference: InferenceBuckets,
-
-    /// Per-model sub-rules.
-    #[serde(default)]
-    pub models: HashMap<String, ModelBucketSet>,
-}
-
-impl ProviderBucketSet {
-    pub fn is_empty(&self) -> bool {
-        self.inference.is_empty() && self.models.is_empty()
-    }
-}
-
-/// One model entry inside a [`ProviderBucketSet`].
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ModelBucketSet {
-    /// Model-scoped inference buckets.
-    #[serde(default)]
-    pub inference: InferenceBuckets,
-}
-
-impl ModelBucketSet {
     pub fn is_empty(&self) -> bool {
         self.inference.is_empty()
     }
 }
 
-/// Concrete `(resource, interval)` slots. Twelve optional fields — two
-/// resources (`requests`, `tokens`) × six intervals.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct InferenceBuckets {
-    #[serde(default)]
-    pub requests_per_second: Option<BucketSpec>,
-    #[serde(default)]
-    pub requests_per_minute: Option<BucketSpec>,
-    #[serde(default)]
-    pub requests_per_hour: Option<BucketSpec>,
-    #[serde(default)]
-    pub requests_per_day: Option<BucketSpec>,
-    #[serde(default)]
-    pub requests_per_week: Option<BucketSpec>,
-    #[serde(default)]
-    pub requests_per_month: Option<BucketSpec>,
+/// Generates one of the three LLM bucket-level structs ([`LlmBuckets`],
+/// [`LlmProviderBuckets`], [`LlmModelBuckets`]) plus its `is_empty()` /
+/// `leaves()` impls.
+///
+/// The 12 `(resource, interval)` leaf fields are identical across all three
+/// levels; the only difference is the optional sub-tree (`providers` or
+/// `models`). Keeping the field list in one place means adding a new
+/// (resource, interval) — say `requests_per_year` — only requires editing
+/// this macro, [`BucketLeavesRef`], and [`iter_leaves`].
+macro_rules! llm_bucket_level {
+    (
+        $(#[$struct_attr:meta])*
+        $name:ident
+        $(,
+            $(#[$sub_attr:meta])*
+            $sub_name:ident : $sub_type:ty
+        )* $(,)?
+    ) => {
+        $(#[$struct_attr])*
+        #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name {
+            #[serde(default)]
+            pub requests_per_second: Option<BucketSpec>,
+            #[serde(default)]
+            pub requests_per_minute: Option<BucketSpec>,
+            #[serde(default)]
+            pub requests_per_hour: Option<BucketSpec>,
+            #[serde(default)]
+            pub requests_per_day: Option<BucketSpec>,
+            #[serde(default)]
+            pub requests_per_week: Option<BucketSpec>,
+            #[serde(default)]
+            pub requests_per_month: Option<BucketSpec>,
 
-    #[serde(default)]
-    pub tokens_per_second: Option<BucketSpec>,
-    #[serde(default)]
-    pub tokens_per_minute: Option<BucketSpec>,
-    #[serde(default)]
-    pub tokens_per_hour: Option<BucketSpec>,
-    #[serde(default)]
-    pub tokens_per_day: Option<BucketSpec>,
-    #[serde(default)]
-    pub tokens_per_week: Option<BucketSpec>,
-    #[serde(default)]
-    pub tokens_per_month: Option<BucketSpec>,
-}
+            #[serde(default)]
+            pub tokens_per_second: Option<BucketSpec>,
+            #[serde(default)]
+            pub tokens_per_minute: Option<BucketSpec>,
+            #[serde(default)]
+            pub tokens_per_hour: Option<BucketSpec>,
+            #[serde(default)]
+            pub tokens_per_day: Option<BucketSpec>,
+            #[serde(default)]
+            pub tokens_per_week: Option<BucketSpec>,
+            #[serde(default)]
+            pub tokens_per_month: Option<BucketSpec>,
 
-impl InferenceBuckets {
-    pub fn is_empty(&self) -> bool {
-        let InferenceBuckets {
-            requests_per_second,
-            requests_per_minute,
-            requests_per_hour,
-            requests_per_day,
-            requests_per_week,
-            requests_per_month,
-            tokens_per_second,
-            tokens_per_minute,
-            tokens_per_hour,
-            tokens_per_day,
-            tokens_per_week,
-            tokens_per_month,
-        } = self;
-        requests_per_second.is_none()
-            && requests_per_minute.is_none()
-            && requests_per_hour.is_none()
-            && requests_per_day.is_none()
-            && requests_per_week.is_none()
-            && requests_per_month.is_none()
-            && tokens_per_second.is_none()
-            && tokens_per_minute.is_none()
-            && tokens_per_hour.is_none()
-            && tokens_per_day.is_none()
-            && tokens_per_week.is_none()
-            && tokens_per_month.is_none()
-    }
-}
-
-/// Resource kind that a rate-limit bucket meters.
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum Resource {
-    Requests,
-    Tokens,
-}
-
-impl Resource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Resource::Requests => "requests",
-            Resource::Tokens => "tokens",
+            $(
+                $(#[$sub_attr])*
+                #[serde(default)]
+                pub $sub_name: $sub_type,
+            )*
         }
+
+        impl $name {
+            pub fn is_empty(&self) -> bool {
+                self.leaves().is_empty() $(&& self.$sub_name.is_empty())*
+            }
+
+            /// Borrow the 12 leaves at this level as a [`BucketLeavesRef`].
+            pub fn leaves(&self) -> BucketLeavesRef<'_> {
+                BucketLeavesRef {
+                    requests_per_second: &self.requests_per_second,
+                    requests_per_minute: &self.requests_per_minute,
+                    requests_per_hour: &self.requests_per_hour,
+                    requests_per_day: &self.requests_per_day,
+                    requests_per_week: &self.requests_per_week,
+                    requests_per_month: &self.requests_per_month,
+                    tokens_per_second: &self.tokens_per_second,
+                    tokens_per_minute: &self.tokens_per_minute,
+                    tokens_per_hour: &self.tokens_per_hour,
+                    tokens_per_day: &self.tokens_per_day,
+                    tokens_per_week: &self.tokens_per_week,
+                    tokens_per_month: &self.tokens_per_month,
+                }
+            }
+        }
+    };
+}
+
+llm_bucket_level!(
+    /// Top-level LLM buckets: 12 (resource, interval) leaves plus per-provider
+    /// sub-rules. Mirrors the `[rate_limiting.…inference]` table in TOML.
+    LlmBuckets,
+    /// Per-provider sub-rules.
+    providers: HashMap<String, LlmProviderBuckets>,
+);
+
+llm_bucket_level!(
+    /// One provider entry inside a [`LlmBuckets`].
+    LlmProviderBuckets,
+    /// Per-model sub-rules.
+    models: HashMap<String, LlmModelBuckets>,
+);
+
+llm_bucket_level!(
+    /// One model entry inside an [`LlmProviderBuckets`].
+    LlmModelBuckets,
+);
+
+/// View onto the 12 (resource, interval) slots that live at every
+/// bucket-set level. Borrowed from one of [`LlmBuckets`] /
+/// [`LlmProviderBuckets`] / [`LlmModelBuckets`] so iteration can be shared.
+///
+/// `#[non_exhaustive]` so the only valid constructor is `.leaves()` on one
+/// of the bucket-level structs — external code can't hand-build a view
+/// that's missing newly-added fields.
+#[non_exhaustive]
+pub struct BucketLeavesRef<'a> {
+    pub requests_per_second: &'a Option<BucketSpec>,
+    pub requests_per_minute: &'a Option<BucketSpec>,
+    pub requests_per_hour: &'a Option<BucketSpec>,
+    pub requests_per_day: &'a Option<BucketSpec>,
+    pub requests_per_week: &'a Option<BucketSpec>,
+    pub requests_per_month: &'a Option<BucketSpec>,
+    pub tokens_per_second: &'a Option<BucketSpec>,
+    pub tokens_per_minute: &'a Option<BucketSpec>,
+    pub tokens_per_hour: &'a Option<BucketSpec>,
+    pub tokens_per_day: &'a Option<BucketSpec>,
+    pub tokens_per_week: &'a Option<BucketSpec>,
+    pub tokens_per_month: &'a Option<BucketSpec>,
+}
+
+impl BucketLeavesRef<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.requests_per_second.is_none()
+            && self.requests_per_minute.is_none()
+            && self.requests_per_hour.is_none()
+            && self.requests_per_day.is_none()
+            && self.requests_per_week.is_none()
+            && self.requests_per_month.is_none()
+            && self.tokens_per_second.is_none()
+            && self.tokens_per_minute.is_none()
+            && self.tokens_per_hour.is_none()
+            && self.tokens_per_day.is_none()
+            && self.tokens_per_week.is_none()
+            && self.tokens_per_month.is_none()
+    }
+
+    /// Iterate over configured leaves as
+    /// `(field_name, spec, resource, interval)`. `field_name` is what shows
+    /// up in the bucket's tree path (e.g. `"requests_per_minute"`).
+    pub fn iter_configured(
+        &self,
+    ) -> impl Iterator<Item = (&'static str, &BucketSpec, Resource, Interval)> {
+        iter_leaves(self).into_iter()
     }
 }
 
@@ -343,17 +383,18 @@ impl BucketSpec {
 
 // --- WorkspaceDefaults custom deserialization ------------------------------
 
-/// Reads [`WorkspaceDefaults`] from a TOML table that mixes `inference` /
-/// `providers` (bucket-set fields) with arbitrary workspace names
-/// (per-workspace sub-tables).
+/// Reads [`WorkspaceDefaults`] from a TOML table that mixes the Target-kind
+/// sub-tables (`inference`, future kinds) with arbitrary workspace names
+/// (per-workspace sub-tables). [`Deserialize`] is implemented manually to
+/// split the flattened on-disk layout into the two halves.
 impl<'de> Deserialize<'de> for WorkspaceDefaults {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         // Parse the whole node as a TOML value, then split it into the
-        // bucket-set fields (`inference`, `providers`) and the per-workspace
-        // entries (everything else). Two deserialization passes keeps the
+        // bucket-set fields (Target-kind keys) and the per-workspace
+        // entries (everything else). Two deserialization passes keep the
         // serde-derive on `BucketSet` and `PerWorkspaceDefaults` usable
         // verbatim.
         let raw = toml::value::Table::deserialize(deserializer)?;
@@ -362,8 +403,12 @@ impl<'de> Deserialize<'de> for WorkspaceDefaults {
         let mut per_workspace_entries: HashMap<String, toml::Value> = HashMap::new();
 
         for (key, val) in raw {
+            // Target-kind keys (the field names on `BucketSet`) belong to
+            // the workspace-tier default; anything else is a workspace
+            // name carrying per-workspace api-key defaults. Today the
+            // only Target kind is `inference`; future kinds get added here.
             match key.as_str() {
-                "inference" | "providers" => {
+                "inference" => {
                     bucket_table.insert(key, val);
                 }
                 _ => {
@@ -460,19 +505,33 @@ impl RateLimitingConfig {
     }
 }
 
-/// Hard-error walk over one bucket set. Rejects `refill_rate > capacity`
-/// and reserved provider/model names.
+/// Hard-error walk over one bucket set. Rejects `refill_rate > capacity`,
+/// reserved provider/model names, and any (Target, Resource) pair the
+/// [`Resource::is_valid_for`] matrix marks invalid.
 fn check_bucket_set(label: &str, set: &BucketSet) -> Result<(), String> {
-    check_inference_buckets(label, &set.inference)?;
-    for (provider, p) in &set.providers {
+    // Probe Target only carries enough information to dispatch the
+    // is_valid_for matrix — provider/model values are runtime-only data
+    // and don't affect the validation rule. We allocate them once per
+    // bucket-set walk rather than per-leaf.
+    let llm_probe = Target::Llm {
+        provider: "<probe>".to_owned(),
+        model: None,
+    };
+    check_llm_buckets(label, &set.inference, &llm_probe)
+}
+
+fn check_llm_buckets(label: &str, llm: &LlmBuckets, target: &Target) -> Result<(), String> {
+    let llm_label = format!("{label}.inference");
+    check_leaves(&llm_label, &llm.leaves(), target)?;
+    for (provider, p) in &llm.providers {
         if RESERVED_SUB_KEYS.contains(&provider.as_str()) {
             return Err(format!(
-                "at `{label}`: provider name `{provider}` collides with reserved sub-key; \
+                "at `{llm_label}`: provider name `{provider}` collides with reserved sub-key; \
                  rename the provider",
             ));
         }
-        let p_label = format!("{label}.providers.{provider}");
-        check_inference_buckets(&p_label, &p.inference)?;
+        let p_label = format!("{llm_label}.providers.{provider}");
+        check_leaves(&p_label, &p.leaves(), target)?;
         for (model, m) in &p.models {
             if RESERVED_SUB_KEYS.contains(&model.as_str()) {
                 return Err(format!(
@@ -481,19 +540,30 @@ fn check_bucket_set(label: &str, set: &BucketSet) -> Result<(), String> {
                 ));
             }
             let m_label = format!("{p_label}.models.{model}");
-            check_inference_buckets(&m_label, &m.inference)?;
+            check_leaves(&m_label, &m.leaves(), target)?;
         }
     }
     Ok(())
 }
 
-fn check_inference_buckets(label: &str, inf: &InferenceBuckets) -> Result<(), String> {
-    for (name, spec, _, _) in iter_resource_intervals(inf) {
+fn check_leaves(label: &str, leaves: &BucketLeavesRef<'_>, target: &Target) -> Result<(), String> {
+    for (name, spec, resource, _) in iter_leaves(leaves) {
+        if !resource.is_valid_for(target) {
+            // Today this is unreachable — every Resource on the
+            // `LlmBuckets` leaves pairs with `Target::Llm` — but the
+            // check is here so a future Resource on a future Target
+            // can't silently slip past validation.
+            return Err(format!(
+                "at `{label}.{name}`: resource `{}` is not valid for target kind `{}`",
+                resource.as_str(),
+                target.kind_str(),
+            ));
+        }
         if let BucketSpec::Expanded(e) = spec
             && e.refill_rate > e.capacity
         {
             return Err(format!(
-                "at `{label}.inference.{name}`: refill_rate ({}) must not exceed capacity ({})",
+                "at `{label}.{name}`: refill_rate ({}) must not exceed capacity ({})",
                 e.refill_rate, e.capacity,
             ));
         }
@@ -582,10 +652,12 @@ enum Tier {
     ApiKeyDefault,
 }
 
-/// Scope path inside a bucket set: top-level, provider, or provider/model.
+/// Scope path inside a bucket set: top-level (for a kind), provider, or
+/// provider/model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ScopePath {
-    None,
+    /// Just the kind segment (no provider/model dimensions).
+    Kind,
     Provider(String),
     ProviderModel(String, String),
 }
@@ -595,6 +667,9 @@ enum ScopePath {
 #[derive(Debug, Clone)]
 struct FlatBucket {
     tier: Tier,
+    /// Target kind (e.g. `"inference"`). Buckets across kinds cannot dominate
+    /// each other — different kinds match disjoint request streams.
+    kind: &'static str,
     scope: ScopePath,
     resource: Resource,
     interval: Interval,
@@ -647,134 +722,140 @@ fn flatten_buckets(cfg: &RateLimitingConfig) -> Vec<FlatBucket> {
 }
 
 fn flatten_bucket_set(tier: Tier, label_prefix: &str, set: &BucketSet, out: &mut Vec<FlatBucket>) {
-    push_inference(&tier, ScopePath::None, label_prefix, &set.inference, out);
-    for (provider, p) in &set.providers {
-        let p_label = format!("{label_prefix}.providers.{provider}");
-        push_inference(
-            &tier,
+    flatten_llm(&tier, label_prefix, &set.inference, out);
+}
+
+fn flatten_llm(tier: &Tier, label_prefix: &str, llm: &LlmBuckets, out: &mut Vec<FlatBucket>) {
+    let llm_label = format!("{label_prefix}.inference");
+    push_flat(
+        tier,
+        "inference",
+        ScopePath::Kind,
+        &llm_label,
+        &llm.leaves(),
+        out,
+    );
+    for (provider, p) in &llm.providers {
+        let p_label = format!("{llm_label}.providers.{provider}");
+        push_flat(
+            tier,
+            "inference",
             ScopePath::Provider(provider.clone()),
             &p_label,
-            &p.inference,
+            &p.leaves(),
             out,
         );
         for (model, m) in &p.models {
             let m_label = format!("{p_label}.models.{model}");
-            push_inference(
-                &tier,
+            push_flat(
+                tier,
+                "inference",
                 ScopePath::ProviderModel(provider.clone(), model.clone()),
                 &m_label,
-                &m.inference,
+                &m.leaves(),
                 out,
             );
         }
     }
 }
 
-fn push_inference(
+fn push_flat(
     tier: &Tier,
+    kind: &'static str,
     scope: ScopePath,
     label_prefix: &str,
-    inf: &InferenceBuckets,
+    leaves: &BucketLeavesRef<'_>,
     out: &mut Vec<FlatBucket>,
 ) {
-    for (name, spec, resource, interval) in iter_resource_intervals(inf) {
+    for (name, spec, resource, interval) in iter_leaves(leaves) {
         let bucket = spec.resolve(interval);
         out.push(FlatBucket {
             tier: tier.clone(),
+            kind,
             scope: scope.clone(),
             resource,
             interval,
             capacity: bucket.capacity,
             refill_rate: bucket.refill_rate,
-            label: format!("{label_prefix}.inference.{name}"),
+            label: format!("{label_prefix}.{name}"),
         });
     }
 }
 
-impl InferenceBuckets {
-    /// Iterate over every configured bucket as
-    /// `(field_name, spec, resource, interval)`.
-    pub fn iter_configured(
-        &self,
-    ) -> impl Iterator<Item = (&'static str, &BucketSpec, Resource, Interval)> {
-        iter_resource_intervals(self).into_iter()
-    }
-}
-
-fn iter_resource_intervals(
-    inf: &InferenceBuckets,
-) -> Vec<(&'static str, &BucketSpec, Resource, Interval)> {
+fn iter_leaves<'a>(
+    leaves: &BucketLeavesRef<'a>,
+) -> Vec<(&'static str, &'a BucketSpec, Resource, Interval)> {
     let entries: [(&'static str, &Option<BucketSpec>, Resource, Interval); 12] = [
         (
             "requests_per_second",
-            &inf.requests_per_second,
+            leaves.requests_per_second,
             Resource::Requests,
             Interval::Second,
         ),
         (
             "requests_per_minute",
-            &inf.requests_per_minute,
+            leaves.requests_per_minute,
             Resource::Requests,
             Interval::Minute,
         ),
         (
             "requests_per_hour",
-            &inf.requests_per_hour,
+            leaves.requests_per_hour,
             Resource::Requests,
             Interval::Hour,
         ),
         (
             "requests_per_day",
-            &inf.requests_per_day,
+            leaves.requests_per_day,
             Resource::Requests,
             Interval::Day,
         ),
         (
             "requests_per_week",
-            &inf.requests_per_week,
+            leaves.requests_per_week,
             Resource::Requests,
             Interval::Week,
         ),
         (
             "requests_per_month",
-            &inf.requests_per_month,
+            leaves.requests_per_month,
             Resource::Requests,
             Interval::Month,
         ),
         (
             "tokens_per_second",
-            &inf.tokens_per_second,
-            Resource::Tokens,
+            leaves.tokens_per_second,
+            Resource::LlmTokens,
             Interval::Second,
         ),
         (
             "tokens_per_minute",
-            &inf.tokens_per_minute,
-            Resource::Tokens,
+            leaves.tokens_per_minute,
+            Resource::LlmTokens,
             Interval::Minute,
         ),
         (
             "tokens_per_hour",
-            &inf.tokens_per_hour,
-            Resource::Tokens,
+            leaves.tokens_per_hour,
+            Resource::LlmTokens,
             Interval::Hour,
         ),
         (
             "tokens_per_day",
-            &inf.tokens_per_day,
-            Resource::Tokens,
+            leaves.tokens_per_day,
+            Resource::LlmTokens,
             Interval::Day,
         ),
         (
             "tokens_per_week",
-            &inf.tokens_per_week,
-            Resource::Tokens,
+            leaves.tokens_per_week,
+            Resource::LlmTokens,
             Interval::Week,
         ),
         (
             "tokens_per_month",
-            &inf.tokens_per_month,
-            Resource::Tokens,
+            leaves.tokens_per_month,
+            Resource::LlmTokens,
             Interval::Month,
         ),
     ];
@@ -800,12 +881,12 @@ fn tier_dominates(a: &Tier, b: &Tier, rules: &RateLimitingRules) -> bool {
     }
 }
 
-/// `true` when `a`'s scope path covers `b`'s. `None` (top-level) covers
-/// everything; `Provider(P)` covers `Provider(P)` and `ProviderModel(P, _)`;
-/// `ProviderModel(P, M)` covers only itself.
+/// `true` when `a`'s scope path covers `b`'s. `Kind` (just the kind segment)
+/// covers everything within the same kind; `Provider(P)` covers `Provider(P)`
+/// and `ProviderModel(P, _)`; `ProviderModel(P, M)` covers only itself.
 fn scope_dominates(a: &ScopePath, b: &ScopePath) -> bool {
     match (a, b) {
-        (ScopePath::None, _) => true,
+        (ScopePath::Kind, _) => true,
         (ScopePath::Provider(a_p), ScopePath::Provider(b_p)) => a_p == b_p,
         (ScopePath::Provider(a_p), ScopePath::ProviderModel(b_p, _)) => a_p == b_p,
         (ScopePath::ProviderModel(a_p, a_m), ScopePath::ProviderModel(b_p, b_m)) => {
@@ -820,6 +901,11 @@ fn warn_dominated_buckets(cfg: &RateLimitingConfig) {
     for (i, b) in flat.iter().enumerate() {
         for (j, a) in flat.iter().enumerate() {
             if i == j {
+                continue;
+            }
+            // Different Target kinds match disjoint request streams; one
+            // can't dominate the other regardless of capacity.
+            if a.kind != b.kind {
                 continue;
             }
             if a.resource != b.resource || a.interval != b.interval {
@@ -897,71 +983,61 @@ mod tests {
             r#"
             enabled = true
 
-            [rules.global]
-            inference.requests_per_minute = 100
-            providers."openai".inference.requests_per_minute = 50
-            providers."openai".models."gpt-5-mini".inference.requests_per_minute = 10
+            [rules.global.inference]
+            requests_per_minute = 100
+            providers."openai".requests_per_minute = 50
+            providers."openai".models."gpt-5-mini".requests_per_minute = 10
 
-            [rules.workspaces."acme"]
-            inference.tokens_per_hour = 10_000
+            [rules.workspaces."acme".inference]
+            tokens_per_hour = 10_000
 
-            [rules.api_keys."pk_live_abc"]
-            inference.requests_per_minute = 60
+            [rules.api_keys."pk_live_abc".inference]
+            requests_per_minute = 60
 
-            [defaults.workspaces]
-            inference.requests_per_minute = 50
+            [defaults.workspaces.inference]
+            requests_per_minute = 50
 
-            [defaults.api_keys]
-            inference.requests_per_minute = 10
+            [defaults.api_keys.inference]
+            requests_per_minute = 10
 
-            [defaults.workspaces."acme".api_keys]
-            inference.requests_per_minute = 25
+            [defaults.workspaces."acme".api_keys.inference]
+            requests_per_minute = 25
             "#,
         );
         assert!(cfg.enabled);
 
-        let global = &cfg.rules.global;
-        assert_eq!(
-            global.inference.requests_per_minute,
-            Some(BucketSpec::Shorthand(100)),
-        );
+        let global = &cfg.rules.global.inference;
+        assert_eq!(global.requests_per_minute, Some(BucketSpec::Shorthand(100)),);
         let openai = &global.providers["openai"];
+        assert_eq!(openai.requests_per_minute, Some(BucketSpec::Shorthand(50)),);
         assert_eq!(
-            openai.inference.requests_per_minute,
-            Some(BucketSpec::Shorthand(50)),
-        );
-        assert_eq!(
-            openai.models["gpt-5-mini"].inference.requests_per_minute,
+            openai.models["gpt-5-mini"].requests_per_minute,
             Some(BucketSpec::Shorthand(10)),
         );
 
-        let acme = &cfg.rules.workspaces["acme"];
-        assert_eq!(
-            acme.inference.tokens_per_hour,
-            Some(BucketSpec::Shorthand(10_000)),
-        );
+        let acme = &cfg.rules.workspaces["acme"].inference;
+        assert_eq!(acme.tokens_per_hour, Some(BucketSpec::Shorthand(10_000)),);
 
-        let pk = &cfg.rules.api_keys["pk_live_abc"];
-        assert_eq!(
-            pk.inference.requests_per_minute,
-            Some(BucketSpec::Shorthand(60)),
-        );
+        let pk = &cfg.rules.api_keys["pk_live_abc"].inference;
+        assert_eq!(pk.requests_per_minute, Some(BucketSpec::Shorthand(60)),);
 
-        let ws_default = &cfg.defaults.workspaces.bucket_set;
+        let ws_default = &cfg.defaults.workspaces.bucket_set.inference;
         assert_eq!(
-            ws_default.inference.requests_per_minute,
+            ws_default.requests_per_minute,
             Some(BucketSpec::Shorthand(50)),
         );
 
-        let acme_ak_default = &cfg.defaults.workspaces.per_workspace["acme"].api_keys;
+        let acme_ak_default = &cfg.defaults.workspaces.per_workspace["acme"]
+            .api_keys
+            .inference;
         assert_eq!(
-            acme_ak_default.inference.requests_per_minute,
+            acme_ak_default.requests_per_minute,
             Some(BucketSpec::Shorthand(25)),
         );
 
-        let ak_default = &cfg.defaults.api_keys;
+        let ak_default = &cfg.defaults.api_keys.inference;
         assert_eq!(
-            ak_default.inference.requests_per_minute,
+            ak_default.requests_per_minute,
             Some(BucketSpec::Shorthand(10)),
         );
     }
@@ -971,15 +1047,15 @@ mod tests {
         let cfg = parse(
             r#"
             enabled = true
-            [rules.global]
-            inference.requests_per_minute = 100
-            inference.tokens_per_hour = { capacity = 1_000_000, refill_rate = 100_000 }
+            [rules.global.inference]
+            requests_per_minute = 100
+            tokens_per_hour = { capacity = 1_000_000, refill_rate = 100_000 }
             "#,
         );
-        let inf = cfg.rules.global.inference;
-        assert_eq!(inf.requests_per_minute, Some(BucketSpec::Shorthand(100)));
+        let llm = &cfg.rules.global.inference;
+        assert_eq!(llm.requests_per_minute, Some(BucketSpec::Shorthand(100)));
         assert_eq!(
-            inf.tokens_per_hour,
+            llm.tokens_per_hour,
             Some(BucketSpec::Expanded(ExpandedBucket {
                 capacity: 1_000_000,
                 refill_rate: 100_000,
@@ -991,11 +1067,11 @@ mod tests {
     }
 
     #[test]
-    fn workspace_named_inference_in_defaults_is_structurally_impossible() {
+    fn workspace_named_inference_in_defaults_is_a_bucket_set_field() {
         // Under `[defaults.workspaces]`, a key of `inference` is unambiguously
-        // the bucket-set's inference field, not a workspace named "inference".
+        // the bucket-set's `inference` field, not a workspace named "inference".
         // Trying to put `api_keys` underneath surfaces as a serde "unknown
-        // field" error against `InferenceBuckets`.
+        // field" error against `LlmBuckets`.
         let err = parse_err(
             r#"
             enabled = true
@@ -1011,8 +1087,8 @@ mod tests {
         let cfg = parse(
             r#"
             enabled = true
-            [rules.workspaces."inference"]
-            inference.requests_per_minute = 1
+            [rules.workspaces."inference".inference]
+            requests_per_minute = 1
             "#,
         );
         let err = cfg.validate(&auth_required()).unwrap_err();
@@ -1024,8 +1100,8 @@ mod tests {
         let cfg = parse(
             r#"
             enabled = true
-            [rules.global]
-            providers."inference".inference.requests_per_minute = 1
+            [rules.global.inference]
+            providers."inference".requests_per_minute = 1
             "#,
         );
         let err = cfg.validate(&auth_required()).unwrap_err();
@@ -1040,8 +1116,8 @@ mod tests {
             let toml_str = format!(
                 r#"
                 enabled = true
-                [rules.api_keys."{reserved}"]
-                inference.requests_per_minute = 1
+                [rules.api_keys."{reserved}".inference]
+                requests_per_minute = 1
                 "#,
             );
             let cfg = parse(&toml_str);
@@ -1056,12 +1132,12 @@ mod tests {
     #[test]
     fn reserved_model_name_is_rejected() {
         // Model names live one level deeper than provider names; their
-        // collision check is on a separate code path in `check_bucket_set`.
+        // collision check is on a separate code path in `check_llm_buckets`.
         let cfg = parse(
             r#"
             enabled = true
-            [rules.global]
-            providers."openai".models."inference".inference.requests_per_minute = 1
+            [rules.global.inference]
+            providers."openai".models."inference".requests_per_minute = 1
             "#,
         );
         let err = cfg.validate(&auth_required()).unwrap_err();
@@ -1071,13 +1147,38 @@ mod tests {
         );
     }
 
+    /// Validation walks every configured leaf and rejects any
+    /// (Resource, Target) pair the [`Resource::is_valid_for`] matrix
+    /// marks invalid. Today every `LlmBuckets` field carries a Resource
+    /// that pairs with `Target::Llm`, so a fully-configured tree validates
+    /// cleanly. The rejection arm — `LlmTokens` against a non-LLM Target —
+    /// can't be expressed in TOML today (no non-LLM Target exists), so
+    /// this test covers the positive arm; the rejection itself is unit-
+    /// tested directly in `nanogateway-core::resource` against a
+    /// `cfg(test)`-only `Target::TestStub`.
+    #[test]
+    fn validation_accepts_every_resource_target_pair_today() {
+        let cfg = parse(
+            r#"
+            enabled = true
+            [rules.global.inference]
+            requests_per_minute = 100
+            tokens_per_minute = 1000
+            providers."openai".tokens_per_hour = 1_000_000
+            providers."openai".models."gpt-5".requests_per_day = 10
+            "#,
+        );
+        cfg.validate(&auth_required())
+            .expect("every leaf in LlmBuckets pairs with Target::Llm — must validate");
+    }
+
     #[test]
     fn refill_rate_exceeding_capacity_is_rejected() {
         let cfg = parse(
             r#"
             enabled = true
-            [rules.global]
-            inference.requests_per_minute = { capacity = 10, refill_rate = 50 }
+            [rules.global.inference]
+            requests_per_minute = { capacity = 10, refill_rate = 50 }
             "#,
         );
         let err = cfg.validate(&auth_required()).unwrap_err();
@@ -1092,8 +1193,8 @@ mod tests {
         let cfg = parse(
             r#"
             enabled = false
-            [rules.global]
-            inference.requests_per_minute = { capacity = 10, refill_rate = 50 }
+            [rules.global.inference]
+            requests_per_minute = { capacity = 10, refill_rate = 50 }
             "#,
         );
         cfg.validate(&auth_off()).expect("ok when disabled");
@@ -1106,10 +1207,10 @@ mod tests {
         let cfg = parse(
             r#"
             enabled = true
-            [rules.workspaces."acme"]
-            inference.requests_per_minute = 100
-            [defaults.api_keys]
-            inference.requests_per_minute = 10
+            [rules.workspaces."acme".inference]
+            requests_per_minute = 100
+            [defaults.api_keys.inference]
+            requests_per_minute = 10
             "#,
         );
         cfg.validate(&auth_off()).expect("ok");
@@ -1123,8 +1224,8 @@ mod tests {
         let cfg = parse(
             r#"
             enabled = true
-            [rules.workspaces."acme"]
-            inference.requests_per_minute = 100
+            [rules.workspaces."acme".inference]
+            requests_per_minute = 100
             "#,
         );
         cfg.validate(&auth_required()).expect("ok");
@@ -1137,8 +1238,8 @@ mod tests {
         let cfg = parse(
             r#"
             enabled = true
-            [defaults.workspaces."acme".api_keys]
-            inference.requests_per_minute = 25
+            [defaults.workspaces."acme".api_keys.inference]
+            requests_per_minute = 25
             "#,
         );
         cfg.validate(&auth_required()).expect("ok");
@@ -1152,10 +1253,10 @@ mod tests {
         let cfg = parse(
             r#"
             enabled = true
-            [rules.global]
-            inference.requests_per_minute = 100
-            [rules.workspaces."acme"]
-            inference.requests_per_minute = 200
+            [rules.global.inference]
+            requests_per_minute = 100
+            [rules.workspaces."acme".inference]
+            requests_per_minute = 200
             "#,
         );
         cfg.validate(&auth_required()).expect("ok");
@@ -1170,9 +1271,9 @@ mod tests {
         let cfg = parse(
             r#"
             enabled = true
-            [rules.global]
-            inference.requests_per_minute = 100
-            providers."openai".inference.requests_per_minute = 200
+            [rules.global.inference]
+            requests_per_minute = 100
+            providers."openai".requests_per_minute = 200
             "#,
         );
         cfg.validate(&auth_required()).expect("ok");
@@ -1187,9 +1288,9 @@ mod tests {
         let cfg = parse(
             r#"
             enabled = true
-            [rules.global]
-            inference.requests_per_minute = 1000
-            providers."openai".inference.requests_per_minute = 100
+            [rules.global.inference]
+            requests_per_minute = 1000
+            providers."openai".requests_per_minute = 100
             "#,
         );
         cfg.validate(&auth_required()).expect("ok");
@@ -1204,10 +1305,10 @@ mod tests {
         let cfg = parse(
             r#"
             enabled = true
-            [defaults.workspaces]
-            inference.requests_per_minute = 50
-            [defaults.workspaces."acme".api_keys]
-            inference.requests_per_minute = 75
+            [defaults.workspaces.inference]
+            requests_per_minute = 50
+            [defaults.workspaces."acme".api_keys.inference]
+            requests_per_minute = 75
             "#,
         );
         cfg.validate(&auth_required()).expect("ok");

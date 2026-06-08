@@ -310,15 +310,13 @@ pub async fn gateway_handler(
             .await
         }
         ModelRef::Routing(name) => {
-            // Verify the routing entry exists + kind matches before
-            // building the inbound context. The entry borrow is dropped
-            // before we move `state` into `execute_routing_entry`.
-            let Some(entry_special_route) = state.config.routing.get(name).map(|e| e.special_route)
-            else {
+            // Verify the routing entry exists before building the inbound
+            // context. The inbound URL's schema kind is checked against each
+            // `Request` leaf's resolved provider route inside
+            // `execute_routing_entry`; a mismatch surfaces there as
+            // `RoutingEntrySchemaMismatch` (400).
+            if !state.config.routing.contains_key(name) {
                 return Err(NanogatewayError::UnknownRoutingEntry(name.to_owned()));
-            };
-            if entry_special_route != kind {
-                return Err(NanogatewayError::RoutingEntrySchemaMismatch);
             }
             let inbound = InboundContext {
                 parts,
