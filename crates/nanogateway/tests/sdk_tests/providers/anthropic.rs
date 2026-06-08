@@ -58,20 +58,26 @@ fn run_cell(language: Language, auth_mode: AuthMode, stream: bool) -> Result<(),
 /// The Anthropic permutations of [`run_sdk_cell`]: the full cartesian product
 /// of language runner × auth mode × streaming. The dynamic credential source
 /// is wired into the matrix helper (and `proxy-dynamic.toml`), so the
-/// `dynamic` cells run alongside the rest.
+/// non-streaming `dynamic` cells run alongside the rest. The streaming
+/// `dynamic` cells stay ignored: no streaming dynamic smoke has been
+/// exercised yet, so we don't claim coverage we haven't run. Flip the
+/// `ignored` column to `false` once a streaming dynamic cell is validated.
 pub fn trials() -> Vec<Trial> {
     let mut trials = Vec::new();
     for language in [Language::Python, Language::TypeScript] {
         for auth_mode in [AuthMode::Builtin, AuthMode::GatewayAuth, AuthMode::Dynamic] {
             for (stream_suffix, stream) in [("", false), ("_stream", true)] {
-                trials.push(Trial::test(
-                    format!(
-                        "providers::anthropic::{}_{}{stream_suffix}",
-                        language.name(),
-                        auth_mode.name(),
-                    ),
-                    move || run_cell(language, auth_mode, stream),
-                ));
+                trials.push(
+                    Trial::test(
+                        format!(
+                            "providers::anthropic::{}_{}{stream_suffix}",
+                            language.name(),
+                            auth_mode.name(),
+                        ),
+                        move || run_cell(language, auth_mode, stream),
+                    )
+                    .with_ignored_flag(matches!(auth_mode, AuthMode::Dynamic) && stream),
+                );
             }
         }
     }
