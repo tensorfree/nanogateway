@@ -164,8 +164,12 @@ fn mask_attribute(key: &str, value: Value, extra: &[&str]) -> Value {
         // [`redact_output_messages_image_gen`] structurally redacts just
         // those bits when the payload includes an `image_generation_call`
         // (matched on the inner item's `type`); other tests pass through
-        // unchanged.
+        // unchanged. A test whose whole payload is nondeterministic (e.g.
+        // a gpt-oss reasoning model, whose chain-of-thought drifts
+        // run-to-run even at `temperature=0` — see `together_chat_simple`)
+        // opts into blanking it by listing the key in `extra`.
         "gen_ai.output.messages" => match value.as_str() {
+            Some(_) if extra.contains(&key) => json!("<REDACTED>"),
             Some(s) => Value::String(redact_output_messages_image_gen(s)),
             None => value,
         },
@@ -2105,6 +2109,309 @@ async fn test_otel_exact_match_aws_bedrock_converse_stream() {
         client_extra_env: &[("NANOGATEWAY_STREAM", "1")],
         extra_masked_attributes: &[],
         config_toml: None,
+        expected,
+    })
+    .await;
+}
+
+/// AWS Bedrock **mantle** end-to-end span-tree assertion for the
+/// OpenAI-on-AWS surface: `gpt-oss` driven through Bedrock's
+/// `bedrock-mantle` endpoint via the OpenAI **Responses API**.
+///
+/// Unlike the `bedrock-runtime` Converse tests (which derive
+/// `bedrock-runtime.<region>.amazonaws.com` from the inbound SigV4
+/// region), the mantle endpoint lives on a hardcoded regional host —
+/// `bedrock-mantle.us-east-1.api.aws` (note `.api.aws`, not
+/// `.amazonaws.com`) — and authenticates with a Bedrock **API key**
+/// (`bearer`), not SigV4. So this test plumbs an inline config that
+/// overrides the builtin `aws_bedrock` provider with the mantle host, a
+/// bearer credential resolved from `AWS_MANTLE_API_KEY`, and a single
+/// `openai_v1_responses` route. Because the credential is `bearer` (not
+/// `aws`), there's no `{subdomain}.{region}` host rewriting — the
+/// hardcoded host forwards verbatim, so `server.address` is exactly
+/// `bedrock-mantle.us-east-1.api.aws`. The provider key stays
+/// `aws_bedrock`, so `gen_ai.provider.name` resolves to `aws.bedrock`.
+///
+/// The OpenAI Python SDK appends `/responses` to its `base_url`, so we
+/// anchor the subpath at `/v1/proxy/aws_bedrock/v1`; the gateway sees
+/// `/v1/proxy/aws_bedrock/v1/responses` and matches the `/v1/responses`
+/// route.
+///
+/// NOTE: `gpt-oss` is a reasoning model whose `gen_ai.output.messages`
+/// (chain-of-thought + final text) and usage counters drift run-to-run
+/// even at `temperature=0` — the same nondeterminism that pushed
+/// `together_chat_simple` off gpt-oss onto a non-reasoning model. Mantle's
+/// OpenAI surface is gpt-oss-only, so there's no non-reasoning escape
+/// here; instead we apply the same `temperature=0` + redact-the-drift
+/// strategy and blank the output + usage counters + response model/id via
+/// `extra_masked_attributes`. The rest of the shape (route, operation,
+/// request model, temperature, prompt, host, `cache_read.input_tokens = 0`)
+/// is asserted exactly.
+#[tokio::test]
+async fn test_otel_exact_match_aws_bedrock_mantle_openai_responses() {
+    let config = r#"
+        [providers.aws_bedrock]
+        hostname = "bedrock-mantle.us-east-1.api.aws"
+        credentials = [{ type = "bearer", source = "env::AWS_MANTLE_API_KEY" }]
+        special_routes = [
+            { type = "openai_v1_responses", route = "/v1/responses" },
+        ]
+        "#;
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.name": "nanogateway-otel-e2e",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.32.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/aws_bedrock",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "<REDACTED>",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "tensorzero_otel",
+                "http.request.method": "POST",
+                "http.response.status_code": 200,
+                "http.route": "/v1/proxy/aws_bedrock",
+                "idle_ns": "<REDACTED>",
+                "level": "INFO",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/aws_bedrock/v1/responses",
+                "url.scheme": "",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "<REDACTED>",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "<REDACTED>",
+                    "gen_ai.provider.name": "aws.bedrock",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "openai.gpt-oss-120b",
+                    "gen_ai.request.temperature": 0.0,
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "<REDACTED>",
+                    "gen_ai.usage.cache_read.input_tokens": 0,
+                    "gen_ai.usage.input_tokens": "<REDACTED>",
+                    "gen_ai.usage.output_tokens": "<REDACTED>",
+                    "gen_ai.usage.reasoning.output_tokens": "<REDACTED>",
+                    "http.request.method": "POST",
+                    "http.response.status_code": 200,
+                    "idle_ns": "<REDACTED>",
+                    "level": "INFO",
+                    "server.address": "bedrock-mantle.us-east-1.api.aws",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
+        client_module: "bedrock_mantle_responses_simple",
+        // The gateway re-authenticates upstream with the Bedrock mantle
+        // API key (`bearer` credential). It's required up front so the
+        // failure mode is a clear panic, not a downstream 401.
+        required_env_vars: &["AWS_MANTLE_API_KEY"],
+        optional_env_vars: &[],
+        gateway_subpath: "/v1/proxy/aws_bedrock/v1",
+        client_extra_env: &[],
+        // gpt-oss is a reasoning model: the output (chain-of-thought +
+        // text), usage counters, and response model snapshot vary per call
+        // even at T=0, so record-but-redact via the standard
+        // `extra_masked_attributes` knob (same strategy `together_chat_simple`
+        // documents for gpt-oss). `cache_read.input_tokens` stays 0 and is
+        // asserted exactly.
+        extra_masked_attributes: &[
+            "gen_ai.output.messages",
+            "gen_ai.response.model",
+            "gen_ai.usage.input_tokens",
+            "gen_ai.usage.output_tokens",
+            "gen_ai.usage.reasoning.output_tokens",
+        ],
+        config_toml: Some(config),
+        expected,
+    })
+    .await;
+}
+
+/// AWS Bedrock **mantle** end-to-end span-tree assertion for the
+/// Anthropic-on-AWS surface: Claude driven through Bedrock's
+/// `bedrock-mantle` endpoint via the Anthropic **Messages API**.
+///
+/// Same mantle wiring as the OpenAI-Responses variant above — hardcoded
+/// `bedrock-mantle.us-east-1.api.aws` host, `bearer` Bedrock-API-key
+/// credential from `AWS_MANTLE_API_KEY`, provider key `aws_bedrock`
+/// (`gen_ai.provider.name = "aws.bedrock"`) — but with a single
+/// `anthropic_v1_messages` route. On mantle, Claude is reachable via the
+/// Messages interface (the OpenAI Chat Completions / Responses surfaces
+/// are gpt-oss-only); the separate Converse surface on `bedrock-runtime`
+/// is covered by `test_otel_exact_match_aws_bedrock_converse`.
+///
+/// On mantle the Anthropic Messages surface lives at
+/// `/anthropic/v1/messages` (not `/v1/messages`). The Anthropic Python
+/// SDK appends `/v1/messages` to its `base_url`, so we anchor the subpath
+/// at `/v1/proxy/aws_bedrock/anthropic`; the gateway sees
+/// `/v1/proxy/aws_bedrock/anthropic/v1/messages` and matches the
+/// `/anthropic/v1/messages` route. The reused `anthropic_messages_simple`
+/// client sends a
+/// placeholder `x-api-key` (ignored in builtin mode) — the gateway
+/// re-authenticates upstream with the bearer mantle key. The model id
+/// (`anthropic.claude-haiku-4-5`, mantle's catalog alias — not the
+/// `bedrock-runtime` `global.anthropic.*-v1:0` form) is passed via
+/// `NANOGATEWAY_MODEL` rather than baked into the client.
+///
+/// The response model snapshot and the per-call token counts are
+/// recorded-but-redacted via `extra_masked_attributes`; the rest of the
+/// shape (route, operation, request model, prompt, host, cache counters)
+/// is asserted exactly.
+#[tokio::test]
+async fn test_otel_exact_match_aws_bedrock_mantle_anthropic_messages() {
+    let config = r#"
+        [providers.aws_bedrock]
+        hostname = "bedrock-mantle.us-east-1.api.aws"
+        credentials = [{ type = "bearer", source = "env::AWS_MANTLE_API_KEY" }]
+        special_routes = [
+            { type = "anthropic_v1_messages", route = "/anthropic/v1/messages" },
+        ]
+        "#;
+    let expected = r#"{
+  "resource_spans": [
+    {
+      "resource": {
+        "attributes": {
+          "service.name": "nanogateway-otel-e2e",
+          "telemetry.sdk.language": "rust",
+          "telemetry.sdk.name": "opentelemetry",
+          "telemetry.sdk.version": "0.32.0"
+        }
+      },
+      "scope_spans": [
+        {
+          "scope_name": "nanogateway",
+          "scope_version": "",
+          "spans": [
+            {
+              "name": "POST /v1/proxy/aws_bedrock",
+              "kind": "SPAN_KIND_SERVER",
+              "status_code": "STATUS_CODE_OK",
+              "attributes": {
+                "busy_ns": "<REDACTED>",
+                "code.file.path": "<REDACTED>",
+                "code.line.number": "<REDACTED>",
+                "code.module.name": "tensorzero_otel",
+                "http.request.method": "POST",
+                "http.response.status_code": 200,
+                "http.route": "/v1/proxy/aws_bedrock",
+                "idle_ns": "<REDACTED>",
+                "level": "INFO",
+                "network.protocol.version": "1.1",
+                "server.address": "127.0.0.1:<REDACTED>",
+                "span.type": "web",
+                "target": "tensorzero_otel",
+                "thread.id": "<REDACTED>",
+                "thread.name": "tokio-rt-worker",
+                "url.path": "/v1/proxy/aws_bedrock/anthropic/v1/messages",
+                "url.scheme": "",
+                "user_agent.original": "<REDACTED>"
+              },
+              "children": [
+                {
+                  "name": "chat",
+                  "kind": "SPAN_KIND_CLIENT",
+                  "status_code": "STATUS_CODE_OK",
+                  "attributes": {
+                    "busy_ns": "<REDACTED>",
+                    "code.file.path": "<REDACTED>",
+                    "code.line.number": "<REDACTED>",
+                    "code.module.name": "nanogateway::upstream",
+                    "gen_ai.input.messages": "[{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"content\":\"Please respond with only the word 'Hello'.\"}]}]",
+                    "gen_ai.operation.name": "chat",
+                    "gen_ai.output.messages": "[{\"role\":\"assistant\",\"parts\":[{\"type\":\"text\",\"content\":\"Hello\"}],\"finish_reason\":\"stop\"}]",
+                    "gen_ai.provider.name": "aws.bedrock",
+                    "gen_ai.request.max_tokens": 64,
+                    "gen_ai.request.model": "anthropic.claude-haiku-4-5",
+                    "gen_ai.response.finish_reasons": "[\"stop\"]",
+                    "gen_ai.response.id": "<REDACTED>",
+                    "gen_ai.response.model": "<REDACTED>",
+                    "gen_ai.usage.cache_creation.input_tokens": 0,
+                    "gen_ai.usage.cache_read.input_tokens": 0,
+                    "gen_ai.usage.input_tokens": "<REDACTED>",
+                    "gen_ai.usage.output_tokens": "<REDACTED>",
+                    "http.request.method": "POST",
+                    "http.response.status_code": 200,
+                    "idle_ns": "<REDACTED>",
+                    "level": "INFO",
+                    "server.address": "bedrock-mantle.us-east-1.api.aws",
+                    "server.port": "443",
+                    "target": "nanogateway",
+                    "thread.id": "<REDACTED>",
+                    "thread.name": "tokio-rt-worker"
+                  },
+                  "children": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#;
+    run_otel_exact_match(ExactMatchCase {
+        harness: Harness::Python,
+        client_module: "anthropic_messages_simple",
+        required_env_vars: &["AWS_MANTLE_API_KEY"],
+        optional_env_vars: &[],
+        gateway_subpath: "/v1/proxy/aws_bedrock/anthropic",
+        // The mantle Messages model id isn't the same alias the direct
+        // Anthropic test uses, so pass it explicitly rather than via the
+        // client's `DEFAULT_MODEL`.
+        client_extra_env: &[("NANOGATEWAY_MODEL", "anthropic.claude-haiku-4-5")],
+        // The response model snapshot varies; the token counts are pinned
+        // by the MITM cache but recorded-but-redacted here until the live
+        // capture confirms exact values.
+        extra_masked_attributes: &[
+            "gen_ai.response.model",
+            "gen_ai.usage.input_tokens",
+            "gen_ai.usage.output_tokens",
+        ],
+        config_toml: Some(config),
         expected,
     })
     .await;
