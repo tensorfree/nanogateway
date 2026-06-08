@@ -21,6 +21,31 @@ multi-provider usage (a second provider's accounting is one adapter method), a r
 advisory cost-attribution tags. Every one is proven additive by `tests/core_is_frozen.rs` staying
 green (the core gained **nothing**).
 
+## Hardening pass (post-review)
+
+A correctness/safety review (R1–R15, see `HARDENING-PLAN.md`) and two follow-on refactors landed
+without reopening the core:
+
+- **Delivery/safety:** ingress over-cap body → clean **413** (never a truncated forward); the
+  admission slot is held to **body-EOF**, not headers (a long SSE still counts as in-flight); three
+  explicit response **views** (raw / delivered / **safe**) so redaction reaches export even with a
+  format-changing transform in the chain; fan-out losers' post-effects run **detached** (never delay
+  the winner); a retarget rewrites the body's **model** so the wire body matches what was
+  authorized/priced; upstream errors return a **generic 502** (no internal detail leaked).
+- **Contracts:** `[[refine]]` can **never** drop a security keystone (`authorize`/`credentials` are
+  `droppable() == false`) and an unknown drop-name fails the build; `catch_all` requires an explicit
+  ungoverned-acknowledgement or the build fails; routing precedence is deterministic with
+  overlapping-strategy **shadow detection**; `RoutingState` is an **open type-map** (a future
+  health/cost capability is an inserted type, not a core edit).
+- **Two DRY refactors the review surfaced:** a generic **CEL vocabulary** (`CelEnv::from_context` —
+  one definition of `request`/`target`/`identity`, was hand-rolled in three plugins) and a shared
+  **`Attribution`** value on every accounting/audit row (adding a provenance field is one edit, not
+  an every-plugin change).
+
+Still stubbed (honest): **Meter v2** (true reservation + injectable clock + async store) and a
+scoped **after-auth lease plane** for per-tenant/model concurrency — both ride the provider-capacity
+chapter, not the core.
+
 ## The verification surface
 
 `cargo test` is the pass/fail signal. The default suite is hermetic, live provider tests are

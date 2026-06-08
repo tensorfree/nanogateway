@@ -77,15 +77,25 @@ flowchart LR
 
 | Stubbed / open | Production build | Behind the seam |
 | --- | --- | --- |
-| slot held across `serve` (incl. the dial) | hold until the **streamed body fully drains** (move the slot into the response stream) | the `AdmissionSlot` lifetime |
-| global cap | per-route / per-tenant / per-provider concurrency, queueing (wait for a slot) vs shedding (503) | more `AdmissionController`s + the trip-response axis |
+| global / IP cap | queueing (wait for a slot) vs shedding (503) | the trip-response axis on `AdmissionController` |
 | single instance | **fleet-wide** in-flight accounting via a shared-store `Meter` | the `Meter` trait |
+
+> **Done since:** the slot is now held until the **streamed body fully drains** (R3), not just
+> across the dial — the `AdmissionSlot` rides the response body (`Response::hold`).
+
+**Admission is pre-identity by construction (R10 — honest scope).** An `AdmissionController` gets
+only `&Request` — it runs *before* auth and resolve — so it can express **global / per-IP** limits
+but NOT per-**tenant**/per-**model** concurrency: the tenant and model aren't known yet. Scoped
+in-flight limits are therefore *not* "just another `AdmissionController`"; they need a distinct
+**after-auth lease plane** (acquire a `Meter`-backed lease once identity + target are resolved, hold
+it to body-EOF like the admission slot). That plane isn't built yet — it rides with the
+provider-capacity chapter, alongside per-provider pools.
 
 **The architecture consequence.** This is the spike earning its keep: a feature that genuinely
 *cannot* be a plugin on the existing planes forced a **deliberate, documented** core addition (the
 2nd, with `RoutingStrategy`) — made cheaply now, before plugins calcify, and breaking none of the 4
-frozen guards. Every *further* admission rule (per-tenant concurrency, queueing) is now additive on
-the `AdmissionController` contract — the core does not change again for admission.
+frozen guards. Global/IP admission rules are additive on the `AdmissionController` contract; scoped
+concurrency is the named next plane, not a core change.
 
 ## Next
 

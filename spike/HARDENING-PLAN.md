@@ -6,6 +6,16 @@ findings**. Ordered by priority. `Rn` = review finding; `An` = architecture audi
 
 Legend: 🔴 correctness/safety · 🟠 calcifying core shape · 🟣 architecture stress-test · 🟡 contract/accounting · ⚪ hardening/docs.
 
+> **Status (live).** ✅ DONE: P0 entirely (R1 retarget-body, R2 three-views, R3 slot-to-EOF,
+> R4 loser-detach, R5 ingress-413); R6 (routing precedence + shadow detection); R7 (refine keystone
+> protection); R9 (shared `Attribution`); R11 (`RoutingState` type-map); R13 (catch_all guard);
+> R15 (generic 502). Plus two refactors the review surfaced: a generic **CEL vocabulary**
+> (`CelEnv`) and the shared **`Attribution`** value (a provenance field is now one edit, not
+> every-plugin). 🔶 REMAINING (large, chapter-sized — recommend their own focused efforts, they
+> overlap provider-capacity 2.1): **Meter v2** (true reservation + injectable clock + async store)
+> and **R10**'s scoped-lease plane (the honest-docs half is cheap; the after-auth lease plane is
+> the big part). R14 doc-drift folded into each fix's commit.
+
 ---
 
 ## P0 — Correctness & safety bugs (these are *wrong today*; fix first)
