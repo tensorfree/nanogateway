@@ -2,7 +2,7 @@ use axum::extract::{Extension, State};
 use bytes::Bytes;
 use http::request::Parts;
 use metrics::counter;
-use nanogateway_aws::{ResolvedAwsCredential, region_from_sigv4_auth_header};
+use nanogateway_aws::{CredentialsCache, ResolvedAwsCredential, region_from_sigv4_auth_header};
 use nanogateway_config::{
     Config, Credential, CredentialError, CredentialKind, Credentials, EnvSource, GatewayConfig,
     ProviderConfig, ResolvedCredentialKind, ResolvedOtlpTracesConfig, StdEnvSource, UserIdentifier,
@@ -45,6 +45,10 @@ pub struct AppState {
     /// `response_body_cap_bytes`) when deciding whether to record content
     /// attributes and how many bytes to buffer for OTel parsing.
     pub observability: ResolvedOtlpTracesConfig,
+    /// Cache of resolved AWS credentials, shared across requests. Backs the
+    /// SigV4 signing path so the AWS SDK credential chain isn't walked on
+    /// every request; entries refresh as the underlying credentials expire.
+    pub aws_credentials_cache: CredentialsCache,
 }
 
 /// A credential that has been resolved at startup: either a simple header-based
@@ -259,6 +263,7 @@ impl AppState {
             rate_limit,
             cache,
             observability,
+            aws_credentials_cache: CredentialsCache::new(),
         })
     }
 }

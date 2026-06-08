@@ -3,15 +3,16 @@ use aws_credential_types::provider::ProvideCredentials;
 use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, sign};
 use aws_sigv4::sign::v4;
 use aws_smithy_runtime_api::client::identity::Identity;
-use aws_types::SdkConfig;
 use http::HeaderMap;
+use moka::Expiry;
+use moka::future::Cache;
 use nanogateway_config::{
     AwsCred, CredentialError, CredentialSource, DYNAMIC_HEADER_PREFIX, EnvSource,
 };
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 /// AWS credentials resolved from operator config, ready (after an
 /// optional per-request materialization step) for SigV4 signing.
@@ -43,9 +44,10 @@ pub enum ResolvedAwsCredential {
         service_name: String,
         service_subdomain: String,
     },
-    /// Credentials fetched from the AWS SDK credential chain per-request.
+    /// Credentials fetched from the AWS SDK credential chain. The
+    /// `SdkConfig` is not built here — it's constructed lazily in
+    /// `resolve_credentials_uncached` on a cache miss.
     Sdk {
-        sdk_config: Box<SdkConfig>,
         service_name: String,
         service_subdomain: String,
     },
@@ -210,15 +212,10 @@ pub async fn resolve(
             })
         }
         (None, None) => {
-            // Build SDK config using the default credential chain.
-            // The region is set to 'us-east-1' - this is just to avoid a slow IMDS lookup.
-            // The actual region is always overridden at request time,
-            let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
-                .region("us-east-1")
-                .load()
-                .await;
+            // The SDK credential chain is used; the `SdkConfig` itself is
+            // built lazily in `resolve_credentials_uncached` (on a cache
+            // miss), not here.
             Ok(ResolvedAwsCredential::Sdk {
-                sdk_config: Box::new(sdk_config),
                 service_name: service_name.clone(),
                 service_subdomain: service_subdomain.clone(),
             })
@@ -271,7 +268,12 @@ pub struct SignedHeaders {
 /// Returns the headers that must be added to the upstream request
 /// (Authorization, X-Amz-Date, X-Amz-Content-Sha256, and optionally
 /// X-Amz-Security-Token).
+///
+/// `cache` is the caller-owned [`CredentialsCache`]; credential resolution
+/// (notably the AWS SDK credential chain) is served from it and refreshed
+/// as entries near expiry.
 pub async fn sign_request(
+    cache: &CredentialsCache,
     credential: &ResolvedAwsCredential,
     region: &str,
     method: &str,
@@ -279,7 +281,7 @@ pub async fn sign_request(
     headers: &[(impl AsRef<str>, impl AsRef<str>)],
     body: &[u8],
 ) -> Result<SignedHeaders, AwsSigningError> {
-    let credentials = resolve_credentials(credential).await?;
+    let credentials = resolve_credentials(cache, credential).await?;
     let identity: Identity = credentials.into();
 
     let signing_params = v4::SigningParams::builder()
@@ -333,7 +335,126 @@ fn sha256_hex(data: &[u8]) -> String {
     hex
 }
 
+/// How far before a credential's own `expiry()` the cache entry is
+/// evicted. Signing with a credential that expires mid-flight would
+/// produce a request AWS rejects, so we refresh slightly early.
+const CREDENTIAL_EXPIRY_BUFFER: Duration = Duration::from_secs(60);
+
+/// Cache key for resolved [`Credentials`].
+///
+/// Only `Sdk` credentials are cached: they otherwise walk the AWS
+/// credential chain (IMDS/STS/etc.) on every request. Every `Sdk`
+/// credential for a given service draws from the same process credential
+/// chain, so keying on the service identity never collides distinct
+/// credentials; at worst it stores one entry per service.
+///
+/// `Explicit` credentials are *not* cached. They're already resolved from
+/// config at startup (or read per-request from `dynamic::` headers), so
+/// there's nothing expensive to memoize, and caching them would mean
+/// holding plaintext secret material in the map keyed by the secrets
+/// themselves — not worth it for no gain.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CredentialCacheKey {
+    service_name: String,
+    service_subdomain: String,
+}
+
+/// [`Expiry`] policy that ties a cache entry's lifetime to the resolved
+/// credential's own `expiry()`. Credentials with no expiry return `None`,
+/// meaning "no time-based eviction".
+struct CredentialsExpiry;
+
+impl Expiry<CredentialCacheKey, Credentials> for CredentialsExpiry {
+    fn expire_after_create(
+        &self,
+        _key: &CredentialCacheKey,
+        value: &Credentials,
+        _created_at: Instant,
+    ) -> Option<Duration> {
+        let expiry = value.expiry()?;
+        // Time remaining until expiry, less a refresh buffer. An already
+        // expired (or about-to-expire) credential yields `Duration::ZERO`,
+        // so the entry is evicted immediately rather than cached stale.
+        Some(
+            expiry
+                .duration_since(SystemTime::now())
+                .unwrap_or(Duration::ZERO)
+                .saturating_sub(CREDENTIAL_EXPIRY_BUFFER),
+        )
+    }
+}
+
+/// A cache of resolved AWS credentials, passed into [`sign_request`].
+///
+/// The `Sdk` path otherwise walks the AWS credential chain (IMDS/STS/etc.)
+/// on every request; this reuses temporary credentials until they near
+/// expiry. Entries evict per [`CredentialsExpiry`], which keys eviction off
+/// each credential's own `expiry()`.
+///
+/// Construct one at startup with [`CredentialsCache::new`] and share it
+/// across requests — it is cheaply cloneable (`Arc`-backed internally).
+#[derive(Clone)]
+pub struct CredentialsCache {
+    inner: Cache<CredentialCacheKey, Credentials>,
+}
+
+impl CredentialsCache {
+    /// Maximum number of distinct credentials retained. Only `Sdk`
+    /// credentials are cached (one entry per service), so real deployments
+    /// have a handful; the bound just caps pathological growth.
+    const MAX_CAPACITY: u64 = 1024;
+
+    pub fn new() -> Self {
+        Self {
+            inner: Cache::builder()
+                .max_capacity(Self::MAX_CAPACITY)
+                .expire_after(CredentialsExpiry)
+                .build(),
+        }
+    }
+}
+
+impl Default for CredentialsCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Build the cache key for a credential, or `None` when the credential
+/// isn't cached — only `Sdk` credentials are. `Explicit` credentials are
+/// already resolved (or read per-request from `dynamic::` headers), so the
+/// caller resolves them directly every time.
+fn cache_key(credential: &ResolvedAwsCredential) -> Option<CredentialCacheKey> {
+    match credential {
+        ResolvedAwsCredential::Explicit { .. } => None,
+        ResolvedAwsCredential::Sdk {
+            service_name,
+            service_subdomain,
+        } => Some(CredentialCacheKey {
+            service_name: service_name.clone(),
+            service_subdomain: service_subdomain.clone(),
+        }),
+    }
+}
+
 async fn resolve_credentials(
+    cache: &CredentialsCache,
+    credential: &ResolvedAwsCredential,
+) -> Result<Credentials, AwsSigningError> {
+    let Some(key) = cache_key(credential) else {
+        // Not cached (an `Explicit` credential): resolve directly.
+        return resolve_credentials_uncached(credential).await;
+    };
+    cache
+        .inner
+        .try_get_with(key, resolve_credentials_uncached(credential))
+        .await
+        // `try_get_with` wraps the init error in `Arc`; unwrap it back into
+        // a fresh `AwsSigningError` carrying the same message.
+        .map_err(|e| AwsSigningError(e.to_string()))
+}
+
+async fn resolve_credentials_uncached(
     credential: &ResolvedAwsCredential,
 ) -> Result<Credentials, AwsSigningError> {
     match credential {
@@ -357,7 +478,15 @@ async fn resolve_credentials(
                 "nanogateway",
             ))
         }
-        ResolvedAwsCredential::Sdk { sdk_config, .. } => {
+        ResolvedAwsCredential::Sdk { .. } => {
+            // Build the SDK config using the default credential chain.
+            // The region is set to 'us-east-1' just to avoid a slow IMDS
+            // lookup; the actual region is always overridden at request
+            // time during signing.
+            let sdk_config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                .region("us-east-1")
+                .load()
+                .await;
             let provider = sdk_config.credentials_provider().ok_or_else(|| {
                 AwsSigningError("no credentials provider in SDK config".to_owned())
             })?;
@@ -479,6 +608,15 @@ mod tests {
             )),
             session_token: session_token
                 .map(|s| DeferredAwsField::Static(SecretString::from(s.to_owned()))),
+            service_name: "bedrock".to_owned(),
+            service_subdomain: "bedrock-runtime".to_owned(),
+        }
+    }
+
+    /// An arbitrary cache key, for tests that exercise the expiry policy
+    /// where the key contents are irrelevant.
+    fn dummy_cache_key() -> CredentialCacheKey {
+        CredentialCacheKey {
             service_name: "bedrock".to_owned(),
             service_subdomain: "bedrock-runtime".to_owned(),
         }
@@ -646,8 +784,10 @@ mod tests {
         // is a caller bug; we should surface it as a clear error rather
         // than panic or silently sign with empty credentials.
         let cred = explicit_dynamic("nanogateway-dynamic-ak", "nanogateway-dynamic-sk");
+        let cache = CredentialsCache::new();
         let rt = tokio::runtime::Runtime::new().expect("create runtime");
         let err = match rt.block_on(sign_request(
+            &cache,
             &cred,
             "us-east-1",
             "POST",
@@ -676,9 +816,11 @@ mod tests {
         let headers: Vec<(&str, &str)> = vec![("Host", "bedrock-runtime.us-east-1.amazonaws.com")];
 
         let body = br#"{"model":"test"}"#;
+        let cache = CredentialsCache::new();
         let rt = tokio::runtime::Runtime::new().expect("create runtime");
         let result = rt
             .block_on(sign_request(
+                &cache,
                 &credential,
                 "us-east-1",
                 "POST",
@@ -722,9 +864,11 @@ mod tests {
 
         let headers: Vec<(&str, &str)> = vec![("Host", "bedrock-runtime.us-east-1.amazonaws.com")];
 
+        let cache = CredentialsCache::new();
         let rt = tokio::runtime::Runtime::new().expect("create runtime");
         let result = rt
             .block_on(sign_request(
+                &cache,
                 &credential,
                 "us-east-1",
                 "POST",
@@ -835,5 +979,76 @@ mod tests {
             region_from_sigv4_auth_header(header),
             Err(SigV4ParseError::MalformedCredentialScope)
         );
+    }
+
+    // ---------- Credential cache ----------
+
+    #[test]
+    fn cache_key_explicit_is_never_cached() {
+        // `Explicit` credentials are resolved directly every time — whether
+        // their fields are static or dynamic, they get no cache entry.
+        assert!(cache_key(&explicit_static("AKIA", "secret", None)).is_none());
+        assert!(cache_key(&explicit_static("AKIA", "secret", Some("tok"))).is_none());
+        assert!(
+            cache_key(&explicit_dynamic(
+                "nanogateway-dynamic-ak",
+                "nanogateway-dynamic-sk"
+            ))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn expiry_policy_none_for_credentials_without_expiry() {
+        // Static `Explicit` credentials carry no expiry → no time eviction.
+        let creds = Credentials::new("ak", "sk", None, None, "test");
+        let key = dummy_cache_key();
+        assert_eq!(
+            CredentialsExpiry.expire_after_create(&key, &creds, Instant::now()),
+            None
+        );
+    }
+
+    #[test]
+    fn expiry_policy_subtracts_refresh_buffer() {
+        let expires_at = SystemTime::now() + Duration::from_secs(3600);
+        let creds = Credentials::new("ak", "sk", None, Some(expires_at), "test");
+        let key = dummy_cache_key();
+        let ttl = CredentialsExpiry
+            .expire_after_create(&key, &creds, Instant::now())
+            .expect("credentials with an expiry must yield a TTL");
+        // ~3600s minus the 60s buffer; allow slack for clock movement.
+        assert!(
+            ttl <= Duration::from_secs(3600) - CREDENTIAL_EXPIRY_BUFFER
+                && ttl
+                    > Duration::from_secs(3600) - CREDENTIAL_EXPIRY_BUFFER - Duration::from_secs(5),
+            "unexpected ttl: {ttl:?}"
+        );
+    }
+
+    #[test]
+    fn expiry_policy_already_expired_evicts_immediately() {
+        let expired = SystemTime::now() - Duration::from_secs(10);
+        let creds = Credentials::new("ak", "sk", None, Some(expired), "test");
+        let key = dummy_cache_key();
+        assert_eq!(
+            CredentialsExpiry.expire_after_create(&key, &creds, Instant::now()),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_credentials_explicit_resolves_but_is_not_cached() {
+        let cache = CredentialsCache::new();
+        let cred = explicit_static("AKIACACHETEST", "cache-secret", None);
+        let first = resolve_credentials(&cache, &cred).await.expect("resolve");
+        let second = resolve_credentials(&cache, &cred).await.expect("resolve");
+        // Explicit credentials resolve directly each time and produce the
+        // configured value; none of it is retained in the cache.
+        assert_eq!(first.access_key_id(), "AKIACACHETEST");
+        assert_eq!(second.access_key_id(), "AKIACACHETEST");
+        assert!(cache_key(&cred).is_none(), "Explicit must not be cached");
+        cache.inner.run_pending_tasks().await;
+        assert_eq!(cache.inner.entry_count(), 0, "cache must stay empty");
     }
 }

@@ -785,6 +785,7 @@ pub async fn send_attempt(
             NanogatewayError::AwsRegionUnresolved
         })?;
         let signed = sign_request(
+            &state.aws_credentials_cache,
             aws_credential,
             region,
             method.as_str(),
