@@ -173,8 +173,7 @@ fn flaky_routing_toml(mock_port: u16, retries: usize) -> String {
         ]
 
         [routing.flaky_route]
-        special_route = "openai_v1_chat_completions"
-        strategy = {{ type = "request", provider = "flaky_mock", model = "gpt-test", retries = {retries}, max_delay_s = 1.0 }}
+        strategy = {{ type = "request", provider = "flaky_mock", special_route = "openai_v1_chat_completions", model = "gpt-test", retries = {retries}, max_delay_s = 1.0 }}
         "#
     )
 }
@@ -352,10 +351,9 @@ async fn test_routing_fallback_advances_past_non_retryable_4xx() {
             ]
 
             [routing.chain]
-            special_route = "openai_v1_chat_completions"
             strategy = {{ type = "fallback", targets = [
-                {{ type = "request", provider = "bad_mock",  model = "bad-model"  }},
-                {{ type = "request", provider = "good_mock", model = "good-model" }},
+                {{ type = "request", provider = "bad_mock",  special_route = "openai_v1_chat_completions", model = "bad-model"  }},
+                {{ type = "request", provider = "good_mock", special_route = "openai_v1_chat_completions", model = "good-model" }},
             ] }}
             "#
         )
