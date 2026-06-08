@@ -874,23 +874,18 @@ impl Gateway {
             return Response::unary(StatusCode(502), b"fan-out: no candidate produced a usable answer".to_vec());
         };
         self.emit_fanout_trace(reconciliation, trace_candidates, Some(labels[winner_idx].clone()));
-        // Accounting: post-effect for each COMPLETED candidate (each billed). The losers run inline
-        // (awaited) so they're accounted before we serve; cancelled candidates (`None`) are not
-        // billed. The winner runs via `deliver` (post-effect + response-transform plane).
+        // Accounting: post-effect for each COMPLETED loser (each billed). DETACHED (R4) — a slow
+        // loser sink must not delay the winner's first byte, so losers run off the response path
+        // exactly like the normal `spawn_post_effect` delivery tail; cancelled candidates (`None`)
+        // are not billed. Losers pass `done: None` so ONLY the winner's stream-EOF fires the
+        // observe completion signal. The winner itself delivers via `deliver` (post-effect +
+        // response-transform plane) below.
         let winner = slots[winner_idx].take().expect("winner slot present");
         for loser in slots.into_iter().flatten() {
             if let (Some(resp), Some(comp)) = (loser.response, loser.composition) {
                 let mut ctx = loser.ctx;
                 ctx.response = Some(resp);
-                let executor = match &log {
-                    Some(l) => LiveExecutor::recording(l.clone()),
-                    None => LiveExecutor::new(),
-                };
-                if let Err(e) =
-                    Pipeline::new(self.composer.clone()).run_post_effect(&comp, &mut ctx, &executor).await
-                {
-                    eprintln!("[fan-out loser post-effect] {e}");
-                }
+                spawn_post_effect(self.composer.clone(), comp, ctx, log.clone(), None);
             }
         }
         let resp = winner.response.expect("winner has a response");
