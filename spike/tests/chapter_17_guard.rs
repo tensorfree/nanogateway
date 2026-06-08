@@ -73,3 +73,70 @@ expect:
     execute(Drive::InProcess, Upstream::Mock, config, scenario).await;
     execute(Drive::OverHttp, Upstream::Mock, config, scenario).await;
 }
+
+/// **A `truncate` rule PROCEEDS instead of rejecting.** With `action = "truncate"` and a 20-byte
+/// cap, an oversized body is trimmed via a `RewriteRequest` and the call **forwards** — vs the
+/// default `reject` rule, which would have answered 413. Proves the guard action is configurable
+/// (reject vs truncate); the body is cut to the cap before dispatch. (A wire-receipt assertion of
+/// the exact truncated bytes can't ride `LocalHttp` — that path asserts faithful relay, which
+/// truncation deliberately breaks; the behavioral proof is *forwarded, not 413*.)
+#[tokio::test]
+async fn a_truncate_rule_proceeds_instead_of_rejecting() {
+    let config = r#"
+[providers.openai]
+
+[[plugins.guard.rules]]
+max_body_bytes = 20
+action         = "truncate"
+"#;
+    let scenario = r#"
+request:
+  method: POST
+  path: /v1/proxy/openai/v1/chat/completions
+  body: '{"model":"gpt-5","messages":[{"role":"user","content":"this is way past twenty bytes"}]}'
+upstream:
+  status: 200
+  body: '{"choices":[{"message":{"content":"ok"}}]}'
+expect:
+  forward: { host: api.openai.com, path: /v1/chat/completions }   # truncated + forwarded, NOT 413
+  body: 'ok'
+"#;
+    execute(Drive::InProcess, Upstream::Mock, config, scenario).await;
+}
+
+/// **A CEL-scoped rule only guards matching requests.** A rule `cel =
+/// 'request.path.startsWith("/v1/proxy/openai")'` with a 50-byte cap rejects an oversized OpenAI
+/// request (413) but leaves an oversized Anthropic request alone (it forwards) — the guard's CEL
+/// vocabulary is the request itself (`request.path`/`method`/`body_bytes`), since it runs pre-auth.
+#[tokio::test]
+async fn a_cel_scoped_rule_only_guards_matching_requests() {
+    let config = r#"
+[providers.openai]
+[providers.anthropic]
+
+[[plugins.guard.rules]]
+cel            = 'request.path.startsWith("/v1/proxy/openai")'
+max_body_bytes = 50
+"#;
+    // OpenAI path, oversized → guarded → 413.
+    let openai = r#"
+request:
+  method: POST
+  path: /v1/proxy/openai/v1/chat/completions
+  body: '{"model":"gpt-5","messages":[{"role":"user","content":"this body is well past fifty bytes long for sure"}]}'
+expect:
+  reject: 413
+"#;
+    decide(config, openai).await;
+
+    // Anthropic path, equally oversized → the rule does NOT apply → forwards.
+    let anthropic = r#"
+request:
+  method: POST
+  path: /v1/proxy/anthropic/v1/messages
+  body: '{"model":"claude-opus-4-8","messages":[{"role":"user","content":"this body is well past fifty bytes long for sure"}]}'
+expect:
+  forward: { host: api.anthropic.com, path: /v1/messages }
+"#;
+    decide(config, anthropic).await;
+}

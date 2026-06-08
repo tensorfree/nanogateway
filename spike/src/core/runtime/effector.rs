@@ -52,6 +52,18 @@ pub trait ResponseTransformer: Send + Sync {
     /// streaming — when one does; otherwise the response streams through untouched.)
     fn applies(&self, ctx: &super::context::ActionContext) -> bool;
 
+    /// Should the POST-EFFECT plane (usage / otel / audit) observe this transformer's *delivered*
+    /// (rewritten) output instead of the raw upstream answer? Default `false`: post-effect sees the
+    /// raw upstream bytes — correct for a **format-changing** transform like `translate`, whose
+    /// rewrite is in the *client's* wire format the upstream-format parsers (`usage`/`unified`)
+    /// can't read. A **content-redacting**, format-PRESERVING transform like `sanitize` returns
+    /// `true`, so PII never reaches observability/export (the post-effect view is redacted too).
+    /// `serve` switches the post-effect view to the delivered bytes only when EVERY applied
+    /// transformer opts in (so a format-changing one keeps post-effect on the parseable raw answer).
+    fn post_effect_sees_delivered(&self) -> bool {
+        false
+    }
+
     /// Rewrite the collected answer into the bytes to deliver, and optionally return a TRACE
     /// value (a `ContextValue` like `sanitize.trace/v1`) the delivery plane records on the observe
     /// seam — so what the transform did (e.g. how many redactions) is auditable. Reads `ctx` (its

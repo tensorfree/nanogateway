@@ -888,15 +888,24 @@ impl Gateway {
     /// Collect an already-run [`Attempt`] into a fan-out candidate (fan-out must BUFFER answers to
     /// reconcile). A 2xx answer is a usable candidate; anything else is a labelled failure.
     async fn collect_attempt(&self, attempt: Attempt) -> CandidateCollected {
-        let Attempt { action, ctx, composition, steps, forward, .. } = attempt;
+        let Attempt { action, ctx, composition, steps, forward, deadline_at } = attempt;
         let (response, failure) = match (&action, forward) {
             (ReactiveAction::Forward { .. }, Some(ForwardOutcome::Answered(r))) => {
                 let Response { status, headers, body } = r;
-                let chunks = body.collect_chunks().await;
-                if (200..300).contains(&status.0) {
-                    (Some(CollectedResponse { status, headers, chunks }), String::new())
-                } else {
-                    (None, format!("failed-status-{}", status.0))
+                // Buffer the answer, bounded by the deadline. A deadline-hit OR a mid-stream error
+                // makes this candidate a FAILURE — never a clean truncated answer the selector could
+                // pick (the bug: a broken stream silently became a usable short response).
+                let collected = match deadline_at {
+                    Some(at) => tokio::time::timeout_at(at, body.collect_chunks()).await,
+                    None => Ok(body.collect_chunks().await),
+                };
+                match collected {
+                    Err(_) => (None, "timeout".to_string()),
+                    Ok((_, true)) => (None, "stream-error".to_string()),
+                    Ok((chunks, false)) if (200..300).contains(&status.0) => {
+                        (Some(CollectedResponse { status, headers, chunks }), String::new())
+                    }
+                    Ok((_, false)) => (None, format!("failed-status-{}", status.0)),
                 }
             }
             (ReactiveAction::Forward { .. }, Some(ForwardOutcome::TimedOut)) => (None, "timeout".to_string()),
@@ -970,7 +979,7 @@ impl Gateway {
         if applicable.is_empty() {
             self.stream_with_post_effect(response, ctx, composition, log, done, deadline_at)
         } else {
-            self.transform_and_serve(response, ctx, composition, log, done, applicable).await
+            self.transform_and_serve(response, ctx, composition, applicable, deadline_at).await
         }
     }
 
@@ -1066,20 +1075,45 @@ impl Gateway {
         response: Response,
         mut ctx: ActionContext,
         composition: Arc<Composition>,
-        log: Option<StepLog>,
-        done: Option<std::sync::Arc<tokio::sync::Notify>>,
         transformers: Vec<Arc<dyn crate::core::runtime::effector::ResponseTransformer>>,
+        deadline_at: Option<tokio::time::Instant>,
     ) -> Response {
+        // The observe sink (step log + done signal), derived from `self.observed` — the same pair
+        // `serve` builds; no need to thread it in.
+        let log = self.observed.as_ref().map(|o| o.steps.clone());
+        let done = self.observed.as_ref().map(|o| o.done.clone());
         let Response { status, headers, body } = response;
-        let chunks = body.collect_chunks().await;
+        // Buffer the answer, bounded by the deadline. A deadline-hit → 504; a mid-stream error →
+        // 502 — never a clean, short body the client would mistake for a complete answer.
+        let (chunks, errored) = match deadline_at {
+            Some(at) => match tokio::time::timeout_at(at, body.collect_chunks()).await {
+                Ok(c) => c,
+                Err(_) => {
+                    signal_done(&done);
+                    return Response::unary(StatusCode(504), b"upstream timed out (gateway deadline exceeded)".to_vec());
+                }
+            },
+            None => body.collect_chunks().await,
+        };
+        if errored {
+            signal_done(&done);
+            return Response::unary(StatusCode(502), b"upstream stream error during buffered transform".to_vec());
+        }
         let raw = CollectedResponse { status, headers: headers.clone(), chunks };
         // Run the transform plane: each applicable transformer rewrites the answer in
         // composition order. They read `ctx` (their own per-call state, e.g. translation's
-        // from/to directive) but never mutate it.
+        // from/to directive) but never mutate it. Track whether EVERY applied transformer is
+        // content-redacting/format-preserving (`post_effect_sees_delivered`) — if so, the
+        // post-effect plane observes the DELIVERED (e.g. redacted) bytes; if any is format-changing
+        // (translate), it stays on the raw upstream answer the usage/unified parsers can read.
         let mut delivered = raw.clone();
         let mut traces: Vec<std::sync::Arc<dyn crate::core::runtime::context::ContextValue>> = Vec::new();
+        let mut applied_any = false;
+        let mut all_see_delivered = true;
         for t in &transformers {
             if t.applies(&ctx) {
+                applied_any = true;
+                all_see_delivered &= t.post_effect_sees_delivered();
                 let (rewritten, trace) = t.transform(&ctx, delivered).await;
                 delivered = rewritten;
                 if let Some(tr) = trace {
@@ -1095,9 +1129,13 @@ impl Gateway {
                 guard.push(Action::gateway(ActionKind::Context(ContextUpdate::Extension(tr)), "transform"));
             }
         }
-        // Post-effect observes the RAW upstream answer, not the transformed delivery — so
-        // usage/recording see the provider's real bytes.
-        ctx.response = Some(raw);
+        // Which answer does post-effect observe? The DELIVERED (rewritten) bytes when every applied
+        // transformer is content-redacting/format-preserving (so PII never reaches usage/otel/audit)
+        // — otherwise the RAW upstream answer, so a format-changing transform (translate) doesn't
+        // hand the upstream-format parsers (`usage`/`unified`) bytes they can't read. (Open edge:
+        // translate + sanitize together keep RAW, so PII could still reach export in that rare combo
+        // — the fuller fix is field-level redaction in the export, tracked as a follow-up.)
+        ctx.response = Some(if applied_any && all_see_delivered { delivered.clone() } else { raw });
         spawn_post_effect(self.composer.clone(), composition, ctx, log, done);
         let CollectedResponse { status, headers, chunks } = delivered;
         Response { status, headers, body: BodyStream::from_chunks(chunks) }

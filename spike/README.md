@@ -15,6 +15,29 @@ to answer a production question: can hard gateway features keep landing as plugi
 services, providers, wire adapters, and scenario tests without turning the handler into
 a rigid feature switchboard?
 
+## Why rebuild? The 10x argument
+
+This is not "nicer Rust." The reason to rebuild is **velocity**: we need to ship gateway
+capabilities roughly **10x faster than we have**, and **10x faster than the competition**.
+Honestly, that can't be done on the current architecture — modularity isn't there,
+much of the functionality is up in the air, everything is tied to implementation details,
+and a lot of the surface enterprise buyers expect is simply missing.
+
+The bet of v3 is that every gateway feature becomes an **additive unit**: a *plugin* + a
+*service seam* + a *typed extension* + a *scenario test* — landing without touching the
+frozen core. When the 50th feature costs like the 5th because the foundation doesn't move,
+you outrun a monolith where each feature edits the handler, the config, and the dispatch
+path at once.
+
+**Circuit breaking is the canonical stress test for this claim** (see the roadmap): breaker
+state lives behind a service / `RoutingState`, routing skips open deployments, dispatch and
+post-effect record the outcomes — and the core request handler stays unchanged. The same
+shape covers the rest of the enterprise checklist — resilience (timeout · retry+backoff ·
+fallback · breaker · health-aware routing · hedging · load-shed), isolation (per-tenant
+concurrency · bulkheads · bounded resources), governance, accounting, durable effects, a
+versioned control plane, and observability/audit. Each is one more additive unit, not a
+core rewrite. That additivity *is* the 10x.
+
 ## Start with the tour
 
 The [tour](tour/README.md) is the main walkthrough. Each chapter is product- and
@@ -37,8 +60,13 @@ test-driven: scenario first, then concepts, then the seam that made the feature 
 | 13 | [Tool / MCP governance](tour/13-mcp.md) | `mcp` | Govern tool traffic with the same authz/CEL/forwarder machinery as LLM traffic. |
 | 14 | [Audit](tour/14-audit.md) | `audit` | Emit replayable audit records with both authorship and delegation chains. |
 | 15 | [Rate-limit](tour/15-ratelimit.md) | `ratelimit` | Limit LLM and MCP traffic with the same middleware over a uniform target key. |
-| 17 | [Guard](tour/17-guard.md) | `guard` | Reject oversized requests before auth/routing/dispatch. |
+| 16 | [Refine](tour/16-refine.md) | `[[refine]]` | Remove a plugin from a call's chain per-request after auth (on-call bypasses rate-limit). |
+| 17 | [Guard](tour/17-guard.md) | `guard` | Reject or truncate oversized requests (CEL-scoped) before auth/routing/dispatch. |
 | 18 | [Tags](tour/18-tags.md) | `tags` | Carry advisory client cost-attribution labels on the open extension seam. |
+| 19 | [Quotas](tour/19-quota.md) | `quota` | Per-tenant request quotas + fairness, on the generic `Meter` (ch15 keyed by tenant). |
+| 20 | [Budgets](tour/20-budget.md) | `budget` | Per-tenant spend cap — reserve pre-dispatch / settle post-dispatch (402), on the `Meter`. |
+| 21 | [Admission](tour/21-admission.md) | `admission` | Protect the gateway at the pre-auth door: IP/DDoS blocklist → 403, a new control point. |
+| 22 | [Concurrency](tour/22-concurrency.md) | `concurrency` | Global in-flight cap → 503 — the `AdmissionController` core seam (request-spanning slot). |
 
 Chapters 10-12 are the dispatch-boundary proof: sequential fallback, parallel fan-out,
 response selection, and response transformation all reuse one dispatch kernel. Chapters

@@ -19,6 +19,30 @@ gateway the tests drive.
 That last part is the spike's whole purpose: it exists to **justify a from-scratch rebuild** by
 showing — chapter after chapter — that a hard new capability lands as a plugin/service/test, additively.
 
+## Why a plugin architecture (the *why* behind the spike)
+
+We need to ship gateway features **~10x faster — and safer**. A plugin architecture is how:
+
+- **A frozen core.** The orchestration model (the engine that decides + dispatches) never changes;
+  4 build guards enforce it. Features ride explicit seams — a plugin, a service, a typed extension,
+  a scenario test — and **never edit the handler**.
+- **Faster.** The 50th feature costs like the 5th, because the foundation doesn't move. No more
+  every-feature-touches-`main.rs`-and-the-dispatch-path.
+- **Safer.** Blast radius is one plugin. A new feature *cannot* destabilize the engine (the guards
+  make it a compile error to try), and each lands with its own scenario tests on the same gateway
+  the server runs.
+- **Parallel.** Independent teams ship plugins at once — no merge contention on a monolithic core.
+
+**The catch — and why the spike is *wide*.** All of that only holds if the core has the **right
+abstraction**: seams that genuinely fit the *full diversity* of gateway features, not the three we
+thought of first. You can't guess those seams — you discover them. So the spike deliberately spans a
+**super-wide** surface (auth · delegation · credentials · usage/pricing · routing · fallback ·
+fan-out · translation · observability · tool/MCP · audit · the whole rate-limit family · admission ·
+managed agents · …). Each chapter is a stress test: it either rides the existing seams (proving the
+abstraction holds) **or** forces a *deliberate, documented* core change (two so far — `RoutingStrategy`
+and `AdmissionController` — see [`CORE.md`](../CORE.md)). The width is the point: it's how we earn
+confidence the core is right **before** committing to the rebuild — so the 10x is real, not a bet.
+
 | # | Chapter | The plugin | The idea |
 | --- | --- | --- | --- |
 | 1 | [Passthrough](01-passthrough.md) | `relay` | Front your provider in one line; validate the gateway's decision before you ship; record/replay real calls in CI. |
@@ -36,17 +60,17 @@ showing — chapter after chapter — that a hard new capability lands as a plug
 | 13 | [Tool / MCP governance](13-mcp.md) | `mcp` | The central claim: a **tool call** is governed by the *same* engine as an LLM call. A `tools/call` resolves to `Target::McpTool`; the *same* `authorize`/CEL gates it — including **argument-level** policy (`target.args.repo`) — and dispatch rides the *same* `Forward`/`Forwarder`. The proof is `core_is_frozen.rs` staying green: the core gained **nothing**. |
 | 14 | [Audit](14-audit.md) | `audit` | The named differentiator: one **replayable** record per call carrying *both* chains — authorship (who created this Identity, rooted at a human) and delegation (who acted for whom, RFC 8693) — plus bounded dimensions. Just another post-effect middleware (the twin of `usage`), wiring the dormant `AUDIT_EMIT` seam. |
 | 15 | [Rate-limit](15-ratelimit.md) | `ratelimit` | The acid test, behavioral: the **same** pre-dispatch middleware limits an LLM provider and an MCP tool server, reading one uniform field with **no traffic-shape branch** (429 before dispatch). Introduces `execute_sequence` — the multi-call driver for state that accumulates across requests. |
-| 17 | [Guard](17-guard.md) | `guard` | A pre-dispatch protection (the `timeout` sibling): reject an oversized request **413** at `INGRESS`, before auth/routing/dispatch. A body-size cap the operator configures; more guards are more knobs, no core change. |
+| 16 | [Refine](16-refine.md) | *(`[[refine]]`)* | The inverse of every other chapter: **remove** a plugin from a call's chain *per-request*, after auth (`Composer::refine`). On-call bypasses rate-limit during an incident — drop-by-name, the bypass-safety boundary. |
+| 17 | [Guard](17-guard.md) | `guard` | A pre-dispatch protection (the `timeout` sibling): reject **413** OR **truncate** an oversized request at `INGRESS`, CEL-scoped over `request.*`. A body-size cap the operator configures; more guards are more knobs, no core change. |
 | 18 | [Tags](18-tags.md) | `tags` | Advisory client cost-attribution labels (`x-tz-tags: team=payments`) carried as a `tags.value/v1` value on the open seam — distinct from bounded audit *dimensions*. The attribution sibling of `usage`/`pricing`. |
 | 19 | [Quotas](19-quota.md) | `quota` | Per-tenant request quotas + per-tenant overrides + **fairness** (independent buckets). The first of the **rate-limit family** to ride the generic **`Meter`** state service — `ratelimit` keyed by *tenant* instead of *provider* (CONTROL-MODEL.md §3a). |
 | 20 | [Budgets](20-budget.md) | `budget` | Per-tenant **spend cap** — the 3-point control: **reserve** pre-dispatch (402 over cap) / **settle** post-dispatch (accrue the real `pricing.cost`). Same `Meter`, the *cost* dimension; `pricing` now provides a `cost-computed` capability for ordering. |
 | 21 | [Admission](21-admission.md) | `admission` | Protect the **gateway itself**, at the **pre-auth door**: an IP/DDoS blocklist → **403** before identity, routing, or any dial — a new control point (CONTROL-MODEL.md §1). |
 | 22 | [Concurrency](22-concurrency.md) | `concurrency` | A global **in-flight cap** → **503** at capacity — the **2nd deliberate core addition** (after `RoutingStrategy`): a new `AdmissionController` contract `serve` runs *before the pipeline*, holding a request-spanning **slot** a fire-once middleware can't. |
 
-*(Chapter 16, "multi-provider usage," folded into [Usage](05-usage.md)/[Pricing](06-pricing.md) —
-a second provider is the wire-adapter seam doing what ch5/6 promised, not its own chapter. The
-back-half will be renumbered to close the gap once the remaining rate-limit/managed-agent chapters
-land.)*
+*(The original "multi-provider usage" chapter folded into [Usage](05-usage.md)/[Pricing](06-pricing.md)
+— a second provider is the wire-adapter seam doing what ch5/6 promised, not its own chapter; its
+slot is now **Refine**. More chapters — provider capacity, managed agents — append at the end.)*
 
 ## The guarantee — what makes the core *frozen*
 

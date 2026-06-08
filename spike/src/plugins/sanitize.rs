@@ -68,6 +68,12 @@ impl ResponseTransformer for SanitizeTransformer {
         true // presence-enabled: every answer is sanitized (buffered) when the plugin is on
     }
 
+    fn post_effect_sees_delivered(&self) -> bool {
+        // Redaction is format-PRESERVING, so the post-effect plane should see the REDACTED bytes —
+        // otherwise usage/otel/audit would observe (and export) the raw PII the client never got.
+        true
+    }
+
     async fn transform(
         &self,
         _ctx: &ActionContext,
@@ -82,11 +88,19 @@ impl ResponseTransformer for SanitizeTransformer {
             return (response, Some(trace)); // nothing to redact — deliver as-is, record 0
         }
         let redacted = self.email.replace_all(&text, "[REDACTED_EMAIL]").into_owned();
-        let out = CollectedResponse {
-            status: response.status,
-            headers: response.headers,
-            chunks: vec![redacted.into_bytes()],
-        };
+        // The body changed length, so upstream body-framing headers are now STALE — drop them (a
+        // delivered response with a wrong `content-length`/`content-encoding` is invalid). The
+        // delivery plane streams the new bytes; the transport sets framing afresh.
+        let headers: crate::domain::request::Headers = response
+            .headers
+            .iter()
+            .filter(|(k, _)| {
+                let k = k.to_ascii_lowercase();
+                k != "content-length" && k != "content-encoding" && k != "transfer-encoding"
+            })
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let out = CollectedResponse { status: response.status, headers, chunks: vec![redacted.into_bytes()] };
         (out, Some(trace))
     }
 }

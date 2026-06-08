@@ -7,9 +7,10 @@
 //! state off the context instead of re-parsing the wire bytes itself. One parse, many readers.
 //!
 //! It PROVIDES the `core.unified-call-ready` capability; a consumer REQUIRES it, so the composer
-//! orders the consumer after `unified` AND refuses to build a consumer when `unified` isn't
-//! configured (the same dependency edge `pricing` has on `usage`). Presence-enabled by
-//! `[plugins.unified]`.
+//! orders the consumer after `unified`. A consumer can also DECLARE `unified` as a plugin
+//! dependency (`otel` does) so configuring it **auto-enables `unified`** — otherwise a consumer
+//! that requires the capability with no provider fails the build (the capability edge, like
+//! `pricing` on `usage`). Presence-enabled by `[plugins.unified]`, or pulled in by a dependent.
 
 use std::sync::Arc;
 

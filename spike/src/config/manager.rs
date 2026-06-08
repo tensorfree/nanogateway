@@ -177,6 +177,14 @@ impl ConfigSnapshot {
                 layers.push(credentials);
             }
         }
+        // DETERMINISTIC order. `self.plugins` is a `HashMap`, so iterating its keys is
+        // nondeterministic across runs. Middlewares are re-ordered by the Composer (Stage +
+        // capability DAG + priority), so they're unaffected — but the OTHER planes
+        // (routing / admission / selectors / response-transformers) are collected in this order and
+        // selected first-wins / applied in-order, so they'd otherwise be order-sensitive run to run.
+        // Sort by name for a stable, reproducible composition. (A richer priority / conflict-error
+        // contract per plane is the production step; deterministic ordering is the floor.)
+        layers.sort();
         layers
     }
 

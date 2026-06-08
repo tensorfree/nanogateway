@@ -88,9 +88,10 @@ candidate fully governed + billed · ✅ a failed/cancelled candidate handled ho
 No strategy makes a naked call. `Gateway::run_attempt` (in `gateway.rs`) is the shared unit: it
 re-`evaluate`s the pristine request for a forced target (re-keying authz/credentials/translate/timeout),
 then dials if the terminal is `Forward` — the same governed attempt fallback uses, just invoked
-concurrently. `execute_fanout` runs candidate 0 = the primary attempt `serve` already evaluated
-(reused, no re-dial) + the extras concurrently, then reconciles. **Accounting:** post-effect runs
-**per candidate** (each billed) — losers inline, the winner via the normal `deliver`.
+concurrently. `execute_fanout` runs **every candidate fresh** through the kernel concurrently —
+including the primary's target (it is re-evaluated and dialed like the rest, not a reused
+attempt) — then reconciles. **Accounting:** post-effect runs **per candidate** (each billed) —
+losers inline, the winner via the normal `deliver`.
 
 The boundary that keeps `serve` boring:
 

@@ -1,6 +1,6 @@
 # Chapter 17 — Guard
 
-[← Tour home](README.md) · Prev: [Rate-limit](15-ratelimit.md) · Next: [Tags](18-tags.md) · **Tests:** [`tests/chapter_17_guard.rs`](../tests/chapter_17_guard.rs)
+[← Tour home](README.md) · Prev: [Refine](16-refine.md) · Next: [Tags](18-tags.md) · **Tests:** [`tests/chapter_17_guard.rs`](../tests/chapter_17_guard.rs)
 
 > A pre-dispatch protection in the spirit of the early chapters — the `timeout` sibling: a limit the
 > operator configures, enforced by an ordinary middleware, **at the door**.
@@ -29,31 +29,45 @@ content-type) are config knobs, never engine edits.
 max_body_bytes = 50
 ```
 
-**① Within the cap → forwarded** (the guard is silent) · **② over the cap → 413 at the door** (no
-auth, no routing, no dial):
+**① Within the cap → forwarded** (silent) · **② over the cap → 413 at the door** (no auth, no
+routing, no dial):
 
 ```yaml
 request: { method: POST, path: /v1/proxy/openai/v1/chat/completions, body: '<a body over 50 bytes…>' }
 expect:  { reject: 413 }
 ```
 
-Both are real tests in [`tests/chapter_17_guard.rs`](../tests/chapter_17_guard.rs)
-(`a_request_within_the_cap_is_forwarded`, `an_oversized_request_is_rejected_413`).
+**③ A `truncate` action proceeds instead of rejecting**, and **④ a CEL rule scopes the guard** to
+matching requests — the guard's vocabulary is the *request* itself (it runs pre-auth):
+
+```toml
+[[plugins.guard.rules]]
+cel            = 'request.path.startsWith("/v1/proxy/openai")'   # scope: only OpenAI calls
+max_body_bytes = 4096
+action         = "truncate"     # cut the body to the cap and forward (default is "reject" → 413)
+```
+
+All real tests in [`tests/chapter_17_guard.rs`](../tests/chapter_17_guard.rs)
+(`a_request_within_the_cap_is_forwarded`, `an_oversized_request_is_rejected_413`,
+`a_truncate_rule_proceeds_instead_of_rejecting`, `a_cel_scoped_rule_only_guards_matching_requests`).
 
 ```mermaid
 flowchart LR
-  req["request"] --> g["guard @ INGRESS<br/>body.len() > max_body_bytes?"]
-  g -- "no" --> chain["auth · routing · dispatch …"]
-  g -- "yes" --> rej["Reject 413 (nothing else runs)"]
+  req["request"] --> g["guard @ INGRESS<br/>for each rule: CEL(request) matches? & body > cap?"]
+  g -- "no rule trips" --> chain["auth · routing · dispatch …"]
+  g -- "reject rule" --> rej["Reject 413 (nothing else runs)"]
+  g -- "truncate rule" --> trunc["RewriteRequest: body cut to cap → forward"]
 ```
 
-> **⭐ Feature — reject before any work.** A blocked request never reaches auth, routing, or the
-> upstream — the cheapest possible rejection, and one config line.
+> **⭐ Feature — reject *or* truncate, at the door, scoped by CEL.** A blocked request never reaches
+> auth, routing, or the upstream — the cheapest rejection — and `truncate` lets you clamp oversized
+> input and proceed, all selected per-request by CEL over `request.path`/`method`/`body_bytes`.
 
 ### What you can build right now
 
-✅ Body-size cap → 413 before dispatch · ✅ within-cap requests forward untouched · ✅ a build that
-refuses an unbounded guard (content-required config).
+✅ Body-size cap → 413 before dispatch · ✅ `truncate` action (clamp + forward) · ✅ CEL-scoped
+rules over the request · ✅ within-cap requests forward untouched · ✅ a build that refuses an
+unbounded guard (content-required config) and a bad CEL predicate (fails at boot).
 
 ---
 

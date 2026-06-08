@@ -1,6 +1,6 @@
 # Chapter 15 — Rate-limit
 
-[← Tour home](README.md) · Prev: [Audit](14-audit.md) · Next: [Guard](17-guard.md) · **Tests:** [`tests/chapter_15_ratelimit.rs`](../tests/chapter_15_ratelimit.rs)
+[← Tour home](README.md) · Prev: [Audit](14-audit.md) · Next: [Refine](16-refine.md) · **Tests:** [`tests/chapter_15_ratelimit.rs`](../tests/chapter_15_ratelimit.rs)
 
 > The acid test `tool-governance.md` named: *"if an LLM rate-limit middleware can't be used on an MCP
 > tool call without modification, transport and domain are still conflated."* Chapter 13 proved
@@ -111,7 +111,7 @@ the `limit`, so a hot-reload that changes it rebuilds the limiter.
 
 | Stubbed / open | Production build | Behind the seam |
 | --- | --- | --- |
-| in-memory **fixed window** | a **sliding window** + a **Redis-backed** count for multi-replica gateways | the `RateLimiter` (a state service behind a trait) |
+| a **permanent per-scope count** (a call *cap*, **no time window** — the code passes `window: None` to the `Meter`) | a real **time window** (sliding/fixed-window RPM/TPM) — `Meter::add(.., Some(window))` — + a **Redis-backed** `Meter` for multi-replica gateways | the generic `Meter` (window param already there; swap the backend) |
 | scope = provider | richer scopes — identity / tenant / `target.key()` (per-tool limits) | config over fields the chain already resolves |
 | time-only quotas | **budgets** — the cost twin: reserve pre-effect (can block, like this), settle post-effect | the block-vs-cancel split + a state service |
 
@@ -123,9 +123,5 @@ else is a state backend behind a port.
 
 ## Next
 
-A pre-dispatch protection in the spirit of the early chapters — reject an oversized request at the
-door before any work: **[Chapter 17 — Guard →](17-guard.md)**.
-
-> *(Usage & pricing **generalizing** to a second provider — OpenAI via one `extract_usage` adapter
-> method — now lives where it belongs, in [Chapter 5](05-usage.md) / [Chapter 6](06-pricing.md): the
-> adapter seam, not a separate chapter.)*
+The inverse of every other chapter — *remove* a plugin from a call's chain at request time
+(on-call bypasses rate-limit): **[Chapter 16 — Refine →](16-refine.md)**.

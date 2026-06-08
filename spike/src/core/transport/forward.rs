@@ -67,10 +67,12 @@ impl BodyStream {
         Self::from_stream(futures::stream::iter(chunks))
     }
 
-    /// Drain the stream into bytes — what a *consumer* does when it needs the
-    /// whole body (a test assertion). Production streaming never calls this. Stops at the
-    /// first error, returning the bytes that arrived (a consumer that cares inspects the
-    /// stream directly).
+    /// Drain the stream into a flat byte buffer — what a *consumer* does when it needs the whole
+    /// body (a **test assertion** drains it to compare). Production streaming never calls this; the
+    /// production buffered paths use the fallible [`collect_chunks`](Self::collect_chunks), which
+    /// REPORTS a mid-stream error so the caller can 502. This one is intentionally lenient — it
+    /// stops at the first error and returns what arrived — because its only callers are test drains
+    /// that assert on the bytes, not on stream health.
     pub async fn collect(mut self) -> Vec<u8> {
         let mut out = Vec::new();
         while let Some(chunk) = self.inner.next().await {
@@ -85,15 +87,23 @@ impl BodyStream {
     /// Drain the stream **preserving chunk boundaries** — what the recorder does to
     /// capture a response faithfully, so replay re-streams the same events (not one
     /// flattened blob). The dual of [`from_chunks`]. Stops at the first error.
-    pub async fn collect_chunks(mut self) -> Vec<Vec<u8>> {
+    /// Returns the chunks AND whether the stream was **truncated by a mid-stream error** — so a
+    /// buffered caller (`transform_and_serve`, fan-out `collect_attempt`) can emit an honest error
+    /// response (502) instead of a clean, short success. (Deadline-bounding is the caller's job: it
+    /// holds the call's `Deadline` and wraps this in `timeout_at`.)
+    pub async fn collect_chunks(mut self) -> (Vec<Vec<u8>>, bool) {
         let mut out = Vec::new();
+        let mut errored = false;
         while let Some(chunk) = self.inner.next().await {
             match chunk {
                 Ok(b) => out.push(b),
-                Err(_) => break,
+                Err(_) => {
+                    errored = true;
+                    break;
+                }
             }
         }
-        out
+        (out, errored)
     }
 }
 

@@ -7,9 +7,9 @@
 //! [`OtelService`] — the backend (console / OTLP / in-memory) decides what to do with it.
 //!
 //! `otel` REQUIRES the `core.unified-call-ready` capability, so configuring `[plugins.otel]`
-//! without `[plugins.unified]` refuses to build (the same dependency `pricing` has on `usage`),
-//! and the composer orders `unified` before `otel`. `serve` names nothing about OTEL; this is one
-//! more middleware in the composed post-effect chain. Presence-enabled by `[plugins.otel]`.
+//! **auto-enables `[plugins.unified]`** (declared plugin dependency → `registry.resolve_active`),
+//! and the capability edge orders `unified` before `otel`. `serve` names nothing about OTEL; this
+//! is one more middleware in the composed post-effect chain. Presence-enabled by `[plugins.otel]`.
 
 use std::sync::Arc;
 
@@ -55,7 +55,8 @@ impl Middleware for OtelMiddleware {
         Stage::RESPONSE_STREAM // post-effect: runs after `unified` published the canonical state
     }
     fn requires(&self) -> Vec<Capability> {
-        // Ordered after `unified` AND refuse-to-build if `unified` isn't configured.
+        // Orders this after `unified` (which provides it). `unified` is auto-enabled by `otel`'s
+        // declared dependency, so the capability is always present — this is purely for ordering.
         vec![Capability::UNIFIED_CALL_READY]
     }
     fn surface(&self) -> Surface {
