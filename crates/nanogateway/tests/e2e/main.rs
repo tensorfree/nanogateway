@@ -21,5 +21,6 @@ mod regions;
 mod request_size_and_timeouts;
 mod routes;
 mod routing;
+mod routing_three_cloud_fallback;
 mod sdk_matrix;
 mod upstream_errors;

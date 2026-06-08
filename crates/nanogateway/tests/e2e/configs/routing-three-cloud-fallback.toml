@@ -1,0 +1,51 @@
+# R1 — OpenAI → Azure OpenAI → Bedrock-OpenAI fallback chain (#292).
+#
+# A single `[routing]` entry that tries three OpenAI-Chat-Completions-wire
+# clouds in order, advancing to the next only when the current one fails.
+# This is the "real-failure mode" config: the hostnames and credentials
+# point at live clouds, so pointing a real OpenAI client at the
+# `openai_three_cloud_fallback` model exercises genuine failover (kill the
+# primary's network / revoke its key and the request lands on the next leg).
+# The synthetic-injected-failure coverage lives in the Rust e2e
+# (`tests/e2e/routing_three_cloud_fallback.rs`), which drives the same chain
+# shape against local mock upstreams.
+#
+# All three legs must speak the same wire format: a routing entry's `Request`
+# leaves must resolve to a single `special_route` kind (cross-schema
+# translation isn't wired up yet), so every leg here is
+# `openai_v1_chat_completions`. Bedrock's OpenAI-compatible Chat Completions
+# surface (`/openai/v1/chat/completions` on `bedrock-runtime`, authenticated
+# with a Bedrock API key) is what lets the Bedrock leg join the chain.
+
+# `openai` (api.openai.com, bearer `OPENAI_API_KEY`,
+# `openai_v1_chat_completions` at `/v1/chat/completions`) comes from the
+# builtin defaults — no override needed for the primary leg.
+
+[providers.azure]
+# Replace with your Foundry resource hostname.
+hostname = "your-resource.services.ai.azure.com"
+credentials = [{ type = "header", source = "env::AZURE_AI_FOUNDRY_API_KEY", header = "api-key" }]
+special_routes = [
+    { type = "openai_v1_chat_completions", route = "/openai/v1/chat/completions" },
+]
+
+[providers.bedrock_openai]
+# Bedrock's OpenAI-compatible surface lives on the regional bedrock-runtime
+# host. OpenAI gpt-oss models launched in us-west-2; pin the region in the
+# hostname rather than via SigV4 region capture so the OpenAI wire route
+# needs no per-request region extraction.
+hostname = "bedrock-runtime.us-west-2.amazonaws.com"
+credentials = [{ type = "bearer", source = "env::AWS_BEARER_TOKEN_BEDROCK" }]
+special_routes = [
+    { type = "openai_v1_chat_completions", route = "/openai/v1/chat/completions" },
+]
+
+[routing.openai_three_cloud_fallback]
+strategy = { type = "fallback", targets = [
+    { type = "request", provider = "openai",
+      special_route = "openai_v1_chat_completions", model = "gpt-4o-mini" },
+    { type = "request", provider = "azure",
+      special_route = "openai_v1_chat_completions", model = "gpt-4o-mini" },
+    { type = "request", provider = "bedrock_openai",
+      special_route = "openai_v1_chat_completions", model = "openai.gpt-oss-20b-1:0" },
+] }
