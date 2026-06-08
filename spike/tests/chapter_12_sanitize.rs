@@ -6,8 +6,12 @@
 //! cut is a deterministic PII redactor (emails → `[REDACTED_EMAIL]`); an LLM sanitizer would later
 //! run as a managed dispatch through the gateway.
 //!
-//! Two invariants: the CLIENT gets the redacted answer, and the RAW upstream answer is preserved
-//! for post-effect — so usage/cost attribute the provider's real bytes, never the redacted ones.
+//! THREE views of one answer (R2): the CLIENT gets the fully-transformed answer (every transformer,
+//! e.g. translate then redact); the post-effect plane observes the SAFE view — only the redacting,
+//! format-PRESERVING transformers folded over the raw provider bytes, so PII never reaches
+//! usage/otel/audit while the provider wire-format stays parseable; and the untouched RAW is used
+//! only when nothing transformed. (Redaction reaches export even when a format-changing transform is
+//! also in the chain — see `redaction_survives_a_format_changing_transform_in_the_same_chain`.)
 
 use spike::scenarios::{execute, Drive, Upstream};
 
@@ -107,6 +111,42 @@ expect:
       redactions: 1
 "#;
     execute(Drive::InProcess, Upstream::Mock, config, scenario).await;
+}
+
+/// **Redaction survives a format-CHANGING transform in the same chain (R2 — the safe view).**
+/// `translate` (format-changing: post-effect must keep the provider format for the usage/unified
+/// parsers) AND `sanitize` (redacting: format-preserving) both run. The CLIENT gets the answer
+/// translated to OpenAI shape AND with the email redacted. Critically, the post-effect plane now
+/// observes the SAFE view (sanitize folded over the raw provider answer) — not the raw bytes it used
+/// to fall back to whenever a format-changing transform was present, which leaked PII to
+/// usage/otel/audit. Here the client assertion guards the delivered view through the three-view path.
+#[tokio::test]
+async fn redaction_survives_a_format_changing_transform_in_the_same_chain() {
+    let config = r#"
+[providers.anthropic]
+
+[plugins.translate]
+
+[[plugins.translate.rules]]
+provider = "anthropic"
+inbound  = "openai-chat-completions"
+
+[plugins.sanitize]
+"#;
+    let scenario = r#"
+request:
+  method: POST
+  path: /v1/proxy/anthropic/v1/messages
+  body: '{"model":"claude-opus-4-8","messages":[{"role":"user","content":"who is alice?"}]}'
+upstream:
+  status: 200
+  body: '{"role":"assistant","content":[{"type":"text","text":"Alice is at alice@example.com"}],"usage":{"input_tokens":5,"output_tokens":6}}'
+expect:
+  forward: { host: api.anthropic.com, path: /v1/messages }
+  body: '[REDACTED_EMAIL]'   # client got the answer translated to OpenAI shape AND redacted
+"#;
+    execute(Drive::InProcess, Upstream::Mock, config, scenario).await;
+    execute(Drive::OverHttp, Upstream::Mock, config, scenario).await;
 }
 
 /// **A clean answer passes through, recording zero redactions.** No PII → the body is delivered

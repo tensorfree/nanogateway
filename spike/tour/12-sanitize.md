@@ -41,28 +41,36 @@ not silently absent (`a_clean_answer_passes_through_with_zero_redactions`).
 
 Each is a real test in [`tests/chapter_12_sanitize.rs`](../tests/chapter_12_sanitize.rs).
 
-> **⭐ Feature — redact the answer, keep billing honest.** The client sees the redacted bytes; usage
-> and cost attribute the **provider's real bytes**. Redaction never skews spend.
+> **⭐ Feature — redact the answer, and redaction reaches export too.** The client sees the redacted
+> bytes; the post-effect plane (usage / cost / otel / audit) sees the **SAFE view** — redacted, but in
+> the provider's wire-format so the parsers still work. PII never reaches export, even when a
+> format-changing transform (translate) is in the same chain.
 
-### The concept: transform vs observe (and the raw/delivered split)
+### The concept: transform vs observe (the three views)
 
 ```mermaid
 flowchart LR
   ans["upstream answer<br/>(contains alice@example.com)"] --> tee{{tee}}
-  tee -- "delivered copy" --> tr["sanitize: ResponseTransformer<br/>redact → [REDACTED_EMAIL]"]
-  tr --> cli["client gets redacted bytes"]
-  tee -- "RAW copy" --> post["post-effect: usage / cost / recorder<br/>see the REAL bytes"]
+  tee -- "DELIVERED: every transform" --> tr["translate → sanitize redact"]
+  tr --> cli["client gets translated + redacted bytes"]
+  tee -- "SAFE: only redacting transforms<br/>folded over raw (provider format)" --> post["post-effect: usage / cost / otel / audit<br/>see redacted, parseable bytes"]
 ```
 
 A post-effect plugin sees the answer *after* delivery — too late to change it. A **transformer**
-rewrites the bytes the client receives. `serve` buffers the answer, runs the transform, delivers the
-result — and keeps the **raw** answer for post-effect. (The first cut is a deterministic PII redactor,
-a compiled regex; an LLM sanitizer would run later as a *managed sub-call*, like the fan-out judge.)
+rewrites the bytes the client receives. `serve` buffers the answer, runs the transform plane, and
+produces three views (R2): **delivered** (every transform, for the client), **safe** (only the
+*redacting, format-preserving* transforms folded over the raw provider bytes — for post-effect, so PII
+is gone but the format the usage/unified parsers expect is intact), and **raw** (used only when
+nothing transformed). The old design fell back to raw for post-effect whenever a format-changing
+transform was present — leaking PII to export; the safe view closes that. (The first cut is a
+deterministic PII redactor, a compiled regex; an LLM sanitizer would run later as a *managed
+sub-call*, like the fan-out judge.)
 
 ### What you can build right now
 
 ✅ Redact PII from answers before delivery · ✅ a per-call trace (policy + count), assertable generically
-· ✅ raw answer preserved for billing · ✅ opt-in by config (policy knob).
+· ✅ redaction reaches post-effect/export (the safe view), provider format preserved for parsers · ✅
+opt-in by config (policy knob).
 
 ---
 

@@ -1128,20 +1128,30 @@ impl Gateway {
             return Response::unary(StatusCode(502), b"upstream stream error during buffered transform".to_vec());
         }
         let raw = CollectedResponse { status, headers: headers.clone(), chunks };
-        // Run the transform plane: each applicable transformer rewrites the answer in
-        // composition order. They read `ctx` (their own per-call state, e.g. translation's
-        // from/to directive) but never mutate it. Track whether EVERY applied transformer is
-        // content-redacting/format-preserving (`post_effect_sees_delivered`) — if so, the
-        // post-effect plane observes the DELIVERED (e.g. redacted) bytes; if any is format-changing
-        // (translate), it stays on the raw upstream answer the usage/unified parsers can read.
+        // THREE views of one answer (R2), so each consumer gets the right one:
+        //   • DELIVERED — every applicable transformer, in composition order: what the CLIENT gets
+        //     (e.g. translate re-serializes to the client's wire format, then sanitize redacts it).
+        //   • SAFE (post-effect/observability) — only the *redacting, format-PRESERVING* transformers
+        //     (`post_effect_sees_delivered() == true`, e.g. sanitize) folded over RAW. PII is removed
+        //     but the PROVIDER wire-format is kept, so the usage/unified parsers can still read it.
+        //   • RAW — the untouched upstream bytes (only used when no transformer applies).
+        // The SAFE view is the fix for the translate+sanitize leak: the post-effect plane used to
+        // fall back to RAW whenever a format-changing transform was present, so sanitize's redaction
+        // was bypassed and PII reached usage/otel/audit. Now redaction always reaches export.
         let mut delivered = raw.clone();
+        let mut safe = raw.clone();
         let mut traces: Vec<std::sync::Arc<dyn crate::core::runtime::context::ContextValue>> = Vec::new();
         let mut applied_any = false;
-        let mut all_see_delivered = true;
         for t in &transformers {
             if t.applies(&ctx) {
                 applied_any = true;
-                all_see_delivered &= t.post_effect_sees_delivered();
+                // SAFE view: redacting/format-preserving transformers also fold over RAW (provider
+                // format), so the post-effect parsers see redacted-but-parseable bytes.
+                if t.post_effect_sees_delivered() {
+                    let (redacted, _) = t.transform(&ctx, safe).await;
+                    safe = redacted;
+                }
+                // DELIVERED view: the full client-facing chain.
                 let (rewritten, trace) = t.transform(&ctx, delivered).await;
                 delivered = rewritten;
                 if let Some(tr) = trace {
@@ -1157,13 +1167,9 @@ impl Gateway {
                 guard.push(Action::gateway(ActionKind::Context(ContextUpdate::Extension(tr)), "transform"));
             }
         }
-        // Which answer does post-effect observe? The DELIVERED (rewritten) bytes when every applied
-        // transformer is content-redacting/format-preserving (so PII never reaches usage/otel/audit)
-        // — otherwise the RAW upstream answer, so a format-changing transform (translate) doesn't
-        // hand the upstream-format parsers (`usage`/`unified`) bytes they can't read. (Open edge:
-        // translate + sanitize together keep RAW, so PII could still reach export in that rare combo
-        // — the fuller fix is field-level redaction in the export, tracked as a follow-up.)
-        ctx.response = Some(if applied_any && all_see_delivered { delivered.clone() } else { raw });
+        // Post-effect observes the SAFE view (redacted, provider-format) when anything transformed;
+        // the untouched RAW only when nothing applied.
+        ctx.response = Some(if applied_any { safe } else { raw });
         spawn_post_effect(self.composer.clone(), composition, ctx, log, done);
         let CollectedResponse { status, headers, chunks } = delivered;
         Response { status, headers, body: BodyStream::from_chunks(chunks) }
