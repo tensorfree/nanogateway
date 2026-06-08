@@ -54,6 +54,9 @@ impl Middleware for CredentialsMiddleware {
     fn category(&self) -> Category {
         Category::Transform
     }
+    fn droppable(&self) -> bool {
+        false // R7: never refine away credential injection — no call leaves without the gateway's key.
+    }
 
     async fn run(&self, ctx: &ActionContext) -> Result<Vec<Action>> {
         let Some(provider) = ctx.upstream.as_ref().map(|u| u.provider.0.as_str()) else {

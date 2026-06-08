@@ -47,6 +47,9 @@ impl Middleware for AuthorizeMiddleware {
     fn category(&self) -> Category {
         Category::Policy
     }
+    fn droppable(&self) -> bool {
+        false // R7: authorization can NEVER be refined away — no un-authorized call, ever.
+    }
 
     async fn run(&self, ctx: &ActionContext) -> Result<Vec<Action>> {
         // Build the authz target from the call's traffic SHAPE — an MCP tool call (the `mcp`

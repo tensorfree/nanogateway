@@ -135,8 +135,10 @@ pub struct ConfigSnapshot {
 /// config, not plugin code**. After auth resolves the Identity's roles, a rule
 /// whose `when_role` is present drops the named middlewares from this call's
 /// chain. The dropped plugins never learn this happened; the rate-limit plugin
-/// has no idea roles or bypass exist. Drops by explicit middleware NAME (never
-/// a whole stage — bypassing `authorize` by accident is a footgun).
+/// has no idea roles or bypass exist. Drops by explicit middleware NAME, validated
+/// at build (R7): an unknown name is refused (no silent no-op), and a security
+/// keystone (`authorize`/`credentials`, `droppable() == false`) can NEVER be
+/// dropped — the build fails rather than ever produce an un-authorized call.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RefineRule {
     /// The role (on the authorizing Identity) that triggers this rule.

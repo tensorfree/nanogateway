@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 
 use super::context::ActionContext;
 use super::effector::Effector;
@@ -104,6 +104,31 @@ impl Composer {
         // per-MIDDLEWARE, so a plugin can still span both planes (an Action pre-half + an
         // Observability post-half, like the recorder).
         ensure_post_effect_nonblocking(&middlewares, &snapshot.priority)?;
+
+        // R7 — validate operator `[[refine]]` rules at BUILD, so a bad rule fails fast instead of
+        // silently bypassing or no-opping at request time. A `drop` name that matches no middleware
+        // is a typo (it would silently never fire); a name that IS a security keystone
+        // (`droppable() == false`, i.e. authorize/credentials) is REFUSED outright — authorization
+        // and credential injection are structurally un-refinable (the F24 contract).
+        {
+            let by_name: HashMap<&str, bool> =
+                middlewares.iter().map(|mw| (mw.name(), mw.droppable())).collect();
+            for rule in snapshot.refine.iter() {
+                for name in &rule.drop {
+                    match by_name.get(name.as_str()) {
+                        None => bail!(
+                            "[[refine]] (when_role = {:?}) drops unknown middleware '{}' — no such plugin in the chain (typo?)",
+                            rule.when_role, name.as_str()
+                        ),
+                        Some(false) => bail!(
+                            "[[refine]] (when_role = {:?}) cannot drop security-critical middleware '{}' — authorization/credentials are never refinable",
+                            rule.when_role, name.as_str()
+                        ),
+                        Some(true) => {}
+                    }
+                }
+            }
+        }
 
         // Each Middleware's effective priority: its declared Stage priority,
         // unless config overrides it by name (`priority = { "rate-limit" = 450 }`).
@@ -223,8 +248,11 @@ impl Composer {
                 .iter()
                 .filter(|mw| {
                     // Drop if a config rule drops it (operator policy) OR its own
-                    // intrinsic per-call predicate excludes it (plugin's choice).
-                    let keep = !dropped_by_config.contains(mw.name()) && mw.applies_to_call(ctx);
+                    // intrinsic per-call predicate excludes it (plugin's choice). A
+                    // non-`droppable()` keystone (authorize/credentials) is NEVER removed by a
+                    // config rule even if named — defense in depth behind the build-time refusal (R7).
+                    let config_drop = dropped_by_config.contains(mw.name()) && mw.droppable();
+                    let keep = !config_drop && mw.applies_to_call(ctx);
                     changed |= !keep;
                     keep
                 })

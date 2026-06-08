@@ -114,6 +114,16 @@ pub trait Middleware: Send + Sync {
         true
     }
 
+    /// May an operator `[[refine]]` rule DROP this Middleware from a call's chain (R7)? Default
+    /// `true` (rate-limit, budget, guard, … are all legitimately bypassable for an on-call role).
+    /// Security keystones override to `false`: `authorize` and `credentials` are **structurally
+    /// un-droppable** — a refine rule that names one is refused, so a config typo or hostile rule
+    /// can never produce an unauthenticated or un-credentialed call. (Admission isn't a Middleware,
+    /// so it's already out of refine's reach.)
+    fn droppable(&self) -> bool {
+        true
+    }
+
     /// Per-**route** applicability, evaluated at **build time** (gateway start /
     /// hot-reload) when the per-route composition is assembled. Returning `false`
     /// keeps this Middleware out of that route's composition entirely.
