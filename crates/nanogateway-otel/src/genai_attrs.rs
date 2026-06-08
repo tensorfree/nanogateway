@@ -241,43 +241,43 @@ mod tests {
                 name: None,
                 route: route("/v1/chat/completions"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             },
             SpecialRoute::OpenaiV1Responses {
                 name: None,
                 route: route("/v1/responses"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             },
             SpecialRoute::AnthropicV1Messages {
                 name: None,
                 route: route("/v1/messages"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             },
             SpecialRoute::AwsBedrockConverse {
                 name: None,
                 route: route("/converse"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             },
             SpecialRoute::AwsBedrockConverseStream {
                 name: None,
                 route: route("/converse-stream"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             },
             SpecialRoute::AwsBedrockInvokeModel {
                 name: None,
                 route: route("/invoke"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             },
             SpecialRoute::AwsBedrockInvokeModelWithResponseStream {
                 name: None,
                 route: route("/invoke-with-response-stream"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             },
         ] {
             assert_eq!(operation_name_for(&sr), "chat", "wrong op for {sr:?}");
@@ -291,25 +291,25 @@ mod tests {
                 name: None,
                 route: route("/x"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             },
             SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
                 name: None,
                 route: route("/x"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             },
             SpecialRoute::GcpVertexV1ModelsGenerateContent {
                 name: None,
                 route: route("/x"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             },
             SpecialRoute::GcpVertexV1ModelsStreamGenerateContent {
                 name: None,
                 route: route("/x"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             },
         ] {
             assert_eq!(
@@ -326,7 +326,7 @@ mod tests {
             name: None,
             route: route("/v1/embeddings"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         assert_eq!(operation_name_for(&sr), "embeddings");
     }

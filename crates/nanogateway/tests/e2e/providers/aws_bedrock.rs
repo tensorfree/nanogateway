@@ -463,10 +463,10 @@ async fn test_aws_bedrock_rejects_non_sigv4_authorization() {
     );
 }
 
-// --- region_capture_group: URL region reconciled against SigV4 header ---
+// --- capture_region: URL region reconciled against SigV4 header ---
 
 #[tokio::test]
-async fn test_aws_bedrock_region_capture_group_mismatch_returns_400() {
+async fn test_aws_bedrock_capture_region_mismatch_returns_400() {
     // Add an aws_bedrock special route whose regex declares a named
     // `region` capture group, and mark that group as the region source.
     // Special_routes arrays replace the defaults wholesale, so we restate
@@ -476,7 +476,7 @@ async fn test_aws_bedrock_region_capture_group_mismatch_returns_400() {
         special_routes = [
             { type = "aws_bedrock_converse", name = "in_region_converse",
               route = "regex::/in-region/(?<region>[^/]+)/model/(?<model>[^/]+)/converse$",
-              region_capture_group = "region" },
+              capture_region = true },
             { type = "aws_bedrock_converse", route = "regex::/model/(?<model>[^/]+)/converse$" },
             { type = "aws_bedrock_converse_stream",
               route = "regex::/model/(?<model>[^/]+)/converse-stream$" },
@@ -551,7 +551,7 @@ async fn test_aws_bedrock_rejects_missing_authorization() {
 #[tokio::test]
 async fn test_aws_bedrock_default_region_used_without_sigv4() {
     // Configure the provider with a `default_region` and no
-    // `region_capture_group` on its routes. With no inbound SigV4
+    // `capture_region` on its routes. With no inbound SigV4
     // Authorization header, the gateway must resolve the region from the
     // provider default, re-sign upstream with its real creds, and return
     // AWS Bedrock's successful Converse response.

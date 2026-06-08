@@ -361,7 +361,7 @@ async fn dispatch_resolved_inner(
     };
 
     // Credential resolution. AWS regions and hostnames depend on the
-    // upstream path (for `region_capture_group` extraction on Vertex),
+    // upstream path (for `region` capture group extraction on Vertex),
     // so we resolve the credential first but defer the hostname/region
     // construction until after `upstream_path` is computed below.
     let credentials = state
@@ -427,7 +427,7 @@ async fn dispatch_resolved_inner(
     //   - AWS Bedrock → `{service_subdomain}.{region}.{base}` (with SigV4
     //     header reconciliation against `provider.default_region`)
     //   - GCP Vertex → `{region}-{base}` (region pulled from the matched
-    //     route's `region_capture_group`, with `locations/global` keeping
+    //     route's `region` capture group, with `locations/global` keeping
     //     the bare host)
     //   - everything else → unchanged base hostname
     //
@@ -543,7 +543,7 @@ fn rewrite_body_model(
 ///   2. The provider's configured `default_region` (fallback).
 ///
 /// Gateway URLs don't carry region — proxy paths can match a
-/// `region_capture_group` regex but gateway schemas are URL-shape-stable —
+/// `region` capture group but gateway schemas are URL-shape-stable —
 /// so unlike `proxy_handler` there's no third (URL-capture) source. Returns
 /// 400 if neither source yields a region.
 fn resolve_gateway_aws_region(

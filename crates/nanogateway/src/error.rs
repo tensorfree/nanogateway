@@ -73,7 +73,7 @@ pub enum NanogatewayError {
     AwsRegionMismatch { url: String, header: String },
     #[error(
         "AWS providers require a SigV4 `Authorization: AWS4-HMAC-SHA256 ...` header on the inbound \
-         request, a `region_capture_group` URL match, or a `default_region` on the provider"
+         request, a `capture_region` URL match, or a `default_region` on the provider"
     )]
     AwsRegionMissing,
 

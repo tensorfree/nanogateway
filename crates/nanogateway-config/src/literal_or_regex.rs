@@ -83,7 +83,8 @@ impl LiteralOrRegex {
 
     /// Returns `true` if this is a regex that declares a capture group with the
     /// given `name`. Used at config-load time to validate references to named
-    /// capture groups (e.g. `region_capture_group`). Literals never declare
+    /// capture groups (e.g. the `region` group used by `capture_region`).
+    /// Literals never declare
     /// named groups.
     pub fn has_capture_name(&self, name: &str) -> bool {
         match self {

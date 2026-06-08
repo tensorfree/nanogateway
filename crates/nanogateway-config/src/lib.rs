@@ -141,7 +141,7 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub region_denylist: Option<Vec<LiteralOrRegex>>,
     /// Optional default region for this provider. Used only as a fallback
-    /// when neither the URL `region_capture_group` nor the inbound SigV4
+    /// when neither the URL `region` capture group nor the inbound SigV4
     /// `Authorization` header yields a region. Only valid on providers whose
     /// special routes are all region-compatible (AWS Bedrock and GCP Vertex
     /// variants) — validated at startup. Must also satisfy `region_allowlist`/
@@ -394,16 +394,17 @@ pub enum SpecialRoute {
         route: Route,
         #[serde(default)]
         credentials: Option<Credentials>,
-        /// Optional name of a regex capture group in `route` whose value is the
-        /// region for the request. For AWS Bedrock routes it is reconciled
-        /// with the inbound SigV4 `Authorization` header region at request
-        /// time; for GCP Vertex routes it is used to pick the regional
-        /// hostname (`{region}-aiplatform.googleapis.com`, with `global`
-        /// keeping the bare hostname). Only valid on region-compatible route
-        /// variants (AWS Bedrock and GCP Vertex) — validated at startup
-        /// against the route type, not the parent provider's credential.
+        /// When `true`, the region for the request is extracted from the
+        /// `route` regex's named `region` capture group. For AWS Bedrock
+        /// routes it is reconciled with the inbound SigV4 `Authorization`
+        /// header region at request time; for GCP Vertex routes it is used to
+        /// pick the regional hostname (`{region}-aiplatform.googleapis.com`,
+        /// with `global` keeping the bare hostname). Only valid on
+        /// region-compatible route variants (AWS Bedrock and GCP Vertex) —
+        /// validated at startup against the route type, not the parent
+        /// provider's credential.
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     AwsBedrockInvokeModel {
         #[serde(default)]
@@ -412,7 +413,7 @@ pub enum SpecialRoute {
         #[serde(default)]
         credentials: Option<Credentials>,
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     AwsBedrockConverse {
         #[serde(default)]
@@ -421,7 +422,7 @@ pub enum SpecialRoute {
         #[serde(default)]
         credentials: Option<Credentials>,
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     AwsBedrockConverseStream {
         #[serde(default)]
@@ -430,7 +431,7 @@ pub enum SpecialRoute {
         #[serde(default)]
         credentials: Option<Credentials>,
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     AwsBedrockInvokeModelWithResponseStream {
         #[serde(default)]
@@ -439,7 +440,7 @@ pub enum SpecialRoute {
         #[serde(default)]
         credentials: Option<Credentials>,
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     GcpVertexV1ModelsGenerateContent {
         #[serde(default)]
@@ -448,7 +449,7 @@ pub enum SpecialRoute {
         #[serde(default)]
         credentials: Option<Credentials>,
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     GcpVertexV1ModelsStreamGenerateContent {
         #[serde(default)]
@@ -457,7 +458,7 @@ pub enum SpecialRoute {
         #[serde(default)]
         credentials: Option<Credentials>,
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     GoogleV1betaModelsGenerateContent {
         #[serde(default)]
@@ -466,7 +467,7 @@ pub enum SpecialRoute {
         #[serde(default)]
         credentials: Option<Credentials>,
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     GoogleV1betaModelsStreamGenerateContent {
         #[serde(default)]
@@ -475,7 +476,7 @@ pub enum SpecialRoute {
         #[serde(default)]
         credentials: Option<Credentials>,
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     OpenaiV1ChatCompletions {
         #[serde(default)]
@@ -484,7 +485,7 @@ pub enum SpecialRoute {
         #[serde(default)]
         credentials: Option<Credentials>,
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     OpenaiV1Embeddings {
         #[serde(default)]
@@ -493,7 +494,7 @@ pub enum SpecialRoute {
         #[serde(default)]
         credentials: Option<Credentials>,
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
     OpenaiV1Responses {
         #[serde(default)]
@@ -502,7 +503,7 @@ pub enum SpecialRoute {
         #[serde(default)]
         credentials: Option<Credentials>,
         #[serde(default)]
-        region_capture_group: Option<String>,
+        capture_region: bool,
     },
 }
 
@@ -578,59 +579,34 @@ impl SpecialRoute {
         }
     }
 
-    /// Returns the name of the regex capture group used to extract the region
-    /// from the request path, if configured. Only meaningful on routes whose
-    /// parent provider uses an AWS credential.
-    pub fn region_capture_group(&self) -> Option<&str> {
+    /// Returns `true` if the region for the request should be extracted from
+    /// the route regex's named `region` capture group. Only meaningful on
+    /// region-compatible routes (AWS Bedrock and GCP Vertex).
+    pub fn capture_region(&self) -> bool {
         match self {
-            SpecialRoute::AnthropicV1Messages {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::AwsBedrockConverse {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::AwsBedrockConverseStream {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::AwsBedrockInvokeModel {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::AwsBedrockInvokeModelWithResponseStream {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::GcpVertexV1ModelsGenerateContent {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::GoogleV1betaModelsGenerateContent {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::OpenaiV1ChatCompletions {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::OpenaiV1Embeddings {
-                region_capture_group,
-                ..
-            }
-            | SpecialRoute::OpenaiV1Responses {
-                region_capture_group,
-                ..
-            } => region_capture_group.as_deref(),
+            SpecialRoute::AnthropicV1Messages { capture_region, .. }
+            | SpecialRoute::AwsBedrockConverse { capture_region, .. }
+            | SpecialRoute::AwsBedrockConverseStream { capture_region, .. }
+            | SpecialRoute::AwsBedrockInvokeModel { capture_region, .. }
+            | SpecialRoute::AwsBedrockInvokeModelWithResponseStream { capture_region, .. }
+            | SpecialRoute::GcpVertexV1ModelsGenerateContent { capture_region, .. }
+            | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { capture_region, .. }
+            | SpecialRoute::GoogleV1betaModelsGenerateContent { capture_region, .. }
+            | SpecialRoute::GoogleV1betaModelsStreamGenerateContent { capture_region, .. }
+            | SpecialRoute::OpenaiV1ChatCompletions { capture_region, .. }
+            | SpecialRoute::OpenaiV1Embeddings { capture_region, .. }
+            | SpecialRoute::OpenaiV1Responses { capture_region, .. } => *capture_region,
+        }
+    }
+
+    /// Extracts the region from the request `path` via the route regex's named
+    /// `region` capture group, when `capture_region` is enabled. Returns
+    /// `None` when region capture is disabled or the group doesn't match.
+    pub fn capture_region_from_url<'a>(&self, path: &'a str) -> Option<&'a str> {
+        if self.capture_region() {
+            self.route().capture_named(path, "region")
+        } else {
+            None
         }
     }
 
@@ -717,7 +693,8 @@ impl SpecialRoute {
     /// - `base_hostname`: the provider's base hostname (e.g. `amazonaws.com`,
     ///   `aiplatform.googleapis.com`).
     /// - `path`: the request path with the `/v1/proxy/{provider}` prefix
-    ///   stripped — used to extract a route's `region_capture_group` match.
+    ///   stripped — used to extract a route's `region` capture group match
+    ///   when `capture_region` is enabled.
     /// - `default_region`: the provider's configured fallback region.
     /// - `aws_region`: the AWS region already reconciled with the inbound
     ///   SigV4 `Authorization` header by the caller (that step lives in the
@@ -733,7 +710,7 @@ impl SpecialRoute {
     /// `aws_region` and `aws_service_subdomain` must be `Some`, otherwise
     /// the bare base hostname is returned. GCP Vertex variants prefix with
     /// `{region}-` (e.g. `us-central1-aiplatform.googleapis.com`) using a
-    /// region extracted from `path` via this route's `region_capture_group`,
+    /// region extracted from `path` via this route's `region` capture group,
     /// falling back to `default_region`; the `global` location is a special
     /// case that Vertex serves from the unprefixed hostname. All other
     /// route variants return the base hostname unchanged.
@@ -761,10 +738,7 @@ impl SpecialRoute {
             }
             SpecialRoute::GcpVertexV1ModelsGenerateContent { .. }
             | SpecialRoute::GcpVertexV1ModelsStreamGenerateContent { .. } => {
-                let region = self
-                    .region_capture_group()
-                    .and_then(|name| self.route().capture_named(path, name))
-                    .or(default_region);
+                let region = self.capture_region_from_url(path).or(default_region);
                 let hostname = match region {
                     Some(r) if r != "global" => format!("{r}-{base_hostname}"),
                     _ => base_hostname.to_owned(),
@@ -945,13 +919,13 @@ impl Config {
 ///   within a provider. Equivalently, at most one unnamed route per
 ///   `(provider, type)`; any siblings of the same `type` must carry explicit
 ///   names that don't collide.
-/// - `region_capture_group`:
+/// - `capture_region`:
 ///   - The route must be region-compatible (AWS Bedrock or GCP Vertex —
 ///     the only variants that translate a per-request region into upstream
 ///     URL/signing behavior). Checked on the route type rather than the
 ///     parent provider's credential so a non-regional fallback route on an
 ///     AWS/GCP-credentialed provider is still rejected.
-///   - The named capture group must exist in the route's regex.
+///   - A `region` capture group must exist in the route's regex.
 fn validate_special_routes(config: &Config) -> Result<(), String> {
     for (provider_name, provider) in &config.providers {
         let mut seen_names: HashMap<&str, SpecialRouteKind> = HashMap::new();
@@ -986,20 +960,20 @@ fn validate_special_routes(config: &Config) -> Result<(), String> {
                 ));
             }
 
-            if let Some(name) = special_route.region_capture_group() {
+            if special_route.capture_region() {
                 if !special_route.is_region_compatible() {
                     let kind = special_route.kind().as_str();
                     return Err(format!(
                         "special_route of type `{kind}` in provider '{provider_name}' is not \
                          region-capable (only AWS Bedrock and GCP Vertex routes support \
-                         `region_capture_group`), but it declares `region_capture_group = \"{name}\"`"
+                         `capture_region`), but it declares `capture_region = true`"
                     ));
                 }
-                if !special_route.route().has_capture_name(name) {
+                if !special_route.route().has_capture_name("region") {
                     return Err(format!(
                         "special_route in provider '{provider_name}' declares \
-                         `region_capture_group = \"{name}\"` but the route regex `{route}` \
-                         does not define a capture group with that name",
+                         `capture_region = true` but the route regex `{route}` \
+                         does not define a `region` capture group",
                         route = special_route.route(),
                     ));
                 }
@@ -1762,25 +1736,25 @@ mod tests {
             name: None,
             route: route.clone(),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let google_stream = SpecialRoute::GoogleV1betaModelsStreamGenerateContent {
             name: None,
             route,
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let openai = SpecialRoute::OpenaiV1ChatCompletions {
             name: None,
             route: Route::path_only(LiteralOrRegex::Literal("/v1/chat/completions".into())),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let anthropic = SpecialRoute::AnthropicV1Messages {
             name: None,
             route: Route::path_only(LiteralOrRegex::Literal("/v1/messages".into())),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
 
         assert!(google.must_check_model_in_url());
@@ -1799,7 +1773,7 @@ mod tests {
             name: None,
             route,
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
 
         let path = "/v1beta/models/gemini-2.0-flash:generateContent";
@@ -1819,7 +1793,7 @@ mod tests {
             name: None,
             route,
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
 
         let path = "/v1beta/models/gemini-2.0-flash:generateContent";
@@ -1839,7 +1813,7 @@ mod tests {
             name: None,
             route,
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
 
         // Google publisher (Gemini)
@@ -1872,7 +1846,7 @@ mod tests {
             name: None,
             route,
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let non_stream = "/v1/projects/p/locations/global/publishers/google/models/gemini-3-flash-preview:generateContent";
         assert!(
@@ -1904,14 +1878,14 @@ mod tests {
     }
 
     #[test]
-    fn test_region_capture_group_accepted_on_aws_provider() {
+    fn test_capture_region_accepted_on_aws_provider() {
         let tmp = write_temp_config(
             r#"
             [providers.aws_bedrock]
             special_routes = [
                 { type = "aws_bedrock_converse",
                   route = "regex::/regions/(?<region>[^/]+)/model/(?<model>[^/]+)/converse$",
-                  region_capture_group = "region" },
+                  capture_region = true },
             ]
             "#,
         );
@@ -1922,13 +1896,13 @@ mod tests {
             .iter()
             .find(|sr| matches!(sr, SpecialRoute::AwsBedrockConverse { .. }))
             .expect("aws_bedrock_converse route present");
-        assert_eq!(sr.region_capture_group(), Some("region"));
+        assert!(sr.capture_region());
     }
 
     #[test]
-    fn test_region_capture_group_rejected_on_non_region_compatible_route() {
+    fn test_capture_region_rejected_on_non_region_compatible_route() {
         // `openai_v1_chat_completions` is not in the AWS-Bedrock / GCP-Vertex
-        // set, so it can't carry `region_capture_group` — regardless of
+        // set, so it can't carry `capture_region` — regardless of
         // whether the parent provider's credential happens to be AWS or
         // GCP. The error message names the route type so operators can
         // grep for it.
@@ -1938,7 +1912,7 @@ mod tests {
             special_routes = [
                 { type = "openai_v1_chat_completions",
                   route = "regex::/regions/(?<region>[^/]+)/v1/chat/completions$",
-                  region_capture_group = "region" },
+                  capture_region = true },
             ]
             "#,
         );
@@ -1954,7 +1928,7 @@ mod tests {
     }
 
     #[test]
-    fn test_region_capture_group_rejected_on_non_region_compatible_route_under_aws_credential() {
+    fn test_capture_region_rejected_on_non_region_compatible_route_under_aws_credential() {
         // Behavior shift from the prior credential-keyed check: an
         // AWS-credentialed provider with a non-region-compatible route
         // (e.g. an OpenAI-compat fallback route) used to pass the check
@@ -1969,7 +1943,7 @@ mod tests {
             special_routes = [
                 { type = "openai_v1_chat_completions",
                   route = "regex::/regions/(?<region>[^/]+)/v1/chat/completions$",
-                  region_capture_group = "region" },
+                  capture_region = true },
             ]
             "#,
         );
@@ -1983,17 +1957,17 @@ mod tests {
     }
 
     #[test]
-    fn test_region_capture_group_accepted_on_gcp_vertex_provider() {
-        // The builtin gcp_vertex provider declares `region_capture_group` on
+    fn test_capture_region_accepted_on_gcp_vertex_provider() {
+        // The builtin gcp_vertex provider enables `capture_region` on
         // both routes; loading defaults alone must succeed and expose the
-        // capture name through the public accessor.
+        // flag through the public accessor.
         let cfg = default_config();
         let provider = cfg
             .providers
             .get("gcp_vertex")
             .expect("gcp_vertex provider missing from defaults");
         for sr in &provider.special_routes {
-            assert_eq!(sr.region_capture_group(), Some("region"));
+            assert!(sr.capture_region());
         }
     }
 
@@ -2260,7 +2234,7 @@ mod tests {
     }
 
     #[test]
-    fn test_region_capture_group_validates_named_group_exists() {
+    fn test_capture_region_validates_named_group_exists() {
         // Regex has a named group called `service` but the config references `region`.
         let tmp = write_temp_config(
             r#"
@@ -2268,7 +2242,7 @@ mod tests {
             special_routes = [
                 { type = "aws_bedrock_converse",
                   route = "regex::/(?<service>[^/]+)/model/(?<model>[^/]+)/converse$",
-                  region_capture_group = "region" },
+                  capture_region = true },
             ]
             "#,
         );
@@ -2276,13 +2250,13 @@ mod tests {
         assert!(matches!(err, ConfigError::SpecialRoutes(..)));
         let msg = err.to_string();
         assert!(
-            msg.contains("does not define a capture group") && msg.contains("region"),
+            msg.contains("does not define a `region` capture group"),
             "unexpected error: {msg}"
         );
     }
 
     #[test]
-    fn test_region_capture_group_rejected_on_literal_route() {
+    fn test_capture_region_rejected_on_literal_route() {
         // A literal route cannot contain a named capture group.
         let tmp = write_temp_config(
             r#"
@@ -2290,7 +2264,7 @@ mod tests {
             special_routes = [
                 { type = "aws_bedrock_converse",
                   route = "/model/foo/converse",
-                  region_capture_group = "region" },
+                  capture_region = true },
             ]
             "#,
         );

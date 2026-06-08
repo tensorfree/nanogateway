@@ -62,6 +62,6 @@ credentials = [{ type = "header", source = "dynamic::anthropic_api_key", header 
 # `nanogateway-dynamic-vertex_bearer`. The gateway proxies the bearer to
 # upstream via `Authorization: Bearer <token>`. Regional hostname
 # rewriting still works because it's driven by the SpecialRoute's
-# `region_capture_group`, independent of the credential kind.
+# `capture_region`, independent of the credential kind.
 [providers.gcp_vertex]
 credentials = [{ type = "bearer", source = "dynamic::vertex_bearer" }]

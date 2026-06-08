@@ -433,7 +433,7 @@ pub async fn proxy_handler(
     // For AWS credentials, derive the upstream region from up to three
     // sources, in precedence order:
     //   1. A named regex capture group in the matched `special_route`'s URL
-    //      pattern (`region_capture_group`).
+    //      pattern (`capture_region`).
     //   2. The inbound SigV4 `Authorization` header's credential scope.
     //   3. The provider's configured `default_region` (fallback).
     //
@@ -444,8 +444,7 @@ pub async fn proxy_handler(
         Some(_) => {
             let route_region: Option<&str> = matched_special_route_index.and_then(|idx| {
                 let sr = &provider.special_routes[idx];
-                sr.region_capture_group()
-                    .and_then(|name| sr.route().capture_named(path_without_provider, name))
+                sr.capture_region_from_url(path_without_provider)
             });
             let header_region: Option<String> = headers
                 .get("authorization")

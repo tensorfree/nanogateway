@@ -2732,7 +2732,7 @@ async fn test_otel_exact_match_gcp_vertex_regional() {
     // (`us-central1`, not `global`) is the load-bearing case for the
     // route-driven hostname construction: the gateway rewrites the
     // upstream hostname to `us-central1-aiplatform.googleapis.com` based
-    // on the `region_capture_group` in the matched `gcp_vertex_v1_models_
+    // on the `region` capture group in the matched `gcp_vertex_v1_models_
     // generate_content` route, not on the GCP credential type.
     //
     // `gemini-2.5-flash` is broadly available on regional endpoints; the

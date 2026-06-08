@@ -83,7 +83,7 @@ async fn test_gcp_vertex_gateway_regional_endpoint_returns_tokyo() {
     // GCP Vertex `:generateContent` route is URL-based (matched against
     // `SpecialRouteKind::GcpVertexV1ModelsGenerateContent`). The gateway
     // rewrites the URL slice to the resolved model before forwarding.
-    // The matched route's `region_capture_group` extracts `us-central1`
+    // The matched route's `region` capture group extracts `us-central1`
     // from the path so the hostname rewrite kicks in.
     let path = format!(
         "/v1/gateway/gcp_vertex/v1/projects/{project}/locations/us-central1/publishers/google/models/gcp_vertex::gemini-2.5-flash:generateContent"
@@ -114,7 +114,7 @@ async fn test_gcp_vertex_gateway_regional_endpoint_returns_tokyo() {
 
 /// Issues a Vertex request against a real regional location to verify the
 /// gateway rewrites the upstream hostname to `{region}-aiplatform.googleapis.com`
-/// based on the `region_capture_group` extracted from the URL.
+/// based on the `region` capture group extracted from the URL.
 #[tokio::test]
 async fn test_gcp_vertex_regional_endpoint_returns_tokyo() {
     let gw = start_vertex_gateway();
@@ -185,7 +185,7 @@ async fn test_gcp_vertex_stream_generate_content_returns_tokyo() {
 /// F1 SDK matrix cell for `gcp_vertex` (#272). Targets `us-central1` +
 /// `gemini-2.5-flash` so the matched
 /// `gcp_vertex_v1_models_generate_content` route exercises the
-/// `region_capture_group` hostname rewrite rather than the `global`
+/// `capture_region` hostname rewrite rather than the `global`
 /// shortcut. All four cells are wired (`builtin`, `builtin+stream`,
 /// `dynamic`, `gateway-auth`). The `gateway-auth` cell works around the
 /// Vertex SDK's request-time `Authorization` rewrite by handing the

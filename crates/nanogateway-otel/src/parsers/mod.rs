@@ -196,20 +196,20 @@ mod tests {
             name: None,
             route: lit("/v1/chat/completions"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         }));
         assert!(has_request_parser(&SpecialRoute::AnthropicV1Messages {
             name: None,
             route: lit("/v1/messages"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         }));
         assert!(has_request_parser(
             &SpecialRoute::GoogleV1betaModelsGenerateContent {
                 name: None,
                 route: lit("/v1beta/models/gemini-2.5-flash:generateContent"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             }
         ));
         assert!(has_request_parser(
@@ -217,7 +217,7 @@ mod tests {
                 name: None,
                 route: lit("/v1beta/models/gemini-2.5-flash:streamGenerateContent"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             }
         ));
         // Converse + ConverseStream share the same request body parser
@@ -227,21 +227,21 @@ mod tests {
             name: None,
             route: lit("/model/m/converse"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         }));
         assert!(has_request_parser(
             &SpecialRoute::AwsBedrockConverseStream {
                 name: None,
                 route: lit("/model/m/converse-stream"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             }
         ));
         assert!(!has_request_parser(&SpecialRoute::AwsBedrockInvokeModel {
             name: None,
             route: lit("/model/m/invoke"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         }));
     }
 
@@ -251,7 +251,7 @@ mod tests {
             name: None,
             route: lit("/v1/chat/completions"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let value: serde_json::Value = serde_json::from_slice(
             br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
@@ -269,7 +269,7 @@ mod tests {
             name: None,
             route: lit("/v1/messages"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let value: serde_json::Value =
             serde_json::from_slice(br#"{"model":"claude-3-5-sonnet","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#)
@@ -286,7 +286,7 @@ mod tests {
             name: None,
             route: lit("/v1/embeddings"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         }));
     }
 
@@ -296,7 +296,7 @@ mod tests {
             name: None,
             route: lit("/v1/embeddings"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let value: serde_json::Value =
             serde_json::from_slice(br#"{"model":"text-embedding-3-small","input":"hello"}"#)
@@ -315,7 +315,7 @@ mod tests {
             name: None,
             route: lit("/invoke"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let parts = empty_parts();
         // Unmapped routes get the default RequestParts, which is the
@@ -334,7 +334,7 @@ mod tests {
             name: None,
             route: lit("/v1/messages"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let value: serde_json::Value = serde_json::from_slice(
             br#"{"model":"claude-3-5-sonnet","max_tokens":1,"messages":[]}"#,
@@ -353,7 +353,7 @@ mod tests {
             name: None,
             route: lit("/v1/messages"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let value: serde_json::Value = serde_json::from_slice(
             br#"{"model":"claude-3-5-sonnet","max_tokens":1,"messages":[]}"#,
@@ -397,7 +397,7 @@ mod tests {
             name: None,
             route: lit("/v1/chat/completions"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let value: serde_json::Value =
             serde_json::from_slice(br#"{"model":"gpt-4o","messages":[]}"#).expect("valid json");
@@ -412,7 +412,7 @@ mod tests {
             name: None,
             route: lit("/v1beta/models/gemini-2.5-flash:generateContent"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let value: serde_json::Value = serde_json::from_slice(
             br#"{
@@ -438,7 +438,7 @@ mod tests {
             name: None,
             route: lit("/v1beta/models/gemini-2.5-flash:generateContent"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let bytes = br#"{
             "candidates":[{
@@ -462,7 +462,7 @@ mod tests {
             name: None,
             route: lit("/v1beta/models/gemini-2.5-flash:streamGenerateContent"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let bytes = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Tok\"}]},\"index\":0}]}\n\ndata: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"yo\"}]},\"index\":0}]}\n\ndata: {\"candidates\":[{\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":1,\"totalTokenCount\":6}}\n\n";
         let loose = loose_chat_response(parse_streaming_response_for(&route, bytes));
@@ -479,7 +479,7 @@ mod tests {
                 "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent",
             ),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let value: serde_json::Value = serde_json::from_slice(
             br#"{
@@ -505,7 +505,7 @@ mod tests {
                 "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent",
             ),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let bytes = br#"{
             "candidates":[{
@@ -531,7 +531,7 @@ mod tests {
                 "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:streamGenerateContent",
             ),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let bytes = b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Tok\"}]},\"index\":0}]}\n\ndata: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"yo\"}]},\"index\":0}]}\n\ndata: {\"candidates\":[{\"finishReason\":\"STOP\",\"index\":0}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":1,\"totalTokenCount\":6}}\n\n";
         let loose = loose_chat_response(parse_streaming_response_for(&route, bytes));
@@ -549,7 +549,7 @@ mod tests {
                 "/v1/projects/my-proj/locations/us-central1/publishers/google/models/gemini-2.5-flash:streamGenerateContent",
             ),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let bytes = br#"[
             {"candidates":[{"content":{"role":"model","parts":[{"text":"Tok"}]},"index":0}]},
@@ -571,7 +571,7 @@ mod tests {
             name: None,
             route: lit("/v1beta/models/gemini-2.5-flash:streamGenerateContent"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let bytes = br#"[
             {"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP","index":0}]}
@@ -589,7 +589,7 @@ mod tests {
                 name: None,
                 route: lit("/x"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             }
         ));
         assert!(has_request_parser(
@@ -597,7 +597,7 @@ mod tests {
                 name: None,
                 route: lit("/x"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             }
         ));
     }
@@ -609,14 +609,14 @@ mod tests {
                 name: None,
                 route: lit("/v1/chat/completions"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             }
         ));
         assert!(has_response_parser(&SpecialRoute::AnthropicV1Messages {
             name: None,
             route: lit("/v1/messages"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         }));
     }
 
@@ -626,7 +626,7 @@ mod tests {
             name: None,
             route: lit("/v1/chat/completions"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let bytes = br#"{
             "id": "chatcmpl-1",
@@ -644,7 +644,7 @@ mod tests {
             name: None,
             route: lit("/v1/messages"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let bytes = br#"{
             "id": "msg_1",
@@ -665,7 +665,7 @@ mod tests {
             name: None,
             route: lit("/v1/embeddings"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         }));
     }
 
@@ -675,7 +675,7 @@ mod tests {
             name: None,
             route: lit("/v1/embeddings"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let bytes = br#"{
             "object":"list",
@@ -698,7 +698,7 @@ mod tests {
                 name: None,
                 route: lit("/v1/embeddings"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             })
             .is_none()
         );
@@ -711,7 +711,7 @@ mod tests {
                 name: None,
                 route: lit("/v1/chat/completions"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             })
             .is_some()
         );
@@ -720,7 +720,7 @@ mod tests {
                 name: None,
                 route: lit("/v1/messages"),
                 credentials: None,
-                region_capture_group: None,
+                capture_region: false,
             })
             .is_some()
         );
@@ -732,7 +732,7 @@ mod tests {
             name: None,
             route: lit("/v1/chat/completions"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let bytes = b"data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
         let parser = streaming_response_parser_for(&route).expect("parser exists");
@@ -747,7 +747,7 @@ mod tests {
             name: None,
             route: lit("/v1/messages"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let bytes = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"role\":\"assistant\",\"model\":\"claude-3-5-sonnet\"}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
         let loose = loose_chat_response(parse_streaming_response_for(&route, bytes));
@@ -763,7 +763,7 @@ mod tests {
             name: None,
             route: lit("/model/anthropic.claude-3-sonnet-20240229-v1:0/converse"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let value: serde_json::Value = serde_json::from_slice(
             br#"{
@@ -791,7 +791,7 @@ mod tests {
             name: None,
             route: lit("/model/anthropic.claude-3-sonnet-20240229-v1:0/converse-stream"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let value: serde_json::Value = serde_json::from_slice(
             br#"{"messages":[{"role":"user","content":[{"text":"stream please"}]}]}"#,
@@ -810,7 +810,7 @@ mod tests {
             name: None,
             route: lit("/model/anthropic.claude-3-sonnet-20240229-v1:0/converse"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         let bytes = br#"{
             "output":{"message":{"role":"assistant","content":[{"text":"Tokyo"}]}},
@@ -832,7 +832,7 @@ mod tests {
             name: None,
             route: lit("/model/m/converse-stream"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         assert!(streaming_response_parser_for(&route).is_some());
         assert!(response_parser_for(&route).is_none());
@@ -846,7 +846,7 @@ mod tests {
             name: None,
             route: lit("/model/m/invoke"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         assert!(request_parser_for(&route).is_none());
         assert!(response_parser_for(&route).is_none());
@@ -854,7 +854,7 @@ mod tests {
             name: None,
             route: lit("/model/m/invoke-with-response-stream"),
             credentials: None,
-            region_capture_group: None,
+            capture_region: false,
         };
         assert!(request_parser_for(&stream_route).is_none());
         assert!(response_parser_for(&stream_route).is_none());
