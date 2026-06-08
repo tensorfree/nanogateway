@@ -735,12 +735,34 @@ impl Gateway {
             identity: ctx.identity.as_ref(),
             state: &routing_state,
         };
+        // PRECEDENCE CONTRACT (R6): strategies are consulted in a DETERMINISTIC order — the sorted
+        // active-plugin order `build` collects them in, never registration/hash accident — and the
+        // FIRST plan produced wins. Strategies are expected to be mutually exclusive by their `when`
+        // conditions; if two nonetheless both produce a plan for one call, the later one is SHADOWED.
+        // That used to be silent — now it's a loud warning naming the winner and the shadowed ones,
+        // so an overlapping-rules misconfiguration is observable (a build-time refusal needs declared
+        // static scopes — the routing-redesign step). The chosen plan is unchanged: first still wins.
+        let mut chosen: Option<RoutePlan> = None;
+        let mut winner = "";
+        let mut shadowed: Vec<&str> = Vec::new();
         for strategy in &self.routing {
             if let Some(plan) = strategy.route(&view).await {
-                return Some(plan);
+                if chosen.is_none() {
+                    winner = strategy.name();
+                    chosen = Some(plan);
+                } else {
+                    shadowed.push(strategy.name());
+                }
             }
         }
-        None
+        if !shadowed.is_empty() {
+            eprintln!(
+                "[routing] conflict: strategy '{winner}' wins; also matched (SHADOWED): {} — \
+                 strategies should be mutually exclusive by their `when` conditions",
+                shadowed.join(", ")
+            );
+        }
+        chosen
     }
 
     async fn execute_fanout(
