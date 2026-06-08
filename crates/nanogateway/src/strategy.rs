@@ -495,10 +495,10 @@ async fn dispatch_resolved_inner(
         Ok(SendOutcome::Cached(response)) => {
             return Ok(AttemptOutcome::Committed(response));
         }
-        Err(SendError::Network(msg)) => {
+        Err(SendError::Network(err)) => {
             return Ok(AttemptOutcome::Wrapped(network_request_entry(
                 provider_name,
-                &msg,
+                &err.to_string(),
             )));
         }
         Err(SendError::Internal(err)) => {

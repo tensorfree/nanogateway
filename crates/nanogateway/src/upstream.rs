@@ -235,11 +235,11 @@ pub enum SendOutcome {
 /// Failure modes of phase 1 ([`send_attempt`]).
 #[derive(Debug)]
 pub enum SendError {
-    /// Network/connect/DNS/TLS error reaching the upstream. String is the
-    /// formatted `reqwest::Error` for operator diagnostics. Callers map
-    /// this to a retriable attempt error so the fallback walker can
-    /// advance to the next target.
-    Network(String),
+    /// Network/connect/DNS/TLS error reaching the upstream. Carries the
+    /// original `reqwest::Error` so callers can format it for operator
+    /// diagnostics at the point of use. Callers map this to a retriable
+    /// attempt error so the fallback walker can advance to the next target.
+    Network(reqwest::Error),
     /// Internal failure that happened before we contacted the upstream
     /// (e.g. AWS signing failed, malformed credential header, rate-limit
     /// pre-check denied). Carries the typed [`NanogatewayError`] so the
@@ -279,11 +279,14 @@ pub async fn send_once(
     let outcome = send_attempt(state, provider, credentials, attempt, parts)
         .await
         .map_err(|e| match e {
-            SendError::Network(msg) => NanogatewayError::UpstreamEnvelope {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                message: format!("upstream `{provider_name}` request failed: {msg}"),
-                requests: vec![network_request_entry(&provider_name, &msg)],
-            },
+            SendError::Network(err) => {
+                let msg = err.to_string();
+                NanogatewayError::UpstreamEnvelope {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    message: format!("upstream `{provider_name}` request failed: {msg}"),
+                    requests: vec![network_request_entry(&provider_name, &msg)],
+                }
+            }
             SendError::Internal(err) => err,
         })?;
     match outcome {
@@ -861,7 +864,7 @@ pub async fn send_attempt(
             inner_span.record("otel.status_code", "ERROR");
             inner_span.record("error.type", "upstream_request_failed");
             tracing::error!("upstream request failed: {e}");
-            SendError::Network(e.to_string())
+            SendError::Network(e)
         })?;
 
     let status = upstream_resp.status();
