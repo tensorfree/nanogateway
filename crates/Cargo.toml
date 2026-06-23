@@ -93,7 +93,7 @@ tonic = { version = "0.14", default-features = false, features = [
     "codegen",
 ] }
 tokio-util = { version = "0.7", features = ["rt"] }
-tower-http = { version = "0.6", features = ["decompression-full"] }
+tower-http = { version = "0.7", features = ["decompression-full"] }
 thiserror = "2"
 tracing = { version = "0.1", features = ["log"] }
 tracing-opentelemetry = "0.33"
