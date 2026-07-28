@@ -27,7 +27,7 @@ aws-config = "1"
 backon = "1"
 aws-credential-types = "1"
 aws-sigv4 = "1"
-aws-smithy-eventstream = "0.60"
+aws-smithy-eventstream = "0.61"
 aws-smithy-runtime-api = "1"
 aws-smithy-types = "1"
 aws-types = "1"
@@ -36,7 +36,7 @@ google-cloud-auth = "1"
 clap = { version = "4", features = ["derive"] }
 http = "1"
 http-body = "1"
-jsonschema = { version = "0.46", default-features = false }
+jsonschema = { version = "0.48", default-features = false }
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
 opentelemetry = "0.32"
@@ -93,7 +93,7 @@ tonic = { version = "0.14", default-features = false, features = [
     "codegen",
 ] }
 tokio-util = { version = "0.7", features = ["rt"] }
-tower-http = { version = "0.6", features = ["decompression-full"] }
+tower-http = { version = "0.7", features = ["decompression-full"] }
 thiserror = "2"
 tracing = { version = "0.1", features = ["log"] }
 tracing-opentelemetry = "0.33"
